@@ -80,30 +80,13 @@ func (s *alternativeRiskSelection) consider(
 
 func finiteRiskCost(cost float64) bool { return cost > 0 && !math.IsInf(cost, 0) && !math.IsNaN(cost) }
 
-func (s *alternativeRiskSelection) choose(cbo core.PhysicalPlanRisk) (*alternativeRiskCandidate, string) {
-	if !s.enabled {
-		return nil, s.disabledReason
-	}
-	if s.orderedSearch != nil || orderedScanSignal(cbo) != nil {
-		return nil, "ordered_scan_trace_only"
-	}
-	if !cbo.Risk {
-		return nil, "cbo_risk_not_triggered"
-	}
-	if s.mpp == nil {
-		return nil, "no_eligible_mpp"
-	}
-	if !finiteRiskCost(s.mpp.cost) {
-		return nil, "invalid_mpp_cost"
-	}
-	return s.mpp, "experimental_v3_risk_to_mpp"
-}
-
 type orderedScanSearch struct {
-	signal   core.PlanRiskSignal
-	cost     float64
-	readRows *float64
-	failed   bool
+	signal       core.PlanRiskSignal
+	cost         float64
+	readRows     *float64
+	pressureCost float64
+	pressureOK   bool
+	failed       bool
 }
 
 func orderedScanSignal(profile core.PhysicalPlanRisk) *core.PlanRiskSignal {
@@ -117,67 +100,110 @@ func orderedScanSignal(profile core.PhysicalPlanRisk) *core.PlanRiskSignal {
 
 // The round's engine and replica gates have already been evaluated from the
 // default logical build by the time the final CBO winner reaches this check.
-func (s *alternativeRiskSelection) requestOrderedScanSearch(plan base.PhysicalPlan, cost float64, outsideBinding, unlocked bool) bool {
-	if !s.enabled || !outsideBinding || !unlocked || s.mpp != nil {
+func (s *alternativeRiskSelection) requestOrderedScanSearch(plan base.PhysicalPlan, cost float64, outsideBinding bool) bool {
+	if !s.enabled || !outsideBinding || s.hasLockClause || s.mpp != nil ||
+		plan.SCtx().GetSessionVars().CostModelVersion != 2 {
 		return false
 	}
 	signal := core.AssessOrderedIndexLimitRisk(plan)
 	if signal == nil || !signal.Risk {
 		return false
 	}
-	s.orderedSearch = &orderedScanSearch{signal: *signal, cost: cost, readRows: core.EstimatePhysicalPlanReadRows(plan)}
+	pressureCost, pressureOK := core.OrderedIndexLimitPressureCost(plan, cost)
+	s.orderedSearch = &orderedScanSearch{
+		signal: *signal, cost: cost, readRows: core.EstimatePhysicalPlanReadRows(plan),
+		pressureCost: pressureCost, pressureOK: pressureOK,
+	}
 	return true
 }
 
-func (s *alternativeRiskSelection) orderedScanDecision(plan base.PhysicalPlan, cost float64, profile core.PhysicalPlanRisk, outsideBinding, unlocked bool) map[string]any {
-	signal := orderedScanSignal(profile)
-	search := s.orderedSearch
+// resolve returns the final risk override and its trace without changing either plan.
+func (s *alternativeRiskSelection) resolve(
+	bestPlan base.PhysicalPlan, bestCost float64, cboRisk core.PhysicalPlanRisk, outsideBinding, hasStoreTypeHint bool,
+) (*alternativeRiskCandidate, map[string]any) {
+	signal, search := orderedScanSignal(cboRisk), s.orderedSearch
+	cboCost, risk := bestCost, cboRisk.Risk
+	var readRows *float64
+	var pressureCost float64
+	var pressureOK bool
 	if search != nil {
-		signal, cost = &search.signal, search.cost
+		signal, cboCost, risk, readRows = &search.signal, search.cost, search.signal.Risk, search.readRows
+		pressureCost, pressureOK = search.pressureCost, search.pressureOK
+	} else {
+		readRows = core.EstimatePhysicalPlanReadRows(bestPlan)
 	}
-	if signal == nil {
-		return nil
-	}
-	switched := search != nil && s.mpp != nil && s.mpp.plan == plan && s.mpp.cost < cost
-	decision := map[string]any{
-		"ordered_scan_matched": true, "ordered_scan_signal": signal, "search_requested": search != nil,
-		"mpp_found": s.mpp != nil, "ordinary_cbo_switched": switched,
-		"cbo_cost": cost, "tikv_pressure_cost": nil, "mpp_cost": nil,
-	}
-	if search != nil {
-		decision["cbo_risk"] = signal.Risk
-		decision["cbo_read_rows"] = search.readRows
-	}
-	if s.mpp != nil {
-		decision["mpp_cost"] = s.mpp.cost
-	}
-	reason := signal.Reason
+	ordinarySwitched := search != nil && s.mpp != nil && s.mpp.plan == bestPlan && s.mpp.cost < search.cost
+
+	var candidate *alternativeRiskCandidate
+	var reason string
 	switch {
 	case !s.enabled:
 		reason = s.disabledReason
-	case !outsideBinding:
+	case hasStoreTypeHint:
+		reason = "storage_hint"
+	case signal != nil && !outsideBinding:
 		reason = "binding"
-	case !unlocked:
+	case signal != nil && s.hasLockClause:
 		reason = "locking_read"
-	case switched:
+	case ordinarySwitched:
 		reason = "ordinary_cbo_switched"
 	case search != nil && search.failed:
 		reason = "tiflash_search_failed"
-	case !signal.Risk:
+	case signal != nil && !signal.Risk:
+		reason = signal.Reason
+	case signal == nil && !cboRisk.Risk:
+		reason = "cbo_risk_not_triggered"
 	case s.mpp == nil:
 		reason = "no_eligible_mpp"
-	case plan.SCtx().GetSessionVars().CostModelVersion != 2:
+	case !finiteRiskCost(s.mpp.cost):
+		reason = "invalid_mpp_cost"
+	case signal == nil:
+		candidate, reason = s.mpp, "experimental_v3_risk_to_mpp"
+	case bestPlan.SCtx().GetSessionVars().CostModelVersion != 2:
 		reason = "cost_model_unsupported"
 	default:
-		if pressure, ok := core.OrderedIndexLimitPressureCost(plan, cost); ok {
-			decision["tikv_pressure_cost"] = pressure
-			reason = "ordered_scan_trace_only"
-		} else {
+		if search == nil {
+			pressureCost, pressureOK = core.OrderedIndexLimitPressureCost(bestPlan, bestCost)
+		}
+		switch {
+		case !pressureOK || !finiteRiskCost(pressureCost):
 			reason = "pressure_cost_unavailable"
+		case pressureCost > core.RiskOrderedScanPressureCostMultiplier*s.mpp.cost:
+			candidate, reason = s.mpp, "ordered_scan_pressure_to_mpp"
+		default:
+			reason = "ordered_scan_pressure_below_threshold"
 		}
 	}
-	decision["reason"] = reason
-	return decision
+
+	selectedSource := "cbo"
+	if candidate != nil || ordinarySwitched {
+		selectedSource = "mpp"
+	}
+	decision := map[string]any{
+		"policy": "experimental_v3", "enabled": s.enabled, "reason": reason,
+		"selected_source": selectedSource, "cbo_cost": cboCost, "cbo_risk": risk, "cbo_read_rows": readRows,
+	}
+	if s.mpp != nil {
+		decision["mpp_cost"] = s.mpp.cost
+		decision["mpp_read_rows"] = core.EstimatePhysicalPlanReadRows(s.mpp.plan)
+	}
+	if signal != nil {
+		decision["ordered_scan_matched"] = true
+		decision["ordered_scan_signal"] = signal
+		decision["search_requested"] = search != nil
+		decision["mpp_found"] = s.mpp != nil
+		decision["ordinary_cbo_switched"] = ordinarySwitched
+		decision["min_full_range_rows"] = signal.MinFullRangeRows
+		decision["lookup_limit_pushed"] = signal.LookupLimitPushed
+		if s.mpp == nil {
+			decision["mpp_cost"] = nil
+		}
+		decision["tikv_pressure_cost"] = nil
+		if pressureOK && finiteRiskCost(pressureCost) {
+			decision["tikv_pressure_cost"] = pressureCost
+		}
+	}
+	return candidate, decision
 }
 
 type riskHintVisitor struct {

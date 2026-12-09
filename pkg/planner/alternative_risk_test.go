@@ -20,30 +20,142 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAlternativeRiskSelection(t *testing.T) {
-	s := &alternativeRiskSelection{enabled: true, mpp: &alternativeRiskCandidate{cost: 1e12}}
+	ctx := mock.NewContextDeprecated().GetPlanCtx()
+	ctx.GetSessionVars().CostModelVersion = 1
+	plan := core.PhysicalTableDual{}.Init(ctx, nil, 0)
+	s := &alternativeRiskSelection{enabled: true, hasLockClause: true, mpp: &alternativeRiskCandidate{cost: 1e12}}
 	for _, signals := range [][]core.PlanRiskSignal{nil, {{Kind: "cross_engine_index_probe"}}} {
-		p, reason := s.choose(core.PhysicalPlanRisk{Signals: signals})
+		p, decision := s.resolve(plan, 1, core.PhysicalPlanRisk{Signals: signals}, false, false)
 		require.Nil(t, p)
-		require.Equal(t, "cbo_risk_not_triggered", reason)
+		require.Equal(t, "cbo_risk_not_triggered", decision["reason"])
 	}
-	p, reason := s.choose(core.PhysicalPlanRisk{Risk: true})
-	require.Same(t, s.mpp, p) // No arbitrary CBO cost-ratio gate.
-	require.Equal(t, "experimental_v3_risk_to_mpp", reason)
+	risk := core.PhysicalPlanRisk{Risk: true}
+	p, decision := s.resolve(plan, 1, risk, false, true)
+	require.Nil(t, p)
+	require.Equal(t, "storage_hint", decision["reason"])
+	p, decision = s.resolve(plan, 1, risk, false, false)
+	require.Same(t, s.mpp, p)
+	require.Equal(t, "experimental_v3_risk_to_mpp", decision["reason"])
 	for _, invalid := range []float64{0, -1, math.Inf(1), math.NaN()} {
 		s.mpp.cost = invalid
-		p, reason = s.choose(core.PhysicalPlanRisk{Risk: true})
+		p, decision = s.resolve(plan, 1, risk, false, false)
 		require.Nil(t, p)
-		require.Equal(t, "invalid_mpp_cost", reason)
+		require.Equal(t, "invalid_mpp_cost", decision["reason"])
 	}
 	s.mpp = nil
-	p, reason = s.choose(core.PhysicalPlanRisk{Risk: true})
+	p, decision = s.resolve(plan, 1, risk, false, false)
 	require.Nil(t, p)
-	require.Equal(t, "no_eligible_mpp", reason)
+	require.Equal(t, "no_eligible_mpp", decision["reason"])
+}
+
+func TestAlternativeRiskOrderedScanResolve(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*alternativeRiskSelection, *variable.SessionVars, *bool, *bool)
+	}{
+		{"above_2x", "ordered_scan_pressure_to_mpp", nil},
+		{"equal_2x", "ordered_scan_pressure_below_threshold", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch.pressureCost = 200
+		}},
+		{"below_2x", "ordered_scan_pressure_below_threshold", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch.pressureCost = 199
+		}},
+		{"unavailable_snapshot", "pressure_cost_unavailable", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch.pressureOK = false
+		}},
+		{"nonfinite_snapshot", "pressure_cost_unavailable", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch.pressureCost = math.Inf(1)
+		}},
+		{"unavailable_without_search", "pressure_cost_unavailable", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch = nil
+		}},
+		{"storage_hint", "storage_hint", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, hint *bool) {
+			s.orderedSearch = nil
+			*hint = true
+		}},
+		{"binding", "binding", func(s *alternativeRiskSelection, _ *variable.SessionVars, outside, _ *bool) {
+			s.orderedSearch = nil
+			*outside = false
+		}},
+		{"lock", "locking_read", func(s *alternativeRiskSelection, _ *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch = nil
+			s.hasLockClause = true
+		}},
+		{"v1_with_candidate", "cost_model_unsupported", func(s *alternativeRiskSelection, sv *variable.SessionVars, _, _ *bool) {
+			s.orderedSearch = nil
+			sv.CostModelVersion = 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := mock.NewContextDeprecated().GetPlanCtx()
+			sv := ctx.GetSessionVars()
+			sv.CostModelVersion = 2
+			plan := core.PhysicalTableDual{}.Init(ctx, nil, 0)
+			signal := core.PlanRiskSignal{
+				Kind: core.RiskOrderedIndexLimitLike, Risk: true,
+				OrderedIndexLimitRisk: &core.OrderedIndexLimitRisk{MinFullRangeRows: 65536, ThresholdMatched: true},
+			}
+			risk := core.PhysicalPlanRisk{Risk: true, Signals: []core.PlanRiskSignal{signal}}
+			s := &alternativeRiskSelection{
+				enabled: true,
+				mpp:     &alternativeRiskCandidate{cost: 100},
+				orderedSearch: &orderedScanSearch{
+					signal: signal, cost: 50, pressureCost: math.Nextafter(200, math.Inf(1)), pressureOK: true,
+				},
+			}
+			outside, hint := true, false
+			if tc.change != nil {
+				tc.change(s, sv, &outside, &hint)
+			}
+			p, decision := s.resolve(plan, 50, risk, outside, hint)
+			require.Equal(t, tc.reason, decision["reason"])
+			if tc.name == "above_2x" {
+				require.Same(t, s.mpp, p)
+				require.Equal(t, "mpp", decision["selected_source"])
+			} else {
+				require.Nil(t, p)
+				require.Equal(t, "cbo", decision["selected_source"])
+			}
+			require.Equal(t, s.orderedSearch != nil, decision["search_requested"])
+			require.Equal(t, float64(65536), decision["min_full_range_rows"])
+			require.Equal(t, false, decision["lookup_limit_pushed"])
+		})
+	}
+}
+
+// CheckOrderedScanPreviousCandidate exercises resolve with a real TiKV tree and
+// an MPP candidate from an earlier round, without an ordered-search snapshot.
+func CheckOrderedScanPreviousCandidate(t *testing.T, tikv, mpp base.PhysicalPlan, cboCost float64) {
+	t.Helper()
+	risk := core.AssessPhysicalPlanRisk(tikv)
+	require.True(t, risk.Risk)
+	pressure, ok := core.OrderedIndexLimitPressureCost(tikv, cboCost)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		cost   float64
+		reason string
+	}{
+		{pressure / 2, "ordered_scan_pressure_below_threshold"},
+		{math.Nextafter(pressure/2, 0), "ordered_scan_pressure_to_mpp"},
+	} {
+		s := &alternativeRiskSelection{enabled: true, mpp: &alternativeRiskCandidate{plan: mpp, cost: tc.cost}}
+		p, decision := s.resolve(tikv, cboCost, risk, true, false)
+		require.Equal(t, tc.reason, decision["reason"])
+		require.Equal(t, pressure, decision["tikv_pressure_cost"])
+		require.Equal(t, false, decision["search_requested"])
+		if tc.cost < pressure/2 {
+			require.Same(t, s.mpp, p)
+		} else {
+			require.Nil(t, p)
+		}
+	}
 }
 
 func TestAlternativeRiskGates(t *testing.T) {

@@ -71,7 +71,7 @@ func orderedRiskFixture(t *testing.T, side string, lookup, pushed bool) (*Physic
 	limit := PhysicalLimit{Offset: 8, Count: 16}.Init(ctx, makeStats(16), 0)
 	limit.SetSchema(schema)
 	var indexPlan base.PhysicalPlan = index
-	if side == "index" {
+	if side == "index" || side == "index_with_table_filter" {
 		filter.SetChildren(index)
 		indexPlan = filter
 	}
@@ -88,6 +88,12 @@ func orderedRiskFixture(t *testing.T, side string, lookup, pushed bool) (*Physic
 		if side == "table" || side == "mixed" {
 			filter.SetChildren(table)
 			tablePlan = filter
+		} else if side == "index_with_table_filter" {
+			payload := &expression.Column{UniqueID: 2, RetType: types.NewFieldType(mysql.TypeLonglong)}
+			eq := expression.NewFunctionInternal(ctx.GetExprCtx(), ast.EQ, types.NewFieldType(mysql.TypeTiny), payload, expression.NewInt64Const(1))
+			tableFilter := PhysicalSelection{Conditions: []expression.Expression{eq}}.Init(ctx, makeStats(64), 0)
+			tableFilter.SetChildren(table)
+			tablePlan = tableFilter
 		}
 		p := PhysicalIndexLookUpReader{indexPlan: indexPlan, tablePlan: tablePlan, keepOrder: true, expectedCnt: 24}.Init(ctx, 0, 0)
 		if pushed {
@@ -120,34 +126,43 @@ func orderedRiskFixture(t *testing.T, side string, lookup, pushed bool) (*Physic
 
 func TestOrderedScanRiskPath(t *testing.T) {
 	for _, tc := range []struct {
-		name, side     string
-		lookup, pushed bool
+		name, side, filterSide string
+		lookup, pushed         bool
+		belowRows, minRows     float64
 	}{
-		{"covering", "index", false, false},
-		{"covering_root", "root", false, false},
-		{"lookup_table", "table", true, false},
-		{"lookup_root", "root", true, false},
-		{"lookup_pushed", "index", true, true},
-		{"lookup_mixed", "mixed", true, false},
+		{"covering", "index", "index_side", false, false, 300000, 1 << 20},
+		{"covering_root", "root", "root_side", false, false, 300000, 1 << 20},
+		{"lookup_pushed", "index", "index_side", true, true, 300000, 1 << 20},
+		{"lookup_table", "table", "table_side", true, false, 65535, 65536},
+		{"lookup_root", "root", "root_side", true, false, 65535, 65536},
+		{"lookup_mixed", "mixed", "table_side,root_side", true, false, 65535, 65536},
+		{"lookup_non_like_table_filter", "index_with_table_filter", "index_side", true, false, 65535, 65536},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, _, _, _ := orderedRiskFixture(t, tc.side, tc.lookup, tc.pushed)
-			profile := AssessPhysicalPlanRisk(plan)
-			require.True(t, profile.Risk)
-			require.Len(t, profile.Signals, 1)
-			s := profile.Signals[0]
-			require.Equal(t, RiskOrderedIndexLimitLike, s.Kind)
-			if tc.side == "mixed" {
-				require.Equal(t, "table_side,root_side", s.FilterSide)
-			} else {
-				require.Equal(t, tc.side+"_side", s.FilterSide)
+			plan, _, index, _ := orderedRiskFixture(t, tc.side, tc.lookup, tc.pushed)
+			for _, fullRows := range []float64{tc.belowRows, tc.minRows} {
+				index.accessRangeCount = fullRows
+				profile := AssessPhysicalPlanRisk(plan)
+				matched := fullRows == tc.minRows
+				require.Equal(t, matched, profile.Risk)
+				require.Len(t, profile.Signals, 1)
+				s := profile.Signals[0]
+				require.Equal(t, RiskOrderedIndexLimitLike, s.Kind)
+				require.Equal(t, tc.filterSide, s.FilterSide)
+				require.Equal(t, tc.pushed, s.LookupLimitPushed)
+				require.Equal(t, tc.minRows, s.MinFullRangeRows)
+				require.Equal(t, matched, s.ThresholdMatched)
+				require.Equal(t, matched, s.Risk)
+				if !matched {
+					require.Equal(t, "ordered_scan_below_threshold", s.Reason)
+				}
+				require.Equal(t, uint64(8), s.LimitOffset)
+				require.Equal(t, uint64(16), s.LimitCount)
+				require.Equal(t, uint64(24), s.LimitDemand)
+				encoded, err := json.Marshal(s)
+				require.NoError(t, err)
+				require.NotContains(t, string(encoded), "secret")
 			}
-			require.Equal(t, uint64(8), s.LimitOffset)
-			require.Equal(t, uint64(16), s.LimitCount)
-			require.Equal(t, uint64(24), s.LimitDemand)
-			encoded, err := json.Marshal(s)
-			require.NoError(t, err)
-			require.NotContains(t, string(encoded), "secret")
 		})
 	}
 	plan, limit, index, _ := orderedRiskFixture(t, "index", false, false)
@@ -159,8 +174,9 @@ func TestOrderedScanRiskPath(t *testing.T) {
 		change func(*PhysicalIndexScan)
 		reason string
 	}{
-		{"small", func(s *PhysicalIndexScan) { s.accessRangeCount-- }, "ordered_scan_below_threshold"},
-		{"insufficient_reduction", func(s *PhysicalIndexScan) { s.StatsInfo().RowCount = 8193 }, "ordered_scan_below_threshold"},
+		{"insufficient_reduction", func(s *PhysicalIndexScan) {
+			s.StatsInfo().RowCount = RiskOrderedScanMinCoveringFullRows/RiskOrderedScanMinReductionFactor + 1
+		}, "ordered_scan_below_threshold"},
 		{"no_adjustment", func(s *PhysicalIndexScan) { s.limitAdjustedForRiskTrace = false }, "pseudo_or_unusable_stats"},
 		{"pseudo", func(s *PhysicalIndexScan) { s.StatsInfo().StatsVersion = 0 }, "pseudo_or_unusable_stats"},
 		{"used_pseudo", func(s *PhysicalIndexScan) { s.usedStatsInfo = &stmtctx.UsedStatsInfoForTable{} }, "pseudo_or_unusable_stats"},
@@ -168,6 +184,7 @@ func TestOrderedScanRiskPath(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, _, index, _ := orderedRiskFixture(t, "index", false, false)
+			index.accessRangeCount = RiskOrderedScanMinCoveringFullRows
 			tc.change(index)
 			s := AssessPhysicalPlanRisk(plan).Signals[0]
 			require.False(t, s.Risk)

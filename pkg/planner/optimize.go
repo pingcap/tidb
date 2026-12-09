@@ -786,7 +786,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		if round.checkWinner != nil && !round.checkWinner(bestPlan) {
 			// The existing check gates Join/Apply independently of risk mode.
 			// Single-table risk can request this same round once.
-			if !isSelect || !riskSelection.requestOrderedScanSearch(bestPlan, bestCost, !inBinding, !riskSelection.hasLockClause) {
+			if !isSelect || !riskSelection.requestOrderedScanSearch(bestPlan, bestCost, !inBinding) {
 				continue
 			}
 		}
@@ -866,25 +866,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	}
 	if riskSelection.enabled || sessVars.StmtCtx.EnableOptimizerDebugTrace {
 		cboRisk := core.AssessPhysicalPlanRisk(bestPlan)
-		candidate, reason := riskSelection.choose(cboRisk)
-		if riskSelection.enabled && sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint {
-			candidate, reason = nil, "storage_hint"
-		}
+		candidate, decision := riskSelection.resolve(bestPlan, bestCost, cboRisk, !inBinding,
+			sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint)
 		if sessVars.StmtCtx.EnableOptimizerDebugTrace {
-			decision := map[string]any{
-				"policy": "experimental_v3", "enabled": riskSelection.enabled, "reason": reason,
-				"cbo_cost": bestCost, "cbo_risk": cboRisk.Risk,
-				"cbo_read_rows": core.EstimatePhysicalPlanReadRows(bestPlan),
-			}
-			if riskSelection.mpp != nil {
-				decision["mpp_cost"] = riskSelection.mpp.cost
-				decision["mpp_read_rows"] = core.EstimatePhysicalPlanReadRows(riskSelection.mpp.plan)
-			}
-			if ordered := riskSelection.orderedScanDecision(bestPlan, bestCost, cboRisk, !inBinding, !riskSelection.hasLockClause); ordered != nil {
-				for key, value := range ordered {
-					decision[key] = value
-				}
-			}
 			debugtrace.RecordAnyValuesWithNames(sctx, "Risk selection", decision)
 		}
 		if candidate != nil {

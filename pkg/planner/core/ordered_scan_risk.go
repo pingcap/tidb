@@ -29,24 +29,30 @@ import (
 const (
 	// RiskOrderedIndexLimitLike identifies a residual LIKE on an ordered TiKV scan.
 	RiskOrderedIndexLimitLike = "ordered_index_limit_like"
-	// RiskOrderedScanMinFullRows is the minimum unadjusted index scan estimate.
-	RiskOrderedScanMinFullRows = 65536
+	// RiskOrderedScanMinLookupFullRows is the minimum full range for an unbounded lookup.
+	RiskOrderedScanMinLookupFullRows = 1 << 16
+	// RiskOrderedScanMinCoveringFullRows is the minimum full range for a covering scan or a lookup with a pushed LIMIT.
+	RiskOrderedScanMinCoveringFullRows = 1 << 20
 	// RiskOrderedScanMinReductionFactor is the minimum LIMIT reduction ratio.
 	RiskOrderedScanMinReductionFactor = 8
+	// RiskOrderedScanPressureCostMultiplier is the required pressure-to-MPP cost ratio.
+	RiskOrderedScanPressureCostMultiplier = 2.0
 )
 
 // OrderedIndexLimitRisk holds compile-time estimates for one range and LIMIT.
 type OrderedIndexLimitRisk struct {
-	ReaderType       string   `json:"reader_type"`
-	FilterSide       string   `json:"filter_side"`
-	LimitOffset      uint64   `json:"limit_offset"`
-	LimitCount       uint64   `json:"limit_count"`
-	LimitDemand      uint64   `json:"limit_demand"`
-	FullRangeRows    *float64 `json:"full_range_rows"`
-	ReducedScanRows  *float64 `json:"reduced_scan_rows"`
-	LimitAdjusted    bool     `json:"limit_adjusted"`
-	ThresholdMatched bool     `json:"threshold_matched"`
-	statsUnusable    bool
+	ReaderType        string   `json:"reader_type"`
+	FilterSide        string   `json:"filter_side"`
+	LimitOffset       uint64   `json:"limit_offset"`
+	LimitCount        uint64   `json:"limit_count"`
+	LimitDemand       uint64   `json:"limit_demand"`
+	FullRangeRows     *float64 `json:"full_range_rows"`
+	ReducedScanRows   *float64 `json:"reduced_scan_rows"`
+	LimitAdjusted     bool     `json:"limit_adjusted"`
+	ThresholdMatched  bool     `json:"threshold_matched"`
+	LookupLimitPushed bool     `json:"lookup_limit_pushed"`
+	MinFullRangeRows  float64  `json:"min_full_range_rows"`
+	statsUnusable     bool
 }
 
 type orderedScanPath struct {
@@ -214,6 +220,16 @@ func orderedScanHasResidualLike(filters []*PhysicalSelection, scan *PhysicalInde
 	return false
 }
 
+func orderedScanMinFullRows(path *orderedScanPath) (minRows float64, lookupLimitPushed bool) {
+	if lookup, ok := path.reader.(*PhysicalIndexLookUpReader); ok {
+		if lookup.PushedLimit == nil {
+			return RiskOrderedScanMinLookupFullRows, false
+		}
+		return RiskOrderedScanMinCoveringFullRows, true
+	}
+	return RiskOrderedScanMinCoveringFullRows, false
+}
+
 // AssessOrderedIndexLimitRisk inspects the winning root path for a LIMIT
 // consuming an ordered index stream with a residual non-prefix LIKE.
 func AssessOrderedIndexLimitRisk(plan base.PhysicalPlan) *PlanRiskSignal {
@@ -241,6 +257,7 @@ func AssessOrderedIndexLimitRisk(plan base.PhysicalPlan) *PlanRiskSignal {
 		LimitOffset: path.offset, LimitCount: path.count, LimitDemand: orderedScanDemand(path.offset, path.count),
 		LimitAdjusted: scan.LimitAdjustedForRiskTrace(),
 	}
+	detail.MinFullRangeRows, detail.LookupLimitPushed = orderedScanMinFullRows(path)
 	if full, ok := scan.AccessRangeCountForRisk(); ok && riskFiniteRows(&full) {
 		detail.FullRangeRows = &full
 	}
@@ -257,7 +274,7 @@ func AssessOrderedIndexLimitRisk(plan base.PhysicalPlan) *PlanRiskSignal {
 	}
 	if !detail.statsUnusable && detail.LimitAdjusted && detail.FullRangeRows != nil && detail.ReducedScanRows != nil {
 		full, reduced := *detail.FullRangeRows, *detail.ReducedScanRows
-		detail.ThresholdMatched = reduced > 0 && full >= RiskOrderedScanMinFullRows &&
+		detail.ThresholdMatched = reduced > 0 && full >= detail.MinFullRangeRows &&
 			full/RiskOrderedScanMinReductionFactor >= reduced
 	}
 	signal.Risk, signal.Reason = riskSignalDecision(*signal)
