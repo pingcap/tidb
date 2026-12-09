@@ -3139,6 +3139,8 @@ const (
 	AlterTableReorganizeLastPartition
 	AlterTableReorganizeFirstPartition
 	AlterTableRemoveTTL
+	AlterTableSetTiFlashNgramBloom
+	AlterTableUnsetTiFlashNgramBloom
 )
 
 // LockType is the type for AlterTableSpec.
@@ -3285,6 +3287,14 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 		return nil
 	}
 	switch n.Tp {
+	case AlterTableSetTiFlashNgramBloom:
+		ctx.WriteKeyWord("SET TIFLASH NGRAM_BLOOM ON COLUMN ")
+		ctx.WriteName(n.Name)
+		ctx.WriteKeyWord(" GRAM_SIZE ")
+		ctx.WritePlainf("%d", n.Num)
+	case AlterTableUnsetTiFlashNgramBloom:
+		ctx.WriteKeyWord("UNSET TIFLASH NGRAM_BLOOM ON COLUMN ")
+		ctx.WriteName(n.Name)
 	case AlterTableSetTiFlashReplica:
 		ctx.WriteKeyWord("SET TIFLASH REPLICA ")
 		ctx.WritePlainf("%d", n.TiFlashReplica.Count)

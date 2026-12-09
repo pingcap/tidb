@@ -284,6 +284,9 @@ const (
 	// TiFlashFastScan indicates whether use fast scan in tiflash.
 	TiFlashFastScan = "tiflash_fastscan"
 
+	// TiDBEnableTiFlashNGramBloom enables TiFlash to read NGram Bloom summaries for LIKE pruning.
+	TiDBEnableTiFlashNGramBloom = "tidb_enable_tiflash_ngram_bloom"
+
 	// TiDBEnableUnsafeSubstitute indicates whether to enable generate column takes unsafe substitute.
 	TiDBEnableUnsafeSubstitute = "tidb_enable_unsafe_substitute"
 
@@ -1590,6 +1593,7 @@ const (
 	DefTiDBEnableTmpStorageOnOOM                      = true
 	DefTiDBEnableMDL                                  = true
 	DefTiFlashFastScan                                = false
+	DefTiDBEnableTiFlashNGramBloom                    = true
 	DefMemoryUsageAlarmRatio                          = 0.7
 	DefMemoryUsageAlarmKeepRecordNum                  = 5
 	DefTiDBEnableFastReorg                            = true

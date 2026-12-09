@@ -144,7 +144,8 @@ func (e *CheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	defer func() { e.done = true }()
 
 	idxNames := make([]string, 0, len(e.indexInfos))
-	for _, idx := range e.indexInfos {
+	countedIndexOffsets := make([]int, 0, len(e.indexInfos))
+	for offset, idx := range e.indexInfos {
 		if idx.MVIndex || idx.IsNonKVIndex() {
 			continue
 		}
@@ -152,6 +153,7 @@ func (e *CheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			return errors.Trace(errCheckPartialIndexWithoutFastCheck)
 		}
 		idxNames = append(idxNames, idx.Name.O)
+		countedIndexOffsets = append(countedIndexOffsets, offset)
 	}
 	greater, idxOffset, err := admin.CheckIndicesCount(e.Ctx(), e.dbName, e.table.Meta().Name.O, idxNames)
 	if err != nil {
@@ -160,9 +162,9 @@ func (e *CheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			return errors.Trace(err)
 		}
 		if greater == admin.IdxCntGreater {
-			err = e.checkTableIndexHandle(ctx, e.indexInfos[idxOffset])
+			err = e.checkTableIndexHandle(ctx, e.indexInfos[countedIndexOffsets[idxOffset]])
 		} else if greater == admin.TblCntGreater {
-			err = e.checkTableRecord(ctx, idxOffset)
+			err = e.checkTableRecord(ctx, countedIndexOffsets[idxOffset])
 		}
 		return errors.Trace(err)
 	}

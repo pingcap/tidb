@@ -35,6 +35,11 @@ var TiFlashAttribute SpecialAttributeFilter = func(t *model.TableInfo) bool {
 	return t.TiFlashReplica != nil
 }
 
+// TiFlashNgramBloomAttribute also includes configured tables whose replica count was reset to zero.
+var TiFlashNgramBloomAttribute SpecialAttributeFilter = func(t *model.TableInfo) bool {
+	return len(t.TiFlashNgramBloom) != 0
+}
+
 // PlacementPolicyAttribute is the Placement Policy attribute filter used by ListTablesWithSpecialAttribute.
 var PlacementPolicyAttribute SpecialAttributeFilter = func(t *model.TableInfo) bool {
 	if t.PlacementPolicyRef != nil {
@@ -83,7 +88,7 @@ var AffinityAttribute SpecialAttributeFilter = func(t *model.TableInfo) bool {
 
 // HasSpecialAttributes checks if a table has any special attributes.
 func HasSpecialAttributes(t *model.TableInfo) bool {
-	return TTLAttribute(t) || TiFlashAttribute(t) || PlacementPolicyAttribute(t) || PartitionAttribute(t) || TableLockAttribute(t) || AffinityAttribute(t)
+	return TTLAttribute(t) || TiFlashAttribute(t) || TiFlashNgramBloomAttribute(t) || PlacementPolicyAttribute(t) || PartitionAttribute(t) || TableLockAttribute(t) || AffinityAttribute(t)
 }
 
 // AllSpecialAttribute marks a model.TableInfo with any special attributes.

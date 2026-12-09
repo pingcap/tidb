@@ -17,6 +17,7 @@ import (
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/encryptionpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/tidb/br/pkg/backup"
 	"github.com/pingcap/tidb/br/pkg/conn"
 	gluemock "github.com/pingcap/tidb/br/pkg/gluetidb/mock"
@@ -275,12 +276,85 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get ts: %s", err)
 
+	require.Len(t, s.readBackupDDLJobs(t, tk, lastTS, ts), 8)
+}
+
+func TestNgramBloomIncrementalBackup(t *testing.T) {
+	s := createBackupSuite(t)
+	s.cluster.Cluster.AddStore(s.cluster.Cluster.AllocID(), "tiflash0", &metapb.StoreLabel{Key: "engine", Value: "tiflash"})
+	tk := testkit.NewTestKit(t, s.cluster.Storage)
+	tk.MustExec("CREATE DATABASE db_br")
+	tk.MustExec("CREATE TABLE db_br.data (id INT)")
+	tk.MustExec("CREATE TABLE db_br.cfg (s TEXT)")
+	backupTS := func() uint64 {
+		ts, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+		require.NoError(t, err)
+		return ts
+	}
+	const set = "ALTER TABLE db_br.cfg SET TIFLASH NGRAM_BLOOM ON COLUMN s GRAM_SIZE "
+	const unset = "ALTER TABLE db_br.cfg UNSET TIFLASH NGRAM_BLOOM ON COLUMN s"
+	type change struct {
+		action model.ActionType
+		table  string
+		gram   uint64
+	}
+	want := []change{
+		{model.ActionAddColumn, "data", 0},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
+		{model.ActionSetTiFlashReplica, "cfg", 0},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 3},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 3},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 2},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
+		{model.ActionModifyTiFlashNgramBloom, "cfg", 0},
+	}
+	check := func(from, to uint64, expected []change) {
+		t.Helper()
+		jobs := s.readBackupDDLJobs(t, tk, from, to)
+		got := make([]change, 0, len(jobs))
+		var prevVersion int64
+		for _, job := range jobs {
+			require.Greater(t, job.BinlogInfo.SchemaVersion, prevVersion)
+			prevVersion = job.BinlogInfo.SchemaVersion
+			tbl := job.BinlogInfo.TableInfo
+			c := change{action: job.Type, table: tbl.Name.L}
+			if len(tbl.TiFlashNgramBloom) != 0 {
+				c.gram = tbl.TiFlashNgramBloom[0].GramSize
+			}
+			got = append(got, c)
+		}
+		require.Equal(t, expected, got)
+	}
+
+	start := backupTS()
+	tk.MustExec("ALTER TABLE db_br.data ADD COLUMN c INT")
+	check(start, backupTS(), want[:1])
+	tk.MustExec(unset) // No replica, no configuration. Must not hide the other table's ADD COLUMN.
+	check(start, backupTS(), want[:2])
+	tk.MustExec("ALTER TABLE db_br.cfg SET TIFLASH REPLICA 1")
+	tk.MustExec(set + "3")
+	afterSet := backupTS()
+	tk.MustExec(set + "3")
+	check(start, backupTS(), want[:5])
+	tk.MustExec(set + "2")
+	tk.MustExec(unset)
+	tk.MustExec(unset)
+	end := backupTS()
+
+	check(start, end, want)
+	check(start, afterSet, want[:4])
+	check(afterSet, end, want[4:])
+	check(end, end, want[:0])
+}
+
+func (s *testBackup) readBackupDDLJobs(t *testing.T, tk *testkit.TestKit, lastTS, ts uint64) []*model.Job {
+	t.Helper()
 	cipher := backuppb.CipherInfo{CipherType: encryptionpb.EncryptionMethod_PLAINTEXT}
 	metaWriter := metautil.NewMetaWriter(s.storage, metautil.MetaFileSize, false, "", &cipher)
 	ctx := context.Background()
 	metaWriter.StartWriteMetasAsync(ctx, metautil.AppendDDL)
 	s.mockGlue.SetSession(tk.Session())
-	err = backup.WriteBackupDDLJobs(metaWriter, s.mockGlue, s.cluster.Storage, lastTS, ts, false)
+	err := backup.WriteBackupDDLJobs(metaWriter, s.mockGlue, s.cluster.Storage, lastTS, ts, false)
 	require.NoErrorf(t, err, "Error get ddl jobs: %s", err)
 	err = metaWriter.FinishWriteMetas(ctx, metautil.AppendDDL)
 	require.NoError(t, err, "Flush failed", err)
@@ -300,7 +374,7 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	var allDDLJobs []*model.Job
 	err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 	require.NoError(t, err)
-	require.Len(t, allDDLJobs, 8)
+	return allDDLJobs
 }
 
 func TestCheckBackupIsLocked(t *testing.T) {

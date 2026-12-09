@@ -19,15 +19,19 @@ import (
 	gluemock "github.com/pingcap/tidb/br/pkg/gluetidb/mock"
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/br/pkg/mock"
+	snapclient "github.com/pingcap/tidb/br/pkg/restore/snap_client"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/br/pkg/restore/tiflashrec"
 	"github.com/pingcap/tidb/br/pkg/stream"
 	"github.com/pingcap/tidb/br/pkg/task"
 	"github.com/pingcap/tidb/br/pkg/utiltest"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
@@ -35,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	pdhttp "github.com/tikv/pd/client/http"
+	"google.golang.org/grpc/keepalive"
 )
 
 const pb uint64 = units.PB
@@ -247,6 +252,74 @@ func TestCheckNewCollationEnable(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, ca.newCollationEnableInCluster == "True", enabled)
+	}
+}
+
+func TestTiFlashNgramBloomIncrementalRestore(t *testing.T) {
+	ctx := context.Background()
+	store, dom := testkit.CreateMockStoreAndDomain(t, mockstore.WithMockTiFlash(1))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int, s text)")
+	sc, ok := dom.InfoSchema().SchemaByName(pmodel.NewCIStr("test"))
+	require.True(t, ok)
+	table := func() *model.TableInfo {
+		tbl, err := dom.InfoSchema().TableByName(ctx, sc.Name, pmodel.NewCIStr("t"))
+		require.NoError(t, err)
+		return tbl.Meta()
+	}
+	// Capture real incremental jobs before recreating the target with different IDs and offsets.
+	increment := func(stmts ...string) []*model.Job {
+		for _, stmt := range stmts {
+			tk.MustExec("alter table test.t " + stmt)
+		}
+		jobs, err := ddl.GetLastNHistoryDDLJobs(meta.NewReader(store.GetSnapshot(kv.MaxVersion)), len(stmts))
+		require.NoError(t, err)
+		jobs = task.FilterDDLJobs(jobs, []*metautil.Table{{DB: sc, Info: table()}})
+		require.Len(t, jobs, len(stmts))
+		return task.FilterDDLJobByRules(jobs, task.DDLJobBlockListRule)
+	}
+	const set = "set tiflash ngram_bloom on column s gram_size "
+	first := increment("set tiflash replica 1", set+"3")
+	require.Len(t, first, 1)
+	require.Equal(t, model.ActionModifyTiFlashNgramBloom, first[0].Type)
+	change := increment(set+"2", "rename column s to renamed")
+	remove := increment("unset tiflash ngram_bloom on column renamed", "modify renamed int")
+	replace := increment("drop column renamed", "add column s text", set+"3", "drop column s", "add column s text")
+
+	client := snapclient.NewRestoreClient(nil, nil, nil, keepalive.ClientParameters{})
+	require.NoError(t, client.InitConnections(gluetidb.New(), store))
+	defer client.Close()
+	const configs = "select column_name,gram_size from information_schema.tiflash_ngram_bloom where table_schema='test' and table_name='t'"
+	for _, replica := range []bool{false, true} {
+		tk.MustExec("drop table test.t")
+		tk.MustExec("create table test.t (s text, id int)")
+		target := table()
+		require.NotEqual(t, first[0].TableID, target.ID)
+		require.NotEqual(t, first[0].BinlogInfo.TableInfo.Columns[1].ID, target.Columns[0].ID)
+		if replica {
+			tk.MustExec("alter table test.t set tiflash replica 1")
+		}
+		require.NoError(t, client.ExecDDLs(ctx, first))
+		v := dom.InfoSchema().SchemaMetaVersion()
+		require.NoError(t, client.ExecDDLs(ctx, first))
+		require.Equal(t, v+1, dom.InfoSchema().SchemaMetaVersion())
+		require.Equal(t, []model.TiFlashNgramBloomColumn{{ColumnID: target.Columns[0].ID, GramSize: 3}}, table().TiFlashNgramBloom)
+		tk.MustQuery(configs).Check(testkit.Rows("s 3"))
+		if !replica {
+			require.Nil(t, table().TiFlashReplica)
+			tk.MustContainErrMsg("alter table test.t "+set+"2", "TiFlash replica")
+		}
+		require.NoError(t, client.ExecDDLs(ctx, change))
+		tk.MustQuery(configs).Check(testkit.Rows("renamed 2"))
+		require.Equal(t, []model.TiFlashNgramBloomColumn{{ColumnID: target.Columns[0].ID, GramSize: 2}}, table().TiFlashNgramBloom)
+		require.NoError(t, client.ExecDDLs(ctx, remove))
+		require.Empty(t, table().TiFlashNgramBloom)
+		require.Equal(t, mysql.TypeLong, table().Columns[0].GetType())
+		require.NoError(t, client.ExecDDLs(ctx, replace))
+		require.NotEqual(t, target.Columns[0].ID, table().Columns[1].ID)
+		require.Empty(t, table().TiFlashNgramBloom)
+		tk.MustQuery(configs).Check(testkit.Rows())
+		require.Equal(t, replica, table().TiFlashReplica != nil)
 	}
 }
 

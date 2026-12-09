@@ -1024,6 +1024,25 @@ func GetAlterTablePlacementArgs(job *Job) (*AlterTablePlacementArgs, error) {
 	return getOrDecodeArgs[*AlterTablePlacementArgs](&AlterTablePlacementArgs{}, job)
 }
 
+// ModifyTiFlashNgramBloomArgs identifies the column to configure. A zero GramSize removes its configuration.
+type ModifyTiFlashNgramBloomArgs struct {
+	ColumnID int64  `json:"column_id"`
+	GramSize uint64 `json:"gram_size"`
+}
+
+func (a *ModifyTiFlashNgramBloomArgs) getArgsV1(*Job) []any {
+	return []any{a.ColumnID, a.GramSize}
+}
+
+func (a *ModifyTiFlashNgramBloomArgs) decodeV1(job *Job) error {
+	return errors.Trace(job.decodeArgs(&a.ColumnID, &a.GramSize))
+}
+
+// GetModifyTiFlashNgramBloomArgs decodes a SET or UNSET TIFLASH NGRAM_BLOOM job.
+func GetModifyTiFlashNgramBloomArgs(job *Job) (*ModifyTiFlashNgramBloomArgs, error) {
+	return getOrDecodeArgs[*ModifyTiFlashNgramBloomArgs](&ModifyTiFlashNgramBloomArgs{}, job)
+}
+
 // SetTiFlashReplicaArgs is the arguments for setting TiFlash replica ddl.
 type SetTiFlashReplicaArgs struct {
 	TiflashReplica ast.TiFlashReplicaSpec `json:"tiflash_replica,omitempty"`

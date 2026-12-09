@@ -1004,6 +1004,8 @@ func (w *worker) runOneJobStep(
 		ver, err = onUnlockTables(jobCtx, job)
 	case model.ActionAlterTableMode:
 		ver, err = onAlterTableMode(jobCtx, job)
+	case model.ActionModifyTiFlashNgramBloom:
+		ver, err = onModifyTiFlashNgramBloom(jobCtx, job)
 	case model.ActionSetTiFlashReplica:
 		ver, err = w.onSetTableFlashReplica(jobCtx, job)
 	case model.ActionUpdateTiFlashReplicaStatus:

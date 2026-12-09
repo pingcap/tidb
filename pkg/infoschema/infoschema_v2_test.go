@@ -596,6 +596,14 @@ func TestSpecialAttributeCorrectnessInSchemaChange(t *testing.T) {
 	require.Equal(t, tblInfo.Lock, tblInfo1.Lock)
 	tblInfo.Lock = nil
 	updateTableSpecialAttribute(t, dbInfo, tblInfo, builder, r, model.ActionUnlockTable, 10, infoschemacontext.TableLockAttribute, false)
+
+	// A column configuration must stay resident even when no TiFlash replica remains.
+	tblInfo.Partition = nil
+	tblInfo.TiFlashNgramBloom = []model.TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}}
+	tblInfo1 = updateTableSpecialAttribute(t, dbInfo, tblInfo, builder, r, model.ActionModifyTiFlashNgramBloom, 11, infoschemacontext.TiFlashNgramBloomAttribute, true)
+	require.Equal(t, tblInfo.TiFlashNgramBloom, tblInfo1.TiFlashNgramBloom)
+	tblInfo.TiFlashNgramBloom = nil
+	updateTableSpecialAttribute(t, dbInfo, tblInfo, builder, r, model.ActionModifyTiFlashNgramBloom, 12, infoschemacontext.TiFlashNgramBloomAttribute, false)
 }
 
 func TestDataStructFieldsCorrectnessInSchemaChange(t *testing.T) {
