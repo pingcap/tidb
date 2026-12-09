@@ -354,7 +354,7 @@ func TestSetVersionByConfigNormalizeLegacyPlaceholderForNextGen(t *testing.T) {
 
 	require.NoError(t, initVersions(config.GetGlobalConfig()))
 	require.Equal(t, "v26.3.0", mysql.TiDBReleaseVersion)
-	require.Equal(t, "8.0.11-TiDB-CLOUD.202603.0", mysql.ServerVersion)
+	require.Equal(t, "8.0.17-TiDB-CLOUD.202603.0", mysql.ServerVersion)
 }
 
 func TestSetupKeyspaceObservabilityForStarter(t *testing.T) {
