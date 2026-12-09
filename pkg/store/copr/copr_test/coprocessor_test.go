@@ -115,6 +115,36 @@ func TestBuildCopIteratorWithRowCountHint(t *testing.T) {
 	require.Equal(t, conc, 4)
 	require.Equal(t, smallConc, 0)
 	require.Equal(t, rateLimit.GetCapacity(), 4)
+
+	// KeepOrder requests keep 2x sendRate by default, except internal TTL scans
+	// which disable prefetching to avoid sending unconsumed next-region cop tasks.
+	for _, tc := range []struct {
+		name            string
+		internal        bool
+		sourceType      string
+		expectedSendCap int
+	}{
+		{name: "external-keep-order", internal: false, sourceType: "", expectedSendCap: 2},
+		{name: "internal-non-ttl-keep-order", internal: true, sourceType: kv.InternalTxnStats, expectedSendCap: 2},
+		{name: "internal-ttl-keep-order", internal: true, sourceType: kv.InternalTxnTTL, expectedSendCap: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &kv.Request{
+				Tp:          kv.ReqTypeDAG,
+				KeyRanges:   kv.NewNonPartitionedKeyRanges(copr.BuildKeyRanges("a", "z")),
+				Concurrency: 1,
+				KeepOrder:   true,
+			}
+			req.RequestSource.RequestSourceInternal = tc.internal
+			req.RequestSource.RequestSourceType = tc.sourceType
+			it, errRes := copClient.BuildCopIterator(ctx, req, vars, opt)
+			require.Nil(t, errRes)
+			conc, smallConc := it.GetConcurrency()
+			require.Equal(t, 1, conc)
+			require.Equal(t, 0, smallConc)
+			require.Equal(t, tc.expectedSendCap, it.GetSendRate().GetCapacity())
+		})
+	}
 }
 
 func TestBuildCopIteratorWithSharedRequestRateLimit(t *testing.T) {
