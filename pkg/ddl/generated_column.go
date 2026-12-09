@@ -530,10 +530,12 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 	if slices.ContainsFunc(tblInfo.Columns, func(col *model.ColumnInfo) bool {
 		return col.GetType() == mysql.TypeGeometry
 	}) {
+		// Folding warnings from this build are not the statement's.
+		probeCtx := exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
 		c.isGeometry = func(expr ast.ExprNode) bool {
 			// An expression that does not build is left to the other checks.
-			e, err := expression.BuildSimpleExpr(ctx, expr, expression.WithTableInfo(schemaName.O, tblInfo))
-			return err == nil && e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
+			e, err := expression.BuildSimpleExpr(probeCtx, expr, expression.WithTableInfo(schemaName.O, tblInfo))
+			return err == nil && e.GetType(probeCtx.GetEvalCtx()).GetType() == mysql.TypeGeometry
 		}
 	}
 	ast.Walk(expr, &c)
