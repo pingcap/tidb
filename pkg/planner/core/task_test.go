@@ -80,11 +80,6 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		{Offset: 1, Length: types.UnspecifiedLength},
 		{Offset: 2, Length: types.UnspecifiedLength},
 	}
-	ds := &logicalop.DataSource{
-		TableInfo:        &model.TableInfo{IsCommonHandle: true},
-		CommonHandleCols: cols,
-		CommonHandleLens: lengths,
-	}
 	secondary := &util.AccessPath{
 		Index: &model.IndexInfo{
 			Tp:      ast.IndexTypeBtree,
@@ -105,26 +100,14 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		Ranges:             ranger.FullRange(),
 		IsCommonHandlePath: true,
 	}
-	require.True(t, matchesSkipScanPath(ds, secondary, strict))
-	require.True(t, matchesSkipScanPath(ds, clustered, strict))
-	require.False(t, matchesSkipScanPath(ds, secondary, otherGroup))
-	require.False(t, matchesSkipScanPath(ds, clustered, otherGroup))
-	require.True(t, matchesSkipScanPath(ds, secondary, withTarget))
-	require.True(t, matchesSkipScanPath(ds, clustered, withTarget))
-	require.False(t, matchesSkipScanPath(ds, secondary, otherTarget))
-	require.False(t, matchesSkipScanPath(ds, clustered, otherTarget))
-	require.True(t, matchesSkipScanPath(ds, secondary, twoColumnPrefix))
-	require.True(t, matchesSkipScanPath(ds, clustered, twoColumnPrefix))
-	require.False(t, matchesSkipScanPath(ds, secondary, reversedPrefix))
 	prefix := *secondary
 	prefix.Index = secondary.Index.Clone()
 	prefix.Index.Columns[2].Length = 4
-	require.False(t, matchesSkipScanPath(ds, &prefix, withTarget))
 
 	t.Run("skyline filters paths before pruning", func(t *testing.T) {
 		ctx := mock.NewContext()
 		ctx.GetSessionVars().IsolationReadEngines[kv.TiKV] = struct{}{}
-		tblInfo := &model.TableInfo{ID: 1, IsCommonHandle: true}
+		tblInfo := &model.TableInfo{ID: 1, Name: ast.NewCIStr("skip_scan"), IsCommonHandle: true}
 		hist := statistics.NewHistColl(tblInfo.ID, 120, 0, 0, 0)
 		indexPath, tablePath := *secondary, *clustered
 		indexPath.CountAfterAccess = 120
@@ -138,6 +121,7 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		ds := (logicalop.DataSource{
 			Table:            tables.MockTableFromMeta(tblInfo),
 			TableInfo:        tblInfo,
+			TableAsName:      &tblInfo.Name,
 			CommonHandleCols: cols,
 			CommonHandleLens: lengths,
 			TableStats: &property.StatsInfo{
@@ -155,13 +139,16 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 			},
 		}).Init(ctx, 0)
 		ds.SetSchema(expression.NewSchema(cols...))
+		ds.SetStats(ds.TableStats)
+		ds.TblColHists = hist
 		ds.PossibleAccessPaths = []*util.AccessPath{&emptyPath, &prefix, &flashPath, &indexPath, &tablePath}
+		require.Len(t, skylinePruning(ds, strict), 2)
 		candidates := skylinePruning(ds, withTarget)
 		require.Len(t, candidates, 2)
 		require.Same(t, indexPath.Index, candidates[0].path.Index)
 		require.Same(t, tablePath.Index, candidates[1].path.Index)
-		require.NotSame(t, &indexPath, candidates[0].path)
-		require.NotSame(t, &tablePath, candidates[1].path)
+		require.Same(t, &indexPath, candidates[0].path)
+		require.Same(t, &tablePath, candidates[1].path)
 		for _, candidate := range candidates {
 			require.Equal(t, 1, candidate.skipScanPrefixColumnCount)
 			require.Equal(t, 3.0, candidate.skipScanNDV)
@@ -172,7 +159,204 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 			require.Equal(t, 2, candidate.skipScanPrefixColumnCount)
 			require.Equal(t, 12.0, candidate.skipScanNDV)
 		}
-		ds.PossibleAccessPaths = ds.PossibleAccessPaths[:3]
+		require.Empty(t, skylinePruning(ds, otherTarget))
+		implicitTargetPath := indexPath.Clone()
+		implicitTargetPath.Index.Columns = implicitTargetPath.Index.Columns[:2]
+		reversedPath := indexPath.Clone()
+		reversedPath.IdxCols = []*expression.Column{secondCol, groupCol, thirdCol}
+		reversedPath.Index.Columns[0], reversedPath.Index.Columns[1] = reversedPath.Index.Columns[1], reversedPath.Index.Columns[0]
+		gapPath := reversedPath.Clone()
+		gapCol := &expression.Column{UniqueID: 4, ID: 4, RetType: retType}
+		gapPath.IdxCols = []*expression.Column{secondCol, groupCol, gapCol, thirdCol}
+		gapPath.IdxColLens = append(gapPath.IdxColLens, types.UnspecifiedLength)
+		gapPath.Index.Columns = []*model.IndexColumn{
+			indexCols[1], indexCols[0], {Offset: 3, Length: types.UnspecifiedLength}, indexCols[2],
+		}
+		wrongPrefix := indexPath.Clone()
+		wrongPrefix.IdxCols = []*expression.Column{groupCol, thirdCol, secondCol}
+		wrongPrefix.Index.Columns[1], wrongPrefix.Index.Columns[2] = wrongPrefix.Index.Columns[2], wrongPrefix.Index.Columns[1]
+		for _, tc := range []struct {
+			name                   string
+			path                   *util.AccessPath
+			prop                   *property.PhysicalProperty
+			matched, ignoringOrder bool
+		}{
+			{"exact order", &indexPath, twoColumnPrefix, true, true},
+			{"other order", reversedPath, twoColumnPrefix, false, true},
+			{"exact reversed order", reversedPath, reversedPrefix, true, true},
+			{"target separated by another key", gapPath, twoColumnPrefix, false, false},
+			{"noncontiguous grouping prefix", wrongPrefix, twoColumnPrefix, false, false},
+			{"implicit target", implicitTargetPath, twoColumnPrefix, false, false},
+			{"missing leading key", &indexPath, otherGroup, false, false},
+			{"clustered index", &tablePath, twoColumnPrefix, true, true},
+			{"no target", &indexPath, strict, true, true},
+		} {
+			matched, ignoringOrder := matchesSkipScan(ds, tc.path, tc.prop)
+			require.Equal(t, tc.matched, matched, tc.name)
+			require.Equal(t, tc.ignoringOrder, ignoringOrder, tc.name)
+		}
+		ds.PossibleAccessPaths = []*util.AccessPath{reversedPath}
+		groupedRanges := [][]*ranger.Range{reversedPath.Ranges}
+		reversedPath.GroupedRanges = groupedRanges
+		reversedPath.GroupByColIdxs = []int{0}
+		candidates = skylinePruning(ds, reversedPrefix)
+		require.Len(t, candidates, 1)
+		require.Equal(t, 2, candidates[0].skipScanPrefixColumnCount)
+		require.Equal(t, reversedPrefix.SortItems[0].Col, candidates[0].matchedSortCols[0])
+		require.Same(t, reversedPath, candidates[0].path)
+		require.Empty(t, reversedPath.GroupByColIdxs)
+		require.Empty(t, reversedPath.GroupedRanges)
+		reversedPath.GroupedRanges = groupedRanges
+		reversedPath.GroupByColIdxs = []int{0}
+		require.Empty(t, skylinePruning(ds, twoColumnPrefix))
+		require.Empty(t, reversedPath.GroupByColIdxs)
+		require.Empty(t, reversedPath.GroupedRanges)
+		candidates = skylinePruning(ds, reversedPrefix)
+		require.Len(t, candidates, 1)
+		require.Equal(t, property.PropMatched, candidates[0].matchPropResult)
+		require.Equal(t, []*expression.Column{secondCol, groupCol}, candidates[0].matchedSortCols)
+
+		indexPath.Index = indexPath.Index.Clone()
+		indexPath.Index.Name = ast.NewCIStr("hinted_idx")
+		ds.SkipScanHint = indexPath.Index.Name.L
+		paths := []*util.AccessPath{&tablePath, &indexPath, &prefix}
+		ds.PossibleAccessPaths = paths
+		require.True(t, ds.MarkSkipScanHintPath(paths))
+		cloned := indexPath.Clone()
+		require.True(t, cloned.ForceSkipScan)
+		match, _ := matchProperty(ds, cloned, withTarget)
+		require.Equal(t, property.PropMatched, match)
+		withPartialOrder := withTarget.CloneEssentialFields()
+		withPartialOrder.SkipScanInfo = withTarget.SkipScanInfo
+		withPartialOrder.PartialOrderInfo = &property.PartialOrderInfo{SortItems: []*property.SortItem{{Col: thirdCol}}}
+		for _, path := range []*util.AccessPath{cloned, &tablePath} {
+			match, _ := matchProperty(ds, path, withPartialOrder)
+			require.Equal(t, property.PropMatched, match)
+		}
+		require.True(t, freshAccessPath(&indexPath).ForceSkipScan)
+		hinted := skylinePruning(ds, withTarget)
+		require.Len(t, hinted, 1)
+		require.Same(t, indexPath.Index, hinted[0].path.Index)
+		require.True(t, hinted[0].skipScanHinted)
+		require.Equal(t, []*util.AccessPath{&tablePath, &indexPath, &prefix}, ds.PossibleAccessPaths)
+
+		request := withTarget.CloneEssentialFields()
+		request.SkipScanInfo = withTarget.SkipScanInfo
+		request.ExpectedCnt = ds.TableStats.RowCount
+		indexPath.GroupedRanges = [][]*ranger.Range{indexPath.Ranges}
+		indexPath.GroupByColIdxs = []int{0}
+		best, err := physicalop.FindBestTask(ds, request)
+		require.NoError(t, err)
+		require.False(t, best.Invalid())
+		scan := best.Plan().(*physicalop.PhysicalIndexScan)
+		require.Same(t, indexPath.Index, scan.Index)
+		require.True(t, scan.SkipScanHinted)
+		require.Empty(t, scan.GroupedRanges)
+		require.Empty(t, scan.GroupByColIdxs)
+		require.Empty(t, indexPath.GroupedRanges)
+		require.Empty(t, indexPath.GroupByColIdxs)
+
+		stmtCtx := ctx.GetSessionVars().StmtCtx
+		require.Empty(t, stmtCtx.GetWarnings())
+
+		t.Run("early rejection warns once for a bound hint", func(t *testing.T) {
+			statsVersion := ds.TableStats.StatsVersion
+			t.Cleanup(func() {
+				ds.AllConds = nil
+				indexPath.ForceSkipScan = true
+				ds.TableStats.StatsVersion = statsVersion
+				stmtCtx.SetWarnings(nil)
+			})
+			ds.AllConds = []expression.Expression{expression.NewOne()}
+			for range 2 {
+				require.Empty(t, skylinePruning(ds, withTarget))
+			}
+			require.Len(t, stmtCtx.GetWarnings(), 1)
+			require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because the query does not meet the Skip Scan requirements")
+
+			stmtCtx.SetWarnings(nil)
+			indexPath.ForceSkipScan = false
+			require.Empty(t, skylinePruning(ds, withTarget))
+			require.Empty(t, stmtCtx.GetWarnings())
+			indexPath.ForceSkipScan = true
+			ds.AllConds = nil
+
+			ds.TableStats.StatsVersion = statistics.PseudoVersion
+			for range 2 {
+				require.Empty(t, skylinePruning(ds, withTarget))
+			}
+			require.Len(t, stmtCtx.GetWarnings(), 1)
+			require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because statistics for the grouping columns are unavailable")
+		})
+
+		flash := withTarget.CloneEssentialFields()
+		flash.SkipScanInfo = withTarget.SkipScanInfo
+		flash.TaskTp = property.MppTaskType
+		require.Empty(t, skylinePruning(ds, flash))
+		require.Len(t, stmtCtx.GetWarnings(), 1)
+		require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because the query does not meet the Skip Scan requirements")
+		stmtCtx.SetWarnings(nil)
+
+		require.Empty(t, skylinePruning(ds, reversedPrefix))
+		require.Empty(t, stmtCtx.GetWarnings(), "the hinted index can match another grouping order")
+
+		indexPath.ForceNoKeepOrder = true
+		candidates = skylinePruning(ds, withTarget)
+		require.Len(t, candidates, 1)
+		require.Same(t, tablePath.Index, candidates[0].path.Index)
+		require.False(t, candidates[0].skipScanHinted)
+		indexPath.ForceNoKeepOrder = false
+		stmtCtx.SetWarnings(nil)
+		require.Empty(t, skylinePruning(ds, otherTarget))
+		warnings := stmtCtx.GetWarnings()
+		require.Len(t, warnings, 1)
+		require.ErrorContains(t, warnings[0].Err, "skip_scan is inapplicable because the index cannot match the skip scan query pattern")
+
+		ds.PossibleAccessPaths = []*util.AccessPath{&indexPath}
+		ordinary := skylinePruning(ds, &property.PhysicalProperty{TaskTp: property.RootTaskType})
+		require.Len(t, ordinary, 1)
+		require.False(t, ordinary[0].skipScanHinted)
+		require.Zero(t, ordinary[0].skipScanPrefixColumnCount)
+
+		indexPath.ForceSkipScan = false
+		tablePath.Index = tablePath.Index.Clone()
+		tablePath.Index.Name = ast.NewCIStr("PRIMARY")
+		ds.SkipScanHint = tablePath.Index.Name.L
+		ds.PossibleAccessPaths = []*util.AccessPath{&indexPath, &tablePath}
+		require.True(t, ds.MarkSkipScanHintPath(ds.PossibleAccessPaths))
+		hinted = skylinePruning(ds, withTarget)
+		require.Len(t, hinted, 1)
+		require.Same(t, tablePath.Index, hinted[0].path.Index)
+		require.True(t, hinted[0].skipScanHinted)
+
+		t.Run("honor hint without estimated row reduction", func(t *testing.T) {
+			fallbackPath := indexPath.Clone()
+			fallbackPath.Index.Name = ast.NewCIStr("fallback_idx")
+			// The hinted path matches even though its scan estimate equals the prefix NDV.
+			indexPath.CountAfterAccess = 3
+			ds.SkipScanHint = indexPath.Index.Name.L
+			ds.PossibleAccessPaths = []*util.AccessPath{&indexPath, fallbackPath}
+			require.True(t, ds.MarkSkipScanHintPath(ds.PossibleAccessPaths))
+			prop := withTarget.CloneEssentialFields()
+			prop.SkipScanInfo = withTarget.SkipScanInfo
+			prop.ExpectedCnt = ds.TableStats.RowCount + 1
+			candidates := skylinePruning(ds, prop)
+			require.Len(t, candidates, 1)
+			require.Same(t, indexPath.Index, candidates[0].path.Index)
+			require.Equal(t, indexPath.CountAfterAccess, candidates[0].skipScanNDV)
+			require.True(t, candidates[0].skipScanHinted)
+
+			best, err := physicalop.FindBestTask(ds, prop)
+			require.NoError(t, err)
+			require.False(t, best.Invalid())
+			scan := best.Plan().(*physicalop.PhysicalIndexScan)
+			require.Same(t, indexPath.Index, scan.Index)
+			require.True(t, scan.SkipScan)
+			require.True(t, scan.SkipScanHinted)
+		})
+
+		ds.SkipScanHint = ""
+		ds.PossibleAccessPaths = []*util.AccessPath{&emptyPath, &prefix, &flashPath}
 		require.Empty(t, skylinePruning(ds, withTarget))
 	})
 
@@ -255,8 +439,12 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 	cloned, err := rootProjection.Clone(ctx)
 	require.NoError(t, err)
 	require.True(t, cloned.(*physicalop.PhysicalProjection).RequiresSkipScan())
-	rootProjection.Attach2Task(rootScan)
+	rootTask := rootProjection.Attach2Task(rootScan)
 	require.Equal(t, scan.StatsCount(), rootProjection.StatsCount())
+	scan.SkipScan = true
+	require.False(t, applyLogicalHintVarEigen(projection, rootProjection, nil, rootTask))
+	scan.SkipScanHinted = true
+	require.True(t, applyLogicalHintVarEigen(projection, rootProjection, nil, rootTask))
 
 	t.Run("same access path competes on cost", func(t *testing.T) {
 		ctx := mock.NewContext()

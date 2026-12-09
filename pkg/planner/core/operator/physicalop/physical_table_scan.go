@@ -145,6 +145,8 @@ type PhysicalTableScan struct {
 	// SkipScan reads a representative row from each leading handle prefix.
 	SkipScan                  bool
 	SkipScanPrefixColumnCount int
+	// SkipScanHinted marks the selected index of an explicit Skip Scan request.
+	SkipScanHinted bool
 	// ByItems only for partition table with orderBy + pushedLimit
 	ByItems []*util.ByItems
 
