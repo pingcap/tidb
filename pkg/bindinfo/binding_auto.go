@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
@@ -96,20 +95,18 @@ func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool) ([]*BindingPlanInfo, error) {
 	currentDB := stmtSCtx.GetSessionVars().CurrentDB
 	charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
-	sqlMode := stmtSCtx.GetSessionVars().SQLMode
-	parserCfg := stmtSCtx.GetSessionVars().BuildParserConfig()
-	historicalPlans, err := ba.getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation, sqlMode, parserCfg)
+	historicalPlans, err := ba.getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation)
 	if err != nil {
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog, sqlMode)
+	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
 	if err != nil {
 		return nil, err
 	}
 
 	if analyze {
-		if err := ba.runToGetExecInfo(generatedPlans, sqlMode); err != nil {
+		if err := ba.runToGetExecInfo(generatedPlans); err != nil {
 			return nil, err
 		}
 	}
@@ -124,7 +121,7 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 }
 
 // runToGetExecInfo runs these plans to get their execution info.
-func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo, sqlMode mysql.SQLMode) error {
+func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 	// TODO: support setting timeout
 	// TODO: support killing since this process might be very time-consuming.
 	for _, plan := range plans {
@@ -135,14 +132,12 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo, sqlMode mysql.
 
 		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
 			vars := sctx.GetSessionVars()
-			defer func(db string, usePlanBaselines bool, origMode mysql.SQLMode) {
+			defer func(db string, usePlanBaselines bool) {
 				vars.CurrentDB = db
 				vars.UsePlanBaselines = usePlanBaselines
-				vars.SQLMode = origMode
-			}(vars.CurrentDB, vars.UsePlanBaselines, vars.SQLMode)
+			}(vars.CurrentDB, vars.UsePlanBaselines)
 			vars.CurrentDB = plan.Binding.Db
 			vars.UsePlanBaselines = false
-			vars.SQLMode = sqlMode
 			_, _, err := execRows(sctx, plan.BindSQL)
 			if err != nil {
 				return err
@@ -168,7 +163,7 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo, sqlMode mysql.
 }
 
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.
-func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation string, sqlMode mysql.SQLMode, parserCfg parser.ParserConfig) ([]*BindingPlanInfo, error) {
+func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation string) ([]*BindingPlanInfo, error) {
 	// parse and normalize sqlOrDigest
 	// if the length is 64 and it has no " ", treat it as a digest.
 	var whereCond string
@@ -177,8 +172,6 @@ func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, colla
 		whereCond = "where sql_digest = %?"
 	} else {
 		p := parser.New()
-		p.SetSQLMode(sqlMode)
-		p.SetParserConfig(parserCfg)
 		stmtNode, err := p.ParseOneStmt(sqlOrDigest, charset, collation)
 		if err != nil {
 			return nil, errors.NewNoStackErrorf("failed to normalize the SQL: %v", err)
@@ -202,10 +195,6 @@ func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, colla
 		planDigest := binding.PlanDigest
 		if planDigest == "" {
 			if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
-				vars := sctx.GetSessionVars()
-				origMode := vars.SQLMode
-				vars.SQLMode = sqlMode
-				defer func() { vars.SQLMode = origMode }()
 				planDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
 				return nil
 			}); err != nil {

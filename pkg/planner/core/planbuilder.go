@@ -6747,11 +6747,22 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		}
 	}
 
+	parseCharset, parseCollation := prepStmt.StmtCharset, prepStmt.StmtCollation
+	if parseCharset == "" || parseCollation == "" {
+		parseCharset, parseCollation = sessVars.GetCharsetInfo()
+	}
 	p := utilparser.GetParser()
 	defer utilparser.DestroyParser(p)
 	p.SetSQLMode(parseMode)
 	p.SetParserConfig(sessVars.BuildParserConfig())
-	stmts, _, err := p.ParseSQL(sqlText, sessVars.GetParseParams()...)
+	// StmtText and AST Restore always hold UTF-8 SQL text, so force UTF-8 client
+	// decoding even if the session later switched character_set_client (e.g. ascii).
+	stmts, _, err := p.ParseSQL(
+		sqlText,
+		parser.CharsetConnection(parseCharset),
+		parser.CollationConnection(parseCollation),
+		parser.CharsetClient(mysql.DefaultCharset),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -6777,10 +6788,13 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		}
 	}
 	noBackslashEscapes := sessVars.SQLMode.HasNoBackslashEscapesMode()
-	if len(paramValues) > 0 || noBackslashEscapes {
+	clientCharset, clientErr := sessVars.GetSessionOrGlobalSystemVar(ctx, vardef.CharacterSetClient)
+	hexNonASCII := clientErr == nil && clientCharset != "" && !mysql.IsUTF8Charset(clientCharset)
+	if len(paramValues) > 0 || noBackslashEscapes || hexNonASCII {
 		replacer := &executeParamValueReplacer{
 			values:             paramValues,
 			noBackslashEscapes: noBackslashEscapes,
+			hexNonASCII:        hexNonASCII,
 		}
 		replacedNode, _ := clonedStmt.Accept(replacer)
 		if replacer.err != nil {
@@ -6799,20 +6813,45 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 }
 
 // planReplayerStringValueExpr wraps driver.ValueExpr for KindString when
-// NO_BACKSLASH_ESCAPES is active so Restore writes raw backslashes instead of
-// ValueExpr.Restore's unconditional backslash doubling.
+// NO_BACKSLASH_ESCAPES or non-UTF-8 client charset is active so Restore emits
+// SQL that reparses identically in the current session.
 type planReplayerStringValueExpr struct {
 	driver.ValueExpr
+	noBackslashEscapes bool
+	hexNonASCII        bool
+}
+
+func hasNonASCIIBytes(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *planReplayerStringValueExpr) Restore(ctx *format.RestoreCtx) error {
+	str := n.GetString()
+	if n.hexNonASCII && hasNonASCIIBytes(str) {
+		cs := n.Type.GetCharset()
+		if cs == "" || !mysql.IsUTF8Charset(cs) {
+			cs = mysql.DefaultCharset
+		}
+		ctx.WritePlain("_")
+		ctx.WriteKeyWord(cs)
+		ctx.WritePlainf(" x'%x'", str)
+		return nil
+	}
 	if n.Type.GetCharset() != "" &&
 		!ctx.Flags.HasStringWithoutCharset() &&
 		(!ctx.Flags.HasStringWithoutDefaultCharset() || n.Type.GetCharset() != mysql.DefaultCharset) {
 		ctx.WritePlain("_")
 		ctx.WriteKeyWord(n.Type.GetCharset())
 	}
-	ctx.WriteString(n.GetString())
+	if !n.noBackslashEscapes {
+		str = strings.ReplaceAll(str, "\\", "\\\\")
+	}
+	ctx.WriteString(str)
 	return nil
 }
 
@@ -6832,12 +6871,14 @@ func (n *planReplayerStringValueExpr) AcceptInPlace(v ast.InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
-func wrapPlanReplayerStringExpr(expr ast.ValueExpr, noBackslashEscapes bool) ast.ValueExpr {
-	if !noBackslashEscapes {
-		return expr
-	}
-	if ve, ok := expr.(*driver.ValueExpr); ok && ve.Kind() == types.KindString {
-		return &planReplayerStringValueExpr{ValueExpr: *ve}
+func wrapPlanReplayerStringExpr(expr ast.ValueExpr, noBackslashEscapes, hexNonASCII bool) ast.ValueExpr {
+	if ve, ok := expr.(*driver.ValueExpr); ok && ve.Kind() == types.KindString &&
+		(noBackslashEscapes || (hexNonASCII && hasNonASCIIBytes(ve.GetString()))) {
+		return &planReplayerStringValueExpr{
+			ValueExpr:          *ve,
+			noBackslashEscapes: noBackslashEscapes,
+			hexNonASCII:        hexNonASCII,
+		}
 	}
 	return expr
 }
@@ -6845,6 +6886,7 @@ func wrapPlanReplayerStringExpr(expr ast.ValueExpr, noBackslashEscapes bool) ast
 type executeParamValueReplacer struct {
 	values             []types.Datum
 	noBackslashEscapes bool
+	hexNonASCII        bool
 	err                error
 }
 
@@ -6858,15 +6900,19 @@ func (r *executeParamValueReplacer) Enter(in ast.Node) (ast.Node, bool) {
 			r.err = errors.Trace(plannererrors.ErrWrongParamCount)
 			return in, true
 		}
-		expr, err := datumToASTExpr(r.values[n.Order], r.noBackslashEscapes)
+		expr, err := datumToASTExpr(r.values[n.Order], r.noBackslashEscapes, r.hexNonASCII)
 		if err != nil {
 			r.err = err
 			return in, true
 		}
 		return expr, true
 	case *driver.ValueExpr:
-		if r.noBackslashEscapes && n.Kind() == types.KindString {
-			return &planReplayerStringValueExpr{ValueExpr: *n}, true
+		if n.Kind() == types.KindString && (r.noBackslashEscapes || (r.hexNonASCII && hasNonASCIIBytes(n.GetString()))) {
+			return &planReplayerStringValueExpr{
+				ValueExpr:          *n,
+				noBackslashEscapes: r.noBackslashEscapes,
+				hexNonASCII:        r.hexNonASCII,
+			}, true
 		}
 	}
 	return in, false
@@ -6876,13 +6922,13 @@ func (*executeParamValueReplacer) Leave(in ast.Node) (ast.Node, bool) {
 	return in, true
 }
 
-func datumToASTExpr(val types.Datum, noBackslashEscapes bool) (ast.ExprNode, error) {
+func datumToASTExpr(val types.Datum, noBackslashEscapes, hexNonASCII bool) (ast.ExprNode, error) {
 	switch val.Kind() {
 	case types.KindNull:
 		return ast.NewValueExpr(nil, mysql.DefaultCharset, mysql.DefaultCollationName), nil
 	case types.KindMysqlJSON:
 		return &ast.FuncCastExpr{
-			Expr:         wrapPlanReplayerStringExpr(ast.NewValueExpr(val.GetMysqlJSON().String(), mysql.DefaultCharset, mysql.DefaultCollationName), noBackslashEscapes),
+			Expr:         wrapPlanReplayerStringExpr(ast.NewValueExpr(val.GetMysqlJSON().String(), mysql.DefaultCharset, mysql.DefaultCollationName), noBackslashEscapes, hexNonASCII),
 			Tp:           types.NewFieldType(mysql.TypeJSON),
 			FunctionType: ast.CastFunction,
 		}, nil
@@ -6907,7 +6953,7 @@ func datumToASTExpr(val types.Datum, noBackslashEscapes bool) (ast.ExprNode, err
 		if err != nil {
 			return nil, err
 		}
-		return wrapPlanReplayerStringExpr(ast.NewValueExpr(str, mysql.DefaultCharset, mysql.DefaultCollationName), noBackslashEscapes), nil
+		return wrapPlanReplayerStringExpr(ast.NewValueExpr(str, mysql.DefaultCharset, mysql.DefaultCollationName), noBackslashEscapes, hexNonASCII), nil
 	default:
 		var cloned types.Datum
 		val.Copy(&cloned)
@@ -6916,8 +6962,12 @@ func datumToASTExpr(val types.Datum, noBackslashEscapes bool) (ast.ExprNode, err
 		if cloned.Kind() == types.KindBinaryLiteral {
 			ve.Type.AddFlag(mysql.UnsignedFlag)
 		}
-		if cloned.Kind() == types.KindString && noBackslashEscapes {
-			return &planReplayerStringValueExpr{ValueExpr: *ve}, nil
+		if cloned.Kind() == types.KindString && (noBackslashEscapes || (hexNonASCII && hasNonASCIIBytes(ve.GetString()))) {
+			return &planReplayerStringValueExpr{
+				ValueExpr:          *ve,
+				noBackslashEscapes: noBackslashEscapes,
+				hexNonASCII:        hexNonASCII,
+			}, nil
 		}
 		return ve, nil
 	}

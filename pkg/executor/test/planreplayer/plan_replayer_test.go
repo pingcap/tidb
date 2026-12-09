@@ -709,13 +709,19 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	nbeLoadStore := testkit.CreateMockStore(t)
 	nbeLoadTK := testkit.NewTestKit(t, nbeLoadStore)
 	nbeReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, nbePath), "'", "''")
-	nbeExploreRows := nbeLoadTK.MustQuery(fmt.Sprintf("explain explore replayer '%s'", nbeReplayerPath)).Rows()
-	require.NotEmpty(t, nbeExploreRows)
-	for _, row := range nbeExploreRows {
-		planText := fmt.Sprint(row[2])
-		require.Contains(t, planText, `x\y`)
-		require.Contains(t, planText, `["a'b\\c","a'b\\c"]`)
+	nbeLoadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", nbeReplayerPath))
+	nbeLoadInfo, ok := nbeLoadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer nbeLoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, nbeLoadInfo.Update(nbeContent))
+	nbeLoadTK.MustQuery("select @@session.sql_mode").Check(testkit.Rows("NO_BACKSLASH_ESCAPES"))
+	nbeExplainRows := nbeLoadTK.MustQuery("explain " + nbeFiles["sql/sql0.sql"]).Rows()
+	var nbePlanBuf strings.Builder
+	for _, row := range nbeExplainRows {
+		nbePlanBuf.WriteString(fmt.Sprintln(row...))
 	}
+	require.Contains(t, nbePlanBuf.String(), `x\y`)
+	require.Contains(t, nbePlanBuf.String(), `["a'b\\c","a'b\\c"]`)
 
 	tk.MustExec("set session sql_mode = ?", origMode)
 	tk.MustExec(`prepare stmt_ansi_np from 'select "hello" as lit from t_replayer_exec where a = "k2"'`)
@@ -743,6 +749,16 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	gbyContent, _ := readDumpZip("plan replayer dump explain execute stmt_gby_alias using @gby_val")
 	gbyFiles := readZipFiles(gbyContent)
 	tk.MustQuery(gbyFiles["sql/sql0.sql"]).Check(testkit.Rows("3 3"))
+
+	tk.MustExec("prepare stmt_utf8_ascii from 'select ''é'' as lit, ? as p'")
+	tk.MustExec("set @utf8_p = 'ü'")
+	tk.MustExec("set names ascii")
+	utf8Content, _ := readDumpZip("plan replayer dump explain execute stmt_utf8_ascii using @utf8_p")
+	utf8Files := readZipFiles(utf8Content)
+	require.NotContains(t, utf8Files, "errors.txt")
+	require.NotEmpty(t, utf8Files["explain.txt"])
+	tk.MustQuery(utf8Files["sql/sql0.sql"]).Check(testkit.Rows("é ü"))
+	tk.MustExec("set names utf8mb4")
 
 	// 5. Cross-database USE switch after PREPARE: preserve resolved DB, explicit DB, and ANALYZE write target.
 	tk.MustExec("create database replayer_db1")
