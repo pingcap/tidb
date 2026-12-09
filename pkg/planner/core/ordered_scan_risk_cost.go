@@ -213,7 +213,7 @@ func (path *orderedScanPath) readerCost(full float64, pressure bool) (orderedSca
 	if !pressure && sv.EnablePaging && reader.expectedCnt > 0 && reader.expectedCnt <= paging.Threshold {
 		cost *= 0.6
 	}
-	if reader.PushedLimit != nil {
+	if reader.PushedLimit != nil && tableRows <= float64(reader.PushedLimit.Count) {
 		cost *= sv.LimitCostFactor
 	}
 	return orderedScanCost{rows: readerRows, cost: cost * sv.IndexLookupCostFactor}, true

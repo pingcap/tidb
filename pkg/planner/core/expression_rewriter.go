@@ -2250,9 +2250,17 @@ func (er *expressionRewriter) patternLikeOrIlikeToExpression(v *ast.PatternLikeO
 	er.ctxStackAppend(function, types.EmptyName)
 }
 
-// inPositiveLikeConjunct keeps LIKEs originating below OR or NOT out of
-// the risk classifier even if predicate rewrites later expose them.
+// inPositiveLikeConjunct keeps LIKEs outside boolean filter clauses or
+// originating below OR/NOT out of the risk classifier even if rewrites expose them.
 func (er *expressionRewriter) inPositiveLikeConjunct() bool {
+	if er.planCtx == nil || len(er.astNodeStack) == 0 {
+		return false
+	}
+	switch er.planCtx.builder.curClause {
+	case whereClause, havingClause, onClause:
+	default:
+		return false
+	}
 	for i := len(er.astNodeStack) - 2; i >= 0; i-- {
 		switch n := er.astNodeStack[i].(type) {
 		case *ast.ParenthesesExpr:

@@ -92,7 +92,7 @@ func PatternHasLiteral(c Collator, pattern string, escape byte) bool {
 	if c == nil {
 		return false
 	}
-	if _, unsupported := c.(*zhPinyinTiDBASCSCollator); unsupported {
+	if cap, ok := c.(interface{ patternSupported() bool }); ok && !cap.patternSupported() {
 		return false
 	}
 	p := c.Pattern()
