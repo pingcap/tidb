@@ -482,7 +482,7 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 	}
 
 	var geometryArgs []Expression
-	if slices.ContainsFunc(funcArgs, func(e Expression) bool { return isGeometryExpr(ctx, e) }) {
+	if slices.ContainsFunc(funcArgs, func(e Expression) bool { return IsGeometry(ctx.GetEvalCtx(), e) }) {
 		geometryArgs = slices.Clone(funcArgs)
 	}
 	f, err := fc.getFunction(ctx, funcArgs)

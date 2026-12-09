@@ -83,18 +83,10 @@ func CastValueIfGeometry(val types.Datum, srcType *types.FieldType, col *model.C
 
 // CastExprValueIfGeometry is CastValueIfGeometry for the value of expr.
 func CastExprValueIfGeometry(ctx expression.EvalContext, val types.Datum, expr expression.Expression, col *model.ColumnInfo) (types.Datum, error) {
-	if col.GetType() != mysql.TypeGeometry && !isGeometryExpr(ctx, expr) {
+	if col.GetType() != mysql.TypeGeometry && !expression.IsGeometry(ctx, expr) {
 		return val, nil
 	}
 	return CastValueIfGeometry(val, expr.GetType(ctx), col)
-}
-
-// A parameter is never GEOMETRY, and its GetType builds a new type on every call.
-func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool {
-	if c, ok := expr.(*expression.Constant); ok && c.ParamMarker != nil {
-		return false
-	}
-	return expr.GetType(ctx).GetType() == mysql.TypeGeometry
 }
 
 // IsGeometryValueError reports whether err is 1416 or 3643; neither is ever a warning.
