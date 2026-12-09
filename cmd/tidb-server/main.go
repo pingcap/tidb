@@ -406,13 +406,10 @@ func initializeExternalWorkloadGCV2(ctx context.Context, storage kv.Storage, mgr
 }
 
 func compileStatementRUFormula(cfg config.RUFormula) (executor.FormulaCalculator, error) {
-	for _, expression := range []string{cfg.TiDBRU, cfg.TiKVRU, cfg.TiFlashRU, cfg.TotalRU} {
-		if strings.ContainsAny(expression, "\r\n") {
-			return nil, fmt.Errorf("ru-v2.ru_formula expressions must be single-line")
-		}
+	formula, err := cfg.DSL()
+	if err != nil {
+		return nil, err
 	}
-	formula := fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s",
-		cfg.TiDBRU, cfg.TiKVRU, cfg.TiFlashRU, cfg.TotalRU)
 	calculator, err := executor.CompileFormula(formula)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
@@ -433,13 +430,7 @@ func main() {
 		}
 	}
 	terror.MustNil(diagnosticmode.Initialize(*diagnosticMode))
-	var ruCalculator executor.FormulaCalculator
-	validateRUFormula := func(cfg *config.Config) error {
-		var err error
-		ruCalculator, err = compileStatementRUFormula(cfg.RUV2.RUFormula)
-		return err
-	}
-	config.InitializeConfig(*configPath, *configCheck, *configStrict, overrideConfig, fset, validateRUFormula)
+	config.InitializeConfig(*configPath, *configCheck, *configStrict, overrideConfig, fset)
 	if kerneltype.IsNextGen() {
 		terror.MustNil(initDeployMode(config.GetGlobalConfig()))
 	}
@@ -480,12 +471,13 @@ func main() {
 		defer standbyController.EndStandby(err)
 		// need to validate config again in case of config change via standby
 		terror.MustNil(config.GetGlobalConfig().Valid())
-		terror.MustNil(validateRUFormula(config.GetGlobalConfig()))
 		if c, ok := standbyController.(*standby.LoadKeyspaceController); ok {
 			activationMetadata = c.ActivationMetadata()
 		}
 	}
 
+	ruCalculator, err := compileStatementRUFormula(config.GetGlobalConfig().RUV2.RUFormula)
+	terror.MustNil(err)
 	executor.StatementRUFormulaCalculator = ruCalculator
 	signal.SetupUSR1Handler()
 	err = registerStores()

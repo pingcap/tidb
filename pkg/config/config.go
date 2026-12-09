@@ -439,6 +439,17 @@ type RUFormula struct {
 	TiFlashRU string `toml:"tiflash_ru" json:"-"`
 }
 
+// DSL returns the four configured expressions as formula assignments.
+func (f RUFormula) DSL() (string, error) {
+	for _, expression := range []string{f.TiDBRU, f.TiKVRU, f.TiFlashRU, f.TotalRU} {
+		if strings.ContainsAny(expression, "\r\n") {
+			return "", fmt.Errorf("ru-v2.ru_formula expressions must be single-line")
+		}
+	}
+	return fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s",
+		f.TiDBRU, f.TiKVRU, f.TiFlashRU, f.TotalRU), nil
+}
+
 // DefaultRUFormula returns formulas that charge zero RU.
 func DefaultRUFormula() RUFormula {
 	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
@@ -1473,8 +1484,7 @@ func isAllRemovedConfigItems(items []string) bool {
 // The function enforceCmdArgs is used to merge the config file with command arguments:
 // For example, if you start TiDB by the command "./tidb-server --port=3000", the port number should be
 // overwritten to 3000 and ignore the port number in the config file.
-// Additional validators run before the config-check success is reported.
-func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCmdArgs func(*Config, *flag.FlagSet), fset *flag.FlagSet, validators ...func(*Config) error) {
+func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCmdArgs func(*Config, *flag.FlagSet), fset *flag.FlagSet) {
 	cfg := GetGlobalConfig()
 	var err error
 	if confPath != "" {
@@ -1514,15 +1524,7 @@ func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCm
 	}
 	enforceCmdArgs(cfg, fset)
 
-	err = cfg.Valid()
-	if err == nil {
-		for _, validate := range validators {
-			if err = validate(cfg); err != nil {
-				break
-			}
-		}
-	}
-	if err != nil {
+	if err := cfg.Valid(); err != nil {
 		if !filepath.IsAbs(confPath) {
 			if tmp, err := filepath.Abs(confPath); err == nil {
 				confPath = tmp
@@ -1758,6 +1760,13 @@ func (c *Config) Valid() error {
 	case RUReportModeResult, RUReportModeFull:
 	default:
 		return fmt.Errorf("invalid ru-v2.report-mode %q, expected result or full", c.RUV2.ReportMode)
+	}
+	formula, err := c.RUV2.RUFormula.DSL()
+	if err != nil {
+		return err
+	}
+	if _, err := ruv2.CompileFormula(formula); err != nil {
+		return fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
 	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")
