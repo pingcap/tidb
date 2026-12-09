@@ -355,7 +355,7 @@ func deriveCollation(ctx BuildContext, funcName string, args []Expression, retTy
 
 // CheckAndDeriveCollationFromExprs derives collation information from these expressions, return error if derives collation error.
 func CheckAndDeriveCollationFromExprs(ctx BuildContext, funcName string, evalType types.EvalType, args ...Expression) (et *ExprCollation, err error) {
-	if err := checkGeometryOrderingSpelling(ctx.GetEvalCtx(), funcName, args); err != nil {
+	if err := checkGeometryOrderingBeforeRewrite(ctx.GetEvalCtx(), funcName, args); err != nil {
 		return nil, err
 	}
 	ec := inferCollation(ctx.GetEvalCtx(), args...)

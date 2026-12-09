@@ -51,11 +51,11 @@ func geometryOrderingName(fn string) (string, bool) {
 	return fn, geometryOrderingFuncs.Exist(fn)
 }
 
-// checkGeometryOrderingSpelling checks BETWEEN and quantified comparisons, which the
+// checkGeometryOrderingBeforeRewrite checks BETWEEN and quantified comparisons, which the
 // planner rewrites without reporting errors. BETWEEN's operands may already be cast to the
 // type they compare as, so such a cast, and the geometry_to_bare under it, count as their
 // argument.
-func checkGeometryOrderingSpelling(ctx EvalContext, funcName string, args []Expression) error {
+func checkGeometryOrderingBeforeRewrite(ctx EvalContext, funcName string, args []Expression) error {
 	switch funcName {
 	case "<", "<=", ">", ">=":
 	case "BETWEEN":
