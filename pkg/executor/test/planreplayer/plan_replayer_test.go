@@ -750,14 +750,14 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	gbyFiles := readZipFiles(gbyContent)
 	tk.MustQuery(gbyFiles["sql/sql0.sql"]).Check(testkit.Rows("3 3"))
 
-	tk.MustExec("prepare stmt_utf8_ascii from 'select ''é'' as lit, ? as p'")
+	tk.MustExec("prepare stmt_utf8_ascii from 'select ''é'' as lit, charset(_latin1 ''é'') as cs, ? as p'")
 	tk.MustExec("set @utf8_p = 'ü'")
 	tk.MustExec("set names ascii")
 	utf8Content, _ := readDumpZip("plan replayer dump explain execute stmt_utf8_ascii using @utf8_p")
 	utf8Files := readZipFiles(utf8Content)
 	require.NotContains(t, utf8Files, "errors.txt")
 	require.NotEmpty(t, utf8Files["explain.txt"])
-	tk.MustQuery(utf8Files["sql/sql0.sql"]).Check(testkit.Rows("é ü"))
+	tk.MustQuery(utf8Files["sql/sql0.sql"]).Check(testkit.Rows("é latin1 ü"))
 	tk.MustExec("set names utf8mb4")
 
 	// 5. Cross-database USE switch after PREPARE: preserve resolved DB, explicit DB, and ANALYZE write target.
