@@ -2510,6 +2510,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		TxnScope:                         kv.NewDefaultTxnScopeVar(),
 		EnabledRateLimitAction:           vardef.DefTiDBEnableRateLimitAction,
 		EnableAdaptiveLimitScan:          vardef.DefTiDBEnableAdaptiveLimitScan,
+		SharedLockPromotion:              vardef.DefTiDBEnableSharedLockPromotion,
 		EnableAsyncCommit:                vardef.DefTiDBEnableAsyncCommit,
 		Enable1PC:                        vardef.DefTiDBEnable1PC,
 		GuaranteeLinearizability:         vardef.DefTiDBGuaranteeLinearizability,
