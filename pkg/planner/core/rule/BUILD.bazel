@@ -14,6 +14,12 @@ go_library(
     deps = [
         "//pkg/expression",
         "//pkg/meta/model",
+<<<<<<< HEAD
+=======
+        "//pkg/parser/ast",
+        "//pkg/parser/mysql",
+        "//pkg/planner/cardinality",
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824))
         "//pkg/planner/core/base",
         "//pkg/planner/core/operator/logicalop",
         "//pkg/planner/core/rule/util",

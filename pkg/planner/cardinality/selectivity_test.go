@@ -562,6 +562,549 @@ func TestVirtualColumnIndexEstimation(t *testing.T) {
 	estRows, err = strconv.ParseFloat(rows[0][1].(string), 64)
 	require.NoError(t, err)
 	require.Greater(t, estRows, 10.0)
+<<<<<<< HEAD
+=======
+
+	// A virtual column at the beginning of a composite index is mapped back to
+	// that index for single-column estimation. Verify that the recursive index
+	// estimate is propagated into exponential backoff instead of being dropped.
+	tk.MustExec(`create table t3(
+		txn_seq varchar(30) primary key,
+		status varchar(2),
+		flag varchar(1),
+		batch_num varchar(20),
+		txn_suffix varchar(1) as (substr(txn_seq, 30, 1)) virtual,
+		index idx_suffix_first(txn_suffix, status, flag, batch_num),
+		index idx_suffix_second(txn_suffix, status, batch_num, flag)
+	)`)
+	tk.MustExec(`insert into t3(txn_seq, status, flag, batch_num)
+		select concat(lpad(x.a, 29, '0'), mod(x.a, 10)),
+			if(mod(x.a, 10) = 9, '00', '01'), '1', 'batch'
+		from (with recursive x as (
+			select 1 as a union all select a + 1 from x where a < 500
+		) select a from x) as x`)
+	tk.MustExec("analyze table t3 all columns with 10 topn")
+	// Virtual columns have no column statistics, while both indexes have TopN.
+	require.Empty(t, tk.MustQuery("show stats_histograms where db_name = 'test' and table_name = 't3' and column_name = 'txn_suffix' and is_index = 0").Rows())
+	require.NotEmpty(t, tk.MustQuery("show stats_topn where db_name = 'test' and table_name = 't3' and column_name = 'idx_suffix_first' and is_index = 1").Rows())
+	require.NotEmpty(t, tk.MustQuery("show stats_topn where db_name = 'test' and table_name = 't3' and column_name = 'idx_suffix_second' and is_index = 1").Rows())
+	tk.MustQuery("select count(*) from t3 where txn_suffix = '9' and status = '00'").Check(testkit.Rows("50"))
+
+	getIndexScanEstRows := func(sql string) float64 {
+		rows := tk.MustQuery("explain format='brief' " + sql).Rows()
+		for _, row := range rows {
+			if strings.Contains(row[0].(string), "IndexRangeScan") {
+				estRows, err := strconv.ParseFloat(row[1].(string), 64)
+				require.NoError(t, err)
+				return estRows
+			}
+		}
+		t.Fatalf("no IndexRangeScan in plan for %q", sql)
+		return 0
+	}
+	table, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t3"))
+	require.NoError(t, err)
+	firstCandidate := table.Meta().FindIndexByName("idx_suffix_first")
+	fallbackCandidate := table.Meta().FindIndexByName("idx_suffix_second")
+	require.NotNil(t, firstCandidate)
+	require.NotNil(t, fallbackCandidate)
+	require.Less(t, firstCandidate.ID, fallbackCandidate.ID)
+
+	func() {
+		var firstCandidateFailed, fallbackCandidateSucceeded bool
+		fpName := "github.com/pingcap/tidb/pkg/planner/cardinality/afterRecursiveIndexEstimation"
+		require.NoError(t, failpoint.EnableCall(fpName, func(idxID int64, countResult *statistics.RowEstimate, recursiveErr *error) {
+			switch idxID {
+			case firstCandidate.ID:
+				firstCandidateFailed = true
+				*countResult = statistics.RowEstimate{}
+				*recursiveErr = fmt.Errorf("injected recursive estimation error for index %d", idxID)
+			case fallbackCandidate.ID:
+				fallbackCandidateSucceeded = firstCandidateFailed && *recursiveErr == nil
+			}
+		}))
+		defer func() {
+			require.NoError(t, failpoint.Disable(fpName))
+		}()
+
+		estRows = getIndexScanEstRows("select * from t3 use index(idx_suffix_second) where txn_suffix = '9' and status = '00'")
+		require.True(t, firstCandidateFailed)
+		require.True(t, fallbackCandidateSucceeded)
+		require.InDelta(t, 50.0, estRows, 0.01)
+	}()
+
+	estRows = getIndexScanEstRows("select * from t3 use index(idx_suffix_first) where txn_suffix = '9' and status = '00'")
+	require.InDelta(t, 50.0, estRows, 0.01)
+}
+
+func TestVirtualColumnEstimatedFromBaseColumn(t *testing.T) {
+	// ANALYZE builds no statistics for a virtual generated column, so conditions
+	// on lc = lower(c) used to get the pseudo estimate. They are now estimated by
+	// evaluating them over the statistics of c.
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@global.tidb_enable_auto_analyze='OFF'")
+	tk.MustExec("set @@session.tidb_analyze_version=2")
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 3000")
+	tk.MustExec(`create table t(id int primary key, c varchar(32) collate utf8mb4_bin, k int,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+		uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual,
+		ck varchar(64) collate utf8mb4_bin as (concat(c, k)) virtual)`)
+	// 1000 rows: 'Alpha' in three letter cases, 100 rows each; 'Beta' in three
+	// letter cases, 30 rows each; 10 NULLs; 600 distinct 'Item-<n>' values.
+	tk.MustExec(`insert into t(id, c, k)
+		select x.a,
+			case when x.a <= 300 then elt(1 + mod(x.a, 3), 'Alpha', 'ALPHA', 'alpha')
+				when x.a <= 390 then elt(1 + mod(x.a, 3), 'Beta', 'BETA', 'beta')
+				when x.a <= 400 then null
+				else concat('Item-', x.a) end,
+			mod(x.a, 10)
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t all columns with 64 buckets, 100 topn")
+	require.Empty(t, tk.MustQuery("show stats_histograms where db_name = 'test' and table_name = 't' and column_name = 'lc'").Rows())
+
+	// Keep only the statistics metadata in the cache: the statistics of c must be
+	// loaded because of the conditions on lc, which c doesn't appear in.
+	h := dom.StatsHandle()
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+
+	for _, tc := range []struct {
+		cond     string
+		min, max float64
+	}{
+		{"lc = 'alpha'", 270, 330},
+		{"lc in ('alpha', 'beta')", 350, 430},
+		{"lc like '%lph%'", 270, 330},
+		{"lc = 'alpha' and lc like 'al%'", 270, 330},
+		// 'item-500' is a bucket bound: evaluating the bounds samples the
+		// histogram, so a matching bound counts as a whole bucket (about 9 rows).
+		{"lc = 'item-500'", 0.5, 15},
+		{"lc is null", 5, 15},
+		// lc is estimated from c and combined with k by independence: 300 * 10%.
+		{"lc = 'alpha' and k = 1", 15, 60},
+	} {
+		estRows := getTableReaderEstRows(t, tk, "select * from t where "+tc.cond)
+		require.GreaterOrEqual(t, estRows, tc.min, tc.cond)
+		require.LessOrEqual(t, estRows, tc.max, tc.cond)
+	}
+
+	// Conditions on c and on the virtual columns over c are estimated together,
+	// not multiplied as independent: 0.03 and 0.09 instead of 0.1 and 0.3.
+	tblT, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	statsT := h.GetPhysicalTableStats(tblT.Meta().ID, tblT.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, statsT, "select * from t where c = 'Alpha' and lc = 'alpha'"), 0.01)
+	require.InDelta(t, 0.3, selectivityOfWhere(t, tk, statsT, "select * from t where lc = 'alpha' and uc = 'ALPHA'"), 0.01)
+	// A condition on c other than a point condition keeps its own estimate:
+	// 0.3 * 0.8 (the default for the other condition).
+	require.InDelta(t, 0.24, selectivityOfWhere(t, tk, statsT, "select * from t where lc = 'alpha' and length(c) < rand() * 100"), 0.01)
+	// Evaluating lc = 5 casts the statistics values to numbers; the truncation
+	// warnings of that evaluation are not the statement's.
+	tk.MustQuery("explain format = 'brief' select * from t where lc = 5")
+	require.Empty(t, tk.MustQuery("show warnings").Rows())
+
+	// A virtual column over more than one column keeps the default selectivity
+	// (0.8 of 1000 rows), as do all the conditions above without this estimation.
+	estRows := getTableReaderEstRows(t, tk, "select * from t where ck = 'Alpha1'")
+	require.InDelta(t, 800.0, estRows, 0.01)
+
+	// Many base values per virtual column value: g IN (0, 1) selects every row.
+	// (c is hashed: evaluating the bucket bounds samples the histogram, and an
+	// arithmetic sequence would put every lower bound on the same parity.) A
+	// temporal base column's statistics values can't be evaluated, so y keeps
+	// the default.
+	tk.MustExec(`create table t2(id int primary key, c int, g bigint as (mod(c, 2)) virtual,
+		d date, y int as (year(d)) virtual)`)
+	tk.MustExec(`insert into t2(id, c, d)
+		select x.a, mod(crc32(concat('c', x.a)), 1000000), date_add('2020-01-01', interval mod(x.a, 3) year)
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t2 all columns with 64 buckets, 0 topn")
+	for _, tc := range []struct {
+		cond     string
+		min, max float64
+	}{
+		{"g in (0, 1)", 900, 1000},
+		{"g = 0", 400, 600},
+		// The pseudo equality estimate, 1000 / 1000; about 333 rows match.
+		{"y = 2021", 0.99, 1.01},
+	} {
+		estRows := getTableReaderEstRows(t, tk, "select * from t2 where "+tc.cond)
+		require.GreaterOrEqual(t, estRows, tc.min, tc.cond)
+		require.LessOrEqual(t, estRows, tc.max, tc.cond)
+	}
+
+	// A read converts a virtual column's value in ways a CAST doesn't: ti clamps
+	// 200 to 127, and nn turns NULL into 0, so no row matches ti = 200 or
+	// nn IS NULL. Evaluating CAST(c AS SIGNED) over c's statistics would
+	// estimate about 500 rows for both; these columns keep the default estimate.
+	// CHAR columns, which trim trailing spaces on read, are excluded as well.
+	tk.MustExec(`create table t8(id int primary key, c int, s varchar(8) collate utf8mb4_bin,
+		ti tinyint as (c) virtual, nn int not null as (c) virtual, bv bigint as (s) virtual,
+		av varchar(8) charset ascii collate ascii_bin as (s) virtual)`)
+	tk.MustExec(`insert ignore into t8(id, c, s)
+		select x.a, if(x.a <= 500, 200, null), if(x.a <= 500, '1e3', 'café')
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t8 all columns with 64 buckets, 10 topn")
+	// Likewise, a read parses '1e3' as 1000 (CAST gives 1), and stores 'café' as
+	// 'caf?' in ascii (4 bytes, CAST keeps 5 bytes).
+	for _, cond := range []string{"ti = 200", "nn is null", "bv = 1"} {
+		require.LessOrEqual(t, getTableReaderEstRows(t, tk, "select * from t8 where "+cond), 10.0, cond)
+	}
+	require.GreaterOrEqual(t, getTableReaderEstRows(t, tk, "select * from t8 where length(av) = 4"), 100.0)
+
+	// Many case variants of one value: all 1024 letter-case variants of
+	// 'abcdefghij' (one row each) and 1024 distinct other values. A point
+	// condition on a case mapping can select many base values, so the estimate
+	// must not be limited by the number of points (about 1 row instead of 1024),
+	// also when the variants are all inside one bucket.
+	tk.MustExec("set @@cte_max_recursion_depth = 2048")
+	tk.MustExec(`create table t3(id int primary key, c varchar(16) collate utf8mb4_bin,
+		lc varchar(16) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec(`insert into t3(id, c)
+		select x.a, case when x.a < 1024 then concat(
+				if(x.a & 1, 'A', 'a'), if(x.a & 2, 'B', 'b'), if(x.a & 4, 'C', 'c'), if(x.a & 8, 'D', 'd'), if(x.a & 16, 'E', 'e'),
+				if(x.a & 32, 'F', 'f'), if(x.a & 64, 'G', 'g'), if(x.a & 128, 'H', 'h'), if(x.a & 256, 'I', 'i'), if(x.a & 512, 'J', 'j'))
+			else concat('z-', x.a) end
+		from (with recursive x as (select 0 as a union all select a + 1 from x where a < 2047) select a from x) as x`)
+	tk.MustExec("analyze table t3 all columns with 64 buckets, 0 topn")
+	estRows = getTableReaderEstRows(t, tk, "select * from t3 where lc = 'abcdefghij'")
+	require.GreaterOrEqual(t, estRows, 700.0)
+	require.LessOrEqual(t, estRows, 1400.0)
+	// With one bucket, its matching lower bound stands for the whole bucket.
+	tk.MustExec("analyze table t3 all columns with 1 buckets, 0 topn")
+	estRows = getTableReaderEstRows(t, tk, "select * from t3 where lc = 'abcdefghij'")
+	require.GreaterOrEqual(t, estRows, 700.0)
+	require.LessOrEqual(t, estRows, 2048.0)
+
+	// An index on c covers c >= 'A' and is preferred over any column node, so
+	// lc = 'alpha' is still estimated from c on its own: 0.99 * 0.3, not
+	// 0.99 * 0.8.
+	tk.MustExec(`create table t9(id int primary key, c varchar(32) collate utf8mb4_bin,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual, index ic(c))`)
+	tk.MustExec("insert into t9(id, c) select id, c from t")
+	tk.MustExec("analyze table t9 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t9 where lc = 'alpha'")
+	tbl9, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t9"))
+	require.NoError(t, err)
+	stats9 := h.GetPhysicalTableStats(tbl9.Meta().ID, tbl9.Meta())
+	require.InDelta(t, 0.297, selectivityOfWhere(t, tk, stats9, "select * from t9 where c >= 'A' and lc = 'alpha'"), 0.02)
+
+	// A range on c keeps the histogram estimate, which interpolates within a
+	// bucket: about 0.1 for c between 100 and 199 in the one bucket [1, 1000].
+	// Evaluating the range over the bucket bounds would estimate about 0.
+	tk.MustExec("create table t10(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t10(id, c)
+		select x.a, x.a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t10 all columns with 1 buckets, 0 topn")
+	getTableReaderEstRows(t, tk, "select * from t10 where g > 0")
+	tbl10, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t10"))
+	require.NoError(t, err)
+	stats10 := h.GetPhysicalTableStats(tbl10.Meta().ID, tbl10.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats10, "select * from t10 where c between 100 and 199 and g > 0"), 0.02)
+	// With point conditions on c, g > 2 is evaluated at the points, so c keeps
+	// its estimate of 1 row per value: 0.001 and 0.002 * 1/2, not the whole
+	// bucket that the matching lower bound stands for.
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats10, "select * from t10 where c = 1 and g > 0"), 0.0005)
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats10, "select * from t10 where c in (1, 2) and g > 2"), 0.0005)
+	// Estimating a condition must not change session state.
+	tk.MustQuery("select last_insert_id(123)").Check(testkit.Rows("123"))
+	selectivityOfWhere(t, tk, stats10, "select * from t10 where last_insert_id(g) > 0")
+	tk.MustQuery("select last_insert_id()").Check(testkit.Rows("123"))
+
+	// Points are weighted by their frequency in c's statistics: c = 1 has 999
+	// rows and c = 2 one, so c in (1, 2) and g = 4 is one row (0.001), not half
+	// of the 1000 that c in (1, 2) estimates.
+	tk.MustExec("create table t16(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t16(id, c)
+		select x.a, if(x.a = 1000, 2, 1) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t16 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t16 where g > 0")
+	tbl16, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t16"))
+	require.NoError(t, err)
+	stats16 := h.GetPhysicalTableStats(tbl16.Meta().ID, tbl16.Meta())
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16, "select * from t16 where c in (1, 2) and g = 4"), 0.0005)
+	require.InDelta(t, 0.999, selectivityOfWhere(t, tk, stats16, "select * from t16 where c in (1, 2) and g = 2"), 0.0005)
+	// A long IN list is evaluated in one pass: points of c that don't occur
+	// weigh next to nothing.
+	inList := make([]string, 0, 2000)
+	for i := 1; i <= 2000; i++ {
+		inList = append(inList, strconv.Itoa(i))
+	}
+	require.InDelta(t, 0.001, selectivityOfWhere(t, tk, stats16,
+		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 4"), 0.0005)
+	// The points that don't occur must not dilute the frequent one: the
+	// points are estimated together, as c in (...) is on its own.
+	require.InDelta(t, 0.999, selectivityOfWhere(t, tk, stats16,
+		"select * from t16 where c in ("+strings.Join(inList, ",")+") and g = 2"), 0.01)
+	// Also when most rows are outside the IN list, so that c in (...) is far
+	// below the table's row count: 999 of 10,000 rows.
+	tk.MustExec("set @@cte_max_recursion_depth = 10000")
+	tk.MustExec("create table t19(id int primary key, c int, g bigint as (c * 2) virtual)")
+	tk.MustExec(`insert into t19(id, c)
+		select x.a, if(x.a <= 999, 1, 3000) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 10000) select a from x) as x`)
+	tk.MustExec("set @@cte_max_recursion_depth = default")
+	tk.MustExec("analyze table t19 all columns with 64 buckets, 100 topn")
+	getTableReaderEstRows(t, tk, "select * from t19 where g > 0")
+	tbl19, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t19"))
+	require.NoError(t, err)
+	stats19 := h.GetPhysicalTableStats(tbl19.Meta().ID, tbl19.Meta())
+	require.InDelta(t, 0.0999, selectivityOfWhere(t, tk, stats19,
+		"select * from t19 where c in ("+strings.Join(inList, ",")+") and g = 2"), 0.001)
+	// A value in several point conditions counts once.
+	require.InDelta(t, 0.0999, selectivityOfWhere(t, tk, stats19,
+		"select * from t19 where c in (1, 2, 3) and c in (1, 2, 4) and g = 2"), 0.001)
+
+	// A string point stands for a single value only in c's own collation. With
+	// c in utf8mb4_general_ci, c = 'A' matches 'A' and 'a', which g in
+	// utf8mb4_bin tells apart, and the statistics of c hold collation keys, so
+	// g isn't estimated from them. With c in utf8mb4_bin, c = 'A' COLLATE
+	// utf8mb4_general_ci isn't a point either. Evaluating g = 'A' at 'A' alone
+	// would keep all the rows of the condition on c: half of them match.
+	for _, tc := range []struct{ collation, cond string }{
+		{"utf8mb4_general_ci", "c = 'A'"},
+		{"utf8mb4_bin", "c = 'A' collate utf8mb4_general_ci"},
+	} {
+		tk.MustExec("drop table if exists t17")
+		tk.MustExec(`create table t17(id int primary key, c varchar(8) collate ` + tc.collation + `,
+			g varchar(8) collate utf8mb4_bin as (c) virtual)`)
+		tk.MustExec(`insert into t17(id, c)
+			select x.a, if(mod(x.a, 2) = 0, 'A', 'a') from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+		tk.MustExec("analyze table t17 all columns with 64 buckets, 100 topn")
+		sql := "select * from t17 where " + tc.cond + " and g = 'A'"
+		getTableReaderEstRows(t, tk, sql)
+		tbl17, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t17"))
+		require.NoError(t, err)
+		stats17 := h.GetPhysicalTableStats(tbl17.Meta().ID, tbl17.Meta())
+		require.Less(t, selectivityOfWhere(t, tk, stats17, sql), 0.9, tc.collation)
+	}
+
+	// With TopN estimation of string matches disabled, a LIKE on lc keeps the
+	// configured default, as on any other column, and the other conditions are
+	// still estimated from c: 0.5 * 0.3.
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0.5")
+	require.InDelta(t, 0.5, selectivityOfWhere(t, tk, statsT, "select * from t where lc like '%lph%'"), 0.01)
+	require.InDelta(t, 0.15, selectivityOfWhere(t, tk, statsT, "select * from t where lc like '%lph%' and lc = 'alpha'"), 0.01)
+	tk.MustExec("set @@tidb_default_string_match_selectivity = 0")
+
+	// Estimating g must not change its value: casting a DECIMAL expression to
+	// DOUBLE would change the type of the generation expression in place.
+	tk.MustExec(`create table t11(id int primary key, c decimal(10,3),
+		g double as (cast(c as decimal(10,2))) virtual)`)
+	tk.MustExec("insert into t11(id, c) values (1, 1.235), (2, 2.5)")
+	tk.MustExec("analyze table t11 all columns")
+	tk.MustQuery("select g from t11 where g > 1 and g < 2").Check(testkit.Rows("1.24"))
+
+	// The statistics values of c lose trailing spaces under utf8mb4_bin, a PAD
+	// SPACE collation: g = LENGTH(c) keeps the default estimate, the same for
+	// g = 1 and g = 2, instead of being estimated from 'a' (1000 and 1 rows)
+	// for values that are all 'a '.
+	tk.MustExec(`create table t13(id int primary key, c varchar(8) collate utf8mb4_bin,
+		g bigint as (length(c)) virtual)`)
+	tk.MustExec(`insert into t13(id, c)
+		select x.a, 'a ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t13 all columns with 64 buckets, 100 topn")
+	estRows = getTableReaderEstRows(t, tk, "select * from t13 where g = 1")
+	require.Less(t, estRows, 500.0)
+	require.Equal(t, estRows, getTableReaderEstRows(t, tk, "select * from t13 where g = 2"))
+	// Nor can a NO PAD comparison or a LIKE or REGEXP pattern that can tell
+	// trailing spaces apart be estimated from 'a'. g = 'a' in a NO PAD
+	// collation matches no row ('a ' differs), but every value of c's
+	// statistics; the patterns match every row, but no value of them.
+	tk.MustExec(`create table t18(id int primary key, c varchar(8) collate utf8mb4_bin,
+		g varchar(8) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec(`insert into t18(id, c)
+		select x.a, 'A ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t18 all columns with 64 buckets, 100 topn")
+	tk.MustQuery("select count(*) from t18 where g = 'a' collate utf8mb4_0900_bin").Check(testkit.Rows("0"))
+	require.Less(t, getTableReaderEstRows(t, tk, "select * from t18 where g = 'a' collate utf8mb4_0900_bin"), 500.0)
+	for _, cond := range []string{"g like '% '", "g like 'a_'", "g regexp ' $'"} {
+		tk.MustQuery("select count(*) from t18 where " + cond).Check(testkit.Rows("1000"))
+		require.Greater(t, getTableReaderEstRows(t, tk, "select * from t18 where "+cond), 1.0, cond)
+	}
+	// A pattern ending in % that has no space or _ is still estimated from c.
+	require.InDelta(t, 1000.0, getTableReaderEstRows(t, tk, "select * from t18 where g like 'a%'"), 1)
+	// Nor can a pattern with a character that the LIKE's collation doesn't tell
+	// apart from a space: U+00A0 under utf8mb4_unicode_ci matches the trailing
+	// space of every row, but no value of c's statistics.
+	nbspLike := "g like '%\u00a0%' collate utf8mb4_unicode_ci"
+	tk.MustQuery("select count(*) from t18 where " + nbspLike).Check(testkit.Rows("1000"))
+	require.Greater(t, getTableReaderEstRows(t, tk, "select * from t18 where "+nbspLike), 1.0)
+
+	// 'A' and 'A ' are the same point of c under a PAD SPACE collation, so its
+	// 300 rows count once: of the 400 rows of 'A' and 'B', the 100 of 'B'
+	// satisfy lc = 'b'.
+	tk.MustExec(`create table t21(id int primary key, c varchar(8) collate utf8mb4_bin,
+		lc varchar(8) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec(`insert into t21(id, c)
+		select x.a, case when x.a <= 300 then 'A' when x.a <= 400 then 'B' else concat('I', x.a) end
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t21 all columns with 64 buckets, 100 topn")
+	tbl21, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t21"))
+	require.NoError(t, err)
+	stats21 := h.GetPhysicalTableStats(tbl21.Meta().ID, tbl21.Meta())
+	require.InDelta(t, 0.1, selectivityOfWhere(t, tk, stats21,
+		"select * from t21 where c in ('A', 'B') and c in ('A ', 'B') and lc = 'b'"), 0.005)
+
+	// Converting a point to c's type can warn, here for the space that
+	// VARCHAR(1) can't hold: the warning is not about the statement.
+	tk.MustExec(`create table t22(id int primary key, c varchar(1) collate utf8mb4_bin,
+		lc varchar(1) collate utf8mb4_bin as (lower(c)) virtual)`)
+	tk.MustExec("insert into t22(id, c) select id, left(c, 1) from t21")
+	tk.MustExec("analyze table t22 all columns with 64 buckets, 100 topn")
+	tk.MustQuery("select count(*) from t22 where c = 'A ' and lc = 'a'").Check(testkit.Rows("300"))
+	require.Empty(t, tk.MustQuery("show warnings").Rows())
+
+	// The statistics of c are loaded for lc without the indexes on c or on the
+	// other virtual columns over c, which the estimate doesn't use.
+	tk.MustExec(`create table t14(id int primary key, c varchar(32) collate utf8mb4_bin,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+		uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual, index ic(c), index iuc(uc))`)
+	tk.MustExec("insert into t14(id, c) select id, c from t")
+	tk.MustExec("analyze table t14 all columns with 64 buckets, 100 topn")
+	tbl14, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t14"))
+	require.NoError(t, err)
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set @@tidb_opt_index_prune_threshold = -1")
+	require.InDelta(t, 300.0, getTableReaderEstRows(t, tk, "select * from t14 where lc = 'alpha'"), 30)
+	tk.MustExec("set @@tidb_opt_index_prune_threshold = default")
+	stats14 := h.GetPhysicalTableStats(tbl14.Meta().ID, tbl14.Meta())
+	require.True(t, stats14.GetCol(tbl14.Meta().FindPublicColumnByName("c").ID).IsFullLoad())
+	for _, idx := range []string{"ic", "iuc"} {
+		idxStats := stats14.GetIdx(tbl14.Meta().FindIndexByName(idx).ID)
+		require.True(t, idxStats == nil || !idxStats.IsFullLoad(), idx)
+	}
+
+	// Missing statistics of c are requested for asynchronous loading by c's ID
+	// in the table, not by its UniqueID in the plan.
+	tk.MustExec("create table t15(id int primary key, c int, g bigint as (c + 1) virtual)")
+	tk.MustExec("insert into t15(id, c) select id, c from t10")
+	tk.MustExec("analyze table t15 all columns")
+	tbl15, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t15"))
+	require.NoError(t, err)
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	// Only the statistics of id are loaded.
+	tk.MustQuery("explain select * from t15 where id > 5")
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 0")
+	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
+		asyncload.AsyncLoadHistogramNeededItems.Delete(item.TableItemID)
+	}
+	// Columns of t come first in the plan, so the UniqueID of t15.c isn't
+	// t15's column ID.
+	tk.MustQuery("explain select * from t join t15 on t.id = t15.id where t15.g = 7")
+	tk.MustExec("set @@tidb_stats_load_sync_wait = 3000")
+	cID := tbl15.Meta().FindPublicColumnByName("c").ID
+	queuedC := false
+	for _, item := range asyncload.AsyncLoadHistogramNeededItems.AllItems() {
+		if item.TableID == tbl15.Meta().ID && !item.IsIndex {
+			require.NotNil(t, tbl15.Meta().GetColumnByID(item.ID), "queued column %d", item.ID)
+			queuedC = queuedC || item.ID == cID
+		}
+	}
+	require.True(t, queuedC, "t15.c is not queued for loading")
+
+	// The index (k, g) covers k = 1 and g = 0, so the node for g and h together
+	// partially overlaps it; h = 0 is still estimated from c on its own:
+	// 0.05 * 0.01 instead of 0.05 * 0.8.
+	tk.MustExec(`create table t12(id int primary key, k int, c int,
+		g bigint as (mod(c, 2)) virtual, h bigint as (mod(c, 100)) virtual, index ikg(k, g))`)
+	tk.MustExec(`insert into t12(id, k, c)
+		select x.a, mod(x.a, 10), x.a div 10 from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t12 all columns with 64 buckets, 200 topn")
+	getTableReaderEstRows(t, tk, "select * from t12 where k = 1 and g = 0 and h = 0")
+	tbl12, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t12"))
+	require.NoError(t, err)
+	stats12 := h.GetPhysicalTableStats(tbl12.Meta().ID, tbl12.Meta())
+	require.Less(t, selectivityOfWhere(t, tk, stats12, "select * from t12 where k = 1 and g = 0 and h = 0"), 0.005)
+
+	// Only index statistics on the base column: their histogram bounds are
+	// encoded index keys, not values of c's type, so they must not be evaluated
+	// (all of them would fail lower(c) = 'alpha'). lc keeps the default
+	// selectivity. Selectivity is called directly because the table path drops
+	// the unusable index ic before estimating.
+	tk.MustExec(`create table t4(id int, c varchar(32) collate utf8mb4_bin,
+		lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual, index ic(c))`)
+	tk.MustExec(`insert into t4(id, c)
+		select x.a, if(x.a <= 300, 'Alpha', concat('Item-', x.a))
+		from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x`)
+	tk.MustExec("analyze table t4 index ic with 64 buckets, 0 topn")
+	// ANALYZE also collects the column statistics of c; remove them.
+	tbl4, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t4"))
+	require.NoError(t, err)
+	tid, cid := tbl4.Meta().ID, tbl4.Meta().FindPublicColumnByName("c").ID
+	for _, sysTbl := range []string{"stats_histograms", "stats_buckets", "stats_top_n"} {
+		tk.MustExec(fmt.Sprintf("delete from mysql.%s where table_id = %d and is_index = 0 and hist_id = %d", sysTbl, tid, cid))
+	}
+	h.ClearForTest()
+	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+	// Load the index statistics.
+	tk.MustQuery("select * from t4 use index(ic) where c = 'Alpha'")
+	statsTbl := h.GetPhysicalTableStats(tid, tbl4.Meta())
+	require.Nil(t, statsTbl.GetCol(cid))
+	require.True(t, statsTbl.GetIdx(tbl4.Meta().FindIndexByName("ic").ID).IsFullLoad())
+
+	require.InDelta(t, 0.8, selectivityOfWhere(t, tk, statsTbl, "select * from t4 where lc = 'alpha'"), 1e-9)
+}
+
+// selectivityOfWhere returns cardinality.Selectivity of the WHERE conditions of
+// query, a single-table SELECT, all estimated together. A plan can estimate
+// conditions separately instead: a condition on a virtual column stays in a
+// root Selection above the conditions pushed to the coprocessor.
+func selectivityOfWhere(t *testing.T, tk *testkit.TestKit, statsTbl *statistics.Table, query string) float64 {
+	sctx := tk.Session().(sessionctx.Context)
+	stmts, err := session.Parse(sctx, query)
+	require.NoError(t, err)
+	ret := &plannercore.PreprocessorReturn{}
+	nodeW := resolve.NewNodeW(stmts[0])
+	require.NoError(t, plannercore.Preprocess(context.Background(), sctx, nodeW, plannercore.WithPreprocessorReturn(ret)))
+	p, err := plannercore.BuildLogicalPlanForTest(context.Background(), sctx, nodeW, ret.InfoSchema)
+	require.NoError(t, err)
+	sel := p.(base.LogicalPlan).Children()[0].(*logicalop.LogicalSelection)
+	ds := sel.Children()[0].(*logicalop.DataSource)
+	histColl := statsTbl.GenerateHistCollFromColumnInfo(ds.TableInfo, ds.Schema().Columns)
+	ratio, err := cardinality.Selectivity(sctx.GetPlanCtx(), histColl, sel.Conditions, nil)
+	require.NoError(t, err)
+	return ratio
+}
+
+func TestNewIndexWithColumnStats(t *testing.T) {
+	// Test two identical tables where one has no statistics at all, and the other only has column statistics but no index statistics
+	// Test that we supplement index estimation with column stats if there are no index stats available
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	testKit := testkit.NewTestKit(t, store)
+	testKit.MustExec("use test")
+	testKit.MustExec("drop table if exists t")
+	testKit.MustExec("drop table if exists t2")
+	testKit.MustExec("create table t(a int)")
+	testKit.MustExec("create table t2(a int, index idxa(a))")
+	testKit.MustExec("set @@global.tidb_enable_auto_analyze='OFF'")
+	testKit.MustExec("insert into t select mod(a,250) from (with recursive x as (select 1 as a union all select a + 1 AS a from x where a < 500) select a from x) as subquery")
+	testKit.MustExec("insert into t2 select mod(a,250) from (with recursive x as (select 1 as a union all select a + 1 AS a from x where a < 500) select a from x) as subquery")
+	testKit.MustExec("analyze table t all columns")
+	is := dom.InfoSchema()
+	tblInfo, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	h := dom.StatsHandle()
+	statsTbl := h.GetPhysicalTableStats(tblInfo.Meta().ID, tblInfo.Meta())
+	colStats := statsTbl.GetCol(1)
+	require.NotNil(t, colStats)
+	require.True(t, colStats.IsAnalyzed())
+
+	testKit.MustExec("create index idxa on t(a)")
+
+	// Two row estimates should differ, even though both indexes have no statistics because t uses column statistics
+	// Estimation from table t should be very close to true row count
+	rows := testKit.MustQuery("explain analyze format = 'brief' select * from t use index(idxa) where a > 5 and a < 25").Rows()
+	rows2 := testKit.MustQuery("explain format = 'brief' select * from t2 use index(idxa) where a > 5 and a < 25").Rows()
+	rowCnt1, _ := strconv.ParseFloat(rows[0][1].(string), 64)
+	trueRowCnt, _ := strconv.ParseFloat(rows[0][2].(string), 64)
+	rowCnt2, _ := strconv.ParseFloat(rows2[0][1].(string), 64)
+	require.InDelta(t, trueRowCnt, rowCnt1, 0.1)
+	require.NotEqual(t, rowCnt1, rowCnt2)
+>>>>>>> e55756b2312 (planner: estimate virtual generated columns from their base column statistics (#73824))
 }
 
 func TestNewIndexWithLowNDVColumnStats(t *testing.T) {
