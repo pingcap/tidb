@@ -93,9 +93,16 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn, prefixLikeColumns 
 					continue
 				}
 				if col.GetType(ectx).PartialEqual(col.VirtualExpr.GetType(ectx), lp.SCtx().GetSessionVars().EnableUnsafeSubstitute) {
-					exprToColumn[col.VirtualExpr] = col
+					// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
+					// column. Such a column cannot substitute for the nullable expression.
+					if mysql.HasNotNullFlag(col.GetType(ectx).GetFlag()) && !mysql.HasNotNullFlag(col.VirtualExpr.GetType(ectx).GetFlag()) {
+						continue
+					}
+					addGenerateColumn(ectx, exprToColumn, col)
 				} else if prefixLikeColumns != nil && p.Index.Tp == model.IndexTypeBtree && isTextLowerColumn(ectx, col) {
-					prefixLikeColumns[col.VirtualExpr] = col
+					// LOWER can have nullable return metadata even for NOT NULL input.
+					// isTextLowerColumn checks the input directly.
+					addGenerateColumn(ectx, prefixLikeColumns, col)
 				}
 			}
 		}
@@ -142,6 +149,30 @@ func textLikePrefixLength(like *expression.ScalarFunction) int {
 		return 0
 	}
 	return len(prefix)
+}
+
+// addGenerateColumn records col as the substitution target for its virtual expression.
+//
+// Several expression indexes on one table may repeat the same expression, and DDL creates a
+// separate hidden generated column per index. Those columns are interchangeable as substitution
+// targets, so only one of them is kept: without this the map holds one entry per index and
+// substitute() picks between them in Go's randomized map order, which makes the resulting plan
+// differ between plan builds of the same statement.
+//
+// The canonical column is the one with the smallest UniqueID, i.e. the one declared earliest on
+// the table, so the choice is stable across plan builds.
+func addGenerateColumn(ectx expression.EvalContext, exprToColumn ExprColumnMap, col *expression.Column) {
+	for candidateExpr, existing := range exprToColumn {
+		if !existing.EqualByExprAndID(ectx, col) {
+			continue
+		}
+		if existing.UniqueID <= col.UniqueID {
+			return
+		}
+		delete(exprToColumn, candidateExpr)
+		break
+	}
+	exprToColumn[col.VirtualExpr] = col
 }
 
 func tryToSubstituteExpr(expr *expression.Expression, lp base.LogicalPlan, candidateExpr expression.Expression, tp types.EvalType, schema *expression.Schema, col *expression.Column, opt *optimizetrace.LogicalOptimizeOp) bool {
