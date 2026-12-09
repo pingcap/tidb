@@ -263,6 +263,14 @@
     ]
   },
   {
+    "name": "TestIssue74399",
+    "cases": [
+      "explain format = 'brief' select menu_order, post_title from wp_posts where post_type = 'product' and post_status = 'publish'",
+      "explain format = 'brief' select /*+ SET_VAR(tidb_opt_enable_correlation_adjustment=0) */ menu_order, post_title from wp_posts where post_type = 'product' and post_status = 'publish'",
+      "explain format = 'brief' SELECT SQL_CALC_FOUND_ROWS wp_posts.ID FROM wp_posts WHERE 1=1 AND ( wp_posts.ID NOT IN ( SELECT object_id FROM wp_term_relationships WHERE term_taxonomy_id IN (7) ) ) AND ((wp_posts.post_type = 'product' AND (wp_posts.post_status = 'publish'))) GROUP BY wp_posts.ID ORDER BY wp_posts.menu_order ASC, wp_posts.post_title ASC LIMIT 160, 16"
+    ]
+  },
+  {
     "name": "TestIssue61389",
     "cases": [
       "EXPLAIN format=brief select /*+ stream_agg(), hash_join(t19f3e4f1) */ * from `t19f3e4f1`  where  `colc864` in ( select /*+ use_index(t19f3e4f1, ee56e6aa) */ `colc864`     from  `t19f3e4f1`  where       `colaadb` in (      select     `colf2af`\n from   `t0da79f8d`  where  not ( `t19f3e4f1`.`colc864` <> null )  )  ) limit 2837;",
