@@ -959,3 +959,52 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 		})
 	}
 }
+
+func TestTempIndexValueCompactsOverwrittenEntries(t *testing.T) {
+	tblInfo := buildTableInfo(t, `create table t (a int primary key, b int, unique key uk(b))`)
+	tblInfo.ID = 200
+	require.Len(t, tblInfo.Indices, 1)
+	idxInfo := tblInfo.Indices[0]
+	idxInfo.ID = 1
+	idxInfo.State = model.StateWriteReorganization
+	idxInfo.BackfillState = model.BackfillStateRunning
+
+	mockCtx := mock.NewContext()
+	store := testkit.CreateMockStore(t)
+	idx, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
+	require.NoError(t, err)
+
+	vals := []types.Datum{types.NewIntDatum(1)}
+	h1 := kv.IntHandle(1)
+	h2 := kv.IntHandle(2)
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	// Seed a delete marker for a different handle (h2) that must be retained for merge.
+	require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txn, vals, h2))
+	// Repeatedly replace h1 using DupKeyCheckSkip; overwritten h1 entries should be compacted.
+	for range 10 {
+		require.NoError(t, idx.Delete(mockCtx.GetTableCtx(), txn, vals, h1))
+		_, err = idx.Create(mockCtx.GetTableCtx(), txn, vals, h1, nil, table.DupKeyCheckSkip)
+		require.NoError(t, err)
+	}
+
+	originKey, distinct, err := idx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, vals, h1, nil)
+	require.NoError(t, err)
+	require.True(t, distinct)
+	tempKey := append([]byte(nil), originKey...)
+	tablecodec.IndexKey2TempIndexKey(tempKey)
+
+	rawTemp, err := txn.Get(context.Background(), tempKey)
+	require.NoError(t, err)
+	decoded, err := tablecodec.DecodeTempIndexValue(rawTemp.Value)
+	require.NoError(t, err)
+	require.Len(t, decoded, 2)
+	require.True(t, decoded[0].Delete)
+	require.Equal(t, h2, decoded[0].Handle)
+	require.False(t, decoded[1].Delete)
+	gotH1, err := tablecodec.DecodeHandleInIndexValue(decoded[1].Value)
+	require.NoError(t, err)
+	require.Equal(t, h1, gotH1)
+	require.NoError(t, txn.Rollback())
+}

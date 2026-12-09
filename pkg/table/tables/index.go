@@ -825,7 +825,7 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	return h, tempRawVal, err
 }
 
-// setTempIndexValue writes elem to tempKey, preserving existing history for distinct unique keys.
+// setTempIndexValue writes elem to tempKey, preserving and compacting history for distinct unique keys.
 func setTempIndexValue(
 	ctx context.Context,
 	txn kv.Transaction,
@@ -834,17 +834,38 @@ func setTempIndexValue(
 	oldVal []byte,
 	hasOldVal bool,
 ) error {
-	if elem.Distinct && !hasOldVal {
+	if !elem.Distinct {
+		return txn.GetMemBuffer().Set(tempKey, elem.Encode(nil))
+	}
+	if !hasOldVal {
 		var err error
 		oldVal, err = getKeyInTxn(ctx, txn, tempKey)
 		if err != nil {
 			return err
 		}
 	}
-	if !elem.Distinct {
-		oldVal = nil
+	if len(oldVal) == 0 {
+		return txn.GetMemBuffer().Set(tempKey, elem.Encode(nil))
 	}
-	return txn.GetMemBuffer().Set(tempKey, elem.Encode(oldVal))
+	tempVal, err := tablecodec.DecodeTempIndexValue(oldVal)
+	if err != nil {
+		return err
+	}
+	tempVal = append(tempVal, &elem)
+	for _, e := range tempVal {
+		if e.Handle == nil {
+			e.Handle, err = tablecodec.DecodeHandleInIndexValue(e.Value)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	tempVal = tempVal.FilterOverwritten()
+	var buf []byte
+	for _, e := range tempVal {
+		buf = e.Encode(buf)
+	}
+	return txn.GetMemBuffer().Set(tempKey, buf)
 }
 
 // getKeyInTxn gets the value of the key in the transaction, and ignore the ErrNotExist error.
