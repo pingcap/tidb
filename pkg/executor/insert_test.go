@@ -1177,6 +1177,9 @@ func TestGeometryBytes(t *testing.T) {
 
 	// Comparison with bytes, and the bytes assigned back.
 	tk.MustQuery("select id from g where g = x'" + p + "'").Check(testkit.Rows("1"))
+	tk.MustExec("create table v (g geometry, v varchar(100) collate utf8mb4_general_ci)")
+	tk.MustExec("insert into v values (x'000000000101000000410000000000003F000000000000003F', x'000000000101000000610000000000003F000000000000003F')")
+	tk.MustQuery("select coercibility(g), g = v, v = g, g in (v) from v").Check(testkit.Rows("2 0 0 0"))
 	tk.MustExec("update g set g = unhex(hex(g)) where id = 2")
 	tk.MustQuery("select hex(g) from g where id = 2").Check(testkit.Rows(z))
 
