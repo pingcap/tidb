@@ -11568,3 +11568,197 @@ fn test_greedy_output_rows_alternative_round() {
         assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [["1"]], "{alternative}");
     }
 }
+
+/// Go `TestVirtualColumnEstimatedFromBaseColumn` (e55756b2312): ANALYZE builds
+/// no statistics for a virtual generated column, so conditions on
+/// lc = lower(c) used to get the pseudo estimate; they are now estimated by
+/// evaluating them over the statistics of c. Go's `selectivityOfWhere`
+/// cases are read off the TableReader's estimate over the table's rows.
+#[test]
+fn virtual_column_estimated_from_base_column() {
+    let mut session = Session::new();
+    let est = |session: &mut Session, sql: &str| -> f64 {
+        let rows = row_text(session.run(&format!("explain format = 'brief' {sql}")));
+        rows[0][1].parse::<f64>().unwrap_or_else(|_| panic!("{sql}: {rows:?}"))
+    };
+    for sql in [
+        "set @@session.tidb_analyze_version=2",
+        "create table t(id int primary key, c varchar(32) collate utf8mb4_bin, k int,
+            lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+            uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual,
+            ck varchar(64) collate utf8mb4_bin as (concat(c, k)) virtual)",
+        // 1000 rows: 'Alpha' in three letter cases, 100 rows each; 'Beta' in
+        // three letter cases, 30 rows each; 10 NULLs; 600 distinct
+        // 'Item-<n>' values.
+        "insert into t(id, c, k)
+            select x.a,
+                case when x.a <= 300 then elt(1 + mod(x.a, 3), 'Alpha', 'ALPHA', 'alpha')
+                    when x.a <= 390 then elt(1 + mod(x.a, 3), 'Beta', 'BETA', 'beta')
+                    when x.a <= 400 then null
+                    else concat('Item-', x.a) end,
+                mod(x.a, 10)
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert!(row_text(session.run(
+        "show stats_histograms where db_name = 'test' and table_name = 't' and column_name = 'lc'"
+    ))
+    .is_empty());
+    for (cond, min, max) in [
+        ("lc = 'alpha'", 270.0, 330.0),
+        ("lc in ('alpha', 'beta')", 350.0, 430.0),
+        ("lc like '%lph%'", 270.0, 330.0),
+        ("lc = 'alpha' and lc like 'al%'", 270.0, 330.0),
+        // 'item-500' is a bucket bound: evaluating the bounds samples the
+        // histogram, so a matching bound counts as a whole bucket.
+        ("lc = 'item-500'", 0.5, 15.0),
+        ("lc is null", 5.0, 15.0),
+        // lc is estimated from c and combined with k by independence.
+        ("lc = 'alpha' and k = 1", 15.0, 60.0),
+    ] {
+        let rows = est(&mut session, &format!("select * from t where {cond}"));
+        assert!((min..=max).contains(&rows), "{cond}: {rows}");
+    }
+    // Conditions on the virtual columns over c are estimated together, not
+    // multiplied as independent: 0.3 (Go's `selectivityOfWhere` 0.3). With
+    // c = 'Alpha' as well, Go's EXPLAIN estimates the root Selection on lc
+    // over the cop Selection's 100 rows: 30 (gorun-master).
+    let rows = est(&mut session, "select * from t where c = 'Alpha' and lc = 'alpha'");
+    assert!((29.0..=31.0).contains(&rows), "{rows}");
+    let rows = est(&mut session, "select * from t where lc = 'alpha' and uc = 'ALPHA'");
+    assert!((290.0..=310.0).contains(&rows), "{rows}");
+    // The join's estimate reads the DataSource's own row count, where c's
+    // point condition and lc are estimated together: 1000 * 0.1, not
+    // 1000 * 0.1 * 0.3 (gorun-master: IndexJoin 100).
+    let rows = est(&mut session, "select * from t a join t b on a.id = b.id where a.c = 'Alpha' and a.lc = 'alpha'");
+    assert!((99.0..=101.0).contains(&rows), "{rows}");
+    // Evaluating lc = 5 casts the statistics values to numbers; the
+    // truncation warnings of that evaluation are not the statement's.
+    session.run("explain format = 'brief' select * from t where lc = 5").unwrap();
+    assert!(row_text(session.run("show warnings")).is_empty());
+    // A virtual column over more than one column is not estimated from a
+    // base column: it keeps the statistics-less estimate, 1 row here as in
+    // gorun-master (Go's test reaches its 0.8 default only after clearing
+    // the statistics cache to InitStatsLite).
+    let rows = est(&mut session, "select * from t where ck = 'Alpha1'");
+    assert!((rows - 1.0).abs() < 0.01, "{rows}");
+
+    // Many base values per virtual column value: g IN (0, 1) selects every
+    // row. A temporal base column's statistics values can't be evaluated, so
+    // y keeps the pseudo equality estimate.
+    for sql in [
+        "create table t2(id int primary key, c int, g bigint as (mod(c, 2)) virtual,
+            d date, y int as (year(d)) virtual)",
+        "insert into t2(id, c, d)
+            select x.a, mod(crc32(concat('c', x.a)), 1000000), date_add('2020-01-01', interval mod(x.a, 3) year)
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t2 all columns with 64 buckets, 0 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (cond, min, max) in [("g in (0, 1)", 900.0, 1000.0), ("g = 0", 400.0, 600.0), ("y = 2021", 0.99, 1.01)] {
+        let rows = est(&mut session, &format!("select * from t2 where {cond}"));
+        assert!((min..=max).contains(&rows), "{cond}: {rows}");
+    }
+
+    // A read converts a virtual column's value in ways a CAST doesn't: these
+    // columns keep the default estimate.
+    for sql in [
+        "create table t8(id int primary key, c int, s varchar(8) collate utf8mb4_bin,
+            ti tinyint as (c) virtual, nn int not null as (c) virtual, bv bigint as (s) virtual,
+            av varchar(8) charset ascii collate ascii_bin as (s) virtual)",
+        "insert ignore into t8(id, c, s)
+            select x.a, if(x.a <= 500, 200, null), if(x.a <= 500, '1e3', 'café')
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t8 all columns with 64 buckets, 10 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for cond in ["ti = 200", "nn is null", "bv = 1"] {
+        let rows = est(&mut session, &format!("select * from t8 where {cond}"));
+        assert!(rows <= 10.0, "{cond}: {rows}");
+    }
+    assert!(est(&mut session, "select * from t8 where length(av) = 4") >= 100.0);
+
+    // With point conditions on c, g is evaluated at the points, so c keeps
+    // its estimate of 1 row per value.
+    for sql in [
+        "create table t10(id int primary key, c int, g bigint as (c * 2) virtual)",
+        "insert into t10(id, c)
+            select x.a, x.a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t10 all columns with 1 buckets, 0 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let rows = est(&mut session, "select * from t10 where c between 100 and 199 and g > 0");
+    assert!((80.0..=120.0).contains(&rows), "{rows}");
+    let rows = est(&mut session, "select * from t10 where c in (1, 2) and g > 2");
+    assert!(rows <= 1.5, "{rows}");
+    // Estimating a condition must not change session state.
+    assert_eq!(row_text(session.run("select last_insert_id(123)")), [["123"]]);
+    session.run("explain select * from t10 where last_insert_id(g) > 0").unwrap();
+    assert_eq!(row_text(session.run("select last_insert_id()")), [["123"]]);
+
+    // Points are weighted by their frequency in c's statistics.
+    for sql in [
+        "create table t16(id int primary key, c int, g bigint as (c * 2) virtual)",
+        "insert into t16(id, c)
+            select x.a, if(x.a = 1000, 2, 1) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t16 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let rows = est(&mut session, "select * from t16 where c in (1, 2) and g = 4");
+    assert!(rows <= 1.5, "{rows}");
+    let rows = est(&mut session, "select * from t16 where c in (1, 2) and g = 2");
+    assert!((998.0..=1000.0).contains(&rows), "{rows}");
+
+    // Estimating g must not change its value.
+    for sql in [
+        "create table t11(id int primary key, c decimal(10,3), g double as (cast(c as decimal(10,2))) virtual)",
+        "insert into t11(id, c) values (1, 1.235), (2, 2.5)",
+        "analyze table t11 all columns",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert_eq!(row_text(session.run("select g from t11 where g > 1 and g < 2")), [["1.24"]]);
+
+    // The statistics values of c lose trailing spaces under utf8mb4_bin, a
+    // PAD SPACE collation: g = LENGTH(c) keeps the default estimate.
+    for sql in [
+        "create table t13(id int primary key, c varchar(8) collate utf8mb4_bin, g bigint as (length(c)) virtual)",
+        "insert into t13(id, c)
+            select x.a, 'a ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t13 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let one = est(&mut session, "select * from t13 where g = 1");
+    assert!(one < 500.0, "{one}");
+    assert_eq!(one, est(&mut session, "select * from t13 where g = 2"));
+
+    // Nor can a NO PAD comparison or a LIKE pattern that can tell trailing
+    // spaces apart be estimated from 'a'; a pattern ending in % with no space
+    // or _ still is (gorun-master: 1, 800, 25 and 1000).
+    for sql in [
+        "create table t18(id int primary key, c varchar(8) collate utf8mb4_bin,
+            g varchar(8) collate utf8mb4_bin as (lower(c)) virtual)",
+        "insert into t18(id, c)
+            select x.a, 'A ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t18 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert_eq!(row_text(session.run("select count(*) from t18 where g = 'a' collate utf8mb4_0900_bin")), [["0"]]);
+    for (cond, want) in [
+        ("g = 'a' collate utf8mb4_0900_bin", 1.0),
+        ("g like '% '", 800.0),
+        ("g like 'a_'", 25.0),
+        ("g like 'a%'", 1000.0),
+    ] {
+        let rows = est(&mut session, &format!("select * from t18 where {cond}"));
+        assert!((rows - want).abs() < 0.5, "{cond}: {rows}");
+    }
+}

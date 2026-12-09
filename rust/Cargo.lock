@@ -9343,6 +9343,7 @@ dependencies = [
  "tidb-stats",
  "tidb-stringutil",
  "tidb-tablecodec",
+ "tidb-terror",
  "tidb-vardef",
  "tidb-variable",
 ]

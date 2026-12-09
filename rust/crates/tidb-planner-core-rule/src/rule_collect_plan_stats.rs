@@ -490,8 +490,12 @@ impl OwnedRewrite for InterestingColumnPruner {
 #[derive(Default)]
 struct Collector {
     result: ColumnStatsUsage,
-    /// Expression `Column.UniqueID` -> base-table columns contributing stats.
-    column_map: HashMap<i64, HashSet<TableItemID>>,
+    /// Expression `Column.UniqueID` -> base-table columns contributing stats;
+    /// the value is true when the table column is there only as the base
+    /// column of a virtual generated column (Go `colMap`, e55756b2312).
+    column_map: HashMap<i64, HashMap<TableItemID, bool>>,
+    /// Go `directCols`: the predicate columns there on their own account.
+    direct_columns: HashSet<TableItemID>,
 }
 
 impl Collector {
@@ -499,7 +503,15 @@ impl Collector {
         let Some(items) = self.column_map.get(&column.unique_id) else {
             return;
         };
-        for item in items {
+        for (item, base_only) in items {
+            if *base_only {
+                if !self.direct_columns.contains(item) {
+                    self.result.base_only_columns.insert(*item);
+                }
+            } else {
+                self.direct_columns.insert(*item);
+                self.result.base_only_columns.remove(item);
+            }
             self.result
                 .predicate_columns
                 .entry(*item)
@@ -515,16 +527,19 @@ impl Collector {
     }
 
     fn update_column(&mut self, output: &Column, related: impl IntoIterator<Item = Column>) {
-        let mut items = HashSet::new();
+        let mut items: Vec<(TableItemID, bool)> = Vec::new();
         for column in related {
             if let Some(mapped) = self.column_map.get(&column.unique_id) {
-                items.extend(mapped.iter().copied());
+                items.extend(mapped.iter().map(|(item, base_only)| (*item, *base_only)));
             }
         }
-        self.column_map
-            .entry(output.unique_id)
-            .or_default()
-            .extend(items);
+        let output = self.column_map.entry(output.unique_id).or_default();
+        for (item, base_only) in items {
+            // A column there on its own account stays so.
+            if output.get(&item).is_none_or(|previous| *previous) {
+                output.insert(item, base_only);
+            }
+        }
     }
 
     fn update_column_from_expressions(&mut self, output: &Column, expressions: &[Expression]) {
@@ -553,15 +568,32 @@ impl Collector {
                 if column.id <= 0 {
                     continue;
                 }
-                self.column_map.insert(
-                    column.unique_id,
-                    HashSet::from([TableItemID {
+                let mut items = HashMap::from([(
+                    TableItemID {
                         table_id: source.table_id(),
                         id: column.id,
                         is_index: false,
                         is_sync_load_failed: false,
-                    }]),
-                );
+                    },
+                    false,
+                )]);
+                // A virtual generated column has no statistics of its own.
+                // Conditions on one that reads a single stored column are
+                // estimated from that column's statistics, so load them too.
+                if let Some(base) = tidb_planner_cardinality::virtual_column::virtual_column_base_column(column)
+                    .filter(|base| base.id > 0)
+                {
+                    items.insert(
+                        TableItemID {
+                            table_id: source.table_id(),
+                            id: base.id,
+                            is_index: false,
+                            is_sync_load_failed: false,
+                        },
+                        true,
+                    );
+                }
+                self.column_map.insert(column.unique_id, items);
             }
         }
         self.add_expressions(&source.pushed_down_conds, true);

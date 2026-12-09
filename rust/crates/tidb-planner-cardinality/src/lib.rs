@@ -34,6 +34,7 @@ pub mod row_count_estimator;
 pub mod row_size;
 pub mod selectivity;
 pub mod uniform;
+pub mod virtual_column;
 
 /// Maximum number of columns considered by exponential backoff.
 ///

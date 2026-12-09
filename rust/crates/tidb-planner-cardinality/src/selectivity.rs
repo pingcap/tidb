@@ -211,6 +211,9 @@ pub fn selectivity(
     extracted.dedup_by_key(|column| column.id);
 
     let mut nodes: Vec<StatsNode> = Vec::new();
+    // The base columns that `virtual_column_stats_nodes` has handled: true
+    // when its nodes cover the conditions on the virtual columns over them.
+    let mut covered_bases: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
     for column in &extracted {
         // For an expression index only the index statistics are used.
         if column.is_hidden && column.virtual_expr.is_some() {
@@ -226,6 +229,19 @@ pub fn selectivity(
             .as_ref()
             .is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::Json)
         {
+            continue;
+        }
+        // Go master e55756b2312: conditions on a virtual generated column
+        // without statistics are estimated from its base column's.
+        let (virtual_nodes, handled) = crate::virtual_column::virtual_column_stats_nodes(
+            ctx,
+            coll,
+            column,
+            &remained,
+            &mut covered_bases,
+        );
+        if handled {
+            nodes.extend(virtual_nodes);
             continue;
         }
         if !coll.has_column(column.unique_id) {
@@ -608,7 +624,7 @@ fn is_col_eq_cor_col(expr: &Expression) -> Option<&Column> {
 
 /// Go `colStats.IsHandle`: the table's single integer handle (`PKIsHandle`
 /// and the column's `PriKeyFlag`, as the loader and `PseudoTable` set it).
-fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
+pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
     coll.column(column.unique_id).is_some_and(|stats| stats.is_handle)
 }
 
@@ -1274,6 +1290,12 @@ impl AvailableStatsGuard<'_> {
     }
 }
 
+/// Go `findAvailableStatsForCol(...)` returning the column's own statistics
+/// (`isIndex == false`), as `canEstimateFromBaseColumn` asks.
+pub(crate) fn find_available_column_stats(coll: &HistColl, unique_id: i64) -> bool {
+    matches!(find_available_stats_for_col(coll, unique_id), Some(AvailableStats::Column(_)))
+}
+
 /// Go `findAvailableStatsForCol`: the column's own fully loaded statistics,
 /// else a fully loaded single-column, non-prefix index on it.
 fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<AvailableStats> {
@@ -1304,7 +1326,7 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
 /// `filter` with the column `unique_id` replaced by `value`: Go evaluates the
 /// filter over a one-column chunk holding the value; a constant of the
 /// column's type is the same input to every builtin.
-fn substitute_column(
+pub(crate) fn substitute_column(
     filter: &Expression,
     unique_id: i64,
     value: &tidb_datatype::Datum,

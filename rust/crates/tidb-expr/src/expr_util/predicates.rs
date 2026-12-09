@@ -675,3 +675,68 @@ mod mutable_constant_tests {
         }));
     }
 }
+
+/// Go `IllegalFunctions4GeneratedColumns` (`function_traits.go`): functions
+/// that are illegal for generated columns.
+pub const ILLEGAL_FUNCTIONS_4_GENERATED_COLUMNS: &[&str] = &[
+    "benchmark",
+    "connection_id",
+    "curdate",
+    "current_date",
+    "current_resource_group",
+    "current_role",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "curtime",
+    "database",
+    "found_rows",
+    "get_lock",
+    "getvar",
+    "is_free_lock",
+    "is_used_lock",
+    "json_merge",
+    // DDL selectively allows EMBED_TEXT only for validated STORED generated
+    // columns.
+    "embed_text",
+    "last_insert_id",
+    "load_file",
+    "localtime",
+    "localtimestamp",
+    "name_const",
+    "now",
+    "rand",
+    "random_bytes",
+    "release_all_locks",
+    "release_lock",
+    "row_count",
+    "row",
+    "schema",
+    "session_user",
+    "setvar",
+    "sleep",
+    "sysdate",
+    "system_user",
+    "tidb_bounded_staleness",
+    "tidb_current_tso",
+    "tidb_is_ddl_owner",
+    "tidb_row_checksum",
+    "tidb_version",
+    "unix_timestamp",
+    "user",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+    "uuid",
+    "uuid_v4",
+    "uuid_v7",
+    "uuid_short",
+    "values",
+    "version",
+];
+
+/// Whether `name` (lowercase) is in [`ILLEGAL_FUNCTIONS_4_GENERATED_COLUMNS`].
+#[must_use]
+pub fn is_illegal_function_4_generated_columns(name: &str) -> bool {
+    ILLEGAL_FUNCTIONS_4_GENERATED_COLUMNS.contains(&name)
+}

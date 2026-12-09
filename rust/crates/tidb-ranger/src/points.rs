@@ -481,6 +481,15 @@ pub trait RangerEvaluator {
         let error = proto.generate(message.to_owned()).to_sql_error();
         self.append_warning(error.code, &error.message);
     }
+
+    /// Go `StmtCtx.WarnHandler.WarningCount()`: the bookmark a caller that
+    /// drops its evaluation's warnings takes first.
+    fn warning_count(&self) -> usize {
+        0
+    }
+
+    /// Go `StmtCtx.WarnHandler.TruncateWarnings(bookmark)`.
+    fn truncate_warnings(&self, _bookmark: usize) {}
 }
 
 impl<F> RangerEvaluator for F
@@ -547,6 +556,14 @@ impl RangerEvaluator for StatementRangerEvaluator<'_> {
 
     fn append_go_warning(&self, proto: &tidb_terror::TerrorError, message: &str) {
         self.0.append_go_warning(proto, message);
+    }
+
+    fn warning_count(&self) -> usize {
+        self.0.warning_count()
+    }
+
+    fn truncate_warnings(&self, bookmark: usize) {
+        self.0.truncate_warnings(bookmark);
     }
 }
 

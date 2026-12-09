@@ -33,4 +33,8 @@ pub struct ColumnStatsUsage {
     pub kept_index_ids: std::collections::HashMap<i64, std::collections::HashSet<i64>>,
     /// Number of logical operators visited.
     pub operator_count: u64,
+    /// Go `CollectColumnStatsUsage`'s fifth result (e55756b2312): the
+    /// predicate columns there only as base columns of virtual generated
+    /// columns, which need only their own statistics.
+    pub base_only_columns: std::collections::HashSet<tidb_model::TableItemID>,
 }

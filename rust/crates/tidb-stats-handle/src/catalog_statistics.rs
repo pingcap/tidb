@@ -203,8 +203,13 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         let mut items: HashMap<tidb_model::TableItemID, bool> = columns.clone();
         // Go `CollectDependingVirtualCols` is used only to discover expression
         // indexes; virtual columns themselves are not load items.
-        let mut index_source_columns = columns.keys().copied().collect::<Vec<_>>();
-        for column in columns.keys() {
+        // Go `indexedColumns` (e55756b2312): a column there only as the base
+        // of a virtual generated column needs neither its indexes' nor its
+        // depending virtual columns' statistics.
+        let indexed_columns =
+            columns.keys().filter(|item| !usage.base_only_columns.contains(item)).copied().collect::<Vec<_>>();
+        let mut index_source_columns = indexed_columns.clone();
+        for column in &indexed_columns {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
                 continue;
             };

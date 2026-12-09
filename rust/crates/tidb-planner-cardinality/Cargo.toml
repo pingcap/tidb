@@ -19,6 +19,7 @@ tidb-planner-core-cost = { path = "../tidb-planner-core-cost" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-context = { path = "../tidb-context" }
+tidb-terror = { path = "../tidb-terror" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-codec = { path = "../tidb-codec" }
