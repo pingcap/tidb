@@ -1163,6 +1163,10 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
         self.metadata.keep_order
     }
 
+    fn request_source(&self) -> &tidb_kv::RequestSource {
+        &self.metadata.request_source
+    }
+
     fn concurrency(&self) -> usize {
         if self.cooled_down() {
             return 1;
