@@ -395,6 +395,10 @@ pub static RUN_AUTO_ANALYZE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENA
 pub static ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: AtomicBool =
     AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE);
 
+/// Go `vardef.GCMaxWaitTime`, in seconds, stored by `tidb_gc_max_wait_time`'s
+/// `SetGlobal`.
+pub static GC_MAX_WAIT_TIME: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_GC_MAX_WAIT_TIME);
+
 /// Go `vardef.AutoAnalyzeConcurrency`, the process-wide concurrency value.
 pub static AUTO_ANALYZE_CONCURRENCY: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_AUTO_ANALYZE_CONCURRENCY);

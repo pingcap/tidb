@@ -133,7 +133,7 @@ pub(super) static ENTRIES: [SysVarDef; 12] = [
         auto_convert_negative_bool: false,
         validation: None,
         set_session: None,
-        set_global: None,
+        set_global: Some(crate::vars::SessionVars::set_global_tidb_gc_max_wait_time),
         get_session: None,
         get_global: None,
         get_state_value: None,

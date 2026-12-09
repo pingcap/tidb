@@ -28,6 +28,7 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-model = { path = "../tidb-model" }
 tidb-syssession = { path = "../tidb-syssession" }
 serde_json = { workspace = true }
+tikv-client.workspace = true
 
 
 [features]
@@ -41,7 +42,6 @@ workspace = true
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-structure = { path = "../tidb-structure" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tikv-client.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ast = { path = "../tidb-ast" }

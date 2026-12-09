@@ -3236,6 +3236,16 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `TiDBGCMaxWaitTime`'s `SetGlobal`:
+    /// `vardef.GCMaxWaitTime.Store(TidbOptInt64(val, DefTiDBGCMaxWaitTime))`.
+    pub(crate) fn set_global_tidb_gc_max_wait_time(&mut self, value: &str) -> Result<(), VarError> {
+        tidb_vardef::GC_MAX_WAIT_TIME.store(
+            crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_GC_MAX_WAIT_TIME),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(())
+    }
+
     /// Go `TiDBRedactLog`'s `SetGlobal`: `s.EnableRedactLog = val`.
     pub(crate) fn set_global_tidb_redact_log(&mut self, value: &str) -> Result<(), VarError> {
         self.set_enable_redact_log(value.to_owned());
