@@ -37,12 +37,15 @@ pub enum SplitPolicyTarget<'a> {
 
 /// Go `normalizeSplitPolicy`: validates one clause against `tb_info` and
 /// returns the lower-cased index name it targets (`""` for the table) with
-/// the policy to record. Each bound is built and evaluated as Go's
-/// `BuildSimpleExpr` + `Eval`, then stored as its restored SQL text.
+/// the policy to record. Each bound is built, evaluated and converted to the
+/// column it bounds in a detached strict context (fa3d56e6c65), then stored
+/// as its restored SQL text beside the session's zone (`location`), in which
+/// it is applied later.
 pub fn normalize_split_policy(
     target: SplitPolicyTarget<'_>,
     option: &tidb_ast::SplitOption,
     tb_info: &tidb_model::TableInfo,
+    location: &tidb_datatype::SessionTimeZone,
 ) -> Result<(String, RegionSplitPolicy), MysqlError> {
     let primary_name = "primary";
     let (index_name, primary_key) = match target {
@@ -54,6 +57,7 @@ pub fn normalize_split_policy(
             (name, primary_key)
         }
     };
+    let table_level = matches!(target, SplitPolicyTarget::Table);
     if tb_info.has_clustered_index() && primary_key {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_FORBIDDEN_DDL.gen_with_stack_by_args(&[
@@ -77,36 +81,22 @@ pub fn normalize_split_policy(
             ]),
         ));
     }
-    // Go: the common handle's primary index for `SPLIT PRIMARY KEY` on a
-    // clustered table, one column for the table level, else the named index.
-    let common_handle_columns = (primary_key && tb_info.is_common_handle)
-        .then(|| {
-            tb_info
-                .indices
-                .iter_deref()
-                .find(|index| index.read().primary)
-                .map(|index| index.read().columns.len())
-        })
-        .flatten();
-    let column_count = if let Some(count) = common_handle_columns {
-        count
-    } else if index_name.is_empty() {
-        1
+    // Resolve the columns the bound values are compared against so they can
+    // be converted to the same types as the one-shot `SPLIT TABLE` / `SPLIT
+    // INDEX` statements.
+    let bound_cols = if table_level {
+        tidb_util_regionsplit::get_handle_column_infos(tb_info)
     } else {
-        let Some(count) = tb_info
-            .indices
-            .iter_deref()
-            .find(|index| index.read().name.lowercase() == index_name)
-            .map(|index| index.read().columns.len())
-        else {
+        let Some(idx) = tb_info.find_index_by_name(&index_name) else {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX
                     .gen_with_stack_by_args(&[index_name.into()]),
             ));
         };
-        count
+        let idx = idx.read();
+        split_policy_index_columns(tb_info, &idx)
     };
-    if column_count != upper.len() || column_count != lower.len() {
+    if bound_cols.len() != upper.len() || bound_cols.len() != lower.len() {
         return Err(MysqlError::from_terror(
             &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
                 .gen_with_stack_by_args(&[
@@ -114,42 +104,204 @@ pub fn normalize_split_policy(
                 ]),
         ));
     }
+    let loc = timeutil_location(location);
+    let expr_ctx = split_policy_expr_ctx(&loc);
     let policy = RegionSplitPolicy {
-        lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(restored_bounds(lower)?),
-        upper: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(restored_bounds(upper)?),
+        lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
+            &expr_ctx, location, lower, &bound_cols, table_level,
+        )?),
+        upper: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
+            &expr_ctx, location, upper, &bound_cols, table_level,
+        )?),
         regions,
+        time_zone: tidb_timeutil::zone_name(&loc),
     };
     Ok((index_name, policy))
 }
 
-/// Builds and evaluates each bound (`BuildSimpleExpr` + `Eval`), then keeps
-/// its `format.DefaultRestoreFlags` text.
-fn restored_bounds(bounds: &[tidb_ast::Expr]) -> Result<Vec<String>, MysqlError> {
-    bounds
+/// Go `normalizeSplitPolicyBounds`: builds and evaluates each bound
+/// (`BuildSimpleExpr` + `Eval`), converts it to its column's type, refuses a
+/// NULL table bound, and keeps its `format.DefaultRestoreFlags` text.
+fn normalize_split_policy_bounds(
+    expr_ctx: &tidb_exprstatic::EvalContext,
+    location: &tidb_datatype::SessionTimeZone,
+    exprs: &[tidb_ast::Expr],
+    bound_cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
+    reject_null: bool,
+) -> Result<Vec<String>, MysqlError> {
+    exprs
         .iter()
-        .map(|bound| {
+        .zip(bound_cols)
+        .map(|(expr, bound_col)| {
             let built = tidb_expr::simple_expr::build_simple_expr(
-                &NoColumns,
-                bound,
+                &NoColumns(location.clone()),
+                expr,
                 &tidb_expr::simple_expr::BuildOptions::default(),
             )
             .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
-            built
-                .eval(&tidb_exprctx::NoColumns, tidb_chunk::row::Row::empty())
+            let value = built
+                .eval(expr_ctx, tidb_chunk::row::Row::empty())
                 .map_err(|error| error.to_mysql_error())?;
-            Ok(bound.restore_with_flags(tidb_parser_format::RestoreFlags::DEFAULT))
+            // Convert with a detached strict context so an unconvertible
+            // bound is rejected here instead of being stored and skipped when
+            // the policy is applied later.
+            let bound_col = bound_col.read();
+            let converted = convert_in(expr_ctx, location, &value, &bound_col)?;
+            if reject_null && converted.is_null() {
+                return Err(MysqlError::from_terror(
+                    &tidb_plannererrors::ERR_BAD_NULL
+                        .gen_with_stack_by_args(&[bound_col.name.original().to_owned().into()]),
+                ));
+            }
+            Ok(expr.restore_with_flags(tidb_parser_format::RestoreFlags::DEFAULT))
         })
         .collect()
 }
 
+/// Go `regionsplit.ConvertValueToColumnType` under `expr_ctx`'s type flags.
+fn convert_in(
+    expr_ctx: &tidb_exprstatic::EvalContext,
+    location: &tidb_datatype::SessionTimeZone,
+    value: &tidb_datatype::Datum,
+    col: &tidb_model::ColumnInfo,
+) -> Result<tidb_datatype::Datum, MysqlError> {
+    let context = tidb_datatype::ConversionContext::new(
+        expr_ctx.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(location),
+        &tidb_context::IGNORE_CONVERSION_WARNINGS,
+    );
+    tidb_util_regionsplit::convert_value_to_column_type(value, col, &context, location)
+}
+
+/// Go `parseValuesToDatums`: evaluates the persisted bound expressions and
+/// converts the results to the target column types, as the one-shot `SPLIT
+/// TABLE` / `SPLIT INDEX` statements do. A bound count that differs from
+/// the columns' is a malformed policy, whose values stay unconverted.
+///
+/// # Errors
+///
+/// A bound that does not parse, evaluate or convert.
+pub fn parse_values_to_datums(
+    location: &tidb_datatype::SessionTimeZone,
+    values: &[String],
+    cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
+) -> Result<Vec<tidb_datatype::Datum>, MysqlError> {
+    let expr_ctx = split_policy_expr_ctx(&timeutil_location(location));
+    let convert = cols.len() == values.len();
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, val)| {
+            let parsed = tidb_model::generated_expr::parse_expression(val)
+                .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
+            let built = tidb_expr::simple_expr::build_simple_expr(
+                &NoColumns(location.clone()),
+                &parsed,
+                &tidb_expr::simple_expr::BuildOptions::default(),
+            )
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
+            let datum = built
+                .eval(&expr_ctx, tidb_chunk::row::Row::empty())
+                .map_err(|error| error.to_mysql_error())?;
+            if convert {
+                return convert_in(&expr_ctx, location, &datum, &cols[i].read());
+            }
+            Ok(datum)
+        })
+        .collect()
+}
+
+/// Go `checkSplitPolicyBoundsNotNull`.
+///
+/// # Errors
+///
+/// `ErrBadNull` naming the first NULL bound's column.
+pub fn check_split_policy_bounds_not_null(
+    values: &[tidb_datatype::Datum],
+    bound_cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
+) -> Result<(), MysqlError> {
+    let Some(i) = values.iter().position(tidb_datatype::Datum::is_null) else {
+        return Ok(());
+    };
+    let column_name = bound_cols
+        .get(i)
+        .map(|col| col.read().name.original().to_owned())
+        .unwrap_or_default();
+    Err(MysqlError::from_terror(
+        &tidb_plannererrors::ERR_BAD_NULL.gen_with_stack_by_args(&[column_name.into()]),
+    ))
+}
+
+/// Go `splitPolicyExprCtx`: deterministic defaults in the policy's zone,
+/// independent of the applying session, under Go's strict flags with
+/// one-shot SPLIT's negative-to-unsigned conversion.
+fn split_policy_expr_ctx(loc: &tidb_timeutil::TimeZone) -> tidb_exprstatic::EvalContext {
+    tidb_exprstatic::EvalContext::new([
+        tidb_exprstatic::evalctx::with_location(loc.clone()),
+        tidb_exprstatic::evalctx::with_type_flags(
+            tidb_datatype::STRICT_FLAGS.with_allow_negative_to_unsigned(true),
+        ),
+    ])
+}
+
+/// Go `splitPolicyApplyCtx`'s zone: the policy's own, or the applying
+/// session's for a policy stored before the zone was persisted.
+///
+/// # Errors
+///
+/// A stored zone that no longer parses.
+pub fn split_policy_apply_zone(
+    session_zone: &tidb_datatype::SessionTimeZone,
+    time_zone: &str,
+) -> Result<tidb_datatype::SessionTimeZone, MysqlError> {
+    if time_zone.is_empty() {
+        return Ok(session_zone.clone());
+    }
+    let parsed = tidb_timeutil::parse_time_zone(time_zone)
+        .map_err(|error| MysqlError::from_terror(&error))?;
+    Ok(match parsed {
+        tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
+        tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
+        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
+            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+        }
+    })
+}
+
+/// Go `*time.Location` of a session zone.
+fn timeutil_location(zone: &tidb_datatype::SessionTimeZone) -> tidb_timeutil::TimeZone {
+    match zone {
+        tidb_datatype::SessionTimeZone::Local => tidb_timeutil::TimeZone::Local,
+        tidb_datatype::SessionTimeZone::Named(zone) => tidb_timeutil::TimeZone::Named(*zone),
+        tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => tidb_timeutil::TimeZone::Fixed {
+            name: name.clone(),
+            offset_secs: *offset_secs,
+        },
+    }
+}
+
+/// Go `splitPolicyIndexColumns`: the columns an index split policy bound is
+/// compared against.
+#[must_use]
+pub fn split_policy_index_columns(
+    tb_info: &tidb_model::TableInfo,
+    index_info: &tidb_model::IndexInfo,
+) -> Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> {
+    index_info
+        .columns
+        .iter_deref()
+        .filter_map(|idx_col| tb_info.columns.get(idx_col.read().offset as usize))
+        .collect()
+}
+
 /// The empty column scope Go's DDL expression context gives a split bound.
-struct NoColumns;
+struct NoColumns(tidb_datatype::SessionTimeZone);
 
 impl tidb_expr::column_resolver::ColumnResolver for NoColumns {
     fn resolve(&self, _path: &[String]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
         None
     }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        tidb_datatype::SessionTimeZone::utc()
+        self.0.clone()
     }
 }

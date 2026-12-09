@@ -93,6 +93,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate" }
 tidb-table = { path = "../tidb-table" }
+tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-expr = { path = "../tidb-expr" }

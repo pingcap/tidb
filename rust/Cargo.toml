@@ -361,6 +361,7 @@ members = [
     "crates/tidb-session-cursor",
     "crates/tidb-util-config",
     "crates/tidb-util-serviceurl",
+    "crates/tidb-util-regionsplit",
     "crates/tidb-variable",
     "crates/tidb-autoid",
     "crates/tidb-autoid-service",

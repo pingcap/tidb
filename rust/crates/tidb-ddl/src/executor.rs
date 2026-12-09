@@ -657,7 +657,7 @@ fn after_create_tables<S: StoreClient>(
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
-                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
+                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope, &context.session_zone());
             }
         } else {
             let store = tidb_store_driver_txn::meta_txn::MetaStore::new(

@@ -853,7 +853,13 @@ pub(super) fn on_add_table_partition(
                     .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
                     .map(|scope| scope.to_utf8_lossy_go())
                     .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter_parts(store.as_ref(), &info, &adding_ids, &scatter_scope);
+                crate::pre_split::pre_split_and_scatter_parts(
+                    store.as_ref(),
+                    &info,
+                    &adding_ids,
+                    &scatter_scope,
+                    &crate::pre_split::system_session_zone(),
+                );
             }
             {
                 let mut partition = partition.write();

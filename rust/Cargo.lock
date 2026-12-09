@@ -5691,6 +5691,7 @@ dependencies = [
  "tidb-unistore",
  "tidb-unistore-tikv",
  "tidb-util",
+ "tidb-util-regionsplit",
  "tidb-vardef",
  "tidb-variable",
  "tidb-worker-stack",
@@ -5772,6 +5773,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-ttl",
  "tidb-util",
+ "tidb-util-regionsplit",
  "tidb-vardef",
  "tidb-variable",
  "tikv-client",
@@ -12464,6 +12466,22 @@ version = "0.0.0"
 dependencies = [
  "tidb-domain-serverinfo",
  "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-util-regionsplit"
+version = "0.0.0"
+dependencies = [
+ "tidb-context",
+ "tidb-datatype",
+ "tidb-errno",
+ "tidb-jemalloc",
+ "tidb-model",
+ "tidb-mysql",
+ "tidb-table",
+ "tidb-tablecodec",
+ "tidb-terror",
+ "tidb-util",
 ]
 
 [[package]]

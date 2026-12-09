@@ -1537,6 +1537,7 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .vars()
             .scatter_region().to_owned();
+        let session_zone = self.session.vars().session_time_zone();
         let loaded = self.node.catalog.get_latest();
         for id in created {
             let found = loaded.table_info_by_id(*id);
@@ -1545,6 +1546,7 @@ impl<'s> ClusterServerSession<'s> {
                     regions.as_ref(),
                     &table.read(),
                     &scatter_scope,
+                    &session_zone,
                 );
             }
         }

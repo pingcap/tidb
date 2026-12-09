@@ -1,0 +1,24 @@
+[package]
+name = "tidb-util-regionsplit"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "TiDB pkg/util/regionsplit: the split keys a table or index region split policy produces (Rust)."
+
+[lints]
+workspace = true
+
+[dependencies]
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-errno = { path = "../tidb-errno" }
+tidb-model = { path = "../tidb-model" }
+tidb-mysql = { path = "../tidb-mysql" }
+tidb-table = { path = "../tidb-table" }
+tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-terror = { path = "../tidb-terror" }
+tidb-util = { path = "../tidb-util" }
+
+[dev-dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-context = { path = "../tidb-context" }

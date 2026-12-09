@@ -323,7 +323,12 @@ pub(super) fn on_truncate_table(
             .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
             .map(|scope| scope.to_utf8_lossy_go())
             .unwrap_or_default();
-        crate::pre_split::pre_split_and_scatter(store.as_ref(), &info, &scatter_scope);
+        crate::pre_split::pre_split_and_scatter(
+            store.as_ref(),
+            &info,
+            &scatter_scope,
+            &crate::pre_split::system_session_zone(),
+        );
     }
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the

@@ -1057,7 +1057,12 @@ pub(crate) fn alter_table_set_region_split_policy<S: MetaSnapshot>(
             }
         };
         let (index_name, policy) =
-            tidb_ddl_build::split_region::normalize_split_policy(target, option, &stored)
+            tidb_ddl_build::split_region::normalize_split_policy(
+                target,
+                option,
+                &stored,
+                &job_context.session_zone(),
+            )
                 .map_err(driver_refusal)?;
         (
             ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
@@ -2270,7 +2275,12 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
                     .map(|scope| scope.to_utf8_lossy_go())
                     .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter(store.as_ref(), &info, &scatter_scope);
+                crate::pre_split::pre_split_and_scatter(
+                    store.as_ref(),
+                    &info,
+                    &scatter_scope,
+                    &crate::pre_split::system_session_zone(),
+                );
             }
         }
         // Go `onSetTableFlashReplica`.

@@ -340,18 +340,17 @@ fn eval_const_expr_nodes(
         let evaluated_val = exp
             .eval(build_ctx, tidb_chunk::row::Row::empty())
             .map_err(|error| DdlPlanError::from_mysql_error(error.to_mysql_error()))?;
-        values.push(convert_to(build_ctx, evaluated_val, &col.field_type, col.name.original())?);
+        values.push(convert_to(build_ctx, evaluated_val, &col)?);
     }
     Ok(values)
 }
 
-/// Go `evaluatedVal.ConvertTo(evalCtx.TypeCtx(), &col.FieldType)` and its
-/// error mapping.
+/// Go `regionsplit.ConvertValueToColumnType(evaluatedVal, col,
+/// evalCtx.TypeCtx())` (fa3d56e6c65).
 fn convert_to(
     ctx: &tidb_sessionctx::StmtContext,
     value: Datum,
-    target: &FieldType,
-    column_name: &str,
+    col: &tidb_model::ColumnInfo,
 ) -> Result<Datum, DdlPlanError> {
     let zone = tidb_exprctx::Columns::time_zone(ctx);
     // Go's static warning handler, which nothing reads.
@@ -360,27 +359,8 @@ fn convert_to(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &tidb_context::IGNORE_CONVERSION_WARNINGS,
     );
-    let converted = value
-        .convert_to_in_context(target, &context, &zone)
-        .map_err(|error| DdlPlanError::from_mysql_error(MysqlError::unknown(error.to_string())))?;
-    let Some(error) = converted.error else {
-        return Ok(converted.value);
-    };
-    let reported = error.to_sql_error();
-    if !matches!(
-        reported.code,
-        tidb_errno::errcode::WarnDataTruncated | tidb_errno::errcode::ErrTruncatedWrongValue | tidb_errno::errcode::ErrBadNumber
-    ) {
-        return Err(DdlPlanError::from_mysql_error(MysqlError::from_sql_error(reported)));
-    }
-    let Ok(val_str) = value.sql_string() else {
-        return Err(DdlPlanError::from_mysql_error(MysqlError::from_sql_error(reported)));
-    };
-    Err(DdlPlanError::from_mysql_error(MysqlError::from_terror(&tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
-        "Incorrect value: '{}' for column '{}'",
-        val_str.chars().take(128).collect::<String>(),
-        column_name.chars().take(192).collect::<String>()
-    )))))
+    tidb_util_regionsplit::convert_value_to_column_type(&value, col, &context, &zone)
+        .map_err(DdlPlanError::from_mysql_error)
 }
 
 /// The empty column scope Go's DDL expression context gives a split value.

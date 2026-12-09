@@ -71,7 +71,12 @@ fn zap_error(error: &str) -> Field {
 /// Go `preSplitAndScatterTable`: [`pre_split_and_scatter_parts`] over every
 /// partition of the table. `scatter_scope` is the session's
 /// `tidb_scatter_region`.
-pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter_scope: &str) {
+pub fn pre_split_and_scatter(
+    store: &dyn RegionStore,
+    table: &TableInfo,
+    scatter_scope: &str,
+    session_zone: &tidb_datatype::SessionTimeZone,
+) {
     let partitions: Vec<i64> = table
         .get_partition_info()
         .map(|info| {
@@ -83,16 +88,19 @@ pub fn pre_split_and_scatter(store: &dyn RegionStore, table: &TableInfo, scatter
                 .collect()
         })
         .unwrap_or_default();
-    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope);
+    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope, session_zone);
 }
 
 /// Go `preSplitAndScatter`: the table's regions, or only the given
 /// partitions' when there are any.
+/// `session_zone` is the session's zone (Go `ctx.GetSessionVars().Location()`),
+/// in which a split policy stored without its own zone is applied.
 pub fn pre_split_and_scatter_parts(
     store: &dyn RegionStore,
     table: &TableInfo,
     partitions: &[i64],
     scatter_scope: &str,
+    session_zone: &tidb_datatype::SessionTimeZone,
 ) {
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
     if table.temp_table_type != tidb_model::TempTableType::NONE {
@@ -107,23 +115,50 @@ pub fn pre_split_and_scatter_parts(
     // Go runs the split in the background when nothing is scattered; the
     // regions it leaves are the same.
     if partitions.is_empty() {
-        split_table_region(store, table, scatter_scope);
+        split_table_region(store, table, scatter_scope, session_zone);
     } else {
-        split_partition_table_region(store, table, partitions, scatter_scope);
+        split_partition_table_region(store, table, partitions, scatter_scope, session_zone);
+    }
+}
+
+/// The zone of an internal (DDL worker) session, whose `time_zone` is
+/// `SYSTEM` (Go `w.sess`).
+#[must_use]
+pub fn system_session_zone() -> tidb_datatype::SessionTimeZone {
+    match tidb_timeutil::system_location() {
+        tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
+        tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
+        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
+            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+        }
     }
 }
 
 /// Go `vardef.ScatterTable`.
 pub(crate) const SCATTER_TABLE: &str = "table";
 
-/// Go `hasExplicitRegionSplitConfig` without split policies.
-fn has_explicit_region_split_config(table: &TableInfo) -> bool {
-    sharding_bits(table) > 0 && table.pre_split_regions > 0
+/// Go `hasSplitPolicies`.
+fn has_split_policies(table: &TableInfo) -> bool {
+    table.table_split_policy.is_some()
+        || table.indices.iter_deref().any(|index| index.read().region_split_policy.is_some())
 }
 
-/// Go `splitTableRegion` without split policies.
-fn split_table_region(store: &dyn RegionStore, table: &TableInfo, scope: &str) {
-    let region_ids = if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
+/// Go `hasExplicitRegionSplitConfig`.
+fn has_explicit_region_split_config(table: &TableInfo) -> bool {
+    has_split_policies(table) || (sharding_bits(table) > 0 && table.pre_split_regions > 0)
+}
+
+/// Go `splitTableRegion`.
+fn split_table_region(
+    store: &dyn RegionStore,
+    table: &TableInfo,
+    scope: &str,
+    session_zone: &tidb_datatype::SessionTimeZone,
+) {
+    let region_ids = if has_split_policies(table) {
+        let policies = prepare_split_policies_for_table(session_zone, table);
+        apply_split_policies_for_table(store, table, table.id, scope, &policies)
+    } else if has_explicit_region_split_config(table) {
         pre_split_physical_table_by_shard_row_id(store, table, table.id, scope)
     } else {
         vec![split_record_region(store, table, table.id, scope)]
@@ -133,17 +168,24 @@ fn split_table_region(store: &dyn RegionStore, table: &TableInfo, scope: &str) {
     }
 }
 
-/// Go `splitPartitionTableRegion` without split policies.
+/// Go `splitPartitionTableRegion`.
 pub(crate) fn split_partition_table_region(
     store: &dyn RegionStore,
     table: &TableInfo,
     partitions: &[i64],
     scope: &str,
+    session_zone: &tidb_datatype::SessionTimeZone,
 ) {
     let mut region_ids = Vec::new();
-    if sharding_bits(table) > 0 && table.pre_split_regions > 0 {
+    if has_split_policies(table) {
+        let policies = prepare_split_policies_for_table(session_zone, table);
+        region_ids.extend(apply_split_policies_for_table(store, table, table.id, scope, &policies));
+        for &partition in partitions {
+            region_ids.extend(apply_split_policies_for_table(store, table, partition, scope, &policies));
+        }
+    } else if has_explicit_region_split_config(table) {
         let (scatter, scatter_group_id) = scatter_config(scope, table.id);
-        // The global indexes' regions first.
+        // Try to split global index region here.
         region_ids.extend(split_index_region(store, table, scatter, table.id, scatter_group_id));
         for &partition in partitions {
             region_ids.extend(pre_split_physical_table_by_shard_row_id(
@@ -158,6 +200,187 @@ pub(crate) fn split_partition_table_region(
     if !scope.is_empty() {
         wait_scatter_region_finish(store, &region_ids);
     }
+}
+
+/// Go `preparedSplitPolicy`: a policy's bounds converted in its zone.
+struct PreparedSplitPolicy {
+    zone: tidb_datatype::SessionTimeZone,
+    lower: Vec<tidb_datatype::Datum>,
+    upper: Vec<tidb_datatype::Datum>,
+    regions: usize,
+}
+
+/// Go `preparedSplitPolicies`.
+#[derive(Default)]
+struct PreparedSplitPolicies {
+    table: Option<PreparedSplitPolicy>,
+    indexes: Vec<(tidb_model::GoShared<tidb_model::IndexInfo>, PreparedSplitPolicy)>,
+}
+
+/// Go `prepareSplitPolicy`.
+fn prepare_split_policy(
+    session_zone: &tidb_datatype::SessionTimeZone,
+    policy: &tidb_model::RegionSplitPolicy,
+    bound_cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
+) -> Result<PreparedSplitPolicy, String> {
+    use tidb_ddl_build::split_region::{parse_values_to_datums, split_policy_apply_zone};
+    let zone = split_policy_apply_zone(session_zone, &policy.time_zone)
+        .map_err(|error| format!("resolve time zone: {}", error.message))?;
+    let lower = parse_values_to_datums(&zone, &policy.lower.snapshot(), bound_cols)
+        .map_err(|error| format!("parse lower bound: {}", error.message))?;
+    let upper = parse_values_to_datums(&zone, &policy.upper.snapshot(), bound_cols)
+        .map_err(|error| format!("parse upper bound: {}", error.message))?;
+    Ok(PreparedSplitPolicy { zone, lower, upper, regions: policy.regions as usize })
+}
+
+/// Go `prepareTableSplitPolicy`: the handle columns' bounds, neither NULL.
+fn prepare_table_split_policy(
+    session_zone: &tidb_datatype::SessionTimeZone,
+    table: &TableInfo,
+    policy: &tidb_model::RegionSplitPolicy,
+) -> Result<PreparedSplitPolicy, String> {
+    use tidb_ddl_build::split_region::check_split_policy_bounds_not_null;
+    let bound_cols = tidb_util_regionsplit::get_handle_column_infos(table);
+    let prepared = prepare_split_policy(session_zone, policy, &bound_cols)?;
+    check_split_policy_bounds_not_null(&prepared.lower, &bound_cols).map_err(|error| error.message)?;
+    check_split_policy_bounds_not_null(&prepared.upper, &bound_cols).map_err(|error| error.message)?;
+    Ok(prepared)
+}
+
+/// Go `prepareSplitPoliciesForTable`: each policy prepared; one an older
+/// TiDB stored with a zone or bound no longer valid is logged and skipped.
+fn prepare_split_policies_for_table(
+    session_zone: &tidb_datatype::SessionTimeZone,
+    table: &TableInfo,
+) -> PreparedSplitPolicies {
+    let mut prepared = PreparedSplitPolicies::default();
+    if let Some(policy) = &table.table_split_policy {
+        let policy = policy.read();
+        match prepare_table_split_policy(session_zone, table, &policy) {
+            Ok(values) => prepared.table = Some(values),
+            Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                "failed to prepare table split policy",
+                &[
+                    Field::new("table", Value::Str(table.name.original().to_owned())),
+                    Field::new("timeZone", Value::Str(policy.time_zone.clone())),
+                    zap_error(&error),
+                ],
+            ),
+        }
+    }
+    for index in table.indices.iter_deref() {
+        let (policy, primary) = {
+            let read = index.read();
+            (read.region_split_policy.as_ref().map(|policy| policy.read().clone()), read.primary)
+        };
+        let Some(policy) = policy else {
+            continue;
+        };
+        if table.has_clustered_index() && primary {
+            continue;
+        }
+        let bound_cols = tidb_ddl_build::split_region::split_policy_index_columns(table, &index.read());
+        match prepare_split_policy(session_zone, &policy, &bound_cols) {
+            Ok(values) => prepared.indexes.push((index.clone(), values)),
+            Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                "failed to prepare index split policy",
+                &[
+                    Field::new("table", Value::Str(table.name.original().to_owned())),
+                    Field::new("index", Value::Str(index.read().name.original().to_owned())),
+                    Field::new("timeZone", Value::Str(policy.time_zone.clone())),
+                    zap_error(&error),
+                ],
+            ),
+        }
+    }
+    prepared
+}
+
+/// Go `applySplitPoliciesForTable`: the table policy over the record range
+/// of a physical table (a partition's, not a partitioned table's logical
+/// one), then each index policy over its own physical table (a global
+/// index's on the logical table).
+fn apply_split_policies_for_table(
+    store: &dyn RegionStore,
+    table: &TableInfo,
+    physical_id: i64,
+    scope: &str,
+    policies: &PreparedSplitPolicies,
+) -> Vec<u64> {
+    let mut region_ids = Vec::new();
+    let (scatter, scatter_group_id) = scatter_config(scope, table.id);
+    let partitioned = table.get_partition_info().is_some();
+    let split_range_error = &*tidb_dbterror::ERR_INVALID_SPLIT_REGION_RANGES;
+    if let Some(policy) = policies.table.as_ref().filter(|_| !partitioned || physical_id != table.id) {
+        let keys = tidb_util_regionsplit::build_handle_cols_for_split(table).and_then(|handle_cols| {
+            tidb_util_regionsplit::get_split_table_keys(
+                &policy.zone,
+                table,
+                &handle_cols,
+                physical_id,
+                &policy.lower,
+                &policy.upper,
+                policy.regions,
+                Vec::new(),
+                split_range_error,
+            )
+        });
+        match keys {
+            Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                "failed to generate split keys for table policy",
+                &[
+                    Field::new("table", Value::Str(table.name.original().to_owned())),
+                    zap_error(&error.message),
+                ],
+            ),
+            Ok(keys) => {
+                let (ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+                match error {
+                    Some(error) => tidb_ddl_logutil::ddl_logger()
+                        .warn("split regions failed", &[zap_error(&error)]),
+                    None => region_ids = ids,
+                }
+            }
+        }
+    }
+    for (index, policy) in &policies.indexes {
+        let global = index.read().global;
+        if partitioned && ((global && table.id != physical_id) || (!global && table.id == physical_id)) {
+            continue;
+        }
+        let keys = tidb_util_regionsplit::get_split_index_keys(
+            &policy.zone,
+            table,
+            index,
+            physical_id,
+            &policy.lower,
+            &policy.upper,
+            policy.regions,
+            Vec::new(),
+            split_range_error,
+        );
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger().warn(
+                    "failed to generate split keys for index policy",
+                    &[
+                        Field::new("table", Value::Str(table.name.original().to_owned())),
+                        Field::new("index", Value::Str(index.read().name.original().to_owned())),
+                        zap_error(&error.message),
+                    ],
+                );
+                continue;
+            }
+        };
+        let (ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+        if let Some(error) = error {
+            tidb_ddl_logutil::ddl_logger().warn("split regions failed", &[zap_error(&error)]);
+            continue;
+        }
+        region_ids.extend(ids);
+    }
+    region_ids
 }
 
 /// Go `preSplitPhysicalTableByShardRowID`: `2^PRE_SPLIT_REGIONS` record
@@ -353,8 +576,7 @@ mod tests {
     }
 
     /// Go `TestSplitRegionScatterConfig`'s "partitioned table keeps physical
-    /// IDs and scatter group IDs separate" (524b942f909). Its split-policy
-    /// subtest needs region split policies, which are unported.
+    /// IDs and scatter group IDs separate" (524b942f909).
     #[test]
     fn split_region_scatter_config() {
         let (table_id, p0, p1, local_index, global_index) = (100, 101, 102, 11, 22);
@@ -376,7 +598,7 @@ mod tests {
         .unwrap();
         for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)] {
             let store = FakeSplitStore::default();
-            split_partition_table_region(&store, &table, &[p0, p1], scope);
+            split_partition_table_region(&store, &table, &[p0, p1], scope, &SessionTimeZone::utc());
             let mut key_table_ids = Vec::new();
             let mut index_keys = Vec::new();
             for (i, (keys, scatter, group_id)) in store.calls.lock().unwrap().iter().enumerate() {
@@ -394,5 +616,216 @@ mod tests {
             index_keys.sort_unstable();
             assert_eq!(index_keys, [(table_id, global_index), (p0, local_index + 1), (p1, local_index + 1)], "{scope}");
         }
+    }
+
+    use tidb_datatype::SessionTimeZone;
+
+    /// Go `buildSplitPolicyTestTableInfo`: the table `create_sql` builds, at
+    /// id 100, and its statement.
+    fn build_split_policy_test_table_info(create_sql: &str) -> (TableInfo, tidb_ast::CreateTableStmt) {
+        let statement = tidb_parser::parse(create_sql).expect("CREATE TABLE parses");
+        let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {create_sql}") };
+        let tidb_ast::DdlStmt::CreateTable(ref create) = *ddl else { panic!("not CREATE TABLE: {create_sql}") };
+        let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+            &create,
+            "test",
+            "utf8mb4",
+            "utf8mb4_bin",
+            &tidb_metabuild::Context::default(),
+            false,
+        )
+        .expect("CREATE TABLE builds");
+        info.id = 100;
+        (info, (**create).clone())
+    }
+
+    /// Go `splitKeysForPersistedPolicy`: the keys the single policy
+    /// `create_sql` declares produces when a later operation reapplies it --
+    /// defined in `define`'s zone, applied in `apply`'s.
+    fn split_keys_for_persisted_policy(
+        create_sql: &str,
+        define: &SessionTimeZone,
+        apply: &SessionTimeZone,
+    ) -> Vec<Vec<u8>> {
+        let (mut info, create) = build_split_policy_test_table_info(create_sql);
+        assert_eq!(create.splits.len(), 1, "expected exactly one split policy in {create_sql}");
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, define)
+            .expect("the policy normalizes");
+        let store = FakeSplitStore::default();
+        split_table_region(&store, &info, "", apply);
+        let calls = store.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{create_sql}");
+        calls[0].0.clone()
+    }
+
+    fn policy(lower: &str, upper: &str, regions: i64) -> tidb_model::GoShared<tidb_model::RegionSplitPolicy> {
+        tidb_model::GoShared::new(tidb_model::RegionSplitPolicy {
+            lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![lower.to_owned()]),
+            upper: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![upper.to_owned()]),
+            regions,
+            time_zone: String::new(),
+        })
+    }
+
+    fn calls_of(info: &TableInfo) -> Vec<Vec<Vec<u8>>> {
+        let store = FakeSplitStore::default();
+        split_table_region(&store, info, "", &SessionTimeZone::utc());
+        let calls = store.calls.lock().unwrap().iter().map(|(keys, _, _)| keys.clone()).collect();
+        calls
+    }
+
+    fn normalize_error(create_sql: &str) -> u16 {
+        let (mut info, create) = build_split_policy_test_table_info(create_sql);
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, &SessionTimeZone::utc())
+            .expect_err("the policy is refused")
+            .to_mysql_error()
+            .code
+    }
+
+    /// Go `TestSplitPolicyConvertsBoundsToColumnType` (fa3d56e6c65): a
+    /// persisted policy's bounds convert to the bounded columns' types in the
+    /// zone that defined it, and one an older TiDB stored that no longer
+    /// converts is skipped whole.
+    #[test]
+    fn split_policy_converts_bounds_to_column_type() {
+        let utc = SessionTimeZone::utc();
+        // string literal bound on integer handle
+        let keys = split_keys_for_persisted_policy(
+            "create table t (id bigint primary key) split between ('0') and ('10000') regions 4",
+            &utc,
+            &utc,
+        );
+        let record_prefix = tidb_tablecodec::table_key::gen_table_record_prefix(100);
+        let record = |id| encode_row_key_with_handle(100, &RecordHandle::Int(id));
+        assert_eq!(keys, [record(2500), record(5000), record(7500)]);
+        assert!(keys.iter().all(|key| key.starts_with(&record_prefix)));
+
+        // integer literal bound on string index column
+        let table_sql = |lower: &str, upper: &str| {
+            format!("create table t (id bigint primary key, name varchar(100), index idx_name(name)) split index idx_name between ({lower}) and ({upper}) regions 3")
+        };
+        let from_int = split_keys_for_persisted_policy(&table_sql("0", "100"), &utc, &utc);
+        let from_string = split_keys_for_persisted_policy(&table_sql("'0'", "'100'"), &utc, &utc);
+        assert!(!from_int.is_empty());
+        assert_eq!(from_string, from_int);
+
+        // negative bigint unsigned index bound matches unsigned conversion
+        let table_sql = |upper: &str| {
+            format!("create table t (id bigint primary key, v bigint unsigned, index idx_v(v)) split index idx_v between (0) and ({upper}) regions 4")
+        };
+        let from_negative = split_keys_for_persisted_policy(&table_sql("-1"), &utc, &utc);
+        let from_max = split_keys_for_persisted_policy(&table_sql("18446744073709551615"), &utc, &utc);
+        assert!(!from_negative.is_empty());
+        assert_eq!(from_max, from_negative);
+
+        // pre-fix negative bigint unsigned table policy is replayed
+        let split_keys = |upper: &str| {
+            let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint unsigned primary key)");
+            info.table_split_policy = Some(policy("0", upper, 4));
+            let calls = calls_of(&info);
+            assert_eq!(calls.len(), 1);
+            calls[0].clone()
+        };
+        assert_eq!(split_keys("18446744073709551615"), split_keys("-1"));
+
+        // string bound on common handle columns
+        let table_sql = |lower: &str, upper: &str| {
+            format!("create table t (a int, b varchar(20), primary key (a, b) clustered) split between ({lower}) and ({upper}) regions 4")
+        };
+        let converted = split_keys_for_persisted_policy(&table_sql("'0', 'x'", "'100', 'z'"), &utc, &utc);
+        let typed = split_keys_for_persisted_policy(&table_sql("0, 'x'", "100, 'z'"), &utc, &utc);
+        assert!(!converted.is_empty());
+        assert_eq!(typed, converted);
+
+        // unconvertible bound is rejected; a null table bound is rejected
+        assert_eq!(
+            normalize_error("create table t (id bigint primary key) split between ('abc') and ('10000') regions 4"),
+            tidb_errno::errcode::WarnDataTruncated
+        );
+        assert_eq!(
+            normalize_error("create table t (id bigint primary key) split between (null) and (10000) regions 4"),
+            tidb_errno::errcode::ErrBadNull
+        );
+
+        // pre-fix unconvertible persisted policy is skipped
+        let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint primary key)");
+        info.table_split_policy = Some(policy("'not-an-integer'", "10000", 4));
+        assert!(calls_of(&info).is_empty());
+        let (info, _) = build_split_policy_test_table_info("create table t (id bigint primary key, v bigint, index idx_v(v))");
+        info.find_index_by_name("idx_v").unwrap().write().region_split_policy =
+            Some(policy("'not-an-integer'", "10000", 4));
+        assert!(calls_of(&info).is_empty());
+
+        // pre-fix null table bound is skipped; a null index bound remains valid
+        let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint primary key)");
+        info.table_split_policy = Some(policy("NULL", "10000", 4));
+        assert!(calls_of(&info).is_empty());
+        let (info, _) = build_split_policy_test_table_info("create table t (id bigint primary key, v bigint, index idx_v(v))");
+        info.find_index_by_name("idx_v").unwrap().write().region_split_policy = Some(policy("NULL", "10000", 4));
+        assert_eq!(calls_of(&info).len(), 1);
+
+        // timestamp policy keeps defining time zone, literal and expression
+        let plus8 = SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        for create_sql in [
+            "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between ('2020-01-01 00:00:00') and ('2020-01-02 00:00:00') regions 4",
+            "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between (from_unixtime(1577836800)) and (from_unixtime(1577923200)) regions 4",
+        ] {
+            let keys = split_keys_for_persisted_policy(create_sql, &plus8, &utc);
+            let defined = split_keys_for_persisted_policy(create_sql, &plus8, &plus8);
+            assert!(!keys.is_empty());
+            assert_eq!(defined, keys, "{create_sql}");
+        }
+        let literal = "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between ('2020-01-01 00:00:00') and ('2020-01-02 00:00:00') regions 4";
+        assert_ne!(
+            split_keys_for_persisted_policy(literal, &utc, &utc),
+            split_keys_for_persisted_policy(literal, &plus8, &utc)
+        );
+    }
+
+    /// Go `TestSplitRegionScatterConfig`'s "partitioned split policies keep
+    /// record keys on physical IDs": the table policy splits each
+    /// partition's records, a local index's policy each partition's index, a
+    /// global index's the logical table's.
+    #[test]
+    fn partitioned_split_policies_keep_record_keys_on_physical_ids() {
+        let (table_id, p0, p1) = (100, 101, 102);
+        let (info, _) = build_split_policy_test_table_info(
+            "create table t (id bigint primary key, val bigint, index idx_local(val), unique index idx_global(val) global) \
+             partition by range (id) (partition p0 values less than (100), partition p1 values less than (200))",
+        );
+        let local = info.find_index_by_name("idx_local").unwrap();
+        let global = info.find_index_by_name("idx_global").unwrap();
+        // Go's IDs: one index's end key (`id + 1`) is not the other's.
+        let (local_id, global_id) = (11, 22);
+        local.write().id = local_id;
+        global.write().id = global_id;
+        let mut info = info;
+        info.table_split_policy = Some(policy("0", "10000", 2));
+        local.write().region_split_policy = Some(policy("0", "10000", 2));
+        global.write().region_split_policy = Some(policy("0", "10000", 2));
+        let store = FakeSplitStore::default();
+        split_partition_table_region(&store, &info, &[p0, p1], "", &SessionTimeZone::utc());
+        let (mut records, mut globals, mut locals) = (Vec::new(), Vec::new(), Vec::new());
+        for (keys, _, _) in store.calls.lock().unwrap().iter() {
+            assert!(!keys.is_empty());
+            for key in keys {
+                match decode_key_head(key).unwrap() {
+                    KeyHead::Record { table_id } => records.push(table_id),
+                    KeyHead::Index { table_id, index_id } if index_id == global_id || index_id == global_id + 1 => {
+                        globals.push(table_id);
+                    }
+                    KeyHead::Index { table_id, index_id } if index_id == local_id || index_id == local_id + 1 => {
+                        locals.push(table_id);
+                    }
+                    other => panic!("unexpected key head {other:?}"),
+                }
+            }
+        }
+        assert!(records.contains(&p0) && records.contains(&p1) && !records.contains(&table_id), "{records:?}");
+        globals.dedup();
+        assert_eq!(globals, [table_id]);
+        locals.sort_unstable();
+        locals.dedup();
+        assert_eq!(locals, [p0, p1]);
     }
 }

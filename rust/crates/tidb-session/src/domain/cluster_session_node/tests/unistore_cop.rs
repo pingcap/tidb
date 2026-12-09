@@ -7325,3 +7325,42 @@ fn system_table_id(session: &mut Session, name: &str) -> i64 {
         other => panic!("mysql.{name}: {other:?}"),
     }
 }
+
+/// Go `TestTableSplitPolicyConvertsStringLiteralBounds` (fa3d56e6c65): a
+/// CREATE TABLE's split policy is applied with its bounds converted to the
+/// handle's type, so string literals split an integer handle (gorun-master:
+/// `SHOW TABLE t_lit REGIONS` starts at `t_{id}_r_2500`, `_5000`, `_7500`),
+/// and an unconvertible bound fails the DDL instead of being stored.
+#[test]
+fn a_create_tables_split_policy_splits_by_converted_bounds() {
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1144)).unwrap();
+    session.node_conn().execute_write("USE test").unwrap();
+    session
+        .node_conn()
+        .execute_write("CREATE TABLE t_lit (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('0') AND ('10000') REGIONS 4")
+        .unwrap();
+    let id = displayed(rows(
+        &mut session,
+        "SELECT tidb_table_id FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't_lit'",
+    ))[0][0]
+        .clone();
+    let starts: Vec<String> = displayed(rows(&mut session, "SHOW TABLE t_lit REGIONS"))
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    // The first region starts wherever earlier tables left it.
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    assert_eq!(starts[1..], [format!("t_{id}_r_2500"), format!("t_{id}_r_5000"), format!("t_{id}_r_7500")]);
+    let error = session
+        .node_conn()
+        .execute_write("CREATE TABLE t_lit_bad (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('abc') AND ('10000') REGIONS 4")
+        .unwrap_err();
+    assert_eq!(error.code, 1265, "{}", error.message);
+    let error = session
+        .node_conn()
+        .execute_write("ALTER TABLE t_lit SPLIT BETWEEN ('abc') AND ('10000') REGIONS 4")
+        .unwrap_err();
+    assert_eq!(error.code, 1265, "{}", error.message);
+}

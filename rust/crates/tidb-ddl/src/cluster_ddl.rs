@@ -190,7 +190,11 @@ impl CreateTableBuild {
         .map_err(DdlAdmissionError::from_mysql_error)?;
         tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&info.engine_attribute)
             .map_err(DdlAdmissionError::from_mysql_error)?;
-        tidb_ddl_build::table_info_build::set_create_table_split_policies(create, info)
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(
+            create,
+            info,
+            &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
+        )
     }
 }
 

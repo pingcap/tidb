@@ -873,6 +873,7 @@ pub fn build_table_info_with_like(
 pub fn set_create_table_split_policies(
     create: &CreateTableStmt,
     tb_info: &mut TableInfo,
+    location: &tidb_datatype::SessionTimeZone,
 ) -> Refusal<()> {
     for split in &create.splits {
         let target = match &split.target {
@@ -885,7 +886,7 @@ pub fn set_create_table_split_policies(
             }
         };
         let (index_name, policy) =
-            crate::split_region::normalize_split_policy(target, &split.option, tb_info)
+            crate::split_region::normalize_split_policy(target, &split.option, tb_info, location)
                 .map_err(default_admission_error)?;
         set_region_split_policy(tb_info, &index_name, policy);
     }

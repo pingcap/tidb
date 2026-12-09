@@ -270,6 +270,11 @@ pub struct RegionSplitPolicy {
     /// The number of regions.
     #[serde(rename = "regions", default)]
     pub regions: i64,
+    /// Go `TimeZone` (fa3d56e6c65): the session time zone that defined this
+    /// policy, in which temporal bounds are interpreted when it is applied;
+    /// empty for a policy stored before the zone was persisted.
+    #[serde(rename = "time_zone", default, skip_serializing_if = "String::is_empty")]
+    pub time_zone: String,
 }
 
 impl_go_json_merge_object!(RegionSplitPolicy, destination, map, key, {
@@ -279,6 +284,8 @@ impl_go_json_merge_object!(RegionSplitPolicy, destination, map, key, {
         map.next_value_seed(SharedStringSliceSeed(&mut destination.upper))?;
     } else if go_json_field_matches(&key, "regions") {
         map.next_value_seed(NullNoopSeed(&mut destination.regions))?;
+    } else if go_json_field_matches(&key, "time_zone") {
+        map.next_value_seed(NullNoopSeed(&mut destination.time_zone))?;
     } else {
         ignore_unknown(&mut map)?;
     }
@@ -303,6 +310,7 @@ impl RegionSplitPolicy {
             lower: clone_bound(&self.lower),
             upper: clone_bound(&self.upper),
             regions: self.regions,
+            time_zone: self.time_zone.clone(),
         }
     }
 
@@ -1149,6 +1157,13 @@ mod tests {
             serde_json::from_str(r#"{"lower":null,"upper":[]}"#).unwrap();
         assert!(!region.lower.is_allocated());
         assert!(region.upper.is_allocated());
+        // Go `TimeZone string `json:"time_zone,omitempty"`` (fa3d56e6c65):
+        // decoded, cloned, and written only when set.
+        assert!(serde_json::to_value(&region).unwrap().get("time_zone").is_none());
+        let zoned: RegionSplitPolicy =
+            serde_json::from_str(r#"{"regions":4,"time_zone":"+08:00"}"#).unwrap();
+        assert_eq!(zoned.clone_like_go().time_zone, "+08:00");
+        assert_eq!(serde_json::to_value(&zoned).unwrap()["time_zone"], "+08:00");
 
         let allocated_empty = GoSharedSlice::<String>::from_vec_with_capacity(Vec::new(), 4);
         let empty_region = RegionSplitPolicy {
@@ -1263,6 +1278,7 @@ mod tests {
             lower: GoSharedSlice::from_vec(vec!["a".to_owned()]),
             upper: GoSharedSlice::from_vec(Vec::new()),
             regions: 2,
+            time_zone: String::new(),
         });
         let column = GoShared::new(IndexColumn {
             name: CiString::new("a"),

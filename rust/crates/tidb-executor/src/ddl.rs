@@ -144,7 +144,11 @@ pub fn create_table_in_catalog(
     .map_err(refused)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
         .map_err(DriverError::Mysql)?;
-    tidb_ddl_build::table_info_build::set_create_table_split_policies(create, &mut info)
+    tidb_ddl_build::table_info_build::set_create_table_split_policies(
+        create,
+        &mut info,
+        &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
+    )
         .map_err(refused)?;
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(
         &mut |warning| mb_ctx.append_warning(warning),
