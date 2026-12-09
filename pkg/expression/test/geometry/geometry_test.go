@@ -143,9 +143,7 @@ func TestGeometryWKT(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	// Every type, and MySQL's grammar: case and white space are free, a sign may lead a
-	// number, a MULTIPOINT's points may go without parentheses, and only a
-	// GEOMETRYCOLLECTION may be empty, written EMPTY or ().
+	// Every type, in MySQL's grammar.
 	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 2)')), ST_AsText(ST_GeomFromText(' point ( 1  2 ) ')),
 		ST_AsText(ST_GeomFromText('POINT(+.5 1.)')), ST_AsText(ST_GeomFromText('POINT(1-2)'))`).Check(testkit.Rows(
 		"POINT(1 2) POINT(1 2) POINT(0.5 1) POINT(1 -2)"))
@@ -161,8 +159,7 @@ func TestGeometryWKT(t *testing.T) {
 		"GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION(LINESTRING(0 0,1 1)),GEOMETRYCOLLECTION EMPTY) GEOMETRYCOLLECTION EMPTY GEOMETRYCOLLECTION EMPTY"))
 	// A geometrically invalid polygon is accepted; only the structure is checked.
 	tk.MustQuery("SELECT ST_AsText(ST_GeomFromText('POLYGON((0 0,2 2,2 0,0 2,0 0))'))").Check(testkit.Rows("POLYGON((0 0,2 2,2 0,0 2,0 0))"))
-	// Doubles print as MySQL prints them: the shortest form that reads back, in exponent
-	// notation from 1e15 and below 1e-15 in magnitude.
+	// Doubles: the shortest form that reads back, in exponent notation from 1e15 and below 1e-15.
 	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(0.1 -0)')), ST_AsText(ST_GeomFromText('POINT(1e20 1e-7)')),
 		ST_AsText(ST_GeomFromText('POINT(123456789012345678 0.30000000000000004)')),
 		ST_AsText(ST_GeomFromText('POINT(1.7976931348623157e308 5e-324)'))`).Check(testkit.Rows(
@@ -300,13 +297,13 @@ func TestGeometryWKB(t *testing.T) {
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 	requireSQLError(t, tk, "SELECT ST_AsWKT(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
-	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary also refuses
-	// the 3-point ring, but returns the 1-point linestring.
+	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary and ST_AsText
+	// also refuse the 3-point ring, but return the 1-point linestring.
 	for _, b := range []string{
 		"0x000000000102000000010000000000000000000000000000000000F03F",
 		"0x00000000010300000001000000030000000000000000000000000000000000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000",
 	} {
-		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb"} {
+		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb", "ST_AsText": "st_astext", "ST_AsWKT": "st_astext"} {
 			requireSQLError(t, tk, "SELECT "+call+"("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
 		}
 	}
@@ -557,8 +554,8 @@ func TestGeometryEWKB(t *testing.T) {
 	tk.MustQuery("SELECT HEX(ST_AsEWKB(0xE610000001010000000000000000000040000000000000F03F))").Check(
 		testkit.Rows("0101000020E61000000000000000000040000000000000F03F"))
 
-	// Z and M go into WKT; an empty geometry other than a GEOMETRYCOLLECTION does not, as
-	// MySQL's formats have no form for it.
+	// Z and M go into WKT; an empty geometry other than GEOMETRYCOLLECTION EMPTY does not:
+	// MySQL has no other.
 	tk.MustQuery("SELECT ST_AsText(ST_GeomFromEWKB(0x01010000A0110F0000000000000000F03F00000000000000400000000000000840), 'axis-order=long-lat')").Check(
 		testkit.Rows("POINT Z (1 2 3)"))
 	requireSQLError(t, tk, "SELECT ST_AsText(ST_GeomFromEWKB(0x01020000200000000000000000))", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
@@ -585,8 +582,8 @@ func TestGeometryEWKB(t *testing.T) {
 		"Latitude 100.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."})
 }
 
-// TestGeometryZMRoundTrip checks that a value with Z or M comes back byte for byte from
-// its WKT and WKB, on SRID 0 and 4326, with each axis order.
+// TestGeometryZMRoundTrip: Z and M come back byte for byte through WKT and WKB, on SRID 0 and
+// 4326, with each axis order.
 func TestGeometryZMRoundTrip(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -641,8 +638,8 @@ func TestGeometryIONull(t *testing.T) {
 	tk.MustQuery("EXECUTE s USING @w, @srid").Check(testkit.Rows("1"))
 }
 
-// storedHex returns the rows of sql with each value in upper-case hex, NULL as <nil>: for
-// a geometry column the stored format, as the chunk holds it.
+// storedHex returns sql's rows in upper-case hex, NULL as <nil>, a geometry column in its
+// stored format.
 func storedHex(tk *testkit.TestKit, sql string) []string {
 	rows := tk.MustQuery(sql).Rows()
 	out := make([]string, 0, len(rows))
@@ -660,9 +657,8 @@ func storedHex(tk *testkit.TestKit, sql string) []string {
 	return out
 }
 
-// TestGeometryBarePath checks that the I/O functions and the bare path agree: a geometry
-// built by a function is stored as the bytes MySQL returns for it on a bare SELECT would
-// be stored, and the bare path gives those bytes back.
+// TestGeometryBarePath: a function's geometry is stored as MySQL's bytes for it would be, and a
+// bare SELECT returns those bytes.
 func TestGeometryBarePath(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -701,9 +697,8 @@ func TestGeometryBarePath(t *testing.T) {
 	tk.MustQuery("SELECT ST_AsText(p) FROM p").Check(testkit.Rows("POINT(1 2)", "POINT(1 2)"))
 }
 
-// TestGeometryAsBytes checks that the I/O functions read a geometry that has become bytes,
-// its bare value: through string functions, casts, a BLOB copy, control functions, a UNION
-// and a user variable. MySQL 9.7.2 gives the same results.
+// TestGeometryAsBytes: the I/O functions read a geometry that has become bytes, as MySQL 9.7.2
+// does.
 func TestGeometryAsBytes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -757,8 +752,8 @@ func TestGeometryAsBytes(t *testing.T) {
 	}
 }
 
-// TestGeometryParameters checks that a user variable holding a geometry, its bare value,
-// works as a geometry argument given to EXECUTE, as in MySQL 9.7.2.
+// TestGeometryParameters: a user variable holding a geometry works as an EXECUTE argument, as
+// in MySQL 9.7.2.
 func TestGeometryParameters(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

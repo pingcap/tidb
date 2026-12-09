@@ -358,11 +358,9 @@ func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 	return nil
 }
 
-// ToWKT writes a bare value that CheckBare accepted as ST_AsText returns it: MySQL's WKT (no
-// space but between a point's coordinates, MULTIPOINT members in parentheses, each
-// coordinate the shortest decimal that reads back, in exponent notation from 1e15 and below
-// 1e-15 in magnitude) with PostGIS's Z, M and ZM markers, X and Y swapped if swapXY. An
-// empty geometry but a GEOMETRYCOLLECTION is ErrInvalid.
+// ToWKT writes a bare value that ParseColumnValue accepted as ST_AsText returns it: MySQL's
+// WKT with PostGIS's Z, M and ZM markers, X and Y swapped if swapXY. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ErrInvalid.
 func ToWKT(bare []byte, swapXY bool) (string, error) {
 	w := wktWriter{b: bare[sridSize:], swap: swapXY, buf: make([]byte, 0, 2*len(bare))}
 	if err := w.geometry(); err != nil {
@@ -390,6 +388,8 @@ func (w *wktWriter) header() (GeomType, dims) {
 	return typ, d
 }
 
+// float writes the shortest decimal that reads back, in exponent notation from 1e15 and below
+// 1e-15 in magnitude.
 func (w *wktWriter) float(f float64) {
 	if a := math.Abs(f); a >= 1e15 || (a != 0 && a < 1e-15) {
 		start := len(w.buf)

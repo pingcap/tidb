@@ -292,8 +292,8 @@ func (b *builtinStAsTextSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_AsText and ST_AsWKT, named st_astext in errors. An empty
-// geometry other than a GEOMETRYCOLLECTION is ERROR 3037.
+// evalString names both spellings st_astext in errors, as MySQL does. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ERROR 3037: MySQL has no other.
 func (b *builtinStAsTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsText
 	bare, swap, isNull, err := evalAsArgs(ctx, fn, b.args, row)
