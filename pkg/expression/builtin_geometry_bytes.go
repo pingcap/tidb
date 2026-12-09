@@ -28,8 +28,13 @@ import (
 // InternalFuncGeometryToBare turns a stored geometry value into its bare value.
 const InternalFuncGeometryToBare = "geometry_to_bare"
 
-func isGeometryExpr(ctx BuildContext, e Expression) bool {
-	tp := e.GetType(ctx.GetEvalCtx())
+// IsGeometry reports whether e is typed GEOMETRY. A parameter never is, and its GetType
+// builds a new type on every call.
+func IsGeometry(ctx EvalContext, e Expression) bool {
+	if c, ok := e.(*Constant); ok && c.ParamMarker != nil {
+		return false
+	}
+	tp := e.GetType(ctx)
 	return tp != nil && tp.GetType() == mysql.TypeGeometry
 }
 
@@ -44,7 +49,7 @@ func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool
 	}
 	wrapped := false
 	for i, a := range args {
-		if isGeometryExpr(ctx, a) {
+		if IsGeometry(ctx.GetEvalCtx(), a) {
 			args[i] = BuildGeometryToBareFunction(ctx, a)
 			wrapped = true
 		}
@@ -54,7 +59,7 @@ func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool
 
 // ToBareIfGeometry wraps expr in geometry_to_bare if it is typed GEOMETRY.
 func ToBareIfGeometry(ctx BuildContext, expr Expression) Expression {
-	if isGeometryExpr(ctx, expr) {
+	if IsGeometry(ctx.GetEvalCtx(), expr) {
 		return BuildGeometryToBareFunction(ctx, expr)
 	}
 	return expr
