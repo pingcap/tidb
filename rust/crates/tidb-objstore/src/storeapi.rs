@@ -140,6 +140,15 @@ pub trait Copier {
     fn copy_from(&self, ctx: &Context, e: &dyn Storage, spec: &CopySpec) -> Result<()>;
 }
 
+/// Go `MaxUploadParts`: the maximum number of parts a single
+/// multipart-uploaded object may have. S3, GCS and OSS all cap this at 10000.
+pub const MAX_UPLOAD_PARTS: usize = 10000;
+
+/// Go `ErrExceedMaxUploadParts`'s text: a created writer's error when a
+/// single object would need more than [`MAX_UPLOAD_PARTS`] parts.
+pub const ERR_EXCEED_MAX_UPLOAD_PARTS: &str =
+    "data exceeds the object store's per-object multipart upload part limit";
+
 /// Go `S3DeleteObjectsLimit`: the maximum number of objects in an S3 delete
 /// request; OSS shares the same limit.
 pub const S3_DELETE_OBJECTS_LIMIT: usize = 1000;

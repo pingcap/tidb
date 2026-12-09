@@ -133,3 +133,26 @@ fn test_gcs_writer_aborts_on_error() {
     assert!(err.message().contains("failed to finalize multipart upload"), "{err}");
     assert_eq!(faults.deletes.load(SeqCst), 1);
 }
+
+/// Go `GCSWriter.Write` / `s3store.multipartWriter.Write` (4fc95de7828): the
+/// part past the limit is refused before it is uploaded and the error
+/// sticks through `Close`.
+#[test]
+fn test_writer_refuses_the_part_past_the_limit() {
+    use crate::cloud::IntoFutureWriter as _;
+    use crate::objectio::Writer as _;
+    let faults = Arc::new(Faults::default());
+    let endpoint = serve(Arc::clone(&faults));
+    let gcs = Gcs { bucket: "test-bucket".into(), endpoint, ..Default::default() };
+    let opts = Options { no_credentials: true, ..Default::default() };
+    let store = crate::new_gcs_storage(&Context::background(), &gcs, &opts).unwrap();
+    let ctx = Context::background();
+    let writer = crate::cloud::run(&ctx, store.op.writer_with("limited").chunk(4).into_future_writer()).unwrap();
+    let mut w = crate::cloud::CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone(), max_parts: Some(2), parts: 0 };
+    assert_eq!(w.write(&ctx, b"abcd").unwrap(), 4);
+    assert_eq!(w.write(&ctx, b"efgh").unwrap(), 4);
+    let err = w.write(&ctx, b"ijkl").unwrap_err();
+    assert_eq!(err.message(), crate::storeapi::ERR_EXCEED_MAX_UPLOAD_PARTS);
+    assert_eq!(w.write(&ctx, b"mnop").unwrap_err(), err);
+    assert_eq!(w.close(&ctx).unwrap_err(), err);
+}

@@ -53,6 +53,9 @@ pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = op
 /// names none.
 const AZBLOB_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
+/// Go `gcsMinimumChunkSize`: GCS's minimum multipart part.
+const GCS_MINIMUM_CHUNK_SIZE: usize = 5 * 1024 * 1024;
+
 /// Which Go storage a [`CloudStorage`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flavor {
@@ -255,17 +258,30 @@ impl Storage for CloudStorage {
         let part_size = option.map_or(0, |o| o.part_size);
         let concurrency = option.map_or(1, |o| o.concurrency.max(1));
         let default_chunk = if self.flavor == Flavor::Azure { AZBLOB_CHUNK_SIZE } else { tidb_objstore_s3like::WRITE_BUFFER_SIZE };
-        let chunk = if part_size > 0 { part_size as usize } else { default_chunk };
+        let mut chunk = if part_size > 0 { part_size as usize } else { default_chunk };
+        // Go `GCSStorage.Create`: a concurrent upload goes through
+        // `GCSWriter` under a buffered writer of at least GCS's 5 MB minimum
+        // part, one part per write.
+        let gcs_parts = self.flavor == Flavor::Gcs && concurrency > 1;
+        if gcs_parts {
+            chunk = chunk.max(GCS_MINIMUM_CHUNK_SIZE);
+        }
+        // Go's S3 writers (`s3store`, not `ossstore` or KS3) and
+        // `GCSWriter` refuse the part past `MaxUploadParts`.
+        let s3_parts = self.flavor == Flavor::S3 && matches!(self.client, CloudClient::S3(_));
+        let max_parts = (s3_parts || gcs_parts).then_some(crate::storeapi::MAX_UPLOAD_PARTS);
         let key = self.key(path);
         let writer = run(ctx, self.op.writer_with(&key).chunk(chunk).concurrent(concurrency).into_future_writer())
             .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;
-        let inner = Box::new(CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone() });
-        if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) {
+        let inner = Box::new(CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone(), max_parts, parts: 0 });
+        if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) || gcs_parts {
+            // Go's GCS buffered writer records no access (`nil`).
+            let access_rec = if gcs_parts { None } else { self.access_rec.clone() };
             Ok(Box::new(BufferedWriter::new(
                 inner,
                 chunk,
                 crate::compressedio::CompressType::NoCompression,
-                self.access_rec.clone(),
+                access_rec,
             )))
         } else {
             Ok(inner)
@@ -391,7 +407,7 @@ impl storeapi::Copier for CloudStorage {
 }
 
 /// Helper so `writer_with(..)` builders resolve to a writer future.
-trait IntoFutureWriter {
+pub(crate) trait IntoFutureWriter {
     fn into_future_writer(self) -> impl std::future::Future<Output = opendal::Result<opendal::Writer>>;
 }
 
@@ -483,12 +499,19 @@ impl Reader for CloudReader {
 
 /// An `opendal` multipart writer as Go's `objectio.Writer` (Go
 /// `GCSWriter` for GCS, the upload manager's writer for S3).
-struct CloudWriter {
-    writer: Option<opendal::Writer>,
+pub(crate) struct CloudWriter {
+    pub(crate) writer: Option<opendal::Writer>,
     /// Go `GCSWriter.err`: the first failed write, returned again by later
     /// writes and by `Close`.
-    err: Option<Error>,
-    ctx: Context,
+    pub(crate) err: Option<Error>,
+    pub(crate) ctx: Context,
+    /// Go `storeapi.MaxUploadParts` where the Go writer uploads each write
+    /// as one part (`s3store.multipartWriter`, `GCSWriter`, under their
+    /// part-sized buffered writer); `None` where Go leaves the limit to the
+    /// service.
+    pub(crate) max_parts: Option<usize>,
+    /// The parts written so far.
+    pub(crate) parts: usize,
 }
 
 impl Writer for CloudWriter {
@@ -496,11 +519,19 @@ impl Writer for CloudWriter {
         if let Some(err) = &self.err {
             return Err(err.clone());
         }
+        // Go `multipartWriter.Write` / `GCSWriter.Write` (4fc95de7828): a
+        // part past the limit is refused before it is uploaded.
+        if self.max_parts.is_some_and(|max| self.parts + 1 > max) {
+            let err = Error::other(crate::storeapi::ERR_EXCEED_MAX_UPLOAD_PARTS);
+            self.err = Some(err.clone());
+            return Err(err);
+        }
         let w = self.writer.as_mut().ok_or_else(|| Error::other("writer closed"))?;
         if let Err(err) = run(ctx, w.write(p.to_vec())) {
             self.err = Some(err.clone());
             return Err(err);
         }
+        self.parts += 1;
         Ok(p.len())
     }
 
