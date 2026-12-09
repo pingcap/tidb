@@ -115,7 +115,7 @@
  {
   "SQL": "explain format = 'brief' select tn.a in (select sn.a from sn) as r from tn",
   "Rows": [
-   "HashJoin 10000.00 root  CARTESIAN left outer semi join, left side:TableReader, other cond:eq(test.tn.a, test.sn.a)",
+   "HashJoin 10000.00 root  Null-aware left outer semi join, left side:TableReader, equal:[eq(test.tn.a, test.sn.a)]",
    "├─IndexReader(Build) 10000.00 root  index:IndexFullScan",
    "│ └─IndexFullScan 10000.00 cop[tikv] table:sn, index:a(a) keep order:false, stats:pseudo",
    "└─TableReader(Probe) 10000.00 root  data:TableFullScan",

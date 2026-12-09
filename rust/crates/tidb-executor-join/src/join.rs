@@ -4396,6 +4396,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             if !self.na_keys.is_empty() {
                 if selected {
                     self.probe_naaj_row(req, &probe_row, probe_is_left)?;
+                } else {
+                    // Go: "for an outer row unselected, we should fill the
+                    // result" (`OnMissMatch`).
+                    self.naaj_on_miss(req, &probe_row)?;
                 }
                 self.hash
                     .as_mut()
@@ -4642,6 +4646,28 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
     }
 
+    /// Go `nullAware*Joiner.OnMissMatch`: an anti semi join keeps the row,
+    /// a left outer semi join pads it with `0` (IN) and an anti one with `1`
+    /// (NOT IN).
+    fn naaj_on_miss(&mut self, req: &mut Chunk, probe_row: &[Datum]) -> Result<(), ExecError> {
+        match self.kind {
+            JoinKind::AntiSemi => self.append(req, probe_row),
+            JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+                self.append(req, probe_row);
+                req.append_datum(
+                    self.output.width(),
+                    &Datum::Int(i64::from(self.kind == JoinKind::AntiLeftOuterSemi)),
+                );
+            }
+            _ => {
+                return Err(ExecError::internal(
+                    "a null-aware join probe ran for a join kind that is not null-aware",
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Go `joinNAAJMatchProbeSideRow2Chunk`, split into
     /// [`Self::naaj_same_key_matches`] (Go `GetMatchedRowsAndPtrs` /
     /// `matchJoinKey`) and [`Self::naaj_null_bucket_matches`] (Go
@@ -4678,29 +4704,29 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     }
                     Ok(())
                 }
-                JoinKind::AntiLeftOuterSemi => {
+                JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi => {
+                    if !found {
+                        return self.naaj_on_miss(req, probe_row);
+                    }
                     self.append(req, probe_row);
-                    req.append_datum(
-                        self.output.width(),
-                        &if found { Datum::Null } else { Datum::Int(1) },
-                    );
+                    req.append_datum(self.output.width(), &Datum::Null);
                     Ok(())
                 }
                 _ => Err(ExecError::internal(
-                    "a null-aware anti join probe ran for a non-anti join kind",
+                    "a null-aware join probe ran for a join kind that is not null-aware",
                 )),
             };
         }
 
-        if self.kind == JoinKind::AntiLeftOuterSemi {
-            // Same-key bucket FIRST: a real match must win over an
-            // unrelated NULL sitting in the null bucket, because it fixes
-            // the scalar at `0` (Go: "we should return the result as
-            // <rhs-row, 0> from same-key bucket rather than <rhs-row, null>
-            // from null bucket").
+        // Go `joinNAOuterSemiMatchProbeSideRow2Chunk` (e510c50c933 adds
+        // LeftOuterSemiJoin): the same-key bucket FIRST, since a real match
+        // fixes the scalar (`1` for IN, `0` for NOT IN) over an unrelated
+        // NULL in the null bucket (`NULL`); neither is a miss.
+        if matches!(self.kind, JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi) {
+            let matched = Datum::Int(i64::from(self.kind == JoinKind::LeftOuterSemi));
             if self.naaj_same_key_matches(probe_row, probe_is_left)? {
                 self.append(req, probe_row);
-                req.append_datum(self.output.width(), &Datum::Int(0));
+                req.append_datum(self.output.width(), &matched);
                 return Ok(());
             }
             if self.naaj_null_bucket_matches(probe_row, probe_is_left, None)? {
@@ -4708,9 +4734,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 req.append_datum(self.output.width(), &Datum::Null);
                 return Ok(());
             }
-            self.append(req, probe_row);
-            req.append_datum(self.output.width(), &Datum::Int(1));
-            return Ok(());
+            return self.naaj_on_miss(req, probe_row);
         }
 
         // AntiSemiJoin does not care about a scalar value, so the cheaper

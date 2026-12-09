@@ -258,7 +258,7 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
     if op.join_type == LogicalJoinType::FullOuter {
         return false;
     }
-    if op.equal_conditions.is_empty() && ctx.mpp_join.allow_cartesian_bcj == 2 {
+    if op.equal_conditions.is_empty() && !op.is_naaj() && ctx.mpp_join.allow_cartesian_bcj == 2 {
         return true;
     }
     let [left, right] = plan.children() else {
@@ -305,9 +305,12 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
 fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bool {
     use tidb_expr::expression::Expression;
     use tidb_kv::store_type::StoreType;
+    // Go `canExprsInJoinPushdown`: the NA keys push down with the normal
+    // ones (e510c50c933).
     let equal: Vec<Expression> = op
         .equal_conditions
         .iter()
+        .chain(&op.na_eq_conditions)
         .cloned()
         .map(Expression::ScalarFunction)
         .collect();
@@ -395,7 +398,12 @@ fn try_to_get_mpp_hash_join(
         raise(ctx, "MPP mode may be blocked because `full outer join` is only supported by shuffle join now.");
         return Vec::new();
     }
-    if op.equal_conditions.is_empty() {
+    // Each probe needs all build rows that could produce an UNKNOWN result.
+    if op.is_naaj() && !use_bcj {
+        raise(ctx, "MPP mode may be blocked because null-aware joins require a broadcast join.");
+        return Vec::new();
+    }
+    if op.equal_conditions.is_empty() && !op.is_naaj() {
         if !use_bcj {
             raise(ctx, "MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.");
             return Vec::new();

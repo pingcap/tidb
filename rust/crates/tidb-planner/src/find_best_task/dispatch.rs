@@ -1091,6 +1091,25 @@ fn exhaust_physical_plans(
                     .cloned()
             };
             let mut joins = Vec::new();
+            // Go master (e510c50c933): neither a full outer join nor a
+            // null-aware join has a merge join; MERGE_JOIN is reported as
+            // inapplicable past the MPP early returns, before `getHashJoins`.
+            if (op.join_type == tidb_planner_core_base::LogicalJoinType::FullOuter || op.is_naaj())
+                && !(prop.index_join_prop.is_none() && prop.is_flash_prop())
+                && op.prefer_any(&[join_hint_flags::MERGE_JOIN])
+            {
+                if let Some(sink) = ctx.mpp_warning_sink {
+                    let tables = op.hint_info.as_ref().map(|hints| {
+                        hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
+                    });
+                    let tables = tables.flatten().unwrap_or_default();
+                    sink.set_hint_warning(&format!(
+                        "Optimizer Hint {} or {} is inapplicable",
+                        tidb_hint::restore_2_join_hint("merge_join", &tables),
+                        tidb_hint::restore_2_join_hint("tidb_smj", &tables),
+                    ));
+                }
+            }
             // Go `getHashJoins` resolves the hash-join hints (warning as it
             // drops them) each time the join is enumerated under a property
             // it reaches: past the MPP early returns, asking for no order.
@@ -1160,25 +1179,6 @@ fn exhaust_physical_plans(
                     probe,
                 )
             });
-            // Go master: "Since full outer join does not support merge join,
-            // report the merge-join hint here while leaving index-join-family
-            // hints to that path."
-            if op.join_type == tidb_planner_core_base::LogicalJoinType::FullOuter
-                && !hash_hints.forced
-                && op.prefer_any(&[join_hint_flags::MERGE_JOIN])
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    let tables = op.hint_info.as_ref().map(|hints| {
-                        hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
-                    });
-                    let tables = tables.flatten().unwrap_or_default();
-                    sink.set_hint_warning(&format!(
-                        "Optimizer Hint {} or {} is inapplicable",
-                        tidb_hint::restore_2_join_hint("merge_join", &tables),
-                        tidb_hint::restore_2_join_hint("tidb_smj", &tables),
-                    ));
-                }
-            }
             // Go `GetMergeJoin`: "Extracting the join's FDs walks both
             // children and, for a DataSource, every column and unique index of
             // the table, which is costly for wide tables. ... compute them
@@ -1205,10 +1205,12 @@ fn exhaust_physical_plans(
                 // hints are applied after the children are optimized
                 // (`preferIndexJoinFamily`), so its inner task is still built.
                 let filtered = match &strategy {
-                    // Go: `if !forced && shouldSkipHashJoin { return nil }`,
-                    // after the hash joins were constructed (ids spent).
+                    // Go: `if !forced && shouldSkipHashJoin && !p.IsNAAJ()
+                    // { return nil }`, after the hash joins were constructed
+                    // (ids spent): hash join is the only implementation of a
+                    // null-aware join (e510c50c933).
                     JoinStrategy::Hash(_) => {
-                        if !hash_hints.forced && hash_hints.skip {
+                        if !hash_hints.forced && hash_hints.skip && !op.is_naaj() {
                             let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
                                 ctx.allocator,
                                 op.base.base.tp(),

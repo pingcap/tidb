@@ -1449,10 +1449,14 @@ fn an_unread_scalar_subquery_s_apply_is_eliminated() {
             "select (2) in (select b from t) from (select t.a < (select t.a from t t1 limit 1) from t) t"
         ),
         vec![
-            "HashJoin CARTESIAN left outer semi join, left side:TableReader, other cond:eq(2, test.t.b)",
+            // Go master e510c50c933 (`planner/core/casetest/integration`):
+            // the scalar IN is a null-aware left outer semi join keyed on a
+            // projected constant.
+            "HashJoin Null-aware left outer semi join, left side:Projection, equal:[eq(Column, test.t.b)]",
             "├─TableReader(Build) data:TableFullScan",
             "│ └─TableFullScan keep order:false, stats:pseudo",
-            "└─TableReader(Probe) data:TableFullScan",
+            "└─Projection(Probe) 2->Column",
+            "└─TableReader data:TableFullScan",
             "└─TableFullScan keep order:false, stats:pseudo",
         ]
     );
@@ -1678,4 +1682,100 @@ fn in_subquery_with_incompatible_collations_stays_a_semi_join() {
     // column's: a general_ci inner column still takes the inner join.
     let plan = joins(&mut session, "SELECT * FROM t WHERE (a, a) IN (SELECT b, b FROM s)");
     assert_eq!(plan, ["inner join, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
+}
+
+/// Go `TestNullAwareLeftOuterSemiJoin` (e510c50c933): a scalar `IN
+/// (subquery)` with no other join key becomes a null-aware left outer semi
+/// join, whose three-valued answers match `IN`'s; a correlation key, an
+/// unbound decorrelated comparison, a mutable key or an Apply keeps the
+/// ordinary path. The chunk-boundary and spill reruns of the Go test are not
+/// ported.
+#[test]
+fn scalar_in_becomes_a_null_aware_left_outer_semi_join() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_init_chunk_size=1, tidb_hash_join_concurrency=3",
+        "create table l(id int primary key, a int, b varchar(10) collate utf8mb4_general_ci, c int)",
+        "create table r(a int, b varchar(10) collate utf8mb4_general_ci, c int)",
+        "insert into l values (1,1,'a',1),(2,1,'x',1),(3,2,'x',1),(4,null,'a',1),(5,2,null,1),(6,1,'a',null)",
+    ] {
+        session.run(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    }
+    let single = "select a in (select a from r) from l order by id";
+    let tuple = "select b, id, (a,b) in (select a,b from r where l.c < r.c) from l order by id";
+    let plan = |session: &mut Session, sql: &str| format!("{:?}", row_text(session.run(&format!("explain format='brief' {sql}"))));
+    let rows = |session: &mut Session, sql: &str| -> Vec<String> {
+        row_text(session.run(sql)).into_iter().map(|row| row.join(" ")).collect()
+    };
+    // Toggle switch, plan selection, and empty build side.
+    session.run("set tidb_enable_null_aware_anti_join=off").unwrap();
+    assert!(plan(&mut session, single).contains("CARTESIAN left outer semi join"));
+    session.run("set tidb_enable_null_aware_anti_join=on").unwrap();
+    assert!(plan(&mut session, single).contains("Null-aware left outer semi join"));
+    assert!(plan(&mut session, tuple).contains("Null-aware left outer semi join"));
+    assert_eq!(rows(&mut session, single), ["0", "0", "0", "0", "0", "0"]);
+
+    // Non-null build row: single-key and multi-key three-valued matching with collation.
+    session.run("insert into r values (1,'A',2)").unwrap();
+    assert_eq!(rows(&mut session, single), ["1", "1", "0", "NULL", "0", "1"]);
+    assert_eq!(rows(&mut session, tuple), ["a 1 1", "x 2 0", "x 3 0", "a 4 NULL", "NULL 5 0", "a 6 0"]);
+
+    // After decorrelation the second comparison depends on both inputs.
+    let mixed_keys = "(l.a,l.c) not in (select r.a,r.c+l.a from r)";
+    assert_eq!(
+        rows(&mut session, &format!("select {mixed_keys} from l order by id")),
+        ["1", "1", "1", "NULL", "1", "NULL"]
+    );
+    assert_eq!(rows(&mut session, &format!("select id from l where {mixed_keys} order by id")), ["1", "2", "3", "5"]);
+
+    // Build side with NULL rows: IN / NOT IN symmetry and outer-side left cond.
+    session.run("insert into r values (null,'z',3)").unwrap();
+    let want_single = ["1", "1", "NULL", "NULL", "NULL", "1"];
+    assert_eq!(rows(&mut session, single), want_single);
+    session.run("set tidb_opt_enable_hash_join=off").unwrap();
+    assert_eq!(rows(&mut session, single), want_single);
+    session.run("set tidb_opt_enable_hash_join=on").unwrap();
+    assert_eq!(rows(&mut session, "select /*+ no_hash_join(l, r) */ a in (select a from r) from l order by id"), want_single);
+    assert!(plan(&mut session, "select /*+ merge_join(r@sel_2) */ a in (select a from r) from l")
+        .contains("Null-aware left outer semi join"));
+    assert!(format!("{:?}", row_text(session.run("show warnings"))).contains("is inapplicable"));
+    assert_eq!(
+        rows(&mut session, "select a not in (select a from r) from l order by id"),
+        ["0", "0", "NULL", "NULL", "NULL", "0"]
+    );
+    let outer_filter = "select a in (select r.a from r where l.a > 1) from l order by id";
+    let filter_plan = plan(&mut session, outer_filter);
+    assert!(filter_plan.contains("Null-aware left outer semi join"), "{filter_plan}");
+    assert!(filter_plan.contains("left cond:"), "{filter_plan}");
+    assert_eq!(rows(&mut session, outer_filter), ["0", "0", "NULL", "0", "NULL", "0"]);
+
+    // Full build side with duplicates and partial NULLs.
+    session.run("insert into r values (1,'A',2),(1,null,2),(2,'x',null)").unwrap();
+    assert_eq!(rows(&mut session, single), ["1", "1", "1", "NULL", "1", "1"]);
+    assert_eq!(
+        rows(&mut session, tuple),
+        ["a 1 1", "x 2 NULL", "x 3 0", "a 4 NULL", "NULL 5 NULL", "a 6 0"]
+    );
+
+    // Fallback paths that must stay off null-aware hash join.
+    let ordinary_key = "select l.b in (select r.b from r where r.a=l.a) from l order by id";
+    assert!(!plan(&mut session, ordinary_key).contains("Null-aware"));
+    assert_eq!(rows(&mut session, ordinary_key), ["1", "NULL", "1", "0", "NULL", "1"]);
+    let apply = "select a in (select /*+ no_decorrelate() */ r.a from r where l.c < r.c) from l order by id";
+    assert!(plan(&mut session, apply).contains("Apply"));
+    assert_eq!(rows(&mut session, apply), ["1", "1", "NULL", "NULL", "NULL", "0"]);
+    assert!(!plan(&mut session, "select (a + rand(), b) in (select a,b from r) from l").contains("Null-aware"));
+
+    // Tuple membership.
+    for sql in [
+        "create table probe_keys(id int, a int, b int)",
+        "create table build_keys(a int, b int)",
+        "insert into probe_keys values (1,1,1),(2,7,2),(3,3,7),(4,7,7),(5,null,7),(6,7,null)",
+        "insert into build_keys values (1,1),(null,2),(3,null)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let q = "select (a,b) in (select a,b from build_keys) from probe_keys";
+    assert!(plan(&mut session, q).contains("Null-aware left outer semi join"));
+    assert_eq!(rows(&mut session, &format!("{q} order by id")), ["1", "NULL", "NULL", "0", "NULL", "NULL"]);
 }

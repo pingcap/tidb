@@ -289,6 +289,7 @@ fn build_join_equality(
 fn update_join_equal_conditions(
     ctx: &RuleContext<'_>,
     join: &mut super::LogicalJoin,
+    is_apply: bool,
 ) -> Result<(), PlanError> {
     let [left_schema, right_schema] = join
         .base
@@ -336,49 +337,56 @@ fn update_join_equal_conditions(
         adjust_key_form(ctx, join, extracted, false)?;
     }
 
-    // Step 2: when step1 is finished, then we can determine whether we need
-    // to extract NA-EQ from OtherCondition to NAEQConditions. when there are
-    // still no EqualConditions, let's try to be a NAAJ.
-    // todo: by now, when there is already a normal EQ condition, just keep
-    // NA-EQ as other-condition filters above it. eg: select * from stu where
-    // stu.name not in (select name from exam where exam.stu_id = stu.id).
-    // combination of <stu.name NAEQ exam.name> and <exam.stu_id EQ stu.id>
-    // for join key is little complicated for now.
-    let can_be_naaj = matches!(
-        join.join_type,
-        LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
-    ) && join.equal_conditions.is_empty();
-    if can_be_naaj && ctx.enable_null_aware_anti_join {
-        let mut na_extracted = Vec::new();
-        let mut other_cond = Vec::with_capacity(join.other_conditions.len());
-        for condition in std::mem::take(&mut join.other_conditions) {
-            let is_eq_from_in = matches!(&condition, Expression::ScalarFunction(function)
-                if function.func_name.lowercase() == "eq")
-                && super::join::is_eq_cond_from_in(&condition);
-            if is_eq_from_in {
-                // Here must be a EQCondFromIn.
-                let Expression::ScalarFunction(function) = &condition else {
-                    unreachable!("is_eq_from_in only matches a ScalarFunction");
-                };
-                if let [left, right] = function.args.as_slice() {
-                    if expr_from_schema(left, &left_schema)
-                        && expr_from_schema(right, &right_schema)
-                    {
-                        na_extracted.push((left.clone(), right.clone()));
-                    } else if expr_from_schema(left, &right_schema)
-                        && expr_from_schema(right, &left_schema)
-                    {
-                        na_extracted.push((right.clone(), left.clone()));
-                    }
-                }
-                continue;
-            }
-            other_cond.push(condition);
-        }
-        join.other_conditions = other_cond;
-        // Here is for cases like: select (a+1, b*3) not in (select a,b from t2) from t1.
-        adjust_key_form(ctx, join, na_extracted, true)?;
+    // step2: if no normal EqualConditions were extracted, try to extract IN
+    // equalities from OtherConditions into NAEQConditions for null-aware semi
+    // joins (e510c50c933).
+    //
+    // Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply
+    // evaluates each outer row directly and moves any NA keys back into other
+    // conditions anyway.
+    if is_apply && join.join_type == LogicalJoinType::LeftOuterSemi {
+        return Ok(());
     }
+    // If regular EqualConditions (e.g. a correlation predicate) already
+    // supply hash keys, leave IN comparisons in OtherConditions instead of
+    // mixing normal and NA keys.
+    let can_use_na_keys = matches!(
+        join.join_type,
+        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
+    );
+    if !can_use_na_keys || !join.equal_conditions.is_empty() || !ctx.enable_null_aware_anti_join {
+        return Ok(());
+    }
+    // All IN equalities must move into NAEQConditions together: null-aware
+    // joins evaluate remaining OtherConditions as subquery WHERE filters, so
+    // splitting a multi-column IN across NAEQConditions and OtherConditions
+    // would break three-valued IN semantics.
+    let mut na_extracted = Vec::with_capacity(join.other_conditions.len());
+    let mut other_cond = Vec::with_capacity(join.other_conditions.len());
+    for condition in &join.other_conditions {
+        if !super::join::is_eq_cond_from_in(condition) {
+            other_cond.push(condition.clone());
+            continue;
+        }
+        let Expression::ScalarFunction(function) = condition else {
+            unreachable!("an EQ condition from IN is a scalar function");
+        };
+        let [mut left, mut right] = [function.args[0].clone(), function.args[1].clone()];
+        if !expr_from_schema(&left, &left_schema) || !expr_from_schema(&right, &right_schema) {
+            std::mem::swap(&mut left, &mut right);
+            if !expr_from_schema(&left, &left_schema) || !expr_from_schema(&right, &right_schema) {
+                // Decorrelation can turn l.b IN (SELECT r.b + l.a FROM r)
+                // into an equality whose right operand needs both children.
+                return Ok(());
+            }
+        }
+        if is_mutable_effects_expr(&left) || is_mutable_effects_expr(&right) {
+            return Ok(());
+        }
+        na_extracted.push((left, right));
+    }
+    join.other_conditions = other_cond;
+    adjust_key_form(ctx, join, na_extracted, true)?;
     Ok(())
 }
 
@@ -481,11 +489,11 @@ fn update_join_equal_conditions_in_plan(
 ) -> Result<bool, PlanError> {
     match plan {
         LogicalPlan::Join(join) => {
-            update_join_equal_conditions(ctx, join)?;
+            update_join_equal_conditions(ctx, join, false)?;
             Ok(true)
         }
         LogicalPlan::Apply(apply) => {
-            update_join_equal_conditions(ctx, &mut apply.join)?;
+            update_join_equal_conditions(ctx, &mut apply.join, true)?;
             Ok(true)
         }
         _ => Ok(false),

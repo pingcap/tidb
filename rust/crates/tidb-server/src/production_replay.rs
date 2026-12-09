@@ -597,6 +597,14 @@ const STALE_RECORDINGS: &[&str] = &[
     // index alone after IsSingleScan's refresh); Rust matches master's
     // recording of the whole topic.
     "[planner/core/indexjoin] explain format='plan_tree' select /*+ inl_join(st_45) */ td89f296a.col_64 as r0 , substr( st_45.r0 , 2 ) as r1 , ord( st_45.r0 ) as r2 , mid( st_45.r1 , 0 , 6 ) as r3 from td89f296a inner join (select  tac9d3b07.col_61 as r0 , bit_and( tac9d3b07.col_61 ) as r1 from tac9d3b07  group by tac9d3b07.col_61,tac9d3b07.col_60) st_45 on td89f296a.col_64 = st_45.r0 order by r0,r1,r2,r3 ;",
+    // Go master e510c50c933 re-recorded these: a scalar IN with no other
+    // join key is a null-aware left outer semi hash join; Rust matches
+    // master's recordings of these topics.
+    "[explain_easy] explain format = 'plan_tree' select sum(t1.c1 in (select c1 from t2)) from t1;",
+    "[explain_easy] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
+    "[explain_easy] explain format = 'plan_tree' select sum(6 in (select c2 from t2)) from t1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
+    "[executor/merge_join] explain format = 'plan_tree' select /*+ TIDB_SMJ(t, s) */ a in (select a from s where s.b >= t.b) from t;",
     // Go master c4994b2578d re-recorded these: the extracted
     // information_schema name predicates stay as a Selection for a recheck
     // under the column's collation, so a differently cased name no longer
