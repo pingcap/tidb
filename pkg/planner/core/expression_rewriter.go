@@ -3836,7 +3836,12 @@ func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
 		case ast.JSONQuote:
 			// JSON escaping adds only ASCII characters to an ASCII argument.
 			return len(x.Args) == 1 && defaultExprHasASCIIRepertoire(x.Args[0])
-		case ast.Upper, ast.Replace:
+		case ast.Upper, ast.Replace, ast.JSONArray, ast.JSONObject:
+			if x.FnName.L == ast.JSONObject && len(x.Args)%2 != 0 {
+				return false
+			}
+			// JSON punctuation and escaping preserve an ASCII character range
+			// when every key and value is ASCII, including empty containers.
 			for _, arg := range x.Args {
 				if !defaultExprHasASCIIRepertoire(arg) {
 					return false

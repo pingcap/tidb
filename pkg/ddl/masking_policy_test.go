@@ -294,13 +294,15 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			tk.MustExec("create masking policy p_retry on t_retry(c) as default(c)")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*return(true)->off")
 			var retried atomic.Bool
+			var retryState atomic.Int32
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
 				if job.Type == model.ActionModifyColumn && job.TableName == "t_retry" && job.ErrorCount > 0 && !retried.Swap(true) {
-					require.Equal(t, model.JobStateRunning, job.State, "transient storage errors must remain retryable")
+					retryState.Store(int32(job.State))
 				}
 			})
 			tk.MustExec("alter table t_retry modify column c varbinary(64) default '{}'")
 			require.True(t, retried.Load())
+			require.Equal(t, model.JobStateRunning, model.JobState(retryState.Load()), "transient storage errors must remain retryable")
 			tk.MustQuery("select column_type from information_schema.columns where table_schema='test' and table_name='t_retry'").Check(testkit.Rows("varbinary(64)"))
 			tk.MustExec("alter table t_retry disable masking policy p_retry")
 			tk.MustQuery("select c from t_retry").Check(testkit.Rows("secret"))
@@ -505,6 +507,13 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')"},
 			{"ascii_convert", "replace(convert(upper(uuid()) using utf8mb4), '-', '')"},
 			{"ascii_json", "json_quote('a')"},
+			{"empty_json_array", "json_array()"},
+			{"empty_json_object", "json_object()"},
+			{"numeric_json_array", "json_array(1, 2.5)"},
+			{"ascii_json_array", "json_array('a', 1, true, null)"},
+			{"ascii_json_object", "json_object('key', 1, 'value', 'a')"},
+			{"nested_ascii_json", "json_array(json_object('key', json_array(1, 'a')))"},
+			{"escaped_ascii_json", "json_object('a\"b', 'c\\nd')"},
 		} {
 			for _, tc := range []struct {
 				name, expr, check string
@@ -548,22 +557,34 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 	})
 
 	t.Run("unicode_default_repertoire", func(t *testing.T) {
-		store := testkit.CreateMockStore(t)
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("create table t(c varchar(64) character set utf8mb4 default (replace(upper(uuid()), '-', '中')))")
-		tk.MustExec("insert into t values ('secret')")
-		tk.MustQuery("select locate('中', default(c)) > 0 from t").Check(testkit.Rows("1"))
-		for _, expr := range []string{
-			"concat(default(c), _latin1'b' collate latin1_bin)",
-			"concat(_latin1'b' collate latin1_bin, default(c))",
+		for _, def := range []struct {
+			name, value string
+		}{
+			{"replace", "replace(upper(uuid()), '-', '中')"},
+			{"json_array", "json_array('中')"},
+			{"json_object_key", "json_object('中', 1)"},
+			{"json_object_value", "json_object('key', '中')"},
+			{"nested_json", "json_array(json_object('key', '中'))"},
 		} {
-			tk.MustGetErrCode("create masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
-			tk.MustExec("create masking policy p on t(c) as c")
-			tk.MustGetErrCode("create or replace masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
-			tk.MustGetErrCode("alter table t modify masking policy p set expression = "+expr, errno.ErrCantAggregate2collations)
-			tk.MustQuery("select c from t").Check(testkit.Rows("secret"))
-			tk.MustExec("alter table t drop masking policy p")
+			t.Run(def.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create table t(c varchar(64) character set utf8mb4 default (" + def.value + "))")
+				tk.MustExec("insert into t values ('secret')")
+				tk.MustQuery("select locate('中', default(c)) > 0 from t").Check(testkit.Rows("1"))
+				for _, expr := range []string{
+					"concat(default(c), _latin1'b' collate latin1_bin)",
+					"concat(_latin1'b' collate latin1_bin, default(c))",
+				} {
+					tk.MustGetErrCode("create masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
+					tk.MustExec("create masking policy p on t(c) as c")
+					tk.MustGetErrCode("create or replace masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
+					tk.MustGetErrCode("alter table t modify masking policy p set expression = "+expr, errno.ErrCantAggregate2collations)
+					tk.MustQuery("select c from t").Check(testkit.Rows("secret"))
+					tk.MustExec("alter table t drop masking policy p")
+				}
+			})
 		}
 	})
 
@@ -573,6 +594,8 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		}{
 			{"json_quote(cast(nextval(test.s) as char))", "_utf8mb4'b'", "utf8mb4"},
 			{"json_quote(convert(nextval(test.s) using utf8mb4))", "_latin1'b' collate latin1_bin", "utf8mb4"},
+			{"json_array(nextval(test.s))", "_latin1'b' collate latin1_bin", "utf8mb4"},
+			{"json_object('key', json_array(nextval(test.s)))", "_latin1'b' collate latin1_bin", "utf8mb4"},
 			{"json_quote(date_format(from_unixtime(nextval(test.s)), '%Y-%m'))", "_latin1'b' collate latin1_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b' collate latin1_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b'", "gbk"},
@@ -1365,6 +1388,45 @@ func TestMaskingPolicyQualifiedRename(t *testing.T) {
 }
 
 func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
+	t.Run("default_references", func(t *testing.T) {
+		for _, def := range []struct {
+			name, value, length string
+		}{
+			{"literal", "'redacted'", "8"},
+			{"expression", "(uuid())", "36"},
+		} {
+			for _, operation := range []string{"create", "replace", "modify"} {
+				t.Run(def.name+"/"+operation, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t_defaults(a varchar(64) default " + def.value + ", b varchar(64) default " + def.value + ")")
+					tk.MustExec("insert into t_defaults values ('secret', 'hidden')")
+					if operation != "create" {
+						tk.MustExec("create masking policy p on t_defaults(a) as default(a)")
+					}
+					for _, expr := range []string{"default(b)", "concat(a, default(t_defaults.b))", "if(1, a, default(b))"} {
+						stmt := "create masking policy p on t_defaults(a) as " + expr
+						switch operation {
+						case "replace":
+							stmt = "create or replace masking policy p on t_defaults(a) as " + expr
+						case "modify":
+							stmt = "alter table t_defaults modify masking policy p set expression = " + expr
+						}
+						tk.MustGetErrCode(stmt, errno.ErrMaskingPolicyExprInvalidColumn)
+					}
+					if operation != "create" {
+						tk.MustQuery("select expression from mysql.tidb_masking_policy where policy_name = 'p'").Check(testkit.Rows("DEFAULT(`a`)"))
+						tk.MustQuery("select char_length(a) from t_defaults").Check(testkit.Rows(def.length))
+					}
+					tk.MustExec("create or replace masking policy p on t_defaults(a) as default(a)")
+					tk.MustExec("alter table t_defaults modify masking policy p set expression = default(a)")
+					tk.MustQuery("select char_length(a) from t_defaults").Check(testkit.Rows(def.length))
+				})
+			}
+		}
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

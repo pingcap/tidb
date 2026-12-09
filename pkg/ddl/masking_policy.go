@@ -507,6 +507,26 @@ func restoreMaskingExpression(expr ast.ExprNode) (string, error) {
 	return sb.String(), nil
 }
 
+type maskingPolicyColumnVisitor struct {
+	names []*ast.ColumnName
+}
+
+func (v *maskingPolicyColumnVisitor) Enter(in ast.Node) bool {
+	switch node := in.(type) {
+	case *ast.ColumnName:
+		v.names = append(v.names, node)
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its name, but runtime policy construction
+		// still needs that column in its single-column input schema.
+		if node.Name != nil {
+			v.names = append(v.names, node.Name)
+		}
+	}
+	return false
+}
+
+func (*maskingPolicyColumnVisitor) Leave(ast.Node) bool { return true }
+
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {
 	// Worker sessions do not load common global variables. Supply the default
 	// when validating an AES signature, without changing a submitter's setting.
@@ -530,7 +550,9 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 	// Function construction can remove column arguments even when constant
 	// folding is disabled, for example in an unsigned NOT NULL column >= 0.
 	// Check the original references before those rewrites can hide a dependency.
-	for _, name := range FindColumnNamesInExpr(node) {
+	var columnVisitor maskingPolicyColumnVisitor
+	ast.Walk(node, &columnVisitor)
+	for _, name := range columnVisitor.names {
 		idx, err := expression.FindFieldName(names, name)
 		if err != nil {
 			return errors.Trace(err)
