@@ -87,7 +87,7 @@ func (*binPaddingCollator) Clone() Collator {
 
 type derivedBinPattern struct {
 	patChars []rune
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.
@@ -102,7 +102,7 @@ func (p *derivedBinPattern) DoMatch(str string) bool {
 
 type binPattern struct {
 	patChars []byte
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.

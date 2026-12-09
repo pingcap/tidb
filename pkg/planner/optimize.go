@@ -335,7 +335,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}
-			plan, curNames, cost, err := optimize(ctx, pctx, node, is)
+			plan, curNames, cost, err := optimize(ctx, pctx, node, is, true)
 			if err != nil {
 				binding.Status = bindinfo.Invalid
 				handleInvalidBinding(ctx, pctx, scope, binding)
@@ -374,7 +374,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 	// No plan found from the bindings, or the bindings are ignored.
 	if bestPlan == nil {
 		sessVars.StmtCtx.StmtHints = originStmtHints
-		bestPlan, names, _, err = optimize(ctx, pctx, node, is)
+		bestPlan, names, _, err = optimize(ctx, pctx, node, is, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -395,7 +395,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 		// Check bestPlanFromBind firstly to avoid nil stmtNode.
 		if _, ok := stmtNode.(*ast.SelectStmt); ok && !bindings[0].Hint.ContainTableHint(hint.HintReadFromStorage) {
 			sessVars.StmtCtx.StmtHints = originStmtHints
-			defPlan, _, _, err := optimize(ctx, pctx, node, is)
+			defPlan, _, _, err := optimize(ctx, pctx, node, is, true)
 			if err != nil {
 				// Ignore this evolution task.
 				return bestPlan, names, nil
@@ -588,6 +588,9 @@ func buildAndOptimizeLogicalPlanRound(
 	} else {
 		finalPlan, cost, optErr = core.DoOptimize(ctx, sctx, optFlag, logic)
 	}
+	if riskSelection.orderedSearch != nil {
+		failpoint.InjectCall("afterOrderedScanTiFlashRound", &cost, &optErr)
+	}
 	if optErr != nil {
 		return nil, nil, false, optErr
 	}
@@ -596,12 +599,14 @@ func buildAndOptimizeLogicalPlanRound(
 		risk = core.AssessPhysicalPlanRisk(finalPlan)
 	}
 	riskSelection.consider(finalPlan, names, cost, risk, sctx.GetSessionVars())
+	selected := (*bestPlan == nil || cost < *bestCost) &&
+		(riskSelection.orderedSearch == nil || (riskSelection.mpp != nil && riskSelection.mpp.plan == finalPlan))
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.RecordAnyValuesWithNames(sctx,
-			"Candidate cost", cost, "Selected", *bestPlan == nil || cost < *bestCost,
+			"Candidate cost", cost, "Selected", selected,
 			"Physical plan risk", risk)
 	}
-	if *bestPlan == nil || cost < *bestCost {
+	if selected {
 		*bestCost = cost
 		*bestPlan = finalPlan
 		*bestNames = names
@@ -687,7 +692,7 @@ var alternativeRounds = [...]alternativeRound{
 	},
 }
 
-func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema) (base.Plan, types.NameSlice, float64, error) {
+func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW, is infoschema.InfoSchema, inBinding bool) (base.Plan, types.NameSlice, float64, error) {
 	failpoint.Inject("checkOptimizeCountOne", func(val failpoint.Value) {
 		// only count the optimization for SQL with specified text
 		if testSQL, ok := val.(string); ok && testSQL == node.Node.OriginalText() {
@@ -721,6 +726,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
 	node.Node.Accept(hintProcessor)
 	riskSelection := newAlternativeRiskSelection(sessVars, node.Node)
+	_, isSelect := node.Node.(*ast.SelectStmt)
 
 	// build multi logical plan from raw AST.
 	var (
@@ -778,7 +784,11 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	var lastAltErr error
 	for _, round := range enabledRounds {
 		if round.checkWinner != nil && !round.checkWinner(bestPlan) {
-			continue
+			// The existing check gates Join/Apply independently of risk mode.
+			// Single-table risk can request this same round once.
+			if !isSelect || !riskSelection.requestOrderedScanSearch(bestPlan, bestCost, !inBinding) {
+				continue
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, err
@@ -831,6 +841,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		}
 		if err != nil {
 			lastAltErr = err
+			if riskSelection.orderedSearch != nil {
+				riskSelection.orderedSearch.failed = true
+			}
 			// Alternative rounds are optional optimizations. If one fails,
 			// log and continue — the first round's plan is still valid.
 			logutil.BgLogger().Warn("alternative logical plan round failed",
@@ -839,6 +852,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 			continue
 		}
 		if nonLogical {
+			if riskSelection.orderedSearch != nil {
+				break
+			}
 			return p, names, 0, nil
 		}
 	}
@@ -850,20 +866,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	}
 	if riskSelection.enabled || sessVars.StmtCtx.EnableOptimizerDebugTrace {
 		cboRisk := core.AssessPhysicalPlanRisk(bestPlan)
-		candidate, reason := riskSelection.choose(cboRisk)
-		if riskSelection.enabled && sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint {
-			candidate, reason = nil, "storage_hint"
-		}
-		if sessVars.StmtCtx.EnableOptimizerDebugTrace {
-			decision := map[string]any{
-				"policy": "experimental_v3", "enabled": riskSelection.enabled, "reason": reason,
-				"cbo_cost": bestCost, "cbo_risk": cboRisk.Risk,
-				"cbo_read_rows": core.EstimatePhysicalPlanReadRows(bestPlan),
-			}
-			if riskSelection.mpp != nil {
-				decision["mpp_cost"] = riskSelection.mpp.cost
-				decision["mpp_read_rows"] = core.EstimatePhysicalPlanReadRows(riskSelection.mpp.plan)
-			}
+		candidate, decision := riskSelection.resolve(bestPlan, bestCost, cboRisk, !inBinding,
+			sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint, sessVars.StmtCtx.EnableOptimizerDebugTrace)
+		if decision != nil {
 			debugtrace.RecordAnyValuesWithNames(sctx, "Risk selection", decision)
 		}
 		if candidate != nil {

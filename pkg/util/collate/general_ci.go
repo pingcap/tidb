@@ -67,7 +67,7 @@ func (*generalCICollator) Clone() Collator {
 
 type ciPattern struct {
 	patChars []rune
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.

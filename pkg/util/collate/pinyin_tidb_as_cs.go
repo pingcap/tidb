@@ -38,6 +38,10 @@ func (*zhPinyinTiDBASCSCollator) Pattern() WildcardPattern {
 	panic("implement me")
 }
 
+func (*zhPinyinTiDBASCSCollator) patternSupported() bool {
+	return false
+}
+
 // Clone is not implemented.
 func (*zhPinyinTiDBASCSCollator) Clone() Collator {
 	panic("implement me")

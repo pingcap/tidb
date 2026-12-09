@@ -53,7 +53,7 @@ func (unicode0400Impl) Pattern() WildcardPattern {
 
 type unicodePattern struct {
 	patChars []rune
-	patTypes []byte
+	patternTokens
 }
 
 // Compile implements WildcardPattern interface.
