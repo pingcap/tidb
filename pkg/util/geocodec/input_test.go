@@ -55,9 +55,6 @@ func TestConvertInput(t *testing.T) {
 	for name, in := range map[string]string{
 		"unclosed ring":        ring("0000000000000000 000000000000F03F"),
 		"ring closed by -0":    ring("0000000000000080 0000000000000000"),
-		"member dims differ":   "01 04000080 01000000 01 01000000 " + p12,
-		"member ISO dims":      "01 EC030000 01000000 01 01000000 " + p12,
-		"member type":          "01 04000000 01000000 01 02000000 00000000",
 		"CircularString":       "01 08000000 03000000 0000000000000000 0000000000000000 000000000000F03F 000000000000F03F 0000000000000040 0000000000000000",
 		"ISO 4000s":            "01 A10F0000 " + p12,
 		"ISO code with a flag": "01 E9030080 " + p12 + " 0000000000000840",
@@ -70,6 +67,16 @@ func TestConvertInput(t *testing.T) {
 	} {
 		_, err := convertInput(mustHex(t, in), false)
 		require.ErrorIs(t, err, ErrInvalid, name)
+	}
+	// CheckBare refuses a member of the wrong type or dimensions.
+	for name, in := range map[string]string{
+		"member dims differ": "01 04000080 01000000 01 01000000 " + p12,
+		"member ISO dims":    "01 EC030000 01000000 01 01000000 " + p12,
+		"member type":        "01 04000000 01000000 01 02000000 00000000",
+	} {
+		got, err := convertInput(mustHex(t, in), false)
+		require.NoError(t, err, name)
+		require.ErrorIs(t, CheckBare(got[1:]), ErrInvalid, name)
 	}
 	_, err = convertInput(mustHex(t, "01 04000000 01000000 01 01000020 E6100000 "+p12), true)
 	require.ErrorIs(t, err, ErrInvalid, "member SRID")
@@ -114,7 +121,7 @@ func FuzzConvertInput(f *testing.F) {
 			}
 			require.Equal(t, 1+sridSize+len(b), cap(got), "%X", b)
 			require.LessOrEqual(t, len(got), cap(got))
-			// The output is in CheckBare's form unless a coordinate breaks its rules.
+			// CheckBare must not panic on any output.
 			_ = CheckBare(got[1:])
 		}
 	})

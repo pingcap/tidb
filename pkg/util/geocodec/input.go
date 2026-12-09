@@ -22,14 +22,12 @@ import (
 
 const byteOrderBig byte = 0
 
-// convertInput converts client WKB, or EWKB if ewkb, into the stored format, for CheckBare's
-// rules to check next. Each geometry may be big-endian; Z and M may be ISO type codes or
-// EWKB flags; type codes are 1 to 7; an EWKB SRID is allowed on the root only and moves
-// into the prefix. POINT EMPTY's NaNs become emptyPointNaN, and every ring must be closed.
+// convertInput converts WKB, or EWKB if ewkb, to the stored format.
+// The result must pass CheckBare: member types and dimensions are not checked here.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
 	c := inputConverter{in: in, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
 	c.out[0] = Version1
-	if err := c.geometry(1, anyType, dimsXY); err != nil {
+	if err := c.geometry(1); err != nil {
 		return nil, err
 	}
 	if c.pos != len(in) {
@@ -103,7 +101,7 @@ func splitInputType(word uint32) (typ GeomType, d dims, hasSRID, ok bool) {
 	return typ, dims(word / 1000), false, word < 4000 && typ >= TypePoint && typ <= TypeGeometryCollection
 }
 
-func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) error {
+func (c *inputConverter) geometry(depth int) error {
 	if depth > MaxDepth {
 		return ErrTooDeep
 	}
@@ -123,9 +121,6 @@ func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) err
 	// WKB refuses an EWKB SRID: EWKB on 4326 is longitude first, which ST_GeomFromWKB,
 	// following the SRS axis order, would read swapped. ST_GeomFromEWKB takes it.
 	if !ok || hasSRID && (depth > 1 || !c.ewkb) {
-		return ErrInvalid
-	}
-	if depth > 1 && (d != parentDims || want != anyType && typ != want) {
 		return ErrInvalid
 	}
 	if hasSRID {
@@ -170,7 +165,7 @@ func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) err
 		return err
 	}
 	for range n {
-		if err := c.geometry(depth+1, memberTypeOf(typ), d); err != nil {
+		if err := c.geometry(depth + 1); err != nil {
 			return err
 		}
 	}
