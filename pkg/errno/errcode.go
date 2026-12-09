@@ -930,6 +930,7 @@ const (
 	ErrSpatialFunctionalIndex                                = 3760
 	ErrWrongKeyColumnFunctionalIndex                         = 3761
 	ErrFunctionalIndexOnField                                = 3762
+	ErrGeneratedColumnNamedFunctionIsNotAllowed              = 3763
 	ErrGeneratedColumnRowValueIsNotAllowed                   = 3764
 	ErrDefValGeneratedNamedFunctionIsNotAllowed              = 3770
 	ErrFKIncompatibleColumns                                 = 3780
@@ -1158,6 +1159,7 @@ const (
 	ErrPlacementPolicyNotExists           = 8239
 	ErrPlacementPolicyWithDirectOption    = 8240
 	ErrPlacementPolicyInUse               = 8241
+	ErrAccessDeniedToMaskedColumn         = 8278
 	ErrOptOnCacheTable                    = 8242
 	ErrHTTPServiceError                   = 8243
 	ErrPartitionColumnStatsMissing        = 8244

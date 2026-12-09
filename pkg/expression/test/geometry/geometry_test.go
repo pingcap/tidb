@@ -35,8 +35,7 @@ import (
 // Unless a comment says otherwise, every expected value and error below is what MySQL
 // 9.7.2 returns for the same statement.
 
-// queryErr runs sql to completion and returns its error, which may be raised when the
-// statement is built or when its rows are read.
+// queryErr returns the error of sql, raised when it is built or when its rows are read.
 func queryErr(tk *testkit.TestKit, sql string) error {
 	rs, err := tk.Exec(sql)
 	if err != nil || rs == nil {
@@ -70,7 +69,7 @@ func requireSQLError(t *testing.T, tk *testkit.TestKit, sql string, want sqlErro
 	}
 }
 
-// geometryFunctions calls each function the I/O functions add, with valid arguments.
+// geometryFunctions calls each geometry function with valid arguments.
 var geometryFunctions = map[string]string{
 	"st_geomfromwkb":     "ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040)",
 	"st_geometryfromwkb": "ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040)",
@@ -80,9 +79,8 @@ var geometryFunctions = map[string]string{
 	"st_asewkb":          "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
 }
 
-// TestGeometryFunctionGate checks that the geometry functions exist only while
-// types.GeometryEnabled is set, as in test builds; otherwise a call is ERROR 1305 and SHOW
-// BUILTINS leaves them out, as before they were added.
+// TestGeometryFunctionGate: without types.GeometryEnabled a geometry function is 1305, and
+// SHOW BUILTINS leaves it out.
 func TestGeometryFunctionGate(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -117,8 +115,7 @@ func TestGeometryFunctionGate(t *testing.T) {
 	require.Equal(t, enabled, builtins())
 }
 
-// TestGeometryGeneratedColumns checks that no geometry function is allowed in a generated
-// column or an expression index, which the basic design keeps out of v1.
+// TestGeometryGeneratedColumns refuses geometry functions in generated columns and indexes.
 func TestGeometryGeneratedColumns(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -341,14 +338,14 @@ func TestGeometryEWKB(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	// The EWKB pair is TiDB's, with no MySQL counterpart. ST_AsEWKB returns canonical input
-	// byte for byte, Z and M coordinates and any SRID included.
+	// TiDB-only functions, not in MySQL: canonical EWKB round-trips byte for byte.
 	for _, ewkb := range []string{
-		"0101000020E61000000000000000000040000000000000F03F",                 // POINT(1 2) at 4326
-		"01010000A0110F0000000000000000F03F00000000000000400000000000000840", // POINT Z at 3857
-		"0101000060E6100000000000000000F03F00000000000000400000000000000840", // POINT M at 4326
-		"01020000200000000000000000",                                         // LINESTRING EMPTY
-		"0101000020E6100000000000000000F87F000000000000F87F",                 // POINT EMPTY
+		"0101000020E61000000000000000000040000000000000F03F",                                 // POINT(1 2) at 4326
+		"01010000A0110F0000000000000000F03F00000000000000400000000000000840",                 // POINT Z at 3857
+		"0101000060E6100000000000000000F03F00000000000000400000000000000840",                 // POINT M at 4326
+		"01010000E0E6100000000000000000F03F000000000000004000000000000008400000000000001040", // POINT ZM at 4326
+		"01020000200000000000000000",                                                         // LINESTRING EMPTY
+		"0101000020E6100000000000000000F87F000000000000F87F",                                 // POINT EMPTY
 	} {
 		tk.MustQuery("SELECT HEX(ST_AsEWKB(ST_GeomFromEWKB(0x" + ewkb + ")))").Check(testkit.Rows(ewkb))
 	}
@@ -356,7 +353,7 @@ func TestGeometryEWKB(t *testing.T) {
 	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_GeomFromEWKB(0x00A000000100000F113FF000000000000040000000000000004008000000000000))),
 		HEX(ST_AsEWKB(ST_GeomFromEWKB(0x0101000000000000000000F03F0000000000000040)))`).Check(testkit.Rows(
 		"01010000A0110F0000000000000000F03F00000000000000400000000000000840 010100002000000000000000000000F03F0000000000000040"))
-	// ST_AsEWKB also takes MySQL's binary format, and the coordinates are in stored order.
+	// ST_AsEWKB also takes a bare value.
 	tk.MustQuery("SELECT HEX(ST_AsEWKB(0xE610000001010000000000000000000040000000000000F03F))").Check(
 		testkit.Rows("0101000020E61000000000000000000040000000000000F03F"))
 
@@ -383,9 +380,8 @@ func TestGeometryEWKB(t *testing.T) {
 		"Latitude 100.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."})
 }
 
-// TestGeometryOrdering checks that an operation that orders its operands or computes on
-// them as numbers refuses a geometry with ERROR 1210, as MySQL 9.7.2 does, while every
-// other operation uses a geometry as its bare value, as MySQL uses its bytes.
+// TestGeometryOrdering checks that ordering and numeric operations refuse a geometry (1210),
+// and the rest use its bare value.
 func TestGeometryOrdering(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -395,83 +391,82 @@ func TestGeometryOrdering(t *testing.T) {
 		"(2, 0xE6100000010100000000000000000018400000000000001440, " +
 		"0x0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F, 0x02), (3, NULL, NULL, NULL)")
 	const point11 = "ST_GeomFromEWKB(0x0101000000000000000000F03F000000000000F03F)"
-	refused := func(name string, exprs ...string) {
+	refused := func(exprs ...string) {
 		for _, e := range exprs {
-			requireSQLError(t, tk, "SELECT "+e+" FROM t", sqlError{errno.ErrWrongArguments, "HY000", "Incorrect arguments to " + name})
+			requireSQLError(t, tk, "SELECT "+e+" FROM t", sqlError{code: errno.ErrWrongArguments, state: "HY000"})
 		}
 	}
-	refused("<", "g < h", "g < 1", "1 < g", "g < b", "g < (SELECT h FROM t WHERE id = 1)",
+	// TiDB names an operator by its symbol and a function as called; MySQL, its internal name.
+	for sql, name := range map[string]string{"g < h": "<", "CEIL(g)": "ceil", "g BETWEEN h AND h": "BETWEEN"} {
+		requireSQLError(t, tk, "SELECT "+sql+" FROM t", sqlError{errno.ErrWrongArguments, "HY000", "Incorrect arguments to " + name})
+	}
+	refused("g < h", "g < 1", "1 < g", "g < b", "g < (SELECT h FROM t WHERE id = 1)",
 		point11+" < ST_GeomFromEWKB(0x0101000000000000000000F03F0000000000000040)")
-	refused("<=", "g <= h")
-	refused(">", "g > h", "1 > g")
-	refused(">=", "g >= h")
-	refused("between", "g BETWEEN h AND h", "g NOT BETWEEN h AND h", "1 BETWEEN g AND h", "b BETWEEN 0x00 AND g", "g BETWEEN 1 AND 2")
-	refused("greatest", "GREATEST(g, h)", "GREATEST(1, g)")
-	refused("least", "LEAST(g, h)")
-	refused("like", "g LIKE 'a'", "g NOT LIKE 'a'", "'a' LIKE g", "g LIKE 'a' ESCAPE '!'")
-	refused("+", "g + 1", "1 + g", point11+" + 1")
-	refused("-", "g - 1", "-g")
-	refused("*", "g * 1")
-	refused("/", "g / 1")
-	refused("DIV", "g DIV 1")
-	refused("%", "g % 2", "g MOD 2", "MOD(g, 2)")
-	refused("|", "g | 1", "1 | g")
-	refused("&", "g & 1", "g & h")
-	refused("^", "g ^ 1")
-	refused("~", "~g")
-	refused("<<", "g << 1", "1 << g")
-	refused(">>", "g >> 1")
-	refused("min", "MIN(g)", "MIN(g) OVER ()")
-	refused("max", "MAX(g)", "MAX(g) OVER (ORDER BY id)")
-	// The math functions, CONV, FORMAT, interval arithmetic and the numeric aggregates
-	// compute on every argument as a number.
-	refused("abs", "ABS(g)", "ABS(COALESCE(g, h))", "ABS((SELECT g FROM t WHERE id = 1))", "ABS(ST_GeomFromEWKB(NULL))")
-	refused("acos", "ACOS(g)")
-	refused("asin", "ASIN(g)")
-	refused("atan", "ATAN(g)", "ATAN(1, g)", "ATAN2(g, 1)")
-	refused("ceiling", "CEIL(g)", "CEILING(g)")
-	refused("cos", "COS(g)")
-	refused("cot", "COT(g)")
-	refused("degrees", "DEGREES(g)")
-	refused("exp", "EXP(g)")
-	refused("floor", "FLOOR(g)")
-	refused("ln", "LN(g)")
-	refused("log", "LOG(g)", "LOG(2, g)")
-	refused("log2", "LOG2(g)")
-	refused("log10", "LOG10(g)")
-	refused("pow", "POW(g, 2)", "POWER(2, g)")
-	refused("radians", "RADIANS(g)")
-	refused("rand", "RAND(g)")
-	refused("round", "ROUND(g)", "ROUND(1.5, g)")
-	refused("sign", "SIGN(g)")
-	refused("sin", "SIN(g)")
-	refused("sqrt", "SQRT(g)")
-	refused("tan", "TAN(g)")
-	refused("truncate", "TRUNCATE(g, 0)")
-	refused("conv", "CONV(g, 10, 2)", "CONV('10', g, 2)", "BIN(g)", "OCT(g)")
-	refused("format", "FORMAT(g, 2)", "FORMAT(1.5, 2, g)")
-	refused("date_add_interval", "g + INTERVAL 1 DAY", "INTERVAL 1 DAY + g", "'2020-01-01' - INTERVAL g DAY",
+	refused("g <= h")
+	refused("g > h", "1 > g")
+	refused("g >= h")
+	refused("g BETWEEN h AND h", "g NOT BETWEEN h AND h", "1 BETWEEN g AND h", "b BETWEEN 0x00 AND g", "g BETWEEN 1 AND 2")
+	refused("GREATEST(g, h)", "GREATEST(1, g)")
+	refused("LEAST(g, h)")
+	refused("g LIKE 'a'", "g NOT LIKE 'a'", "'a' LIKE g", "g LIKE 'a' ESCAPE '!'")
+	refused("g + 1", "1 + g", point11+" + 1")
+	refused("g - 1", "-g")
+	refused("g * 1")
+	refused("g / 1")
+	refused("g DIV 1")
+	refused("g % 2", "g MOD 2", "MOD(g, 2)")
+	refused("g | 1", "1 | g")
+	refused("g & 1", "g & h")
+	refused("g ^ 1")
+	refused("~g")
+	refused("g << 1", "1 << g")
+	refused("g >> 1")
+	refused("MIN(g)", "MIN(g) OVER ()")
+	refused("MAX(g)", "MAX(g) OVER (ORDER BY id)")
+	refused("ABS(g)", "ABS(COALESCE(g, h))", "ABS((SELECT g FROM t WHERE id = 1))", "ABS(ST_GeomFromEWKB(NULL))")
+	refused("ACOS(g)")
+	refused("ASIN(g)")
+	refused("ATAN(g)", "ATAN(1, g)", "ATAN2(g, 1)")
+	refused("CEIL(g)", "CEILING(g)")
+	refused("COS(g)")
+	refused("COT(g)")
+	refused("DEGREES(g)")
+	refused("EXP(g)")
+	refused("FLOOR(g)")
+	refused("LN(g)")
+	refused("LOG(g)", "LOG(2, g)")
+	refused("LOG2(g)")
+	refused("LOG10(g)")
+	refused("POW(g, 2)", "POWER(2, g)")
+	refused("RADIANS(g)")
+	refused("RAND(g)")
+	refused("ROUND(g)", "ROUND(1.5, g)")
+	refused("SIGN(g)")
+	refused("SIN(g)")
+	refused("SQRT(g)")
+	refused("TAN(g)")
+	refused("TRUNCATE(g, 0)")
+	refused("CONV(g, 10, 2)", "CONV('10', g, 2)", "BIN(g)", "OCT(g)")
+	refused("FORMAT(g, 2)", "FORMAT(1.5, 2, g)")
+	refused("g + INTERVAL 1 DAY", "INTERVAL 1 DAY + g", "'2020-01-01' - INTERVAL g DAY",
 		"DATE_ADD(g, INTERVAL 1 DAY)", "ADDDATE('2020-01-01', g)", "SUBDATE('2020-01-01', g)", "TIMESTAMPADD(DAY, 1, g)")
-	refused("sum", "SUM(g)", "SUM(DISTINCT g)", "SUM(g) OVER ()")
-	refused("avg", "AVG(g)", "AVG(g) OVER ()")
-	refused("std", "STD(g)", "STDDEV(g)", "STDDEV_POP(g)")
-	refused("stddev_samp", "STDDEV_SAMP(g)")
-	refused("variance", "VARIANCE(g)", "VAR_POP(g) OVER ()")
-	refused("var_samp", "VAR_SAMP(g)")
-	refused("json_arrayagg", "JSON_ARRAYAGG(g)", "JSON_ARRAYAGG(g) OVER ()")
-	refused("json_objectagg", "JSON_OBJECTAGG(id, g)", "JSON_OBJECTAGG(g, 1)")
-	// A quantified comparison is refused under its operator. MySQL 9.7.2 names the same
-	// operator in a select list, but, in a WHERE clause, max or min for ANY and SOME, and
-	// for ALL the operator it rewrites the comparison to, such as <= for > ALL.
-	refused("<", "1 < ANY (SELECT g FROM t)", "g < ANY (SELECT h FROM t)", "g < ANY (SELECT b FROM t)")
-	refused(">", "g > ALL (SELECT h FROM t)", "b > ANY (SELECT g FROM t)")
-	refused("<=", "g <= SOME (SELECT h FROM t)")
-	refused(">=", "g >= ANY (SELECT b FROM t)")
-	requireSQLError(t, tk, "SELECT id FROM t WHERE g < ANY (SELECT h FROM t)", sqlError{errno.ErrWrongArguments, "HY000", "Incorrect arguments to <"})
+	refused("SUM(g)", "SUM(DISTINCT g)", "SUM(g) OVER ()")
+	refused("AVG(g)", "AVG(g) OVER ()")
+	refused("STD(g)", "STDDEV(g)", "STDDEV_POP(g)")
+	refused("STDDEV_SAMP(g)")
+	refused("VARIANCE(g)", "VAR_POP(g) OVER ()")
+	refused("VAR_SAMP(g)")
+	refused("JSON_ARRAYAGG(g)", "JSON_ARRAYAGG(g) OVER ()")
+	refused("JSON_OBJECTAGG(id, g)", "JSON_OBJECTAGG(g, 1)")
+	refused("1 < ANY (SELECT g FROM t)", "g < ANY (SELECT h FROM t)", "g < ANY (SELECT b FROM t)")
+	refused("g > ALL (SELECT h FROM t)", "b > ANY (SELECT g FROM t)")
+	refused("g <= SOME (SELECT h FROM t)")
+	refused("g >= ANY (SELECT b FROM t)")
+	requireSQLError(t, tk, "SELECT id FROM t WHERE g < ANY (SELECT h FROM t)", sqlError{code: errno.ErrWrongArguments, state: "HY000"})
 	// The argument count is checked first.
 	requireSQLError(t, tk, "SELECT GREATEST(g) FROM t", sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"})
 
-	// The rest compares the bytes or does not order them, as in MySQL.
+	// Everything else uses the bare value.
 	tk.MustQuery("SELECT id, g = h, g <> h, g != h, g <=> h, g IN (h, g), g NOT IN (h), STRCMP(g, g), NULLIF(g, h) IS NULL, FIELD(g, h, g), " +
 		"INTERVAL(g, 1, 2), g REGEXP 'a', g IS TRUE, NOT g, g AND 1 FROM t ORDER BY id").Check(testkit.Rows(
 		"1 0 1 1 0 1 1 0 0 2 0 0 0 1 0",
@@ -491,24 +486,20 @@ func TestGeometryOrdering(t *testing.T) {
 	tk.MustQuery("SELECT ST_AsEWKB(g) < ST_AsEWKB(h) FROM t WHERE id = 1").Check(testkit.Rows("0"))
 	tk.MustQuery("SELECT CRC32(g) > 0, BIT_COUNT(g), LEFT('abc', g), FROM_UNIXTIME(g) IS NULL, CAST(g AS DECIMAL), CAST(g AS DOUBLE), COUNT(g) " +
 		"FROM t WHERE id = 1").Check(testkit.Rows("1 0  0 0 0 1"))
-	// A user variable holds a geometry's bare value, a binary string, as in MySQL 9.7.2.
+	// A user variable holds the bare value, a binary string.
 	tk.MustExec("SET @g = " + point11)
 	tk.MustQuery("SELECT @g < @g, @g + 1, GREATEST(@g, @g) = @g, (@a := g) + 1 FROM t WHERE id = 1").Check(testkit.Rows("0 1 1 1"))
-	refused("<", "@g < h", "(@a := g) < h")
+	refused("@g < h", "(@a := g) < h")
 
-	// A row holds a geometry as its bare value, so a row comparison answers, as in MySQL 9.7.2.
+	// A row comparison uses the bare value.
 	tk.MustQuery("SELECT (g, id) < (h, 3) FROM t WHERE id = 1").Check(testkit.Rows("0"))
-	// TiDB rewrites these into the operations above, so it refuses them where MySQL 9.7.2
-	// answers: <> ANY and = ALL over a geometry, which TiDB builds from MAX, and a CAST of a
-	// geometry to a number compared by BETWEEN.
-	refused("max", "g <> ANY (SELECT h FROM t)", "g = ALL (SELECT h FROM t)")
-	refused("between", "CAST(g AS DOUBLE) BETWEEN 1 AND 2")
-	// And the planner builds a CAST in SQL without the check, so a CAST of a geometry to an
-	// integer answers, where MySQL 9.7.2 refuses it with cast_as_signed, cast_as_unsigned and
-	// cast_as_year.
+	// TiDB only: refused, as TiDB rewrites them to MAX and BETWEEN; MySQL answers.
+	refused("g <> ANY (SELECT h FROM t)", "g = ALL (SELECT h FROM t)")
+	refused("CAST(g AS DOUBLE) BETWEEN 1 AND 2")
+	// TiDB only: answered, as the planner builds CAST without the check; MySQL refuses (1210).
 	tk.MustQuery("SELECT CAST(g AS SIGNED), CAST(g AS UNSIGNED), CAST(g AS YEAR) FROM t WHERE id = 1").Check(testkit.Rows("0 0 0"))
 
-	// ORDER BY sorts the bare value, SRID first, as MySQL 9.7.2 sorts its bytes.
+	// ORDER BY sorts the bare value, SRID first.
 	tk.MustExec("CREATE TABLE o (id INT PRIMARY KEY, g GEOMETRY)")
 	// POINT(-1 0), (0.5 0), (1 0), (2 0), (3 0) and (256 0).
 	tk.MustExec("INSERT INTO o VALUES (1, 0x000000000101000000000000000000F0BF0000000000000000), " +

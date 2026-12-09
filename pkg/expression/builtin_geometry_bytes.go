@@ -22,24 +22,34 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/geocodec"
+	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
 // InternalFuncGeometryToBare turns a stored geometry value into its bare value.
 const InternalFuncGeometryToBare = "geometry_to_bare"
 
-func isGeometryExpr(ctx BuildContext, e Expression) bool {
-	return e.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeGeometry
+// IsGeometry reports whether e is typed GEOMETRY. A parameter never is, and its GetType
+// builds a new type on every call.
+func IsGeometry(ctx EvalContext, e Expression) bool {
+	if c, ok := e.(*Constant); ok && c.ParamMarker != nil {
+		return false
+	}
+	tp := e.GetType(ctx)
+	return tp != nil && tp.GetType() == mysql.TypeGeometry
 }
 
-// WrapGeometryArgs wraps each GEOMETRY argument in geometry_to_bare, unless funcName is
-// in geometryFuncs, and reports whether it wrapped any.
+// WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
 	if _, ok := geometryFuncs[funcName]; ok {
 		return false
 	}
+	// IS NULL reads no byte.
+	if funcName == ast.IsNull {
+		return false
+	}
 	wrapped := false
 	for i, a := range args {
-		if isGeometryExpr(ctx, a) {
+		if IsGeometry(ctx.GetEvalCtx(), a) {
 			args[i] = BuildGeometryToBareFunction(ctx, a)
 			wrapped = true
 		}
@@ -47,9 +57,9 @@ func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool
 	return wrapped
 }
 
-// GeometryAsBytes wraps expr in geometry_to_bare if it is typed GEOMETRY.
-func GeometryAsBytes(ctx BuildContext, expr Expression) Expression {
-	if isGeometryExpr(ctx, expr) {
+// ToBareIfGeometry wraps expr in geometry_to_bare if it is typed GEOMETRY.
+func ToBareIfGeometry(ctx BuildContext, expr Expression) Expression {
+	if IsGeometry(ctx.GetEvalCtx(), expr) {
 		return BuildGeometryToBareFunction(ctx, expr)
 	}
 	return expr
@@ -86,6 +96,8 @@ func (c *geometryToBareFunctionClass) getFunction(ctx BuildContext, args []Expre
 	bf.tp.SetCharset(charset.CharsetBin)
 	bf.tp.SetCollate(charset.CollationBin)
 	bf.tp.AddFlag(mysql.BinaryFlag)
+	bf.SetCharsetAndCollation(charset.CharsetBin, charset.CollationBin)
+	bf.SetCoercibility(args[0].Coercibility())
 	return &builtinGeometryToBareSig{bf}, nil
 }
 
@@ -108,10 +120,11 @@ func (b *builtinGeometryToBareSig) evalString(ctx EvalContext, row chunk.Row) (s
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if len(s) == 0 || s[0] != geocodec.Version1 {
-		return "", false, errors.Trace(geocodec.ErrUnsupportedVersion)
+	bare, err := geocodec.StoredToBare(hack.Slice(s))
+	if err != nil {
+		return "", false, errors.Trace(err)
 	}
-	return s[1:], false, nil
+	return string(hack.String(bare)), false, nil
 }
 
 func (b *builtinGeometryToBareSig) vectorized() bool {

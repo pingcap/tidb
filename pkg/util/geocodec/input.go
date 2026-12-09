@@ -17,19 +17,16 @@ package geocodec
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
 )
 
 const byteOrderBig byte = 0
 
-// convertInput converts client WKB, or EWKB if ewkb, into the stored format, for CheckBare's
-// rules to check next. Each geometry may be big-endian; Z and M may be ISO type codes or
-// EWKB flags; type codes are 1 to 7; an EWKB SRID is allowed on the root only and moves
-// into the prefix. POINT EMPTY's NaNs become emptyPointNaN, and every ring must be closed.
+// convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
+// ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := inputConverter{in: in, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
+	c := inputConverter{cursor: cursor{buf: in}, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
 	c.out[0] = Version1
-	if err := c.geometry(1, anyType, dimsXY); err != nil {
+	if err := c.geometry(1); err != nil {
 		return nil, err
 	}
 	if c.pos != len(in) {
@@ -39,19 +36,9 @@ func convertInput(in []byte, ewkb bool) ([]byte, error) {
 }
 
 type inputConverter struct {
-	in   []byte
-	pos  int
+	cursor
 	ewkb bool
 	out  []byte
-}
-
-func (c *inputConverter) next(n int) ([]byte, error) {
-	if n > len(c.in)-c.pos {
-		return nil, ErrInvalid
-	}
-	b := c.in[c.pos : c.pos+n]
-	c.pos += n
-	return b, nil
 }
 
 func (c *inputConverter) uint32(big bool) (uint32, error) {
@@ -65,14 +52,13 @@ func (c *inputConverter) uint32(big bool) (uint32, error) {
 	return binary.LittleEndian.Uint32(b), nil
 }
 
-// count copies an element count whose elements, minSize bytes or more each, must fit in
-// the rest of the input.
+// count copies a count of elements of minSize bytes or more, which must fit in the input.
 func (c *inputConverter) count(big bool, minSize int) (int, error) {
 	n, err := c.uint32(big)
 	if err != nil {
 		return 0, err
 	}
-	if uint64(n)*uint64(minSize) > uint64(len(c.in)-c.pos) {
+	if uint64(n)*uint64(minSize) > uint64(len(c.buf)-c.pos) {
 		return 0, ErrInvalid
 	}
 	c.out = binary.LittleEndian.AppendUint32(c.out, n)
@@ -103,7 +89,8 @@ func splitInputType(word uint32) (typ GeomType, d dims, hasSRID, ok bool) {
 	return typ, dims(word / 1000), false, word < 4000 && typ >= TypePoint && typ <= TypeGeometryCollection
 }
 
-func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) error {
+// Same walk as validator.geometry, plus conversion; separate to keep column writes fast.
+func (c *inputConverter) geometry(depth int) error {
 	if depth > MaxDepth {
 		return ErrTooDeep
 	}
@@ -120,12 +107,8 @@ func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) err
 		return err
 	}
 	typ, d, hasSRID, ok := splitInputType(word)
-	// WKB refuses an EWKB SRID: EWKB on 4326 is longitude first, which ST_GeomFromWKB,
-	// following the SRS axis order, would read swapped. ST_GeomFromEWKB takes it.
+	// Only EWKB takes an SRID: WKB on 4326 is read in SRS axis order, EWKB longitude first.
 	if !ok || hasSRID && (depth > 1 || !c.ewkb) {
-		return ErrInvalid
-	}
-	if depth > 1 && (d != parentDims || want != anyType && typ != want) {
 		return ErrInvalid
 	}
 	if hasSRID {
@@ -140,12 +123,7 @@ func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) err
 	size := d.size()
 	switch typ {
 	case TypePoint:
-		start := len(c.out)
-		if err := c.floats(big, size/8); err != nil {
-			return err
-		}
-		canonicalEmptyPoint(c.out[start:])
-		return nil
+		return c.floats(big, size/8)
 	case TypeLineString:
 		_, err := c.sequence(big, size)
 		return err
@@ -170,7 +148,7 @@ func (c *inputConverter) geometry(depth int, want GeomType, parentDims dims) err
 		return err
 	}
 	for range n {
-		if err := c.geometry(depth+1, memberTypeOf(typ), d); err != nil {
+		if err := c.geometry(depth + 1); err != nil {
 			return err
 		}
 	}
@@ -185,18 +163,6 @@ func (c *inputConverter) sequence(big bool, size int) (int, error) {
 	}
 	start := len(c.out)
 	return start, c.floats(big, n*size/8)
-}
-
-// canonicalEmptyPoint rewrites all-NaN coordinates to emptyPointNaN.
-func canonicalEmptyPoint(coords []byte) {
-	for i := 0; i < len(coords); i += 8 {
-		if !math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(coords[i:]))) {
-			return
-		}
-	}
-	for i := 0; i < len(coords); i += 8 {
-		binary.LittleEndian.PutUint64(coords[i:], emptyPointNaN)
-	}
 }
 
 func (d dims) flags() uint32 {

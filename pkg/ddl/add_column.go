@@ -423,6 +423,9 @@ func CreateNewColumn(ctx sessionctx.Context, schema *model.DBInfo, spec *ast.Alt
 			if err := verifyColumnGenerationSingle(duplicateColNames, cols, spec.Position); err != nil {
 				return nil, errors.Trace(err)
 			}
+			if err := checkGeneratedColumnExprs(ctx.GetExprCtx(), schema.Name, t.Meta(), option.Expr); err != nil {
+				return nil, errors.Trace(err)
+			}
 		}
 		// Specially, since sequence has been supported, if a newly added column has a
 		// sequence nextval function as it's default value option, it won't fill the
@@ -737,8 +740,12 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 					return nil, nil, errors.Trace(err)
 				}
 			case ast.ColumnOptionGenerated:
+				normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), v.Expr)
+				if err != nil {
+					return nil, nil, errors.Trace(err)
+				}
 				sb.Reset()
-				err = v.Expr.Restore(restoreCtx)
+				err = normalizedExpr.Restore(restoreCtx)
 				if err != nil {
 					return nil, nil, errors.Trace(err)
 				}
