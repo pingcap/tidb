@@ -537,6 +537,11 @@ impl StatementLifecycle<'_> {
     fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
         let transactions = std::sync::Arc::clone(self.txn.transactions());
+        // Go `txnManager.OnStmtStart`'s event, before the provider's.
+        if let Some(node) = node.filter(|_| !retry && self.txn.provider().is_some()) {
+            let sql = String::from_utf8_lossy(node.original_text());
+            self.txn.events_mut().on_stmt_start(&sql, self.session.vars.enable_redact_log());
+        }
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
@@ -1128,6 +1133,10 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if let Some(error) = finish_stmt_error(self.session) {
             return Err(error);
         }
+        // Go `finishStmt`: `StmtCommit` of a valid transaction.
+        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
+            self.txn.events_mut().on_stmt_commit();
+        }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
             // transaction, `session.CommitTxn` -> `session.doCommitWithRetry`.
@@ -1145,9 +1154,20 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     fn rollback_failed_statement(&mut self, committing: bool, savepoint: BufferCheckpoint) {
         // Go `autoCommitAfterStmt`: a statement that failed outside a
         // transaction is rolled back under `session.RollbackTxn`.
-        let _rollback_txn = (!committing && self.txn.explicit().is_none() && !self.session.in_transaction())
-            .then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
+        // Go `finishStmt`: `StmtRollback` of a valid transaction.
+        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
+            self.txn.events_mut().on_stmt_rollback();
+        }
+        let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
+        let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
+        let start_ts = self.session.txn_ctx_start_ts();
         self.txn.rollback_implicit();
+        if rollback_txn {
+            // Go `RollbackTxn`'s `OnTxnEnd`.
+            let vars = self.session.vars();
+            let (threshold, conn) = (vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0));
+            self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+        }
         // Cancel the client's active fair scope. Ordinary locks remain
         // transaction-owned, following Go StmtRollback.
         if self.txn.explicit().is_some() {

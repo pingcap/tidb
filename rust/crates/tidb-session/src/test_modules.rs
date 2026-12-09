@@ -162,6 +162,8 @@ mod tests_show;
 mod tests_show_admin;
 mod tests_skew_distinct_agg;
 mod tests_slow_log;
+#[cfg(test)]
+mod tests_txnmanager;
 mod tests_sql_mode_scanner;
 mod tests_statement_rollback;
 mod tests_stmt_ctx_build;

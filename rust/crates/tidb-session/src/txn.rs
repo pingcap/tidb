@@ -362,6 +362,11 @@ impl Session {
         }
     }
 
+    /// Go `TxnCtx.StartTS` of the transaction now ending.
+    pub(crate) fn txn_ctx_start_ts(&self) -> u64 {
+        u64::try_from(self.vars.current_tso.value()).unwrap_or(0)
+    }
+
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
         self.vars

@@ -377,6 +377,12 @@ pub struct NodeConn {
 }
 
 impl NodeConn {
+    /// Go `txnManager.events` of this connection's transaction manager.
+    #[cfg(test)]
+    pub(crate) fn txn_events_for_test(&self) -> &crate::txn_manager::TxnEvents {
+        self.txn.events()
+    }
+
     /// Go `sessiontxn.GetTxnManager(sctx)`.
     pub(crate) fn txn_manager(&self) -> &TxnManager {
         &self.txn
@@ -1917,6 +1923,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go builds a fresh statement context per statement: the previous
         // statement's counts and any file exchange it left unfinished end here.
         self.node.ok_packet = WriteOutcome::default();
+        self.node.txn.events_mut().begin_stmt();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
         self.session.decide_autocommit_statement_txn_mode(stmt);
         self.node.parked_local_infile = None;
@@ -1988,6 +1995,8 @@ impl<'s> ClusterServerSession<'s> {
             // Go `runStmt`'s `updateTelemetryMetric` after `Exec`, and
             // `ExecuteStmt`'s count when it succeeded.
             self.session.update_telemetry_metric();
+            // Go `ExecuteStmt`'s deferred `OnStmtEnd`.
+            self.node.txn.events_mut().on_stmt_end();
             controlled?;
             self.session.count_executed_statement();
             return Ok(Executed::Done(WriteOutcome::default()));
@@ -2021,6 +2030,8 @@ impl<'s> ClusterServerSession<'s> {
             self.session.update_telemetry_metric();
             outcome
         });
+        // Go `ExecuteStmt`'s deferred `OnStmtEnd`.
+        self.node.txn.events_mut().on_stmt_end();
         match executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();
@@ -2168,6 +2179,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go builds a fresh statement context per statement, so the previous
         // statement's counts (`session.AffectedRows`) end here.
         self.node.ok_packet = WriteOutcome::default();
+        self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
@@ -3025,6 +3037,9 @@ impl<'s> ClusterServerSession<'s> {
         let shape = self.session.statement_read_shape_bound(stmt);
         self.session.on_stmt_start(stmt);
         self.lifecycle().on_provider_stmt_start(stmt)?;
+        // Go `ExecuteStmt`'s deferred `OnStmtEnd`: a query's ExecuteStmt
+        // returns its record set before the rows are read.
+        self.node.txn.events_mut().on_stmt_end();
         let telemetry = self.session.statement_telemetry();
         // Go `ExecuteStmt` compiles a locking SELECT once; its
         // `handlePessimisticLockError` re-opens the compiled plan.

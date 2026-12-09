@@ -304,9 +304,29 @@ pub struct TxnManager {
     /// Go `doCommitWithRetry`'s `isPipelined` of the implicit transaction
     /// last ended, which no retry replays.
     implicit_txn_pipelined: bool,
+    /// Go `txnManager`'s slow transaction log events.
+    events: TxnEvents,
 }
 
 impl TxnManager {
+    /// Go `txnManager`'s slow transaction log events.
+    pub(crate) fn events_mut(&mut self) -> &mut TxnEvents {
+        &mut self.events
+    }
+
+    /// Go `txnManager`'s slow transaction log events.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &TxnEvents {
+        &self.events
+    }
+
+    /// Go `OnTxnEnd`'s events for the transaction that started at
+    /// `start_ts` (Go `TxnCtx.StartTS`).
+    fn on_txn_end(&mut self, session: &Session, start_ts: u64) {
+        let vars = session.vars();
+        self.events.on_txn_end(vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0), start_ts);
+    }
+
     /// Go `LazyTxn.GoString`.
     pub fn go_string(&self) -> String {
         match self.explicit() {
@@ -337,6 +357,7 @@ impl TxnManager {
             could_retry: false,
             autocommit_txn_bytes: 0,
             implicit_txn_pipelined: false,
+            events: TxnEvents::default(),
         }
     }
 
@@ -433,6 +454,18 @@ impl TxnManager {
     ///   activation), or an autocommit statement's implicit one;
     /// * `WithReplaceProvider`: a statement's `AS OF` read.
     pub fn enter_new_txn(
+        &mut self,
+        session: &Session,
+        request: &EnterNewTxnRequest,
+        inputs: EnterNewTxnInputs<'_>,
+    ) -> Result<(), SqlQueryError> {
+        self.enter_new_provider(session, request, inputs)?;
+        // Go `EnterNewTxn`: `resetEvents`, `recordEvent("enter txn")`.
+        self.events.on_enter_txn();
+        Ok(())
+    }
+
+    fn enter_new_provider(
         &mut self,
         session: &Session,
         request: &EnterNewTxnRequest,
@@ -970,6 +1003,15 @@ impl TxnManager {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
         }
+        // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
+        let start_ts = session.txn_ctx_start_ts();
+        let outcome = self.commit_autocommit_txn(session, hooks);
+        self.on_txn_end(session, start_ts);
+        outcome
+    }
+
+    /// Go `CommitTxn` of an autocommit statement's transaction.
+    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
         let transaction = self.take_implicit();
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
@@ -1069,7 +1111,10 @@ impl TxnManager {
         session: &mut Session,
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
+        let start_ts = session.txn_ctx_start_ts();
         let result = self.commit_once(session, hooks);
+        // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
+        self.on_txn_end(session, start_ts);
         // Go COMMIT's `FinishExecuteStmt` after `CommitTxn` ran.
         session.finish_txn_fair_locking(false);
         result
@@ -1177,6 +1222,14 @@ impl TxnManager {
     /// Drops the explicit transaction without publishing anything, along with
     /// every write it staged (Go `RollbackTxn`).
     pub fn rollback(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
+        // Go `RollbackTxn`'s `OnTxnEnd`, at its end.
+        let start_ts = session.txn_ctx_start_ts();
+        let result = self.rollback_explicit(session);
+        self.on_txn_end(session, start_ts);
+        result
+    }
+
+    fn rollback_explicit(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
         session.reset_txn_fair_locking();
         session.clear_table_delta();
         session.current_tso().clear();
@@ -1339,4 +1392,197 @@ fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) 
         return Err(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}"));
     }
     Ok(())
+}
+
+/// Go `maxDeferredSQLBytes`: the raw SQL a transaction keeps for redaction
+/// deferred to the slow transaction log.
+const MAX_DEFERRED_SQL_BYTES: usize = 64 * 1024;
+
+/// Go `txnManager`'s slow transaction log state: `events`,
+/// `deferredSQLBytes`, `lastInstant` and `enterTxnInstant`. A session keeps
+/// it beside its transaction context, where Go's hooks fire.
+#[derive(Debug, Default)]
+pub(crate) struct TxnEvents {
+    events: Vec<TxnEvent>,
+    deferred_sql_bytes: usize,
+    /// Go `lastInstant`; `None` is Go's zero time.
+    last_instant: Option<std::time::Instant>,
+    /// Go `enterTxnInstant`; `None` is Go's zero time, also standing for
+    /// Go's nil `events`.
+    enter_txn_instant: Option<std::time::Instant>,
+    /// Whether this statement's `OnStmtStart` event is recorded: Go starts
+    /// a statement once in `ExecuteStmt`, where a query here starts its
+    /// provider again when it opens.
+    stmt_started: bool,
+}
+
+/// Go `event`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TxnEvent {
+    event: String,
+    duration: std::time::Duration,
+    /// Go `redactMode`: the `tidb_redact_log` mode the event's SQL is
+    /// normalized with when logged; empty when it is already final.
+    redact_mode: String,
+}
+
+/// Go `time.Since` of a zero `time.Time`: `maxDuration`.
+fn since(instant: Option<std::time::Instant>) -> std::time::Duration {
+    instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| instant.elapsed())
+}
+
+/// Go `parser.Normalize(sql, redact)`: `""` and `OFF` leave the SQL as is,
+/// `MARKER` marks literals, anything else replaces them.
+fn normalize_for_redact(sql: &str, redact: &str) -> String {
+    let mode = if redact.is_empty() || redact == tidb_vardef::tidb_vars::OFF {
+        tidb_parser::RedactMode::Disabled
+    } else if redact == tidb_vardef::tidb_vars::MARKER {
+        tidb_parser::RedactMode::Marker
+    } else {
+        tidb_parser::RedactMode::Enabled
+    };
+    tidb_parser::normalize(sql, mode)
+}
+
+impl TxnEvent {
+    /// Go `event.MarshalLogObject`: the SQL of a deferred event is
+    /// normalized now, with the mode it was recorded under.
+    fn log_object(&self) -> tidb_log::Value {
+        tidb_log::Value::Object(vec![
+            tidb_log::Field::new("event", tidb_log::Value::Str(self.logged_event())),
+            tidb_log::Field::new(
+                "gap",
+                tidb_log::Value::Duration(i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX)),
+            ),
+        ])
+    }
+}
+
+impl TxnEvent {
+    /// The `event` field Go's `MarshalLogObject` writes.
+    pub(crate) fn logged_event(&self) -> String {
+        if self.redact_mode.is_empty() {
+            self.event.clone()
+        } else {
+            normalize_for_redact(&self.event, &self.redact_mode)
+        }
+    }
+
+    /// Go `event.event`, as recorded.
+    #[cfg(test)]
+    pub(crate) fn event(&self) -> &str {
+        &self.event
+    }
+
+    /// Go `event.redactMode`.
+    #[cfg(test)]
+    pub(crate) fn redact_mode(&self) -> &str {
+        &self.redact_mode
+    }
+}
+
+impl TxnEvents {
+    /// Go `txnManager.events`.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &[TxnEvent] {
+        &self.events
+    }
+
+    /// Go `recordEvent`.
+    fn record_event(&mut self, name: String) -> &mut TxnEvent {
+        if self.enter_txn_instant.is_none() {
+            self.reset_events();
+        }
+        self.events.push(TxnEvent { event: name, duration: since(self.last_instant), redact_mode: String::new() });
+        self.last_instant = Some(std::time::Instant::now());
+        self.events.last_mut().expect("just pushed")
+    }
+
+    /// Go `resetEvents`.
+    fn reset_events(&mut self) {
+        self.events.clear();
+        self.deferred_sql_bytes = 0;
+        self.enter_txn_instant = Some(std::time::Instant::now());
+    }
+
+    /// Go `EnterNewTxn`'s events.
+    pub(crate) fn on_enter_txn(&mut self) {
+        self.reset_events();
+        self.record_event("enter txn".to_owned());
+    }
+
+    /// Go `OnStmtStart`'s event: the statement's original text, whose
+    /// redaction (`tidb_redact_log` = `mode`) waits for the log while the
+    /// transaction's budget holds it.
+    pub(crate) fn on_stmt_start(&mut self, sql: &str, mode: &str) {
+        if std::mem::replace(&mut self.stmt_started, true) {
+            return;
+        }
+        let deferred_sql_bytes = self.deferred_sql_bytes;
+        let event = self.record_event(sql.to_owned());
+        if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
+            return;
+        }
+        if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
+            // Normalized eagerly once the budget cannot fit the statement;
+            // an empty mode keeps MARKER output from being normalized again.
+            event.event = normalize_for_redact(sql, mode);
+        } else {
+            event.redact_mode = mode.to_owned();
+            self.deferred_sql_bytes += sql.len();
+        }
+    }
+
+    /// A new statement, whose `OnStmtStart` is still to come.
+    pub(crate) fn begin_stmt(&mut self) {
+        self.stmt_started = false;
+    }
+
+    /// Go `OnStmtEnd`.
+    pub(crate) fn on_stmt_end(&mut self) {
+        self.record_event("stmt end".to_owned());
+    }
+
+    /// Go `OnStmtCommit`'s event.
+    pub(crate) fn on_stmt_commit(&mut self) {
+        self.record_event("stmt commit".to_owned());
+    }
+
+    /// Go `OnStmtRollback`'s event.
+    pub(crate) fn on_stmt_rollback(&mut self) {
+        self.record_event("stmt rollback".to_owned());
+    }
+
+    /// Go `OnTxnEnd`'s events: a transaction that took at least
+    /// `threshold_ms` (when set) is logged with them, and the raw SQL kept
+    /// for redaction is released.
+    pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) {
+        self.events.push(TxnEvent {
+            event: "txn end".to_owned(),
+            duration: since(self.last_instant),
+            redact_mode: String::new(),
+        });
+        let duration = since(self.enter_txn_instant);
+        if threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
+            tidb_logutil::bg_logger().info(
+                "slow transaction",
+                &[
+                    tidb_log::Field::new(
+                        "duration",
+                        tidb_log::Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)),
+                    ),
+                    tidb_log::Field::new("conn", tidb_log::Value::U64(conn)),
+                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
+                    tidb_log::Field::new(
+                        "events",
+                        tidb_log::Value::Array(self.events.iter().map(TxnEvent::log_object).collect()),
+                    ),
+                ],
+            );
+        }
+        // Go `clear(m.events)`: the raw SQL kept for lazy redaction goes.
+        self.events.clear();
+        self.deferred_sql_bytes = 0;
+        self.last_instant = Some(std::time::Instant::now());
+    }
 }

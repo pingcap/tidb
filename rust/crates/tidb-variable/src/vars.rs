@@ -587,6 +587,9 @@ pub struct SessionVars {
     /// Go's typed `SessionVars.EnableRedactLog`, written by both the
     /// `SetSession` and the `SetGlobal` hook of `tidb_redact_log`.
     enable_redact_log: String,
+    /// Go `SessionVars.SlowTxnThreshold`, in milliseconds, maintained by the
+    /// `tidb_slow_txn_log_threshold` `SetSession` hook.
+    slow_txn_threshold: u64,
     /// Go's typed `SessionVars.TiFlashMaxBytesBeforeExternalJoin`, maintained
     /// by the corresponding TiFlash threshold `SetSession` hook.
     ti_flash_max_bytes_before_ext_join: i64,
@@ -1263,6 +1266,7 @@ impl Default for SessionVars {
             enable_mview: tidb_vardef::defaults::DEF_TIDB_MVIEW_ENABLE,
             enable_full_outer_join: tidb_vardef::defaults::DEF_TIDB_ENABLE_FULL_OUTER_JOIN,
             enable_redact_log: tidb_vardef::defaults::DEF_TIDB_REDACT_LOG.to_owned(),
+            slow_txn_threshold: tidb_logutil::DEFAULT_SLOW_TXN_THRESHOLD,
             ti_flash_max_bytes_before_ext_join:
                 tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN,
             ti_flash_max_bytes_before_ext_agg:
@@ -1780,6 +1784,21 @@ impl SessionVars {
     #[must_use]
     pub fn enable_redact_log(&self) -> &str {
         &self.enable_redact_log
+    }
+
+    /// Go `SessionVars.SlowTxnThreshold`, in milliseconds; 0 disables the
+    /// slow transaction log.
+    #[must_use]
+    pub fn slow_txn_threshold(&self) -> u64 {
+        self.slow_txn_threshold
+    }
+
+    /// Go `TiDBSlowTxnLogThreshold`'s `SetSession`:
+    /// `s.SlowTxnThreshold = TidbOptUint64(val, logutil.DefaultSlowTxnThreshold)`.
+    pub(crate) fn set_session_tidb_slow_txn_log_threshold(&mut self, value: &str) -> Result<(), VarError> {
+        self.slow_txn_threshold =
+            crate::varsutil::tidb_opt_uint64(value, tidb_logutil::DEFAULT_SLOW_TXN_THRESHOLD);
+        Ok(())
     }
 
     /// Go `TiDBRedactLog`'s `SetGlobal` hook: the session that sets the
