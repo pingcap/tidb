@@ -867,8 +867,8 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	if riskSelection.enabled || sessVars.StmtCtx.EnableOptimizerDebugTrace {
 		cboRisk := core.AssessPhysicalPlanRisk(bestPlan)
 		candidate, decision := riskSelection.resolve(bestPlan, bestCost, cboRisk, !inBinding,
-			sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint)
-		if sessVars.StmtCtx.EnableOptimizerDebugTrace {
+			sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint, sessVars.StmtCtx.EnableOptimizerDebugTrace)
+		if decision != nil {
 			debugtrace.RecordAnyValuesWithNames(sctx, "Risk selection", decision)
 		}
 		if candidate != nil {

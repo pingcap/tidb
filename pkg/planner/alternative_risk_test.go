@@ -32,25 +32,28 @@ func TestAlternativeRiskSelection(t *testing.T) {
 	plan := core.PhysicalTableDual{}.Init(ctx, nil, 0)
 	s := &alternativeRiskSelection{enabled: true, hasLockClause: true, mpp: &alternativeRiskCandidate{cost: 1e12}}
 	for _, signals := range [][]core.PlanRiskSignal{nil, {{Kind: "cross_engine_index_probe"}}} {
-		p, decision := s.resolve(plan, 1, core.PhysicalPlanRisk{Signals: signals}, false, false)
+		p, decision := s.resolve(plan, 1, core.PhysicalPlanRisk{Signals: signals}, false, false, true)
 		require.Nil(t, p)
 		require.Equal(t, "cbo_risk_not_triggered", decision["reason"])
 	}
 	risk := core.PhysicalPlanRisk{Risk: true}
-	p, decision := s.resolve(plan, 1, risk, false, true)
+	p, decision := s.resolve(plan, 1, risk, false, true, true)
 	require.Nil(t, p)
 	require.Equal(t, "storage_hint", decision["reason"])
-	p, decision = s.resolve(plan, 1, risk, false, false)
+	p, decision = s.resolve(plan, 1, risk, false, false, true)
 	require.Same(t, s.mpp, p)
 	require.Equal(t, "experimental_v3_risk_to_mpp", decision["reason"])
+	p, decision = s.resolve(plan, 1, risk, false, false, false)
+	require.Same(t, s.mpp, p)
+	require.Nil(t, decision)
 	for _, invalid := range []float64{0, -1, math.Inf(1), math.NaN()} {
 		s.mpp.cost = invalid
-		p, decision = s.resolve(plan, 1, risk, false, false)
+		p, decision = s.resolve(plan, 1, risk, false, false, true)
 		require.Nil(t, p)
 		require.Equal(t, "invalid_mpp_cost", decision["reason"])
 	}
 	s.mpp = nil
-	p, decision = s.resolve(plan, 1, risk, false, false)
+	p, decision = s.resolve(plan, 1, risk, false, false, true)
 	require.Nil(t, p)
 	require.Equal(t, "no_eligible_mpp", decision["reason"])
 }
@@ -114,7 +117,7 @@ func TestAlternativeRiskOrderedScanResolve(t *testing.T) {
 			if tc.change != nil {
 				tc.change(s, sv, &outside, &hint)
 			}
-			p, decision := s.resolve(plan, 50, risk, outside, hint)
+			p, decision := s.resolve(plan, 50, risk, outside, hint, true)
 			require.Equal(t, tc.reason, decision["reason"])
 			if tc.name == "above_2x" {
 				require.Same(t, s.mpp, p)
@@ -146,16 +149,50 @@ func CheckOrderedScanPreviousCandidate(t *testing.T, tikv, mpp base.PhysicalPlan
 		{math.Nextafter(pressure/2, 0), "ordered_scan_pressure_to_mpp"},
 	} {
 		s := &alternativeRiskSelection{enabled: true, mpp: &alternativeRiskCandidate{plan: mpp, cost: tc.cost}}
-		p, decision := s.resolve(tikv, cboCost, risk, true, false)
+		p, decision := s.resolve(tikv, cboCost, risk, true, false, true)
 		require.Equal(t, tc.reason, decision["reason"])
 		require.Equal(t, pressure, decision["tikv_pressure_cost"])
 		require.Equal(t, false, decision["search_requested"])
 		if tc.cost < pressure/2 {
 			require.Same(t, s.mpp, p)
+			require.Equal(t, "mpp", decision["selected_source"])
+			pNoTrace, nilDecision := s.resolve(tikv, cboCost, risk, true, false, false)
+			require.Same(t, s.mpp, pNoTrace)
+			require.Nil(t, nilDecision)
 		} else {
 			require.Nil(t, p)
+			require.Equal(t, "cbo", decision["selected_source"])
 		}
 	}
+	// Verify every guard blocks the exact candidate that otherwise switches.
+	switchableCost := math.Nextafter(pressure/2, 0)
+	sv := tikv.SCtx().GetSessionVars()
+	prevVer := sv.CostModelVersion
+	t.Cleanup(func() { sv.CostModelVersion = prevVer })
+	for _, guard := range []struct {
+		name, reason string
+		outside      bool
+		hint         bool
+		lock         bool
+		costModelVer int
+	}{
+		{"storage_hint", "storage_hint", true, true, false, 2},
+		{"binding", "binding", false, false, false, 2},
+		{"locking_read", "locking_read", true, false, true, 2},
+		{"cost_model_unsupported", "cost_model_unsupported", true, false, false, 1},
+	} {
+		sv.CostModelVersion = guard.costModelVer
+		s := &alternativeRiskSelection{
+			enabled:       true,
+			hasLockClause: guard.lock,
+			mpp:           &alternativeRiskCandidate{plan: mpp, cost: switchableCost},
+		}
+		p, decision := s.resolve(tikv, cboCost, risk, guard.outside, guard.hint, true)
+		require.Nil(t, p, guard.name)
+		require.Equal(t, "cbo", decision["selected_source"], guard.name)
+		require.Equal(t, guard.reason, decision["reason"], guard.name)
+	}
+	sv.CostModelVersion = prevVer
 }
 
 func TestAlternativeRiskGates(t *testing.T) {

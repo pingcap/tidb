@@ -117,9 +117,9 @@ func (s *alternativeRiskSelection) requestOrderedScanSearch(plan base.PhysicalPl
 	return true
 }
 
-// resolve returns the final risk override and its trace without changing either plan.
+// resolve returns the final risk override and optional trace without changing either plan.
 func (s *alternativeRiskSelection) resolve(
-	bestPlan base.PhysicalPlan, bestCost float64, cboRisk core.PhysicalPlanRisk, outsideBinding, hasStoreTypeHint bool,
+	bestPlan base.PhysicalPlan, bestCost float64, cboRisk core.PhysicalPlanRisk, outsideBinding, hasStoreTypeHint, withTrace bool,
 ) (*alternativeRiskCandidate, map[string]any) {
 	signal, search := orderedScanSignal(cboRisk), s.orderedSearch
 	cboCost, risk := bestCost, cboRisk.Risk
@@ -129,7 +129,7 @@ func (s *alternativeRiskSelection) resolve(
 	if search != nil {
 		signal, cboCost, risk, readRows = &search.signal, search.cost, search.signal.Risk, search.readRows
 		pressureCost, pressureOK = search.pressureCost, search.pressureOK
-	} else {
+	} else if withTrace {
 		readRows = core.EstimatePhysicalPlanReadRows(bestPlan)
 	}
 	ordinarySwitched := search != nil && s.mpp != nil && s.mpp.plan == bestPlan && s.mpp.cost < search.cost
@@ -175,6 +175,9 @@ func (s *alternativeRiskSelection) resolve(
 		}
 	}
 
+	if !withTrace {
+		return candidate, nil
+	}
 	selectedSource := "cbo"
 	if candidate != nil || ordinarySwitched {
 		selectedSource = "mpp"
