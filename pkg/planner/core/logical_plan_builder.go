@@ -6049,6 +6049,18 @@ func (b *PlanBuilder) buildSemiJoin(outerPlan, innerPlan base.LogicalPlan, onCon
 			joinPlan.JoinType = base.SemiJoin
 		}
 	}
+	// A semi join outputs the outer rows unchanged, so redundant columns of a
+	// USING/NATURAL join below it must stay resolvable by name above it, for example
+	// by a later subquery predicate, the select list or GROUP BY.
+	if fullSchema, fullNames := findJoinFullSchema(outerPlan); fullSchema != nil {
+		joinPlan.FullSchema = fullSchema.Clone()
+		joinPlan.FullNames = make(types.NameSlice, len(fullNames), len(fullNames)+1)
+		copy(joinPlan.FullNames, fullNames)
+		if asScalar {
+			joinPlan.FullSchema.Append(joinPlan.Schema().Columns[joinPlan.Schema().Len()-1])
+			joinPlan.FullNames = append(joinPlan.FullNames, types.EmptyName)
+		}
+	}
 	if b.ctx.GetSessionVars().EnableAlternativeLogicalPlans &&
 		!forceRewrite &&
 		!b.ctx.GetSessionVars().EnableSemiJoinRewrite &&

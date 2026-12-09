@@ -932,3 +932,22 @@ execute _ldbstmt;
 drop database if exists lock_db1;
 drop database if exists lock_db2;
 deallocate prepare _ldbstmt;
+
+# Issue74397: redundant JOIN ... USING columns stay resolvable after a subquery predicate
+drop table if exists i74397_p, i74397_tr, i74397_tt, i74397_t;
+create table i74397_p (id bigint unsigned primary key);
+create table i74397_tr (object_id bigint unsigned, term_taxonomy_id bigint unsigned, primary key (object_id, term_taxonomy_id));
+create table i74397_tt (term_taxonomy_id bigint unsigned primary key, term_id bigint unsigned);
+create table i74397_t (term_id bigint unsigned primary key, name varchar(20));
+insert into i74397_p values (10), (19), (20), (21), (30);
+insert into i74397_tr values (10,16), (19,41), (19,43), (20,41), (21,42), (21,43), (30,41), (30,99);
+insert into i74397_tt values (16,16), (27,27), (41,41), (42,42), (43,43);
+insert into i74397_t select term_id, concat('t', term_id) from i74397_tt;
+select terms.term_id, count(distinct p.id) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where p.id not in (select object_id from i74397_tr where term_taxonomy_id = 27) and p.id in (select object_id from i74397_tr where term_taxonomy_id = 41) and terms.term_id in (41, 42, 43) group by terms.term_id order by terms.term_id;
+select terms.term_id, count(distinct p.id) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where p.id in (select object_id from i74397_tr where term_taxonomy_id = 41) and p.id not in (select object_id from i74397_tr where term_taxonomy_id = 27) group by terms.term_id order by terms.term_id;
+select terms.term_id, count(*) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where not exists (select 1 from i74397_tr x where x.object_id = p.id and x.term_taxonomy_id = 27) and p.id in (select object_id from i74397_tr where term_taxonomy_id = 41) group by terms.term_id having terms.term_id > 41 order by terms.term_id;
+select terms.term_id, count(distinct p.id) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where (p.id not in (select object_id from i74397_tr where term_taxonomy_id = 41) or p.id in (select object_id from i74397_tr where term_taxonomy_id = 43)) group by terms.term_id order by terms.term_id;
+select p.id, tr.term_taxonomy_id, tt.term_taxonomy_id from i74397_p p join i74397_tr tr on p.id = tr.object_id left join i74397_tt tt using (term_taxonomy_id) where p.id not in (select object_id from i74397_tr where term_taxonomy_id = 16) and p.id in (select object_id from i74397_tr where term_taxonomy_id = 41) order by 1, 2;
+select terms.term_id from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where p.id not in (select object_id from i74397_tr where term_taxonomy_id = 27) and exists (select 1 from i74397_tt x where x.term_id = terms.term_id and x.term_taxonomy_id = 43) order by 1;
+select terms.term_id, terms.name from i74397_tt tt natural join i74397_t as terms where tt.term_taxonomy_id not in (select term_taxonomy_id from i74397_tr where object_id = 10) and tt.term_taxonomy_id in (select term_taxonomy_id from i74397_tr where object_id = 19) order by 1;
+drop table i74397_p, i74397_tr, i74397_tt, i74397_t;
