@@ -711,6 +711,11 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	nbeReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, nbePath), "'", "''")
 	nbeExploreRows := nbeLoadTK.MustQuery(fmt.Sprintf("explain explore replayer '%s'", nbeReplayerPath)).Rows()
 	require.NotEmpty(t, nbeExploreRows)
+	for _, row := range nbeExploreRows {
+		planText := fmt.Sprint(row[2])
+		require.Contains(t, planText, `x\y`)
+		require.Contains(t, planText, `["a'b\\c","a'b\\c"]`)
+	}
 
 	tk.MustExec("set session sql_mode = ?", origMode)
 	tk.MustExec(`prepare stmt_ansi_np from 'select "hello" as lit from t_replayer_exec where a = "k2"'`)
@@ -726,6 +731,18 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 
 	tk.MustExec("set session sql_mode = ?", origMode)
 	tk.MustExec("delete from t_replayer_exec where b = 77")
+
+	tk.MustExec("prepare stmt_limit_offset from 'select b from t_replayer_exec order by b limit ? offset ?'")
+	tk.MustExec("set @lim_cnt = 2, @lim_off = 1")
+	loContent, _ := readDumpZip("plan replayer dump explain execute stmt_limit_offset using @lim_cnt, @lim_off")
+	loFiles := readZipFiles(loContent)
+	tk.MustQuery(loFiles["sql/sql0.sql"]).Check(testkit.Rows("15", "20"))
+
+	tk.MustExec("prepare stmt_gby_alias from 'select ? as grp_c, count(*) from t_replayer_exec group by grp_c'")
+	tk.MustExec("set @gby_val = 3")
+	gbyContent, _ := readDumpZip("plan replayer dump explain execute stmt_gby_alias using @gby_val")
+	gbyFiles := readZipFiles(gbyContent)
+	tk.MustQuery(gbyFiles["sql/sql0.sql"]).Check(testkit.Rows("3 3"))
 
 	// 5. Cross-database USE switch after PREPARE: preserve resolved DB, explicit DB, and ANALYZE write target.
 	tk.MustExec("create database replayer_db1")
