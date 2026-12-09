@@ -24,10 +24,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 )
 
-func isGeometry(ctx EvalContext, e Expression) bool {
-	return e.GetType(ctx).GetType() == mysql.TypeGeometry
-}
-
 // geometryOrderingNames maps each operation MySQL 9.7.2 refuses a geometry in, with ERROR
 // 1210, to the name its message gives: those that order their operands or compute on them
 // as numbers. The keys are TiDB's function names and the SQL spellings of
@@ -83,7 +79,7 @@ func CheckGeometryOrdering(ctx EvalContext, fn string, args []Expression) error 
 		return nil
 	}
 	for _, arg := range args {
-		if isGeometry(ctx, arg) {
+		if IsGeometry(ctx, arg) {
 			return errIncorrectArgs.GenWithStackByArgs(name)
 		}
 	}

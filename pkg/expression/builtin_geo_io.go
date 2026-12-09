@@ -69,13 +69,13 @@ func (b *builtinStAsEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string,
 	}
 	in := hack.Slice(val)
 	var bare []byte
-	if isGeometry(ctx, b.args[0]) {
+	if IsGeometry(ctx, b.args[0]) {
 		bare, err = geocodec.StoredToBare(in)
 	} else {
 		bare, _, _, err = geocodec.ParseColumnValue(in)
 	}
 	if err != nil {
-		return "", false, errGeometryBytes(fn, in, isGeometry(ctx, b.args[0]))
+		return "", false, errGeometryBytes(fn, in, IsGeometry(ctx, b.args[0]))
 	}
 	ewkb, err := geocodec.ToEWKB(bare)
 	if err != nil {
@@ -119,7 +119,7 @@ func (b *builtinStGeomFromEWKBSig) evalString(ctx EvalContext, row chunk.Row) (s
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if isGeometry(ctx, b.args[0]) {
+	if IsGeometry(ctx, b.args[0]) {
 		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
 	}
 	stored, srid, env, err := geocodec.FromEWKB(hack.Slice(val))
