@@ -17,15 +17,14 @@ package geocodec
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
 )
 
 const byteOrderBig byte = 0
 
-// convertInput converts WKB, or EWKB if ewkb, to the stored format.
-// The result must pass CheckBare: member types and dimensions are not checked here.
+// convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
+// ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := inputConverter{in: in, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
+	c := inputConverter{cursor: cursor{buf: in}, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
 	c.out[0] = Version1
 	if err := c.geometry(1); err != nil {
 		return nil, err
@@ -37,19 +36,9 @@ func convertInput(in []byte, ewkb bool) ([]byte, error) {
 }
 
 type inputConverter struct {
-	in   []byte
-	pos  int
+	cursor
 	ewkb bool
 	out  []byte
-}
-
-func (c *inputConverter) next(n int) ([]byte, error) {
-	if n > len(c.in)-c.pos {
-		return nil, ErrInvalid
-	}
-	b := c.in[c.pos : c.pos+n]
-	c.pos += n
-	return b, nil
 }
 
 func (c *inputConverter) uint32(big bool) (uint32, error) {
@@ -69,7 +58,7 @@ func (c *inputConverter) count(big bool, minSize int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if uint64(n)*uint64(minSize) > uint64(len(c.in)-c.pos) {
+	if uint64(n)*uint64(minSize) > uint64(len(c.buf)-c.pos) {
 		return 0, ErrInvalid
 	}
 	c.out = binary.LittleEndian.AppendUint32(c.out, n)
@@ -133,12 +122,7 @@ func (c *inputConverter) geometry(depth int) error {
 	size := d.size()
 	switch typ {
 	case TypePoint:
-		start := len(c.out)
-		if err := c.floats(big, size/8); err != nil {
-			return err
-		}
-		canonicalEmptyPoint(c.out[start:])
-		return nil
+		return c.floats(big, size/8)
 	case TypeLineString:
 		_, err := c.sequence(big, size)
 		return err
@@ -178,18 +162,6 @@ func (c *inputConverter) sequence(big bool, size int) (int, error) {
 	}
 	start := len(c.out)
 	return start, c.floats(big, n*size/8)
-}
-
-// canonicalEmptyPoint rewrites all-NaN coordinates to emptyPointNaN.
-func canonicalEmptyPoint(coords []byte) {
-	for i := 0; i < len(coords); i += 8 {
-		if !math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(coords[i:]))) {
-			return
-		}
-	}
-	for i := 0; i < len(coords); i += 8 {
-		binary.LittleEndian.PutUint64(coords[i:], emptyPointNaN)
-	}
 }
 
 func (d dims) flags() uint32 {

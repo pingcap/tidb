@@ -36,8 +36,6 @@ func TestConvertInput(t *testing.T) {
 			want: "00000000 01 04000080 02000000 01 01000080 " + p12 + " 0000000000000840 01 01000080 " + p12 + " 0000000000000840"},
 		{in: "01 D2070000 01000000 " + p12 + " 0000000000000840",
 			want: "00000000 01 02000040 01000000 " + p12 + " 0000000000000840"},
-		// POINT EMPTY gets emptyPointNaN, in either byte order.
-		{in: "00 00000001 7FF8000000000001 FFF8000000000000", want: "00000000 01 01000000 000000000000F87F 000000000000F87F"},
 		// An EWKB root SRID moves into the prefix; without one the SRID is 0.
 		{in: "00 20000001 000010E6 " + be12, want: "E6100000 01 01000000 " + p12, ewkb: true},
 		{in: "01 01000000 " + p12, want: "00000000 01 01000000 " + p12, ewkb: true},
@@ -87,8 +85,8 @@ func TestConvertInput(t *testing.T) {
 	require.Equal(t, BareToStored(bareOf(0, nestedCollections(MaxDepth))), got)
 }
 
-// TestConvertGenerated converts generated values to the generator's canonical form. Polygons
-// fail: the generator leaves rings unclosed.
+// TestConvertGenerated checks FromEWKB against the generator's canonical form. Unclosed rings
+// and 1-point linestrings fail.
 func TestConvertGenerated(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(20261127, 3))
 	accepted := 0
@@ -96,7 +94,7 @@ func TestConvertGenerated(t *testing.T) {
 		gen := wkbGen{rnd: rnd, d: d, empty: 0.15, big: 0.4}
 		for i := range 400 {
 			wkb, _ := gen.geometry(allTypes[i%len(allTypes)], 1)
-			got, err := convertInput(wkb, false)
+			got, _, _, err := FromEWKB(wkb)
 			if err != nil {
 				require.ErrorIs(t, err, ErrInvalid, "%X", wkb)
 				continue
