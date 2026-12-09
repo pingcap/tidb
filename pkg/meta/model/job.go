@@ -886,20 +886,19 @@ func (job *Job) GetSystemVars(name string) (string, bool) {
 
 // MayNeedReorg indicates that this job may need to reorganize the data.
 func (job *Job) MayNeedReorg() bool {
-	trait, ok := LookupActionTrait(job.Type)
-	if !ok {
-		return false
-	}
-	switch trait.Reorg {
-	case ReorgNeedAlways:
+	switch actionTraits[job.Type].reorg {
+	case reorgAlways:
 		return true
-	case ReorgNeedByJobFlag:
+	case reorgByJobFlag:
 		return job.NeedReorg
-	case ReorgNeedSubJobs:
+	case reorgSubJobs:
 		if job.MultiSchemaInfo == nil {
 			return false
 		}
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub == nil {
+				continue
+			}
 			proxyJob := Job{Type: sub.Type, NeedReorg: sub.NeedReorg}
 			if proxyJob.MayNeedReorg() {
 				return true
@@ -914,22 +913,10 @@ func (job *Job) MayNeedReorg() bool {
 // IsRollbackable checks whether the job can be rollback.
 // TODO(lance6716): should make sure it's the same as convertJob2RollbackJob
 func (job *Job) IsRollbackable() bool {
-	trait, ok := LookupActionTrait(job.Type)
-	if !ok {
-		return true
+	if fn := actionTraits[job.Type].isRollbackable; fn != nil {
+		return fn(job)
 	}
-	switch trait.Rollbackable {
-	case RollbackableAtStateNone:
-		return job.SchemaState == StateNone
-	case RollbackableAtStatePublic:
-		return job.SchemaState == StatePublic
-	case RollbackableExceptPublic:
-		return job.SchemaState != StatePublic
-	case RollbackableCustom:
-		return trait.IsRollbackable(job)
-	default:
-		return true
-	}
+	return true
 }
 
 // GetInvolvingSchemaInfo returns the schema info involved in the job.

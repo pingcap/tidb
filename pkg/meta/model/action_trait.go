@@ -14,433 +14,185 @@
 
 package model
 
-// ActionLifecycle classifies whether an ActionType is executable by DDL workers.
-type ActionLifecycle uint8
+type actionLifecycle uint8
 
 const (
-	// ActionLifecycleUnknown indicates an unregistered ActionType value.
-	ActionLifecycleUnknown ActionLifecycle = iota
-	// ActionLifecycleActive indicates an executable DDL action.
-	ActionLifecycleActive
-	// ActionLifecycleDeprecated indicates a retired tombstone ActionType kept for compatibility.
-	ActionLifecycleDeprecated
-	// ActionLifecycleReserved indicates a reserved or unused ActionType without a worker handler.
-	ActionLifecycleReserved
+	actionLifecycleUnknown actionLifecycle = iota
+	actionLifecycleActive
+	actionLifecycleDeprecated
+	actionLifecycleReserved
 )
 
-// ReorgNeed describes whether a DDL action may require data reorganization.
-type ReorgNeed uint8
+type reorgNeed uint8
 
 const (
-	// ReorgNeedNone indicates the action never requires reorg.
-	ReorgNeedNone ReorgNeed = iota
-	// ReorgNeedAlways indicates the action may always require reorg.
-	ReorgNeedAlways
-	// ReorgNeedByJobFlag indicates reorg depends on Job.NeedReorg.
-	ReorgNeedByJobFlag
-	// ReorgNeedSubJobs indicates reorg depends on any sub-job in MultiSchemaInfo.
-	ReorgNeedSubJobs
+	reorgUnset reorgNeed = iota
+	reorgNever
+	reorgAlways
+	reorgByJobFlag
+	reorgSubJobs
 )
 
-// RollbackablePolicy describes the static rollbackability rule evaluated by Job.IsRollbackable.
-type RollbackablePolicy uint8
-
-const (
-	// RollbackableAlways indicates IsRollbackable returns true for all schema states.
-	RollbackableAlways RollbackablePolicy = iota
-	// RollbackableAtStateNone indicates IsRollbackable returns true only in StateNone.
-	RollbackableAtStateNone
-	// RollbackableAtStatePublic indicates IsRollbackable returns true only in StatePublic.
-	RollbackableAtStatePublic
-	// RollbackableExceptPublic indicates IsRollbackable returns false only in StatePublic.
-	RollbackableExceptPublic
-	// RollbackableCustom delegates IsRollbackable to ActionTrait.IsRollbackable.
-	RollbackableCustom
-)
-
-// ActionTrait holds static, package-independent metadata for a DDL ActionType.
-type ActionTrait struct {
-	Type           ActionType
-	Lifecycle      ActionLifecycle
-	Reorg          ReorgNeed
-	Rollbackable   RollbackablePolicy
-	IsRollbackable func(*Job) bool
+// actionTrait holds static, package-independent metadata for a DDL ActionType.
+type actionTrait struct {
+	lifecycle      actionLifecycle
+	reorg          reorgNeed
+	isRollbackable func(*Job) bool
 }
 
-func dropIndexRollbackable(job *Job) bool {
-	// We can't cancel if index current state is in StateDeleteOnly or StateDeleteReorganization or StateWriteOnly,
+func activeActionTrait(reorg reorgNeed, isRollbackable func(*Job) bool) actionTrait {
+	return actionTrait{
+		lifecycle:      actionLifecycleActive,
+		reorg:          reorg,
+		isRollbackable: isRollbackable,
+	}
+}
+
+func rollbackAlways(*Job) bool {
+	return true
+}
+
+func rollbackAtStateNone(job *Job) bool {
+	return job.SchemaState == StateNone
+}
+
+func rollbackAtStatePublic(job *Job) bool {
+	return job.SchemaState == StatePublic
+}
+
+func rollbackExceptPublic(job *Job) bool {
+	return job.SchemaState != StatePublic
+}
+
+func rollbackDropIndex(job *Job) bool {
+	// We can't cancel if index current state is in StateDeleteOnly, StateDeleteReorganization, or StateWriteOnly,
 	// otherwise there will be an inconsistent issue between record and index.
-	// In WriteOnly state, we can rollback for normal index but can't rollback for expression index (need to drop
-	// hidden column). Since we can't know the type of index here, we consider all indices except primary index as
-	// non-rollbackable.
+	// Both ActionDropIndex and ActionDropPrimaryKey share this rule and are non-rollbackable in StateWriteOnly
+	// (expression indexes need hidden-column cleanup, and primary-key WriteOnly rollback is not enabled).
 	return job.SchemaState != StateDeleteOnly &&
 		job.SchemaState != StateDeleteReorganization &&
 		job.SchemaState != StateWriteOnly
 }
 
-var actionTraits = [256]ActionTrait{
-	ActionCreateSchema: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropSchema: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionCreateTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropTable: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionAddColumn: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropColumn: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionAddIndex: {
-		Lifecycle: ActionLifecycleActive,
-		Reorg:     ReorgNeedAlways,
-	},
-	ActionDropIndex: {
-		Lifecycle:      ActionLifecycleActive,
-		Rollbackable:   RollbackableCustom,
-		IsRollbackable: dropIndexRollbackable,
-	},
-	ActionAddForeignKey: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionDropForeignKey: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionTruncateTable: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionModifyColumn: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedByJobFlag,
-		Rollbackable: RollbackableExceptPublic,
-	},
-	ActionRebaseAutoID: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionRenameTable: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionSetDefaultValue: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionShardRowID: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionModifyTableComment: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionRenameIndex: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAddTablePartition: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableCustom,
-		IsRollbackable: func(job *Job) bool {
-			return job.SchemaState == StateNone || job.SchemaState == StateReplicaOnly
-		},
-	},
-	ActionDropTablePartition: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionCreateView: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionModifyTableCharsetAndCollate: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionTruncateTablePartition: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableCustom,
-		IsRollbackable: func(job *Job) bool {
-			return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
-		},
-	},
-	ActionDropView: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionRecoverTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionModifySchemaCharsetAndCollate: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionLockTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionUnlockTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionRepairTable: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionSetTiFlashReplica: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionUpdateTiFlashReplicaStatus: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAddPrimaryKey: {
-		Lifecycle: ActionLifecycleActive,
-		Reorg:     ReorgNeedAlways,
-	},
-	ActionDropPrimaryKey: {
-		Lifecycle:      ActionLifecycleActive,
-		Rollbackable:   RollbackableCustom,
-		IsRollbackable: dropIndexRollbackable,
-	},
-	ActionCreateSequence: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterSequence: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropSequence: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionAddColumns: {
-		Lifecycle: ActionLifecycleDeprecated,
-	},
-	ActionDropColumns: {
-		Lifecycle: ActionLifecycleDeprecated,
-	},
-	ActionModifyTableAutoIDCache: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionRebaseAutoRandomBase: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterIndexVisibility: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionExchangeTablePartition: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAddCheckConstraint: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropCheckConstraint: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionAlterCheckConstraint: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	_DEPRECATEDActionAlterTableAlterPartition: {
-		Lifecycle: ActionLifecycleDeprecated,
-	},
-	ActionRenameTables: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	_DEPRECATEDActionDropIndexes: {
-		Lifecycle: ActionLifecycleDeprecated,
-	},
-	ActionAlterTableAttributes: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTablePartitionAttributes: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionCreatePlacementPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterPlacementPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropPlacementPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTablePartitionPlacement: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionModifySchemaDefaultPlacement: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionAlterTablePlacement: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterCacheTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTableStatsOptions: {
-		Lifecycle: ActionLifecycleReserved,
-	},
-	ActionAlterNoCacheTable: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionCreateTables: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionMultiSchemaChange: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedSubJobs,
-		Rollbackable: RollbackableCustom,
-		IsRollbackable: func(job *Job) bool {
-			return job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible
-		},
-	},
-	ActionFlashbackCluster: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableCustom,
-		IsRollbackable: func(job *Job) bool {
-			return job.SchemaState != StateWriteReorganization && job.SchemaState != StateWriteOnly
-		},
-	},
-	ActionRecoverSchema: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionReorganizePartition: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedAlways,
-		Rollbackable: RollbackableExceptPublic,
-	},
-	ActionAlterTTLInfo: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTTLRemove: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionCreateResourceGroup: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterResourceGroup: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropResourceGroup: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTablePartitioning: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedAlways,
-		Rollbackable: RollbackableExceptPublic,
-	},
-	ActionRemovePartitioning: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedAlways,
-		Rollbackable: RollbackableExceptPublic,
-	},
-	ActionAddColumnarIndex: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionModifyEngineAttribute: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTableMode: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionRefreshMeta: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionModifySchemaReadOnly: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTableAffinity: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTableSoftDeleteInfo: {
-		Lifecycle: ActionLifecycleReserved,
-	},
-	ActionModifySchemaSoftDeleteAndActiveActive: {
-		Lifecycle: ActionLifecycleReserved,
-	},
-	ActionCreateMaskingPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterMaskingPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropMaskingPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterTableSetRegionSplitPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionCreateMaterializedViewLog: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionCreateMaterializedView: {
-		Lifecycle:    ActionLifecycleActive,
-		Reorg:        ReorgNeedAlways,
-		Rollbackable: RollbackableCustom,
-		IsRollbackable: func(job *Job) bool {
-			return job.SchemaState == StateNone || job.SchemaState == StateWriteReorganization
-		},
-	},
-	ActionDropMaterializedViewLog: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionDropMaterializedView: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionAlterMaterializedViewRefresh: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterMaterializedViewLogPurge: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionAlterMaterializedViewAttributes: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionMViewRefreshOutOfPlaceCutover: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStateNone,
-	},
-	ActionCreateMaterializedViewShadow: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionDropMaterializedViewShadow: {
-		Lifecycle:    ActionLifecycleActive,
-		Rollbackable: RollbackableAtStatePublic,
-	},
-	ActionAlterTableAffinityPolicy: {
-		Lifecycle: ActionLifecycleActive,
-	},
-	ActionRecalculateStorageClassInterval: {
-		Lifecycle: ActionLifecycleActive,
-	},
+func rollbackAddTablePartition(job *Job) bool {
+	return job.SchemaState == StateNone || job.SchemaState == StateReplicaOnly
 }
 
-// LookupActionTrait returns the static ActionTrait registered for tp.
-func LookupActionTrait(tp ActionType) (ActionTrait, bool) {
-	trait := actionTraits[tp]
-	if trait.Lifecycle == ActionLifecycleUnknown {
-		return ActionTrait{}, false
-	}
-	trait.Type = tp
-	return trait, true
+func rollbackTruncateTablePartition(job *Job) bool {
+	return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
 }
 
-// ActiveActionTypes returns a freshly allocated sorted slice of all active DDL ActionTypes.
-func ActiveActionTypes() []ActionType {
-	actions := make([]ActionType, 0, len(ActionMap))
-	for i := range actionTraits {
-		if actionTraits[i].Lifecycle == ActionLifecycleActive {
-			actions = append(actions, ActionType(i))
-		}
-	}
-	return actions
+func rollbackMultiSchemaChange(job *Job) bool {
+	return job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible
+}
+
+func rollbackFlashbackCluster(job *Job) bool {
+	return job.SchemaState != StateWriteReorganization && job.SchemaState != StateWriteOnly
+}
+
+func rollbackCreateMaterializedView(job *Job) bool {
+	return job.SchemaState == StateNone || job.SchemaState == StateWriteReorganization
+}
+
+var actionTraits = [256]actionTrait{
+	ActionCreateSchema:                          activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropSchema:                            activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionCreateTable:                           activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropTable:                             activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionAddColumn:                             activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropColumn:                            activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionAddIndex:                              activeActionTrait(reorgAlways, rollbackAlways),
+	ActionDropIndex:                             activeActionTrait(reorgNever, rollbackDropIndex),
+	ActionAddForeignKey:                         activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionDropForeignKey:                        activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionTruncateTable:                         activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionModifyColumn:                          activeActionTrait(reorgByJobFlag, rollbackExceptPublic),
+	ActionRebaseAutoID:                          activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionRenameTable:                           activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionSetDefaultValue:                       activeActionTrait(reorgNever, rollbackAlways),
+	ActionShardRowID:                            activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionModifyTableComment:                    activeActionTrait(reorgNever, rollbackAlways),
+	ActionRenameIndex:                           activeActionTrait(reorgNever, rollbackAlways),
+	ActionAddTablePartition:                     activeActionTrait(reorgNever, rollbackAddTablePartition),
+	ActionDropTablePartition:                    activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionCreateView:                            activeActionTrait(reorgNever, rollbackAlways),
+	ActionModifyTableCharsetAndCollate:          activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionTruncateTablePartition:                activeActionTrait(reorgNever, rollbackTruncateTablePartition),
+	ActionDropView:                              activeActionTrait(reorgNever, rollbackAlways),
+	ActionRecoverTable:                          activeActionTrait(reorgNever, rollbackAlways),
+	ActionModifySchemaCharsetAndCollate:         activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionLockTable:                             activeActionTrait(reorgNever, rollbackAlways),
+	ActionUnlockTable:                           activeActionTrait(reorgNever, rollbackAlways),
+	ActionRepairTable:                           activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionSetTiFlashReplica:                     activeActionTrait(reorgNever, rollbackAlways),
+	ActionUpdateTiFlashReplicaStatus:            activeActionTrait(reorgNever, rollbackAlways),
+	ActionAddPrimaryKey:                         activeActionTrait(reorgAlways, rollbackAlways),
+	ActionDropPrimaryKey:                        activeActionTrait(reorgNever, rollbackDropIndex),
+	ActionCreateSequence:                        activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterSequence:                         activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropSequence:                          activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionAddColumns:                            {lifecycle: actionLifecycleDeprecated},
+	ActionDropColumns:                           {lifecycle: actionLifecycleDeprecated},
+	ActionModifyTableAutoIDCache:                activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionRebaseAutoRandomBase:                  activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterIndexVisibility:                  activeActionTrait(reorgNever, rollbackAlways),
+	ActionExchangeTablePartition:                activeActionTrait(reorgNever, rollbackAlways),
+	ActionAddCheckConstraint:                    activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropCheckConstraint:                   activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionAlterCheckConstraint:                  activeActionTrait(reorgNever, rollbackAlways),
+	_DEPRECATEDActionAlterTableAlterPartition:   {lifecycle: actionLifecycleDeprecated},
+	ActionRenameTables:                          activeActionTrait(reorgNever, rollbackAtStateNone),
+	_DEPRECATEDActionDropIndexes:                {lifecycle: actionLifecycleDeprecated},
+	ActionAlterTableAttributes:                  activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTablePartitionAttributes:         activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreatePlacementPolicy:                 activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterPlacementPolicy:                  activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropPlacementPolicy:                   activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTablePartitionPlacement:          activeActionTrait(reorgNever, rollbackAlways),
+	ActionModifySchemaDefaultPlacement:          activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionAlterTablePlacement:                   activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterCacheTable:                       activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTableStatsOptions:                {lifecycle: actionLifecycleReserved},
+	ActionAlterNoCacheTable:                     activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateTables:                          activeActionTrait(reorgNever, rollbackAlways),
+	ActionMultiSchemaChange:                     activeActionTrait(reorgSubJobs, rollbackMultiSchemaChange),
+	ActionFlashbackCluster:                      activeActionTrait(reorgNever, rollbackFlashbackCluster),
+	ActionRecoverSchema:                         activeActionTrait(reorgNever, rollbackAlways),
+	ActionReorganizePartition:                   activeActionTrait(reorgAlways, rollbackExceptPublic),
+	ActionAlterTTLInfo:                          activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTTLRemove:                        activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateResourceGroup:                   activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterResourceGroup:                    activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropResourceGroup:                     activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTablePartitioning:                activeActionTrait(reorgAlways, rollbackExceptPublic),
+	ActionRemovePartitioning:                    activeActionTrait(reorgAlways, rollbackExceptPublic),
+	ActionAddColumnarIndex:                      activeActionTrait(reorgNever, rollbackAlways),
+	ActionModifyEngineAttribute:                 activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTableMode:                        activeActionTrait(reorgNever, rollbackAlways),
+	ActionRefreshMeta:                           activeActionTrait(reorgNever, rollbackAlways),
+	ActionModifySchemaReadOnly:                  activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTableAffinity:                    activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTableSoftDeleteInfo:              {lifecycle: actionLifecycleReserved},
+	ActionModifySchemaSoftDeleteAndActiveActive: {lifecycle: actionLifecycleReserved},
+	ActionCreateMaskingPolicy:                   activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterMaskingPolicy:                    activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropMaskingPolicy:                     activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterTableSetRegionSplitPolicy:        activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateMaterializedViewLog:             activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateMaterializedView:                activeActionTrait(reorgAlways, rollbackCreateMaterializedView),
+	ActionDropMaterializedViewLog:               activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionDropMaterializedView:                  activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionAlterMaterializedViewRefresh:          activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterMaterializedViewLogPurge:         activeActionTrait(reorgNever, rollbackAlways),
+	ActionAlterMaterializedViewAttributes:       activeActionTrait(reorgNever, rollbackAlways),
+	ActionMViewRefreshOutOfPlaceCutover:         activeActionTrait(reorgNever, rollbackAtStateNone),
+	ActionCreateMaterializedViewShadow:          activeActionTrait(reorgNever, rollbackAlways),
+	ActionDropMaterializedViewShadow:            activeActionTrait(reorgNever, rollbackAtStatePublic),
+	ActionAlterTableAffinityPolicy:              activeActionTrait(reorgNever, rollbackAlways),
+	ActionRecalculateStorageClassInterval:       activeActionTrait(reorgNever, rollbackAlways),
+}
+
+// IsActive reports whether tp is an executable DDL action handled by DDL workers.
+func (tp ActionType) IsActive() bool {
+	return actionTraits[tp].lifecycle == actionLifecycleActive
 }

@@ -87,82 +87,83 @@ func declaredActionTypes(t *testing.T) map[ActionType]string {
 func TestActionTraitsComplete(t *testing.T) {
 	declared := declaredActionTypes(t)
 
-	_, ok := LookupActionTrait(ActionNone)
-	require.False(t, ok, "ActionNone sentinel must not be registered in actionTraits")
+	require.Equal(t, actionLifecycleUnknown, actionTraits[ActionNone].lifecycle, "ActionNone sentinel must not be registered in actionTraits")
+	require.Equal(t, reorgUnset, actionTraits[ActionNone].reorg)
+	require.Nil(t, actionTraits[ActionNone].isRollbackable)
+	require.False(t, ActionNone.IsActive())
 
 	// Independently pin intentionally deprecated/reserved ActionTypes so an executable
 	// action cannot bypass worker spec checks by being misclassified as inactive.
-	expectedInactiveLifecycle := map[ActionType]ActionLifecycle{
-		ActionAddColumns:                            ActionLifecycleDeprecated,
-		ActionDropColumns:                           ActionLifecycleDeprecated,
-		_DEPRECATEDActionAlterTableAlterPartition:   ActionLifecycleDeprecated,
-		_DEPRECATEDActionDropIndexes:                ActionLifecycleDeprecated,
-		ActionAlterTableStatsOptions:                ActionLifecycleReserved,
-		ActionAlterTableSoftDeleteInfo:              ActionLifecycleReserved,
-		ActionModifySchemaSoftDeleteAndActiveActive: ActionLifecycleReserved,
+	expectedInactiveLifecycle := map[ActionType]actionLifecycle{
+		ActionAddColumns:                            actionLifecycleDeprecated,
+		ActionDropColumns:                           actionLifecycleDeprecated,
+		_DEPRECATEDActionAlterTableAlterPartition:   actionLifecycleDeprecated,
+		_DEPRECATEDActionDropIndexes:                actionLifecycleDeprecated,
+		ActionAlterTableStatsOptions:                actionLifecycleReserved,
+		ActionAlterTableSoftDeleteInfo:              actionLifecycleReserved,
+		ActionModifySchemaSoftDeleteAndActiveActive: actionLifecycleReserved,
 	}
 	for tp := range expectedInactiveLifecycle {
 		_, isDeclared := declared[tp]
 		require.Truef(t, isDeclared, "expectedInactiveLifecycle[%d] is no longer declared in job.go", tp)
 	}
 
+	validReorgModes := map[reorgNeed]bool{
+		reorgNever:     true,
+		reorgAlways:    true,
+		reorgByJobFlag: true,
+		reorgSubJobs:   true,
+	}
+
+	activeCount := 0
 	for tp, name := range declared {
 		if tp == ActionNone {
 			continue
 		}
-		trait, ok := LookupActionTrait(tp)
-		require.Truef(t, ok, "ActionType %s (%d) is missing an ActionTrait entry in action_trait.go", name, tp)
-		require.Equal(t, tp, trait.Type)
+		trait := actionTraits[tp]
 		if expectedLifecycle, inactive := expectedInactiveLifecycle[tp]; inactive {
-			require.Equalf(t, expectedLifecycle, trait.Lifecycle, "ActionType %s (%d) lifecycle mismatch", name, tp)
-		} else {
-			require.Equalf(t, ActionLifecycleActive, trait.Lifecycle,
-				"ActionType %s (%d) must be ActionLifecycleActive (or explicitly pinned in expectedInactiveLifecycle if deprecated/reserved)", name, tp)
+			require.Equalf(t, expectedLifecycle, trait.lifecycle, "ActionType %s (%d) lifecycle mismatch", name, tp)
+			require.Equalf(t, reorgUnset, trait.reorg, "inactive ActionType %s (%d) must not set reorg", name, tp)
+			require.Nilf(t, trait.isRollbackable, "inactive ActionType %s (%d) must not set isRollbackable", name, tp)
+			require.Falsef(t, tp.IsActive(), "inactive ActionType %s (%d) must not report IsActive", name, tp)
+			continue
 		}
-		if trait.Rollbackable == RollbackableCustom {
-			require.NotNilf(t, trait.IsRollbackable, "ActionType %s (%d) uses RollbackableCustom without IsRollbackable func", name, tp)
-		} else {
-			require.Nilf(t, trait.IsRollbackable, "ActionType %s (%d) sets IsRollbackable without RollbackableCustom", name, tp)
-		}
-		if trait.Lifecycle == ActionLifecycleActive {
-			require.NotEmptyf(t, ActionMap[tp], "active ActionType %s (%d) must have an ActionMap name", name, tp)
-			_, hasBDR := ActionBDRMap[tp]
-			require.Truef(t, hasBDR, "active ActionType %s (%d) must have an ActionBDRMap entry", name, tp)
-		}
+		activeCount++
+		require.Equalf(t, actionLifecycleActive, trait.lifecycle,
+			"ActionType %s (%d) must be active (or explicitly pinned in expectedInactiveLifecycle if deprecated/reserved)", name, tp)
+		require.Truef(t, tp.IsActive(), "active ActionType %s (%d) must report IsActive", name, tp)
+		require.Truef(t, validReorgModes[trait.reorg], "active ActionType %s (%d) must explicitly declare a valid reorg mode", name, tp)
+		require.NotNilf(t, trait.isRollbackable, "active ActionType %s (%d) must explicitly declare isRollbackable", name, tp)
+		require.NotEmptyf(t, ActionMap[tp], "active ActionType %s (%d) must have an ActionMap name", name, tp)
+		_, hasBDR := ActionBDRMap[tp]
+		require.Truef(t, hasBDR, "active ActionType %s (%d) must have an ActionBDRMap entry", name, tp)
 	}
+	require.Positive(t, activeCount)
 
 	// Cross-check ActionMap and ActionBDRMap so an ActionType declared outside job.go cannot slip through.
 	for tp := range ActionMap {
 		_, isDeclared := declared[tp]
 		require.Truef(t, isDeclared, "ActionMap[%d] (%s) must be declared as an ActionType in job.go", tp, ActionMap[tp])
-		_, hasTrait := LookupActionTrait(tp)
-		require.Truef(t, hasTrait, "ActionMap[%d] (%s) is missing an ActionTrait entry", tp, ActionMap[tp])
+		require.NotEqualf(t, actionLifecycleUnknown, actionTraits[tp].lifecycle, "ActionMap[%d] (%s) is missing an actionTraits entry", tp, ActionMap[tp])
 	}
 	for tp := range ActionBDRMap {
 		_, isDeclared := declared[tp]
 		require.Truef(t, isDeclared, "ActionBDRMap[%d] must be declared as an ActionType in job.go", tp)
-		_, hasTrait := LookupActionTrait(tp)
-		require.Truef(t, hasTrait, "ActionBDRMap[%d] is missing an ActionTrait entry", tp)
+		require.NotEqualf(t, actionLifecycleUnknown, actionTraits[tp].lifecycle, "ActionBDRMap[%d] is missing an actionTraits entry", tp)
 	}
 
-	activeCount := 0
+	// Ensure no stray entries exist for undeclared ActionType IDs.
 	for i := range actionTraits {
 		tp := ActionType(i)
+		if tp != ActionNone {
+			if _, isDeclared := declared[tp]; isDeclared {
+				continue
+			}
+		}
 		trait := actionTraits[i]
-		if trait.Lifecycle == ActionLifecycleUnknown {
-			continue
-		}
-		_, isDeclared := declared[tp]
-		require.Truef(t, isDeclared, "actionTraits[%d] is not declared as an ActionType constant in job.go", tp)
-		if trait.Lifecycle == ActionLifecycleActive {
-			activeCount++
-		}
-	}
-
-	active := ActiveActionTypes()
-	require.Len(t, active, activeCount)
-	for i := 1; i < len(active); i++ {
-		require.Less(t, active[i-1], active[i], "ActiveActionTypes must be strictly sorted")
+		require.Equalf(t, actionLifecycleUnknown, trait.lifecycle, "undeclared actionTraits[%d] must remain unknown", tp)
+		require.Equalf(t, reorgUnset, trait.reorg, "undeclared actionTraits[%d] must not set reorg", tp)
+		require.Nilf(t, trait.isRollbackable, "undeclared actionTraits[%d] must not set isRollbackable", tp)
 	}
 }
 
@@ -178,6 +179,9 @@ func expectedMayNeedReorg(job *Job) bool {
 			return false
 		}
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
+			if sub == nil {
+				continue
+			}
 			if expectedMayNeedReorg(&Job{Type: sub.Type, NeedReorg: sub.NeedReorg}) {
 				return true
 			}
@@ -235,9 +239,14 @@ func TestActionTraitsBehaviorParity(t *testing.T) {
 		StatePendingReadOnly,
 	}
 
+	// Freeze this parity oracle at the ActionTypes migrated into actionTraits so
+	// future DDL actions can add focused tests without duplicating rules here.
+	const maxMigratedActionType = ActionRecalculateStorageClassInterval
 	testTypes := make([]ActionType, 0, len(declared)+1)
 	for tp := range declared {
-		testTypes = append(testTypes, tp)
+		if tp <= maxMigratedActionType {
+			testTypes = append(testTypes, tp)
+		}
 	}
 	testTypes = append(testTypes, ActionType(255))
 
@@ -262,7 +271,7 @@ func TestActionTraitsBehaviorParity(t *testing.T) {
 		}
 	}
 
-	// Verify multi-schema sub-job delegation and nil safety.
+	// Verify multi-schema sub-job delegation and nil safety (including nil sub-job entries).
 	require.False(t, (&Job{Type: ActionMultiSchemaChange}).MayNeedReorg())
 	require.False(t, (&Job{Type: ActionMultiSchemaChange}).IsRollbackable())
 	require.True(t, (&Job{
@@ -270,6 +279,7 @@ func TestActionTraitsBehaviorParity(t *testing.T) {
 		MultiSchemaInfo: &MultiSchemaInfo{
 			Revertible: true,
 			SubJobs: []*SubJob{
+				nil,
 				{Type: ActionAddColumn},
 				{Type: ActionModifyColumn, NeedReorg: true},
 			},
@@ -279,6 +289,7 @@ func TestActionTraitsBehaviorParity(t *testing.T) {
 		Type: ActionMultiSchemaChange,
 		MultiSchemaInfo: &MultiSchemaInfo{
 			SubJobs: []*SubJob{
+				nil,
 				{Type: ActionAddColumn},
 				{Type: ActionModifyColumn, NeedReorg: false},
 			},

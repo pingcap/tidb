@@ -424,27 +424,7 @@ func JobNeedGC(job *model.Job) bool {
 		// delete the ranges.
 		return false
 	}
-	switch spec.gcPolicy {
-	case gcPolicyNone:
-		return false
-	case gcPolicyNonCancelled:
-		return !job.IsCancelled()
-	case gcPolicySubJobs:
-		if job.IsCancelled() || job.MultiSchemaInfo == nil {
-			return false
-		}
-		for i, sub := range job.MultiSchemaInfo.SubJobs {
-			proxyJob := sub.ToProxyJob(job, i)
-			if JobNeedGC(&proxyJob) {
-				return true
-			}
-		}
-		return false
-	case gcPolicyCustom:
-		return spec.needGC(job)
-	default:
-		return false
-	}
+	return spec.needGC(job)
 }
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.

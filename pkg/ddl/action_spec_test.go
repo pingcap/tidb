@@ -24,40 +24,22 @@ import (
 
 func TestActionSpecsComplete(t *testing.T) {
 	specs := getActionSpecs()
-	activeSet := make(map[model.ActionType]struct{})
-
-	for _, tp := range model.ActiveActionTypes() {
-		activeSet[tp] = struct{}{}
-		spec, ok := lookupActionSpec(tp)
-		require.Truef(t, ok, "active ActionType %s (%d) is missing an actionSpec entry in action_spec.go", tp, tp)
-		require.NotNilf(t, spec.runStep, "ActionType %s (%d) must declare runStep", tp, tp)
-
-		require.NotEqualf(t, cancelPolicyUnset, spec.cancelPolicy, "ActionType %s (%d) must declare cancelPolicy", tp, tp)
-		if spec.cancelPolicy == cancelPolicyCustom {
-			require.NotNilf(t, spec.cancelHandler, "ActionType %s (%d) uses cancelPolicyCustom without cancelHandler", tp, tp)
-		} else {
-			require.Nilf(t, spec.cancelHandler, "ActionType %s (%d) sets cancelHandler without cancelPolicyCustom", tp, tp)
-		}
-
-		require.NotEqualf(t, gcPolicyUnset, spec.gcPolicy, "ActionType %s (%d) must declare gcPolicy", tp, tp)
-		if spec.gcPolicy == gcPolicyCustom {
-			require.NotNilf(t, spec.needGC, "ActionType %s (%d) uses gcPolicyCustom without needGC", tp, tp)
-		} else {
-			require.Nilf(t, spec.needGC, "ActionType %s (%d) sets needGC without gcPolicyCustom", tp, tp)
-		}
-	}
-
+	activeCount := 0
 	for i := range specs {
 		tp := model.ActionType(i)
 		spec := specs[i]
-		hasAnyField := spec.runStep != nil || spec.cancelPolicy != cancelPolicyUnset ||
-			spec.cancelHandler != nil || spec.gcPolicy != gcPolicyUnset || spec.needGC != nil
-		if !hasAnyField {
-			continue
+		if tp.IsActive() {
+			activeCount++
+			require.NotNilf(t, spec.runStep, "active ActionType %s (%d) must declare runStep", tp, tp)
+			require.NotNilf(t, spec.cancelStep, "active ActionType %s (%d) must declare cancelStep", tp, tp)
+			require.NotNilf(t, spec.needGC, "active ActionType %s (%d) must declare needGC", tp, tp)
+		} else {
+			require.Nilf(t, spec.runStep, "non-active ActionType %s (%d) must not declare runStep", tp, tp)
+			require.Nilf(t, spec.cancelStep, "non-active ActionType %s (%d) must not declare cancelStep", tp, tp)
+			require.Nilf(t, spec.needGC, "non-active ActionType %s (%d) must not declare needGC", tp, tp)
 		}
-		_, isActive := activeSet[tp]
-		require.Truef(t, isActive, "actionSpecs[%d] (%s) must only register active ActionTypes", tp, tp)
 	}
+	require.Positive(t, activeCount)
 }
 
 func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
@@ -108,7 +90,7 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.JobStateRunning, dropFKStarted.State)
 
-	// JobNeedGC warning suppression and columnar index exclusion remain intact.
+	// JobNeedGC warning suppression, columnar index exclusion, and real V1/V2 wire decode.
 	warnJob := &model.Job{
 		Type:    model.ActionDropColumn,
 		State:   model.JobStateDone,
@@ -116,24 +98,35 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 	}
 	require.False(t, JobNeedGC(warnJob))
 
+	decodeFreshJob := func(job *model.Job) *model.Job {
+		raw, err := job.Encode(true)
+		require.NoError(t, err)
+		decoded := &model.Job{}
+		require.NoError(t, decoded.Decode(raw))
+		return decoded
+	}
+
 	for _, ver := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
 		dropColIdxJob := &model.Job{Version: ver, Type: model.ActionDropIndex, State: model.JobStateDone}
 		dropColIdxJob.FillFinishedArgs(&model.ModifyIndexArgs{
 			OpType:    model.OpDropIndex,
 			IndexArgs: []*model.IndexArg{{IsColumnar: true}},
 		})
-		_, err = dropColIdxJob.Encode(true)
-		require.NoError(t, err)
-		require.False(t, JobNeedGC(dropColIdxJob))
+		require.False(t, JobNeedGC(decodeFreshJob(dropColIdxJob)))
 
 		dropNormIdxJob := &model.Job{Version: ver, Type: model.ActionDropIndex, State: model.JobStateDone}
 		dropNormIdxJob.FillFinishedArgs(&model.ModifyIndexArgs{
 			OpType:    model.OpDropIndex,
 			IndexArgs: []*model.IndexArg{{IsColumnar: false}},
 		})
-		_, err = dropNormIdxJob.Encode(true)
-		require.NoError(t, err)
-		require.True(t, JobNeedGC(dropNormIdxJob))
+		require.True(t, JobNeedGC(decodeFreshJob(dropNormIdxJob)))
+
+		cancelledDropIdxJob := &model.Job{Version: ver, Type: model.ActionDropIndex, State: model.JobStateCancelled}
+		cancelledDropIdxJob.FillFinishedArgs(&model.ModifyIndexArgs{
+			OpType:    model.OpDropIndex,
+			IndexArgs: []*model.IndexArg{{IsColumnar: false}},
+		})
+		require.False(t, JobNeedGC(decodeFreshJob(cancelledDropIdxJob)))
 	}
 
 	// Malformed V2 finished args (null args, empty slice, or nil first element) must not panic.
@@ -153,9 +146,31 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 		RawArgs: []byte(`null`),
 	}))
 
+	// Multi-schema GC: nil info, cancelled parent with GC-eligible child, and nil sub-job safety.
 	require.False(t, JobNeedGC(&model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStateDone}))
+	require.False(t, JobNeedGC(&model.Job{
+		Type:  model.ActionMultiSchemaChange,
+		State: model.JobStateCancelled,
+		MultiSchemaInfo: &model.MultiSchemaInfo{
+			SubJobs: []*model.SubJob{
+				{Type: model.ActionDropColumn, State: model.JobStateDone},
+			},
+		},
+	}))
+	require.True(t, JobNeedGC(&model.Job{
+		Type:  model.ActionMultiSchemaChange,
+		State: model.JobStateDone,
+		MultiSchemaInfo: &model.MultiSchemaInfo{
+			SubJobs: []*model.SubJob{
+				nil,
+				{Type: model.ActionDropColumn, State: model.JobStateDone},
+			},
+		},
+	}))
 
-	// Exhaustively assert JobNeedGC parity for all active actions across Done, Cancelled, and warning cases.
+	// Freeze this parity oracle at the ActionTypes migrated into actionSpecs so
+	// future DDL actions can add focused tests without duplicating rules here.
+	const maxMigratedActionType = model.ActionRecalculateStorageClassInterval
 	expectedNonCancelledGC := map[model.ActionType]bool{
 		model.ActionDropSchema:                    true,
 		model.ActionDropTable:                     true,
@@ -175,7 +190,11 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 		model.ActionAlterTablePartitioning:        true,
 		model.ActionMViewRefreshOutOfPlaceCutover: true,
 	}
-	for _, tp := range model.ActiveActionTypes() {
+	for i := range int(maxMigratedActionType) + 1 {
+		tp := model.ActionType(i)
+		if !tp.IsActive() {
+			continue
+		}
 		if tp == model.ActionCreateMaterializedView || tp == model.ActionDropIndex || tp == model.ActionMultiSchemaChange {
 			continue
 		}

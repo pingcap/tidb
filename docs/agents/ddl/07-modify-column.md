@@ -25,7 +25,7 @@ Job creation / args:
 
 Job execution (owner worker):
 
-- Worker dispatch: `pkg/ddl/job_worker.go` (`case model.ActionModifyColumn:`)
+- Worker dispatch: `pkg/ddl/action_spec.go` (`model.ActionModifyColumn`, invoked by `pkg/ddl/job_worker.go:runOneJobStep`)
 - Main handler: `pkg/ddl/modify_column.go:onModifyColumn`
 
 ## Modify type selection (what decides “reorg”)
