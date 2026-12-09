@@ -411,6 +411,7 @@ func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []by
 	return entry.Value, ok
 }
 
+// PessimisticLockEntry returns the cached lock value and its commit timestamp, checking the current statement first.
 func (tc *TransactionContext) PessimisticLockEntry(key kv.Key) (val kv.ValueEntry, ok bool) {
 	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
 		return val, false
@@ -437,6 +438,7 @@ func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val []byte) {
 	tc.SetPessimisticLockEntry(key, kv.NewValueEntry(val, 0))
 }
 
+// SetPessimisticLockEntry buffers a lock value and its commit timestamp in the current statement.
 func (tc *TransactionContext) SetPessimisticLockEntry(key kv.Key, val kv.ValueEntry) {
 	if tc.CurrentStmtPessimisticLockCache == nil {
 		tc.CurrentStmtPessimisticLockCache = make(map[string]kv.ValueEntry)
