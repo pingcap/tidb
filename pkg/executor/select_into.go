@@ -92,7 +92,7 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte) []byte {
+func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator bool) []byte {
 	if len(s.FieldsEscapedBy) == 0 {
 		return f
 	}
@@ -107,10 +107,9 @@ func (s *SelectIntoExec) escapeField(f []byte) []byte {
 		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
 			escape = true
 		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
-			// if field is enclosed, we only escape line terminator, otherwise both field and line terminator will be escaped
+			// Field terminators only separate unquoted fields.
 			escape = true
-		case len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
-			// we always escape line terminator
+		case escapeLineTerminator && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
 			escape = true
 		}
 		if escape {
@@ -206,7 +205,10 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					s.lineBuf = append(s.lineBuf, b)
 				}
 			} else if et == types.ETString || et == types.ETJson || et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit {
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf)...)
+				// The quoted reader treats line terminators inside a VECTOR as data.
+				// Escaping a literal '0' would turn it into NUL on LOAD DATA.
+				escapeLineTerminator := !s.enclosed || et != types.ETVectorFloat32
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}

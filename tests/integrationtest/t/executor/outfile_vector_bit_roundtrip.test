@@ -16,6 +16,18 @@ LOAD DATA LOCAL INFILE 'outfile_vector_no_escape.csv' INTO TABLE vector_dst
 SELECT id, emb FROM vector_dst WHERE id = 3;
 --remove_file outfile_vector_no_escape.csv
 
+CREATE TABLE vector_line_src (emb VECTOR(3));
+INSERT INTO vector_line_src VALUES ('[10,2,3]');
+CREATE TABLE vector_line_dst LIKE vector_line_src;
+SELECT emb FROM vector_line_src INTO OUTFILE 'outfile_vector_line_terminator.txt'
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_line_terminator.txt' INTO TABLE vector_line_dst
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+SELECT emb FROM vector_line_dst;
+--remove_file outfile_vector_line_terminator.txt
+
+DROP TABLE vector_line_dst, vector_line_src;
+
 CREATE TABLE bit_src (id INT PRIMARY KEY, flags BIT(8));
 INSERT INTO bit_src VALUES (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000000');
 CREATE TABLE bit_dst LIKE bit_src;
