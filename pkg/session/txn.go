@@ -33,14 +33,12 @@ import (
 	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
-	"github.com/pingcap/tidb/pkg/store/driver/backoff"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sli"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"go.uber.org/zap"
 )
 
@@ -714,34 +712,18 @@ type txnFuture struct {
 }
 
 func (tf *txnFuture) wait(ctx context.Context) (kv.Transaction, error) {
+	options := []tikv.TxnOption{tikv.WithTxnScope(tf.txnScope)}
 	startTS, err := tf.future.Wait()
 	failpoint.Inject("txnFutureWait", func() {})
-	if err != nil {
+	if err == nil {
+		options = append(options, tikv.WithStartTS(startTS))
+	} else {
 		if config.GetGlobalConfig().Store == config.StoreTypeUniStore {
 			return nil, err
 		}
 		logutil.BgLogger().Warn("wait tso failed", zap.Error(err))
-		// Begin retries timestamp acquisition with a background context when startTS
-		// is absent. Acquire it here so the fallback honors the SQL context.
-		bo := backoff.NewBackoffer(ctx, transaction.TsoMaxBackoff)
-		for {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			startTS, err = tf.store.GetOracle().GetTimestamp(ctx, &oracle.Option{TxnScope: tf.txnScope})
-			if err == nil {
-				break
-			}
-			if err = bo.Backoff(tikv.BoPDRPC(), errors.Annotate(err, "get timestamp failed")); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				return nil, err
-			}
-		}
 	}
 
-	options := []tikv.TxnOption{tikv.WithTxnScope(tf.txnScope), tikv.WithStartTS(startTS)}
 	if tf.pipelined {
 		options = append(
 			options,
@@ -753,7 +735,7 @@ func (tf *txnFuture) wait(ctx context.Context) (kv.Transaction, error) {
 		)
 	}
 
-	return tf.store.Begin(options...)
+	return tf.store.BeginWithContext(ctx, options...)
 }
 
 // HasDirtyContent checks whether there's dirty update on the given table.

@@ -59,7 +59,12 @@ func NewInjectedStore(store Storage, cfg *InjectionConfig) Storage {
 
 // Begin creates an injected Transaction.
 func (s *InjectedStore) Begin(opts ...tikv.TxnOption) (Transaction, error) {
-	txn, err := s.Storage.Begin(opts...)
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+// BeginWithContext creates an injected transaction using the caller's context.
+func (s *InjectedStore) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (Transaction, error) {
+	txn, err := s.Storage.BeginWithContext(ctx, opts...)
 	return &InjectedTransaction{
 		Transaction: txn,
 		cfg:         s.cfg,

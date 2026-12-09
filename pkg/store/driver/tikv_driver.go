@@ -546,7 +546,12 @@ func (s *tikvStore) GetMemCache() kv.MemManager {
 
 // Begin a global transaction.
 func (s *tikvStore) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
-	txn, err := s.KVStore.Begin(opts...)
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+// BeginWithContext begins a transaction using ctx to acquire its initial timestamp.
+func (s *tikvStore) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (kv.Transaction, error) {
+	txn, err := s.KVStore.BeginWithContext(ctx, opts...)
 	if err != nil {
 		return nil, derr.ToTiDBErr(err)
 	}

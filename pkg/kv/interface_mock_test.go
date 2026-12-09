@@ -207,6 +207,10 @@ func (s *mockStorage) Begin(opts ...tikv.TxnOption) (Transaction, error) {
 	return newMockTxn(), nil
 }
 
+func (s *mockStorage) BeginWithContext(_ context.Context, opts ...tikv.TxnOption) (Transaction, error) {
+	return s.Begin(opts...)
+}
+
 func (*mockTxn) IsPessimistic() bool {
 	return false
 }

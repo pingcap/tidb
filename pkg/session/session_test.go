@@ -131,7 +131,11 @@ type legacySessionTokenStorage struct {
 }
 
 func (s *legacySessionTokenStorage) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
-	txn, err := s.Storage.Begin(opts...)
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+func (s *legacySessionTokenStorage) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (kv.Transaction, error) {
+	txn, err := s.Storage.BeginWithContext(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -18,14 +18,12 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
-	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
@@ -48,6 +46,8 @@ func TestTxnFutureFallbackSQLCancellation(t *testing.T) {
 	config.UpdateGlobal(func(conf *config.Config) { conf.Store = config.StoreTypeTiKV })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	type contextKey struct{}
+	ctx = context.WithValue(ctx, contextKey{}, "sql-request")
 	calls := 0
 	waits := 0
 	failFuture := true
@@ -76,7 +76,9 @@ func TestTxnFutureFallbackSQLCancellation(t *testing.T) {
 	}
 	require.Equal(t, 1, waits)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	require.Zero(t, store.beginCalls)
+	require.Equal(t, 1, store.beginCalls)
+	require.ErrorIs(t, store.beginContext.Err(), context.Canceled)
+	require.Equal(t, "sql-request", store.beginContext.Value(contextKey{}))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, calls)
 
@@ -87,68 +89,32 @@ func TestTxnFutureFallbackSQLCancellation(t *testing.T) {
 func TestTxnFutureFallbackCancellation(t *testing.T) {
 	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(conf *config.Config) { conf.Store = config.StoreTypeTiKV })
+	storage, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
 
-	for _, name := range []string{"canceled", "expired", "cancel RPC", "deadline RPC", "cancel backoff", "retry budget"} {
+	for _, name := range []string{"canceled", "expired"} {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wantErr := error(context.Canceled)
+			if name == "expired" {
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
 				defer cancel()
-				wantErr := error(context.Canceled)
-				switch name {
-				case "canceled":
-					cancel()
-				case "expired":
-					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
-					defer cancel()
-					wantErr = context.DeadlineExceeded
-				case "deadline RPC":
-					ctx, cancel = context.WithTimeout(ctx, time.Second)
-					defer cancel()
-					wantErr = context.DeadlineExceeded
-				}
-
-				calls := 0
-				store := &txnFutureTestStore{oracle: &txnFutureTestOracle{
-					getTimestamp: func(gotCtx context.Context, opt *oracle.Option) (uint64, error) {
-						calls++
-						require.Same(t, ctx, gotCtx)
-						require.Equal(t, "dc-1", opt.TxnScope)
-						if name == "cancel RPC" || name == "deadline RPC" {
-							<-gotCtx.Done()
-							return 0, gotCtx.Err()
-						}
-						return 0, errors.New("temporary TSO failure")
-					},
-				}}
-				txn := &LazyTxn{}
-				txn.changeToPending(&txnFuture{future: txnFailFuture{}, store: store, txnScope: "dc-1"})
-				se := &session{sessionVars: variable.NewSessionVars(nil)}
-				result := make(chan error, 1)
-				go func() {
-					_, err := txn.Wait(ctx, se)
-					result <- err
-				}()
-				// Wait until the request has returned or reached a blocked RPC or backoff.
-				synctest.Wait()
-				if name == "cancel RPC" || name == "cancel backoff" {
-					cancel()
-				}
-				err := <-result
-				if name == "retry budget" {
-					require.True(t, derr.ErrPDServerTimeout.Equal(err), "%v", err)
-					require.Greater(t, calls, 1)
-				} else {
-					require.ErrorIs(t, err, wantErr)
-					if name == "canceled" || name == "expired" {
-						require.Zero(t, calls)
-					} else {
-						require.Equal(t, 1, calls)
-					}
-				}
-				require.Zero(t, store.beginCalls)
-				require.False(t, txn.validOrPending())
-				require.Zero(t, se.GetSessionVars().TxnCtx.StartTS)
-			})
+				wantErr = context.DeadlineExceeded
+			} else {
+				cancel()
+			}
+			store := &txnFutureTestStore{Storage: storage}
+			txn := &LazyTxn{}
+			txn.changeToPending(&txnFuture{future: txnFailFuture{}, store: store, txnScope: "dc-1"})
+			se := &session{sessionVars: variable.NewSessionVars(nil)}
+			_, err := txn.Wait(ctx, se)
+			require.ErrorIs(t, err, wantErr)
+			require.Equal(t, 1, store.beginCalls)
+			require.Same(t, ctx, store.beginContext)
+			require.False(t, txn.validOrPending())
+			require.Zero(t, se.GetSessionVars().TxnCtx.StartTS)
 		})
 	}
 }
@@ -163,30 +129,16 @@ func TestTxnFutureFallbackRecovery(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		future    oracle.Future
-		failures  int
 		pipelined bool
-		wantCalls int
 	}{
 		{name: "prepared timestamp", future: sessiontxn.ConstantFuture(42)},
-		{name: "fallback", future: txnFailFuture{}, wantCalls: 1},
-		{name: "retry fallback", future: txnFailFuture{}, failures: 1, wantCalls: 2},
-		{name: "pipelined fallback", future: txnFailFuture{}, pipelined: true, wantCalls: 1},
+		{name: "fallback", future: txnFailFuture{}},
+		{name: "pipelined fallback", future: txnFailFuture{}, pipelined: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			calls := 0
-			store := &txnFutureTestStore{Storage: storage, oracle: &txnFutureTestOracle{
-				getTimestamp: func(gotCtx context.Context, opt *oracle.Option) (uint64, error) {
-					require.Same(t, ctx, gotCtx)
-					require.Equal(t, "dc-1", opt.TxnScope)
-					calls++
-					if calls <= tc.failures {
-						return 0, errors.New("temporary TSO failure")
-					}
-					return 42, nil
-				},
-			}}
+			store := &txnFutureTestStore{Storage: storage}
 			txn := &LazyTxn{}
 			txn.changeToPending(&txnFuture{
 				future:                          tc.future,
@@ -201,9 +153,15 @@ func TestTxnFutureFallbackRecovery(t *testing.T) {
 			_, err := txn.Wait(ctx, se)
 			require.NoError(t, err)
 			require.True(t, txn.Valid())
-			require.Equal(t, uint64(42), txn.StartTS())
+			if _, prepared := tc.future.(sessiontxn.ConstantFuture); prepared {
+				require.Equal(t, uint64(42), txn.StartTS())
+				require.NotNil(t, store.options.StartTS)
+			} else {
+				require.Positive(t, txn.StartTS())
+				require.Nil(t, store.options.StartTS)
+			}
+			require.Same(t, ctx, store.beginContext)
 			require.Equal(t, tc.pipelined, txn.IsPipelined())
-			require.Equal(t, tc.wantCalls, calls)
 			require.Equal(t, 1, store.beginCalls)
 			require.Equal(t, "dc-1", store.options.TxnScope)
 			if tc.pipelined {
@@ -231,22 +189,28 @@ func TestTxnFutureUniStoreFailure(t *testing.T) {
 
 type txnFutureTestStore struct {
 	kv.Storage
-	oracle     oracle.Oracle
-	beginCalls int
-	options    transaction.TxnOptions
+	oracle       oracle.Oracle
+	beginCalls   int
+	beginContext context.Context
+	options      transaction.TxnOptions
 }
 
 func (s *txnFutureTestStore) GetOracle() oracle.Oracle { return s.oracle }
 
 func (s *txnFutureTestStore) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+func (s *txnFutureTestStore) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (kv.Transaction, error) {
 	s.beginCalls++
+	s.beginContext = ctx
 	for _, opt := range opts {
 		opt(&s.options)
 	}
 	if s.Storage == nil {
 		return nil, errors.New("unexpected transaction creation")
 	}
-	return s.Storage.Begin(opts...)
+	return s.Storage.BeginWithContext(ctx, opts...)
 }
 
 type txnFutureTestOracle struct {

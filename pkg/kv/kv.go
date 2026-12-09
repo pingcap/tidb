@@ -867,6 +867,8 @@ type Driver interface {
 type Storage interface {
 	// Begin a global transaction
 	Begin(opts ...tikv.TxnOption) (Transaction, error)
+	// BeginWithContext uses ctx to acquire the initial transaction timestamp.
+	BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (Transaction, error)
 	// GetSnapshot gets a snapshot that is able to read any data which data is <= ver.
 	// if ver is MaxVersion or > current max committed version, we will use current version for this snapshot.
 	GetSnapshot(ver Version) Snapshot

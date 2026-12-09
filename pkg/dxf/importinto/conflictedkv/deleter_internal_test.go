@@ -33,7 +33,11 @@ type commitErrorStorage struct {
 }
 
 func (s *commitErrorStorage) Begin(opts ...tikv.TxnOption) (tidbkv.Transaction, error) {
-	txn, err := s.Storage.Begin(opts...)
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+func (s *commitErrorStorage) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (tidbkv.Transaction, error) {
+	txn, err := s.Storage.BeginWithContext(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}

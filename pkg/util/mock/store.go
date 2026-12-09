@@ -40,6 +40,11 @@ func (*Store) GetOracle() oracle.Oracle { return nil }
 // Begin implements kv.Storage interface.
 func (*Store) Begin(_ ...tikv.TxnOption) (kv.Transaction, error) { return nil, nil }
 
+// BeginWithContext implements kv.Storage interface.
+func (s *Store) BeginWithContext(_ context.Context, opts ...tikv.TxnOption) (kv.Transaction, error) {
+	return s.Begin(opts...)
+}
+
 // GetSnapshot implements kv.Storage interface.
 func (*Store) GetSnapshot(_ kv.Version) kv.Snapshot { return nil }
 

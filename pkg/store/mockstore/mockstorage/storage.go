@@ -101,7 +101,12 @@ func (s *mockStorage) Describe() string {
 
 // Begin a global transaction.
 func (s *mockStorage) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
-	txn, err := s.KVStore.Begin(opts...)
+	return s.BeginWithContext(context.Background(), opts...)
+}
+
+// BeginWithContext begins a transaction using ctx to acquire its initial timestamp.
+func (s *mockStorage) BeginWithContext(ctx context.Context, opts ...tikv.TxnOption) (kv.Transaction, error) {
+	txn, err := s.KVStore.BeginWithContext(ctx, opts...)
 	return newTiKVTxn(txn, err)
 }
 
