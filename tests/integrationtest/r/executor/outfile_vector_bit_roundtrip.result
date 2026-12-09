@@ -95,4 +95,13 @@ FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
 SELECT id, HEX(flags) FROM quoted_bit_dst;
 id	HEX(flags)
 1	41222242
+INSERT INTO quoted_bit_src VALUES (2, x'417C0042'), (3, x'413B0042');
+SELECT * FROM quoted_bit_src WHERE id IN (2, 3) ORDER BY id INTO OUTFILE 'outfile_bit_escaped_terminators.txt'
+FIELDS TERMINATED BY ';!' ESCAPED BY '!' LINES TERMINATED BY '|!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escaped_terminators.txt' INTO TABLE quoted_bit_dst
+FIELDS TERMINATED BY ';!' ESCAPED BY '!' LINES TERMINATED BY '|!';
+SELECT id, HEX(flags) FROM quoted_bit_dst WHERE id IN (2, 3) ORDER BY id;
+id	HEX(flags)
+2	417C0042
+3	413B0042
 DROP TABLE quoted_bit_dst, quoted_bit_src;

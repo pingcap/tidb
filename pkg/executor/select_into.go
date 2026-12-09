@@ -92,18 +92,53 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func matchesOutfileTerminator(field []byte, terminator string, matchFull bool) bool {
-	return len(terminator) > 0 && field[0] == terminator[0] &&
-		(!matchFull || bytes.HasPrefix(field, []byte(terminator)))
+func startsOutfileTerminator(b byte, suffix []byte, terminator string) bool {
+	return len(terminator) > 0 && b == terminator[0] && bytes.HasPrefix(suffix, []byte(terminator[1:]))
+}
+
+// escapeUnquotedVectorOrBit compares each byte with the already escaped suffix.
+// Escaping a later byte can introduce a terminator that was absent in the input.
+func (s *SelectIntoExec) escapeUnquotedVectorOrBit(f []byte) []byte {
+	size := 2 * len(f)
+	if cap(s.escapeBuf) < size {
+		s.escapeBuf = make([]byte, size)
+	}
+	buf := s.escapeBuf[:size]
+	pos := len(buf)
+	escapeByte := s.FieldsEscapedBy[0]
+	for i := len(f) - 1; i >= 0; i-- {
+		b := f[i]
+		suffix := buf[pos:]
+		escape := true
+		switch {
+		case b == 0:
+			b = '0'
+		case b == escapeByte || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
+		case startsOutfileTerminator(b, suffix, s.FieldsTerminatedBy) ||
+			startsOutfileTerminator(b, suffix, s.LinesTerminatedBy):
+		default:
+			escape = false
+		}
+		pos--
+		buf[pos] = b
+		if escape {
+			pos--
+			buf[pos] = escapeByte
+		}
+	}
+	return buf[pos:]
 }
 
 func (s *SelectIntoExec) escapeField(f []byte, isVectorOrBit bool) []byte {
 	if len(s.FieldsEscapedBy) == 0 {
 		return f
 	}
+	if isVectorOrBit && !s.enclosed && (len(s.FieldsTerminatedBy) > 1 || len(s.LinesTerminatedBy) > 1) {
+		return s.escapeUnquotedVectorOrBit(f)
+	}
 	s.escapeBuf = s.escapeBuf[:0]
 	quotedVectorOrBit := isVectorOrBit && s.enclosed
-	for i, b := range f {
+	for _, b := range f {
 		escape := false
 		switch {
 		case b == 0:
@@ -116,10 +151,10 @@ func (s *SelectIntoExec) escapeField(f []byte, isVectorOrBit bool) []byte {
 			s.escapeBuf = append(s.escapeBuf, b)
 		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
 			escape = true
-		case !s.enclosed && matchesOutfileTerminator(f[i:], s.FieldsTerminatedBy, isVectorOrBit):
+		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
 			// Field terminators only separate unquoted fields.
 			escape = true
-		case !quotedVectorOrBit && matchesOutfileTerminator(f[i:], s.LinesTerminatedBy, isVectorOrBit):
+		case !quotedVectorOrBit && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
 			escape = true
 		}
 		if escape {
