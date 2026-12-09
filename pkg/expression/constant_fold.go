@@ -38,6 +38,9 @@ func init() {
 
 // FoldConstant does constant folding optimization on an expression excluding deferred ones.
 func FoldConstant(ctx BuildContext, expr Expression) Expression {
+	if guard, ok := ctx.(interface{ SkipConstantFolding() bool }); ok && guard.SkipConstantFolding() {
+		return expr
+	}
 	e, _ := foldConstant(ctx, expr)
 	// keep the original coercibility, charset, collation and repertoire values after folding
 	e.SetCoercibility(expr.Coercibility())

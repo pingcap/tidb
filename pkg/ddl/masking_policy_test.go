@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -406,6 +407,8 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 					before := tk.MustQuery("show create table t_validate").Rows()
 					var enteredReorg atomic.Bool
 					var reorgFinishes, jobID atomic.Int64
+					var policyUpdateErr atomic.Pointer[error]
+					check := testkit.NewTestKit(t, store)
 					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
 						if job.Type != model.ActionModifyColumn || job.TableName != "t_validate" {
 							return
@@ -414,14 +417,19 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 						if job.SchemaState == model.StateWriteReorganization && !enteredReorg.Swap(true) && inProgress {
 							// Simulate a job whose first steps ran before policy validation
 							// was added. The final check must still roll it back promptly.
-							check := testkit.NewTestKit(t, store)
-							check.MustExec("update mysql.tidb_masking_policy set expression='" + strings.ReplaceAll(policyExpr, "'", "''") + "' where policy_name='p_validate'")
+							if _, err := check.Exec("update mysql.tidb_masking_policy set expression='" + strings.ReplaceAll(policyExpr, "'", "''") + "' where policy_name='p_validate'"); err != nil {
+								policyUpdateErr.Store(&err)
+							}
 						}
 					})
 					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {
 						reorgFinishes.Add(1)
 					})
-					tk.MustGetErrCode("alter table t_validate modify column c varbinary(64) default '{}'", errno.ErrInvalidJSONCharset)
+					alterErr := tk.ExecToErr("alter table t_validate modify column c varbinary(64) default '{}'")
+					if updateErr := policyUpdateErr.Load(); updateErr != nil {
+						require.NoError(t, *updateErr)
+					}
+					require.True(t, types.ErrInvalidJSONCharset.Equal(alterErr), "unexpected ALTER error: %v", alterErr)
 					if inProgress {
 						require.True(t, enteredReorg.Load())
 						require.Equal(t, int64(1), reorgFinishes.Load(), "deterministic validation failures must not be retried")
@@ -550,6 +558,8 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		{"non_ascii_gbk_conversion", "utf8mb4", "(json_quote('中文'))", "convert('b' using gbk) collate gbk_bin", "gbk"},
 		{"non_ascii_gb18030_conversion", "utf8mb4", "(json_quote('中文'))", "convert('b' using gb18030) collate gb18030_bin", "gb18030"},
 		{"nested_concat_ascii_conversion", "utf8mb4", "(json_quote(concat('a', 'b')))", "convert('b' using ascii) collate ascii_bin", "ascii"},
+		{"lower_gbk_conversion", "utf8mb4", "(json_quote(lower('A')))", "convert('b' using gbk) collate gbk_bin", "gbk"},
+		{"arithmetic_gbk_conversion", "utf8mb4", "(json_array(1 + 2))", "convert('b' using gbk) collate gbk_bin", "gbk"},
 	} {
 		for _, literalFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("existing_default_collation/%s/literal_first=%t", tc.name, literalFirst), func(t *testing.T) {
@@ -581,6 +591,29 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("invalid_default_signature", func(t *testing.T) {
+		for _, defaultValue := range []string{"json_quote(1)", "json_quote(1 + 2)", "json_quote(nextval(test.s))"} {
+			t.Run(defaultValue, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s start with 11 nocache")
+				tk.MustExec("create table t(c varchar(64) default (" + defaultValue + "))")
+				tk.MustExec("insert into t values ('secret')")
+				tk.MustGetErrCode("create masking policy p on t(c) as default(c)", errno.ErrIncorrectType)
+				tk.MustExec("create masking policy p on t(c) as c")
+				tk.MustGetErrCode("create or replace masking policy p on t(c) as default(c)", errno.ErrIncorrectType)
+				tk.MustGetErrCode("alter table t modify masking policy p set expression = default(c)", errno.ErrIncorrectType)
+				tk.MustQuery("select c from t").Check(testkit.Rows("secret"))
+				tk.MustExec("drop table t")
+				tk.MustExec("create table t(c varchar(64) default (json_quote('1')))")
+				tk.MustExec("create masking policy p on t(c) as default(c)")
+				tk.MustGetErrCode("alter table t modify column c varchar(64) default ("+defaultValue+")", errno.ErrIncorrectType)
+				tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("11"))
+			})
+		}
+	})
 
 	t.Run("string_default_sequence_validation", func(t *testing.T) {
 		for _, tc := range []struct {

@@ -143,6 +143,9 @@ func buildSimpleExpr(ctx expression.BuildContext, node ast.ExprNode, opts ...exp
 		return true
 	})
 
+	if options.DefaultExprValidation {
+		ctx = defaultExprValidationBuildContext{ctx}
+	}
 	rewriter := &expressionRewriter{
 		ctx:                 context.TODO(),
 		sctx:                ctx,
@@ -3725,26 +3728,39 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		// Treat the default as an unknown typed input. Even without constant
 		// folding, function construction can inspect or simplify constants.
 		// Evaluating the real default could consume a sequence value.
+		var defaultExpr ast.ExprNode
+		if defaultValue, ok := col.GetDefaultValue().(string); ok {
+			// #nosec G202: default is parsed for validation, not executed against storage.
+			stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
+			if err != nil {
+				er.err = err
+				return
+			}
+			selectStmt, ok := stmt.(*ast.SelectStmt)
+			if !ok || len(selectStmt.Fields.Fields) != 1 {
+				er.err = errors.New("invalid expression default")
+				return
+			}
+			defaultExpr = selectStmt.Fields.Fields[0].Expr
+		}
 		var safeCharsets []string
 		if col.GetCharset() == charset.CharsetASCII {
 			safeCharsets = append(safeCharsets, charset.CharsetASCII)
-		} else if col.FieldType.EvalType() == types.ETString {
+		} else if col.FieldType.EvalType() == types.ETString && defaultExpr != nil {
 			// Prove conversion to non-Unicode charsets without evaluating defaults.
-			if defaultValue, ok := col.GetDefaultValue().(string); ok {
-				// #nosec G202: default here is parsed as SQL AST for character-range inference, not executed against storage.
-				stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
-				selectStmt, ok := stmt.(*ast.SelectStmt)
-				if err == nil && ok && len(selectStmt.Fields.Fields) == 1 {
-					for _, cs := range []string{charset.CharsetASCII, charset.CharsetGBK, charset.CharsetGB18030} {
-						if defaultExprCanConvertToCharset(selectStmt.Fields.Fields[0].Expr, cs) {
-							safeCharsets = append(safeCharsets, cs)
-							if cs == charset.CharsetASCII {
-								// ASCII is sufficient proof for every supported charset.
-								break
-							}
-						}
+			for _, cs := range []string{charset.CharsetASCII, charset.CharsetGBK, charset.CharsetGB18030} {
+				if defaultExprCanConvertToCharset(defaultExpr, cs) {
+					safeCharsets = append(safeCharsets, cs)
+					if cs == charset.CharsetASCII {
+						// ASCII is sufficient proof for every supported charset.
+						break
 					}
 				}
+			}
+		}
+		if defaultExpr != nil {
+			if er.err = validateDefaultExprSignature(er.sctx, defaultExpr); er.err != nil {
+				return
 			}
 		}
 		val = expression.NewDefaultExprValidationColumn(col.ID, er.sctx.AllocPlanColumnID(), &col.FieldType, safeCharsets...)
@@ -3788,6 +3804,18 @@ func defaultExprCanConvertToCharset(expr ast.ExprNode, targetCharset string) boo
 		case types.ETString:
 			return charset.FindEncoding(targetCharset).IsValid([]byte(x.GetString()))
 		}
+	case *ast.BinaryOperationExpr:
+		switch x.Op {
+		case opcode.Plus, opcode.Minus, opcode.Mul, opcode.Div, opcode.IntDiv, opcode.Mod:
+			// Arithmetic produces numbers (or NULL), even for string operands.
+			return true
+		}
+	case *ast.UnaryOperationExpr:
+		if x.Op == opcode.Plus {
+			// Unary plus preserves its operand, including string values.
+			return defaultExprCanConvertToCharset(x.V, targetCharset)
+		}
+		return x.Op == opcode.Minus
 	case *ast.FuncCastExpr:
 		switch x.Tp.EvalType() {
 		case types.ETInt, types.ETReal, types.ETDecimal, types.ETDatetime, types.ETTimestamp, types.ETDuration:
@@ -3837,7 +3865,7 @@ func defaultExprCanConvertToCharset(expr ast.ExprNode, targetCharset string) boo
 		case ast.JSONQuote:
 			// JSON escaping adds only ASCII characters to its argument.
 			return len(x.Args) == 1 && defaultExprCanConvertToCharset(x.Args[0], targetCharset)
-		case ast.Upper:
+		case ast.Upper, ast.Lower:
 			// Case mapping may introduce characters absent from the input.
 			return len(x.Args) == 1 && defaultExprCanConvertToCharset(x.Args[0], charset.CharsetASCII)
 		case ast.Concat, ast.Replace, ast.JSONArray, ast.JSONObject:
@@ -3854,6 +3882,56 @@ func defaultExprCanConvertToCharset(expr ast.ExprNode, targetCharset string) boo
 		}
 	}
 	return false
+}
+
+type defaultExprValidationBuildContext struct{ expression.BuildContext }
+
+// SkipConstantFolding also covers casts constructed inside builtin functions.
+func (defaultExprValidationBuildContext) SkipConstantFolding() bool { return true }
+
+// validateDefaultExprSignature builds types without looking up or consuming
+// sequences. The resulting expression is discarded, never evaluated.
+func validateDefaultExprSignature(ctx expression.BuildContext, node ast.ExprNode) error {
+	sequences := &defaultExprSequenceReplacer{ctx: ctx, schema: expression.NewSchema()}
+	replaced, _ := node.Accept(sequences)
+	if sequences.err != nil {
+		return sequences.err
+	}
+	_, err := buildSimpleExpr(ctx, replaced.(ast.ExprNode),
+		expression.WithInputSchemaAndNames(sequences.schema, sequences.names, nil),
+		expression.WithDefaultExprValidation())
+	return err
+}
+
+type defaultExprSequenceReplacer struct {
+	ctx    expression.BuildContext
+	schema *expression.Schema
+	names  types.NameSlice
+	err    error
+}
+
+func (v *defaultExprSequenceReplacer) Enter(node ast.Node) (ast.Node, bool) {
+	if col, ok := node.(*ast.ColumnNameExpr); ok {
+		// Defaults cannot bind columns, including our generated sequence names.
+		v.err = plannererrors.ErrUnknownColumn.GenWithStackByArgs(col.Name.Name.O, "field list")
+		return node, true
+	}
+	call, ok := node.(*ast.FuncCallExpr)
+	if !ok || call.FnName.L != ast.NextVal {
+		return node, false
+	}
+	if v.err = expression.VerifyArgsWrapper(ast.NextVal, len(call.Args)); v.err != nil {
+		return node, true
+	}
+	name := ast.NewCIStr(fmt.Sprintf("__default_sequence_%d", len(v.names)))
+	id := v.ctx.AllocPlanColumnID()
+	v.schema.Append(expression.NewDefaultExprValidationColumn(id, id, types.NewFieldType(mysql.TypeLonglong)))
+	v.names = append(v.names, &types.FieldName{ColName: name, OrigColName: name})
+	return &ast.ColumnNameExpr{Name: &ast.ColumnName{Name: name}}, true
+}
+
+func (v *defaultExprSequenceReplacer) Leave(node ast.Node) (ast.Node, bool) {
+	return node, v.err == nil
 }
 
 // hasCurrentDatetimeDefault checks if column has current_timestamp default value

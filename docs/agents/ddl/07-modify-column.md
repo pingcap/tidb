@@ -103,9 +103,9 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 ## Masking-policy validation
 
-At initial worker execution, `onModifyColumn` checks the current bound masking
-policy against a copy of the final column definition. This check precedes
-temporary column/index creation and row scans, and it does not persist rewritten
+For jobs without deferred expression validation, `onModifyColumn` checks the
+current bound masking policy against a copy of the final column definition. The
+check precedes temporary column/index creation and row scans, and it does not persist rewritten
 policy metadata. Invalid expressions cancel a new job before backfill. Jobs that
 already have temporary objects or modify-column flags retain the publication-time
 check so their rollback can clean up those objects.
@@ -117,6 +117,14 @@ before publishing a metadata-only or full-reorg change. A deterministic validati
 failure at publication moves the job directly to rollback; storage lookup/write
 errors keep the existing caller-specific handling. Persisted policy updates remain
 in the same transaction as the column publication.
+
+A combined ALTER with an effective persisted column CONVERT
+(`ModifyTableCharsetAndCollateArgs.NeedsOverwriteCols=true`) defers expression
+validation in both the initial and publication checks above. Type restrictions
+and ordinary/DEFAULT reference rewrites still apply. Table-default-only changes
+and CONVERT clauses omitted at submission do not enable deferral. These jobs
+retain the existing combined-ALTER publication behavior; validation against final
+staged table metadata is a separate change, not a guarantee of these checks.
 
 ## Partition-column compatibility gate
 

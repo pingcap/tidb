@@ -432,7 +432,7 @@ func TestIsTruth(t *testing.T) {
 func TestBuildExpression(t *testing.T) {
 	t.Run("default_validation_disables_folding", func(t *testing.T) {
 		ctx := exprstatic.NewExprContext()
-		for _, sql := range []string{"1 + 2", "concat('a', 'b')"} {
+		for _, sql := range []string{"1 + 2", "concat('a', 'b')", "cast(1 as signed)", "concat(cast(1 as char), 'b')"} {
 			folded, err := buildExpr(t, ctx, sql)
 			require.NoError(t, err)
 			validation, err := buildExpr(t, ctx, sql, expression.WithDefaultExprValidation())
@@ -440,6 +440,10 @@ func TestBuildExpression(t *testing.T) {
 			require.IsType(t, &expression.Constant{}, folded)
 			require.IsType(t, &expression.ScalarFunction{}, validation)
 		}
+		// The new validation option must not change the old CAST build modes.
+		expr, err := buildExpr(t, ctx, "cast(1 as signed)", expression.WithDisableConstantFolding())
+		require.NoError(t, err)
+		require.IsType(t, &expression.Constant{}, expr)
 	})
 
 	tbl := &model.TableInfo{
@@ -632,6 +636,15 @@ func TestBuildExpression(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, types.NewDatum(int64(123)), defaultConst.Value)
 
+	t.Run("default_validation_column_reference", func(t *testing.T) {
+		defaultTbl := validationTbl.Clone()
+		defaultTbl.Columns[0].DefaultValue = "json_array(__default_sequence_0, nextval(test.missing_sequence))"
+		for _, opts := range [][]expression.BuildOption{nil, {expression.WithDefaultExprValidation()}} {
+			_, err := buildExpr(t, ctx, "default(id)", append(opts, expression.WithTableInfo("", defaultTbl))...)
+			require.ErrorContains(t, err, "Unknown column '__default_sequence_0'")
+		}
+	})
+
 	t.Run("default_validation_collation", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, collation, defaultValue, other, resultCharset string
@@ -645,6 +658,11 @@ func TestBuildExpression(t *testing.T) {
 			{"non_ascii_gb18030_conversion", "utf8mb4_bin", "json_quote('中文')", "convert('b' using gb18030) collate gb18030_bin", charset.CharsetGB18030},
 			{"nested_concat_ascii_conversion", "utf8mb4_bin", "json_quote(concat('a', 'b'))", "convert('b' using ascii) collate ascii_bin", charset.CharsetASCII},
 			{"numeric_cast_gbk_conversion", "utf8mb4_bin", "json_quote(cast(11 as char))", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"lower_gbk_conversion", "utf8mb4_bin", "json_quote(lower('A'))", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"arithmetic_gbk_conversion", "utf8mb4_bin", "json_array(1 + 2)", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"nested_arithmetic_ascii_conversion", "utf8mb4_bin", "json_array(-(1 + 2) * 3)", "convert('b' using ascii) collate ascii_bin", charset.CharsetASCII},
+			{"invalid_lower_gbk_conversion", "utf8mb4_bin", "json_quote(lower('😀'))", "convert('b' using gbk) collate gbk_bin", ""},
+			{"invalid_unary_plus_gbk_conversion", "utf8mb4_bin", "json_array(+'😀')", "convert('b' using gbk) collate gbk_bin", ""},
 			{"invalid_conversion", "utf8mb4_bin", "json_quote('中')", "convert('b' using ascii) collate ascii_bin", ""},
 			{"invalid_gbk_conversion", "utf8mb4_bin", "json_quote('À')", "convert('b' using gbk) collate gbk_bin", ""},
 		} {
