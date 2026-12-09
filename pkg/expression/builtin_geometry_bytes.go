@@ -96,6 +96,7 @@ func (c *geometryToBareFunctionClass) getFunction(ctx BuildContext, args []Expre
 	bf.tp.SetCharset(charset.CharsetBin)
 	bf.tp.SetCollate(charset.CollationBin)
 	bf.tp.AddFlag(mysql.BinaryFlag)
+	bf.SetCoercibility(args[0].Coercibility())
 	return &builtinGeometryToBareSig{bf}, nil
 }
 
