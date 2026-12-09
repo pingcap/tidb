@@ -187,6 +187,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn allow_prefer_range_scan(&self) -> bool {
         StmtContext::allow_prefer_range_scan(self)
     }
+    fn only_full_group_by(&self) -> bool {
+        StmtContext::only_full_group_by(self)
+    }
     fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession {
         StmtContext::index_lookup_push_down_session(self)
     }

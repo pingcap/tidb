@@ -88,6 +88,8 @@ pub(super) fn build_prepared_index_merge_task(
             is_temporary: ds.is_temporary(),
             prop: Some(Box::new(tidb_planner_property::PhysicalProperty::default())),
             pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
+            skip_scan: false,
+            skip_scan_prefix_column_count: 0,
         });
         if !partial.index_filters.is_empty() {
             // Go `ConvertToPartialIndexScan`: only what TiKV can evaluate
@@ -173,6 +175,8 @@ pub(super) fn build_prepared_index_merge_task(
             tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::RowId,
             tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
         )),
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
     });
     // Go `BuildIndexMergeTableScan` separates root conditions before sealing
     // the cop table phase.

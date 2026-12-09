@@ -542,6 +542,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .is_none_or(|value| tidb_executor_join_joinversion::is_optimized_version(&value))
             && tidb_executor_join_joinversion::is_hash_join_v2_supported();
         env.session.mpp_allowed = enabled("tidb_allow_mpp", true);
+        // Go `SessionVars.EnableSkipScan`, unrecorded: the planner records it
+        // where Go reads `GetEnableSkipScan`.
+        env.session.enable_skip_scan = self.session_vars().enable_skip_scan_unrecorded();
         env.session.mpp_enforced = env.session.mpp_allowed && enabled("tidb_enforce_mpp", false);
         env.session.tiflash_cop_banned = !enabled(tidb_vardef::tidb_vars::TIDB_ALLOW_TIFLASH_COP, false);
         env.session.tiflash_fast_scan = enabled(tidb_vardef::tidb_vars::TIFLASH_FAST_SCAN, false);

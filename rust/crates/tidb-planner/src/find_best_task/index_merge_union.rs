@@ -658,6 +658,8 @@ pub(super) fn build_converged_union_index_merge_task(
                             tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                         ),
                     ),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 },
             ));
             let scan = partial_plans_raw
@@ -835,6 +837,8 @@ pub(super) fn build_converged_union_index_merge_task(
                     tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::RowId,
                     tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                 )),
+                skip_scan: false,
+                skip_scan_prefix_column_count: 0,
             },
         ))
     });
@@ -1173,6 +1177,8 @@ fn push_index_partial(
         // default one for an unordered read) and the integer handle column.
         prop: Some(Box::new(tidb_planner_property::PhysicalProperty::default())),
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
     }));
     let global_partition_filter = super::dispatch::add_selection_condition_for_global_index(
         ctx.allocator,

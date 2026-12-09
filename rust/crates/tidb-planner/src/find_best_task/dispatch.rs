@@ -224,6 +224,11 @@ pub struct DispatchContext<'a> {
     pub partial_ordered_index_for_topn: bool,
     /// Go SessionVars.OptPrefixIndexSingleScan.
     pub opt_prefix_index_single_scan: bool,
+    /// Go `SessionVars.EnableSkipScan` (`tidb_opt_enable_skip_scan`), read
+    /// through [`Self::get_enable_skip_scan`] as Go's `GetEnableSkipScan`.
+    pub enable_skip_scan: bool,
+    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
+    pub only_full_group_by: bool,
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     pub txn_is_explicit: bool,
     /// Go `SessionVars.GetIsolationReadEngines()`.
@@ -331,6 +336,8 @@ impl<'a> DispatchContext<'a> {
             tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE.to_owned(),
             partial_ordered_index_for_topn: false,
             opt_prefix_index_single_scan: true,
+            enable_skip_scan: false,
+            only_full_group_by: true,
             txn_is_explicit: false,
             isolation_read: crate::access_path::IsolationRead::default(),
             mpp_warning_sink: None,
@@ -736,6 +743,22 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
+    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`.
+    #[must_use]
+    pub const fn with_skip_scan_session(mut self, enable_skip_scan: bool, only_full_group_by: bool) -> Self {
+        self.enable_skip_scan = enable_skip_scan;
+        self.only_full_group_by = only_full_group_by;
+        self
+    }
+
+    /// Go `SessionVars.GetEnableSkipScan`: the switch, recorded as relevant
+    /// to the plan.
+    #[must_use]
+    pub fn get_enable_skip_scan(&self) -> bool {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        self.enable_skip_scan
+    }
+
     /// Installs the session state `findBestTask4LogicalDataSource` reads for
     /// a FOR UPDATE read.
     #[must_use]
@@ -1052,6 +1075,7 @@ fn exhaust_physical_plans(
                 ctx.skew_ratio,
                 prefer_agg_type,
                 ctx.allow_distinct_agg_push_down,
+                &|| ctx.only_full_group_by && ctx.get_enable_skip_scan(),
             );
             if !stream_aggs.is_empty() && prefer_stream {
                 return Ok((vec![stream_aggs], true));
@@ -1641,6 +1665,7 @@ fn exhaust_physical_plans(
                 advisory_sort_items: Vec::new(),
                 index_join_prop: None,
                 partial_order_info: prop.partial_order_info.clone(),
+                skip_scan_info: None,
             };
             let inner_prop = PhysicalProperty {
                 cte_producer_status: prop.cte_producer_status,
@@ -1975,6 +2000,16 @@ fn find_best_task_uncached(
     ctx: &mut DispatchContext<'_>,
     ge: Option<GroupExpressionRef<'_>>,
 ) -> Result<Task, PlanError> {
+    // Go `physicalop.FindBestTask` (5d9691285f3): a skip-scan request reaches
+    // only a DataSource, through projections, with nothing to enforce.
+    if prop.skip_scan_info.is_some()
+        && (prop.can_add_enforcer
+            || prop.index_join_prop.is_some()
+            || prop.is_sort_item_empty()
+            || !matches!(plan, LogicalPlan::DataSource(_) | LogicalPlan::Projection(_)))
+    {
+        return Ok(Task::invalid_task());
+    }
     match plan {
         LogicalPlan::TableDual(op) => {
             return Ok(tidb_planner_core_operator_physicalop::find_best_task_4_logical_table_dual(
@@ -2067,7 +2102,8 @@ fn find_best_task_uncached(
     // here: `LogicalExpand` hands its child an MPP property whenever the
     // session allows MPP, and Go enumerates that child's physical candidates
     // (allocating their plan ids) before the source finds no replica.
-    if prop.task_tp != TaskType::Root && !prop.is_flash_prop() {
+    // A skip-scan request passes through: its projection asks a cop child.
+    if prop.task_tp != TaskType::Root && !prop.is_flash_prop() && prop.skip_scan_info.is_none() {
         return Ok(Task::invalid_task());
     }
 
@@ -2079,8 +2115,13 @@ fn find_best_task_uncached(
     // operator-specific `admitIndexJoinProp(s)` functions then decide which
     // child may inherit it.
     new_prop.index_join_prop = prop.index_join_prop.clone();
+    // Enumeration still uses the same request and needs its scan constraints.
+    new_prop.skip_scan_info = prop.skip_scan_info.clone();
     let (mut plans_fits_prop, hint_works_with_prop) = exhaust_physical_plans(plan, &new_prop, ctx)?;
-    if !hint_works_with_prop && !new_prop.is_sort_item_empty() && new_prop.index_join_prop.is_none()
+    if !hint_works_with_prop
+        && !new_prop.is_sort_item_empty()
+        && new_prop.index_join_prop.is_none()
+        && new_prop.skip_scan_info.is_none()
     {
         can_add_enforcer = true;
     }
@@ -3863,6 +3904,27 @@ fn find_best_task_4_logical_data_source_paths(
         ));
         return Ok(Task::Root(root));
     }
+    // Go `skylinePruning` (5d9691285f3): a skip-scan request needs a plain
+    // TiKV read of an analyzed table, priced at the grouping prefix's NDV.
+    let skip_scan_ndv = if prop.skip_scan_info.is_some() {
+        if prop.is_flash_prop()
+            || ds.is_for_update_read
+            || ds.sample_info.is_some()
+            || ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0
+            || !ds.all_conds.is_empty()
+            || !ds.pushed_down_conds.is_empty()
+            || !ctx.isolation_read.tikv
+        {
+            return Ok(Task::invalid_task());
+        }
+        let ndv = super::skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
+        if !(ndv > 0.0) {
+            return Ok(Task::invalid_task());
+        }
+        Some(ndv)
+    } else {
+        None
+    };
     // Per-path admission, the shape of Go's candidate loop: an empty
     // property admits every path unordered; a required order admits the
     // paths that MATCH it — the int-handle arm for the table path
@@ -3888,6 +3950,8 @@ fn find_best_task_4_logical_data_source_paths(
     let mut ordinary_paths = possible_paths
         .into_iter()
         .filter(|path| path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty())
+        // Go `skylinePruning`: a skip-scan request keeps the matching paths.
+        .filter(|path| skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
         .collect::<Vec<_>>();
     let preparation = super::candidate_preparation::prepare_access_paths(
         ds, &ordinary_paths, prop, ctx, table_pseudo,
@@ -3916,7 +3980,8 @@ fn find_best_task_4_logical_data_source_paths(
     if let Some(preparation) = preparation {
         ordinary_paths = preparation.paths;
         empty_range = preparation.empty_range;
-        if !empty_range {
+        // Range pruning applies to ordinary index scans.
+        if !empty_range && skip_scan_ndv.is_none() {
             pruned_paths = super::candidate::append_pruned_range_candidates(ds, &ordinary_paths, ctx);
             ordinary_paths.extend(pruned_paths.iter());
         }
@@ -4488,6 +4553,8 @@ fn find_best_task_4_logical_data_source_paths(
                         scan_kind,
                         tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                     )),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 });
                 let table_plan = if table_filters.is_empty() {
                     scan
@@ -4709,6 +4776,8 @@ fn find_best_task_4_logical_data_source_paths(
                         scan_kind,
                         tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                     )),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 };
                 // Go `convertToTableScan`'s MPP arm: the vector index the
                 // property matched answers the TopN's ANN query, so the scan
@@ -5555,6 +5624,8 @@ fn find_best_task_4_logical_data_source_paths(
                     is_temporary: ds.is_temporary(),
                     prop: Some(Box::new(prop.clone())),
                     pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 });
                 let (table_filters, mut virtual_table_filters) =
                     tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
@@ -5681,6 +5752,8 @@ fn find_best_task_4_logical_data_source_paths(
                                     tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                                 ),
                             ),
+                            skip_scan: false,
+                            skip_scan_prefix_column_count: 0,
                         });
                         (Some(Box::new(table_scan)), rejected_table_filters)
                     }
@@ -5907,6 +5980,19 @@ fn find_best_task_4_logical_data_source_paths(
                 Task::Cop(cop)
             }
         };
+        let mut cop = cop;
+        // Go `convertToIndexScan` / `convertToTableScan`:
+        // `applySkipScanToCopTask`, before the reader inherits the scan's
+        // statistics.
+        if let Some(ndv) = skip_scan_ndv {
+            let applied = match &mut cop {
+                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, cop),
+                _ => false,
+            };
+            if !applied {
+                continue 'paths;
+            }
+        }
         let cur = if cop_answer {
             cop
         } else {

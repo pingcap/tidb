@@ -115,9 +115,7 @@ impl LogicalProjection {
     /// DROPPED from the transformed list. That is a quirk visible through
     /// the API and is reproduced, not fixed.
     ///
-    /// Go indexes `p.Exprs[idx]` with `Schema().ColumnIndex(col)` and would
-    /// panic on a column absent from the schema; this returns failure for
-    /// that impossible input instead.
+    /// A column absent from the schema fails the transform (5d9691285f3).
     #[must_use]
     pub fn try_transform_sort_items(
         &self,
@@ -171,6 +169,25 @@ impl LogicalProjection {
             }
             new_prop.partial_order_info =
                 Some(tidb_planner_property::PartialOrderInfo { sort_items });
+        }
+        if let Some(skip) = &prop.skip_scan_info {
+            // A computed expression may vary among rows of the same prefix.
+            if !self
+                .exprs
+                .iter()
+                .all(|expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()))
+            {
+                return None;
+            }
+            new_prop.skip_scan_info = Some(skip.clone());
+            if let Some(target) = &skip.target_col {
+                let index = usize::try_from(self.base.base.schema()?.column_index(target)).ok()?;
+                let Some(Expression::Column(column)) = self.exprs.get(index) else {
+                    return None;
+                };
+                new_prop.skip_scan_info =
+                    Some(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) });
+            }
         }
         Some(new_prop)
     }
@@ -582,5 +599,56 @@ mod statistics_tests {
             ).unwrap();
         let (stats, _) = projection.derive_stats(&[child], &schema, &[true]).unwrap();
         assert!(stats.group_ndvs().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod skip_scan_tests {
+    use super::*;
+    use tidb_planner_property::{PhysicalProperty, SkipScanInfo, SortItem, TaskType};
+
+    fn column(unique_id: i64) -> Column {
+        let mut column = Column::new(unique_id, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        column.id = unique_id;
+        column
+    }
+
+    fn skip_prop(sort: Vec<SortItem>, target: Option<i64>) -> PhysicalProperty {
+        PhysicalProperty {
+            task_tp: TaskType::CopSingleRead,
+            sort_items: sort,
+            skip_scan_info: Some(SkipScanInfo { target_col: target.map(column) }),
+            ..PhysicalProperty::default()
+        }
+    }
+
+    /// Go `TestSkipScanCandidateProperties`' projection half (5d9691285f3):
+    /// a skip-scan request maps its grouping key and target through column
+    /// projections, and fails on a missing column or a computed expression.
+    #[test]
+    fn projection_maps_a_skip_scan_request_through_columns() {
+        let mut projection = LogicalProjection {
+            exprs: vec![Expression::Column(column(2)), Expression::Column(column(3))],
+            ..LogicalProjection::default()
+        };
+        projection.base.base.set_schema(Some(Schema::new(vec![column(1), column(2)])));
+
+        // A sort column the projection does not output.
+        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(3), false)], None)).is_none());
+
+        let child = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).unwrap();
+        assert_eq!(child.sort_items, [SortItem::new(column(2), false)]);
+        assert_eq!(child.skip_scan_info, Some(SkipScanInfo { target_col: None }));
+
+        let mapped = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), true)], Some(2))).unwrap();
+        assert_eq!(mapped.sort_items, [SortItem::new(column(2), true)]);
+        assert_eq!(mapped.skip_scan_info.unwrap().target_col.unwrap().unique_id, 3);
+
+        // A target the projection does not output.
+        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], Some(3))).is_none());
+
+        // A computed expression may vary among the rows of one prefix.
+        projection.exprs[0] = Expression::Constant(tidb_expr::constant::Constant::default());
+        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).is_none());
     }
 }

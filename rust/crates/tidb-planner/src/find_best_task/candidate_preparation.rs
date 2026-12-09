@@ -270,6 +270,7 @@ pub(super) fn prepare_access_paths<'a>(
     // Intersection still cannot provide the required order.
     if matches!(prop.task_tp, TaskType::Root | TaskType::CopMultiRead)
         && prop.index_join_prop.is_none()
+        && prop.skip_scan_info.is_none()
         && !ordinary
             .as_ref()
             .is_some_and(|paths| paths.empty_range)

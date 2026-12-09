@@ -684,12 +684,16 @@ fn scan_ranges_text(ranges: &tidb_ranger::types::Ranges, redact: &str) -> String
 /// Go `PhysicalTableScan/PhysicalIndexScan.OperatorInfo`'s order clause:
 /// `keep order:<bool>` followed by `, desc` only when the scan walks
 /// backwards (`physical_table_scan.go:512`, `physical_index_scan.go:296`).
-fn scan_keep_order_text(keep_order: bool, desc: bool) -> String {
+fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) -> String {
+    let mut text = format!("keep order:{keep_order}");
     if desc {
-        format!("keep order:{keep_order}, desc")
-    } else {
-        format!("keep order:{keep_order}")
+        text.push_str(", desc");
     }
+    // Go 5d9691285f3: `, skip scan:true, prefix column count:<n>`.
+    if skip_scan {
+        text.push_str(&format!(", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"));
+    }
+    text
 }
 
 fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<&str>) -> String {
@@ -1552,7 +1556,7 @@ fn physical_operator_own_info(
                     sorted_expressions_text(eval_ctx, &scan.late_materialization_filter_condition)
                 ));
             }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc));
+            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
             if let Some(stats) = used_stats_suffix_for_scan(
                 scan.used_stats_info.as_ref(),
                 scan.physical_table_id,
@@ -1620,7 +1624,7 @@ fn physical_operator_own_info(
             {
                 parts.push(format!("range:{}", scan_ranges_text(&scan.ranges, &eval_ctx.tidb_redact_log())));
             }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc));
+            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
             if let Some(stats) = used_stats_suffix_for_scan(
                 scan.used_stats_info.as_ref(),
                 scan.physical_table_id,
@@ -3301,7 +3305,7 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{pushed_down_filter}{}{columnar_indexes}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc)
+                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
             )
         }
         PhysicalPlan::IndexScan(scan) => {
@@ -3309,7 +3313,7 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc)
+                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
             )
         }
         PhysicalPlan::PointGet(point) => {

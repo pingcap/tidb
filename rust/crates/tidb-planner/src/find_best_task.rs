@@ -634,6 +634,7 @@ fn enforced_merge_join_candidates(
         advisory_sort_items: Vec::new(),
         index_join_prop: None,
         partial_order_info: None,
+        skip_scan_info: None,
     };
     vec![EnumeratedJoin {
         strategy: JoinStrategy::Merge {
@@ -752,6 +753,7 @@ fn index_join_candidates(
             advisory_sort_items: Vec::new(),
             index_join_prop: None,
             partial_order_info: prop.partial_order_info.clone(),
+            skip_scan_info: None,
         };
         child_props[1 - outer_idx] = PhysicalProperty {
             cte_producer_status: prop.cte_producer_status,
@@ -816,6 +818,7 @@ fn hash_join_candidates(
         advisory_sort_items: Vec::new(),
         index_join_prop: None,
         partial_order_info: None,
+        skip_scan_info: None,
     };
     let mut candidates = Vec::new();
     // Go `getHashJoins`: with hash join v2 a semi or anti-semi join also
@@ -930,6 +933,7 @@ pub mod index_join_path;
 pub mod index_merge_intersection;
 pub mod index_merge_union;
 mod mpp_join;
+pub(crate) mod skip_scan;
 
 #[cfg(test)]
 mod tests {

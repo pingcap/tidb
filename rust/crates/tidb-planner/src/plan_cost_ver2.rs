@@ -282,6 +282,8 @@ pub struct CostSessionOpts {
     pub group_ndv_skew_ratio: f64,
     /// Go SessionVars.RiskScaleNDVSkewRatio for filtered/scaled profiles.
     pub scale_ndv_skew_ratio: f64,
+    /// Go `SessionVars.EnableSkipScan` (`tidb_opt_enable_skip_scan`).
+    pub enable_skip_scan: bool,
     /// `tidb_distsql_scan_concurrency`.
     pub distsql_scan_concurrency: f64,
     /// `tidb_index_lookup_concurrency`, resolved.
@@ -378,6 +380,7 @@ impl Default for CostSessionOpts {
             shuffle_options: Default::default(),
             group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
             scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+            enable_skip_scan: false,
             distsql_scan_concurrency: 15.0,
             index_lookup_concurrency: 5.0,
             index_lookup_join_concurrency: 5.0,

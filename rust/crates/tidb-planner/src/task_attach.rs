@@ -1027,7 +1027,12 @@ fn attach_agg_over_cop(
     } else {
         tidb_planner_core_operator_physicalop::final_mode_agg::new_partial_aggregate(&ctx, column_ids, plan, allocator, blacklist, &report)?
     };
+    let skip = cop.skip_scan;
     let Some(mut partial) = partial else {
+        // Go 5d9691285f3: a skip scan needs the partial aggregate.
+        if skip {
+            return Ok(Task::invalid_task());
+        }
         // Go `NewPartialAggregate` answers `(nil, p.Self)` when the split is
         // impossible (an aggregate TiKV cannot run, DISTINCT with
         // `tidb_opt_distinct_agg_push_down` off), and `attach2Task4PhysicalHashAgg`
@@ -1037,6 +1042,14 @@ fn attach_agg_over_cop(
         let t = Task::Cop(cop).into_root_task_in(allocator, evaluate)?;
         return Ok(attach_plan_2_task(final_plan, t));
     };
+    // Go 5d9691285f3: the partial aggregate over a skip scan emits no more
+    // than the scan's representative rows.
+    if skip {
+        let scan_rows = cop.plan().and_then(PhysicalPlan::stats_count).unwrap_or(0.0);
+        if partial.stats_count().unwrap_or(0.0) > scan_rows {
+            crate::find_best_task::skip_scan::set_skip_scan_rows(&mut partial, scan_rows);
+        }
+    }
     {
         // Go `attach2Task4PhysicalHashAgg` / `...StreamAgg`: `cop.finishIndexPlan()` runs
         // while the table plan is still in the task, so the row-ID scan
@@ -1618,7 +1631,7 @@ pub(crate) fn attach2_task_in(
         PhysicalPlan::Projection(_) => match &first {
             Task::Root(_) => {
                 let converted = first.into_root_task_in(allocator, evaluate)?;
-                Ok(attach_plan_2_task(plan, converted))
+                Ok(attach_plan_2_task(skip_scan_projection_rows(plan, &converted), converted))
             }
             Task::Cop(cop_ref) => {
                 let PhysicalPlan::Projection(projection) = &plan else {
@@ -1640,10 +1653,17 @@ pub(crate) fn attach2_task_in(
                     {
                         cop.finish_index_plan();
                     }
+                    let mut plan = plan;
+                    // Go 5d9691285f3: over a skip scan the projection emits
+                    // the scan's representative rows.
+                    if cop.skip_scan {
+                        let rows = cop.plan().and_then(PhysicalPlan::stats_count).unwrap_or(0.0);
+                        crate::find_best_task::skip_scan::set_skip_scan_rows(&mut plan, rows);
+                    }
                     Ok(attach_plan_2_task(plan, Task::Cop(cop)))
                 } else {
                     let converted = first.into_root_task_in(allocator, evaluate)?;
-                    Ok(attach_plan_2_task(plan, converted))
+                    Ok(attach_plan_2_task(skip_scan_projection_rows(plan, &converted), converted))
                 }
             }
             Task::Mpp(_) => {
@@ -1654,7 +1674,7 @@ pub(crate) fn attach2_task_in(
                     Ok(attach_plan_2_task(plan, first))
                 } else {
                     let converted = first.into_root_task_in(allocator, evaluate)?;
-                    Ok(attach_plan_2_task(plan, converted))
+                    Ok(attach_plan_2_task(skip_scan_projection_rows(plan, &converted), converted))
                 }
             }
         },
@@ -2253,6 +2273,11 @@ pub(crate) fn attach2_task_in(
                     || !cop.root_task_conds.is_empty()
                     || !cop.idx_merge_part_plans.is_empty()
                 {
+                    // Go 5d9691285f3: a skip scan must feed a pushed-down
+                    // partial aggregate.
+                    if cop.skip_scan {
+                        return Ok(Task::invalid_task());
+                    }
                     let t = Task::Cop(cop).into_root_task_in(allocator, evaluate)?;
                     Ok(attach_plan_2_task(plan, t))
                 } else {
@@ -5421,4 +5446,14 @@ fn attach2_task_for_mpp_4_physical_hash_join(
         task = attach_plan_2_task(projection, task);
     }
     Ok(task)
+}
+
+/// Go `attach2Task4PhysicalProjection`'s root arm (5d9691285f3): a projection
+/// planned over a skip scan takes the converted task's row count.
+fn skip_scan_projection_rows(mut plan: PhysicalPlan, converted: &Task) -> PhysicalPlan {
+    if matches!(&plan, PhysicalPlan::Projection(projection) if projection.requires_skip_scan()) {
+        let rows = converted.plan().and_then(PhysicalPlan::stats_count).unwrap_or(0.0);
+        crate::find_best_task::skip_scan::set_skip_scan_rows(&mut plan, rows);
+    }
+    plan
 }

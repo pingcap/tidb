@@ -541,6 +541,9 @@ pub struct CopTask {
     /// Go `PartialOrderMatchResult`, set when a prefix index supplies the
     /// partial order requested by a TopN child property.
     pub partial_order_match_result: Option<tidb_planner_property::PartialOrderMatchResult>,
+    /// Go `SkipScan` (5d9691285f3): the single-read subtree contains a skip
+    /// scan.
+    pub skip_scan: bool,
     /// Go `PhysPlanPartInfo`: shared with the table scan below and carried
     /// onto the reader this task becomes.
     pub phys_plan_part_info: Option<std::sync::Arc<crate::PhysPlanPartInfo>>,

@@ -1210,6 +1210,14 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `SessionVars.EnableSkipScan`, read without recording it as
+    /// relevant (a statement snapshot; the planner records it when Go's
+    /// `GetEnableSkipScan` reads it).
+    #[must_use]
+    pub const fn enable_skip_scan_unrecorded(&self) -> bool {
+        self.enable_skip_scan
+    }
+
     /// Go `SessionVars.GetEnableSkipScan`: whether skip index scan is
     /// enabled, recorded as relevant to the plan.
     #[must_use]

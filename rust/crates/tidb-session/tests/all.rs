@@ -295,6 +295,7 @@ mod lower_upper_case_source;
 mod lpad_rpad_reverse_source;
 mod math_edge_source;
 mod memtable_memory_source;
+mod skip_scan_source;
 mod merge_join_order_source;
 mod metadata_show_shapes_source;
 mod min_max_string_source;

@@ -76,6 +76,8 @@ pub trait OptimizeContext:
     fn opt_prefix_index_single_scan(&self) -> bool;
     /// Go `SessionVars.GetAllowPreferRangeScan()`.
     fn allow_prefer_range_scan(&self) -> bool;
+    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
+    fn only_full_group_by(&self) -> bool;
     /// Go `SessionVars`' inputs to the index-lookup-pushdown support check.
     fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession;
     /// Go `SessionVars.IsolationReadEngines`.
@@ -559,6 +561,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_tiflash_pre_agg_mode(ctx.tiflash_pre_agg_mode())
     .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
     .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
+    .with_skip_scan_session(optimizer_cost_env.session.enable_skip_scan, ctx.only_full_group_by())
     .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
     .with_range_max_count(ctx.range_max_count())
     // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.
