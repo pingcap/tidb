@@ -1017,6 +1017,8 @@ var geometryFuncs = map[string]functionClass{
 	ast.StAsEWKB:       &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
 }
 
+// TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
+// again, and keep only the names of geometryFuncs, for WrapGeometryArgs.
 func lookupFunctionClass(name string) (functionClass, bool) {
 	fc, ok := funcs[name]
 	if !ok && types.GeometryEnabled {
