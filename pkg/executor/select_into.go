@@ -96,16 +96,40 @@ func startsOutfileTerminator(b byte, suffix []byte, terminator string) bool {
 	return len(terminator) > 0 && b == terminator[0] && bytes.HasPrefix(suffix, []byte(terminator[1:]))
 }
 
-// escapeUnquotedVectorOrBit compares each byte with the already escaped suffix.
-// Escaping a later byte can introduce a terminator that was absent in the input.
-func (s *SelectIntoExec) escapeUnquotedVectorOrBit(f []byte) []byte {
-	size := 2 * len(f)
+// outfileTerminatorEscapeOffset finds a byte that can be escaped without
+// invoking a LOAD DATA control escape or the NULL marker.
+func outfileTerminatorEscapeOffset(terminator string, escapeByte byte) int {
+	for i := range len(terminator) {
+		switch terminator[i] {
+		case 0, '0', 'b', 'n', 'r', 't', 'Z', 'N', escapeByte:
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func needsOutfileTerminatorEscape(f []byte, i int, suffix []byte, terminator string, offset int) bool {
+	return offset >= 0 && i >= offset && f[i] == terminator[offset] &&
+		bytes.Equal(f[i-offset:i], []byte(terminator[:offset])) &&
+		bytes.HasPrefix(suffix, []byte(terminator[offset+1:]))
+}
+
+// escapeUnquotedVectorOrBit checks each position against the escaped suffix
+// and the separator that follows this field.
+func (s *SelectIntoExec) escapeUnquotedVectorOrBit(f []byte, followingSeparator string) ([]byte, error) {
+	end := 2 * len(f)
+	size := end + len(followingSeparator)
 	if cap(s.escapeBuf) < size {
 		s.escapeBuf = make([]byte, size)
 	}
 	buf := s.escapeBuf[:size]
-	pos := len(buf)
+	copy(buf[end:], followingSeparator)
+	pos := end
 	escapeByte := s.FieldsEscapedBy[0]
+	fieldTerminator, lineTerminator := s.FieldsTerminatedBy, s.LinesTerminatedBy
+	fieldOffset := outfileTerminatorEscapeOffset(fieldTerminator, escapeByte)
+	lineOffset := outfileTerminatorEscapeOffset(lineTerminator, escapeByte)
 	for i := len(f) - 1; i >= 0; i-- {
 		b := f[i]
 		suffix := buf[pos:]
@@ -114,8 +138,8 @@ func (s *SelectIntoExec) escapeUnquotedVectorOrBit(f []byte) []byte {
 		case b == 0:
 			b = '0'
 		case b == escapeByte || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
-		case startsOutfileTerminator(b, suffix, s.FieldsTerminatedBy) ||
-			startsOutfileTerminator(b, suffix, s.LinesTerminatedBy):
+		case needsOutfileTerminatorEscape(f, i, suffix, fieldTerminator, fieldOffset) ||
+			needsOutfileTerminatorEscape(f, i, suffix, lineTerminator, lineOffset):
 		default:
 			escape = false
 		}
@@ -125,16 +149,17 @@ func (s *SelectIntoExec) escapeUnquotedVectorOrBit(f []byte) []byte {
 			pos--
 			buf[pos] = escapeByte
 		}
+		if startsOutfileTerminator(buf[pos], buf[pos+1:], fieldTerminator) ||
+			startsOutfileTerminator(buf[pos], buf[pos+1:], lineTerminator) {
+			return nil, errors.New("cannot escape an unquoted VECTOR or BIT value with the configured terminators")
+		}
 	}
-	return buf[pos:]
+	return buf[pos:end], nil
 }
 
 func (s *SelectIntoExec) escapeField(f []byte, isVectorOrBit bool) []byte {
 	if len(s.FieldsEscapedBy) == 0 {
 		return f
-	}
-	if isVectorOrBit && !s.enclosed && (len(s.FieldsTerminatedBy) > 1 || len(s.LinesTerminatedBy) > 1) {
-		return s.escapeUnquotedVectorOrBit(f)
 	}
 	s.escapeBuf = s.escapeBuf[:0]
 	quotedVectorOrBit := isVectorOrBit && s.enclosed
@@ -251,6 +276,17 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					}
 					s.lineBuf = append(s.lineBuf, b)
 				}
+			} else if isVectorOrBit && !s.enclosed && len(s.FieldsEscapedBy) > 0 &&
+				(len(s.FieldsTerminatedBy) > 1 || len(s.LinesTerminatedBy) > 1) {
+				followingSeparator := s.FieldsTerminatedBy
+				if j == len(cols)-1 {
+					followingSeparator = s.LinesTerminatedBy
+				}
+				field, err := s.escapeUnquotedVectorOrBit(s.fieldBuf, followingSeparator)
+				if err != nil {
+					return err
+				}
+				s.lineBuf = append(s.lineBuf, field...)
 			} else if et == types.ETString || et == types.ETJson || isVectorOrBit {
 				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, isVectorOrBit)...)
 			} else {

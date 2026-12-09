@@ -98,3 +98,27 @@ SELECT id, HEX(flags) FROM quoted_bit_dst WHERE id IN (2, 3) ORDER BY id;
 --remove_file outfile_bit_escaped_terminators.txt
 
 DROP TABLE quoted_bit_dst, quoted_bit_src;
+
+CREATE TABLE bit_boundary_src (flags BIT(16));
+INSERT INTO bit_boundary_src VALUES (x'4178');
+CREATE TABLE bit_boundary_dst LIKE bit_boundary_src;
+SELECT flags FROM bit_boundary_src INTO OUTFILE 'outfile_bit_boundary.txt'
+  LINES TERMINATED BY 'xx';
+LOAD DATA LOCAL INFILE 'outfile_bit_boundary.txt' INTO TABLE bit_boundary_dst
+  LINES TERMINATED BY 'xx';
+SELECT HEX(flags) AS flags_hex FROM bit_boundary_dst;
+--remove_file outfile_bit_boundary.txt
+
+DROP TABLE bit_boundary_dst, bit_boundary_src;
+
+CREATE TABLE bit_terminator_src (flags BIT(24), id INT);
+INSERT INTO bit_terminator_src VALUES (x'6E7C41', 1), (x'307C41', 2);
+CREATE TABLE bit_terminator_dst LIKE bit_terminator_src;
+SELECT * FROM bit_terminator_src ORDER BY id INTO OUTFILE 'outfile_bit_reversible.txt'
+  FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
+LOAD DATA LOCAL INFILE 'outfile_bit_reversible.txt' INTO TABLE bit_terminator_dst
+  FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
+SELECT id, HEX(flags) AS flags_hex FROM bit_terminator_dst ORDER BY id;
+--remove_file outfile_bit_reversible.txt
+
+DROP TABLE bit_terminator_dst, bit_terminator_src;

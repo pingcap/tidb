@@ -148,6 +148,11 @@ func TestSelectIntoOutfileBitEscaping(t *testing.T) {
 	tk.MustExec("insert into quoted_bits values (2, x'417C2142'), (3, x'417C7842')")
 	tk.MustExec(fmt.Sprintf("SELECT * FROM quoted_bits WHERE id > 1 ORDER BY id INTO OUTFILE %q LINES TERMINATED BY '|!'", outfile))
 	cmpAndRm("2\tA\\|!B|!3\tA|xB|!", outfile, t)
+
+	tk.MustExec("insert into quoted_bits values (4, x'41426E6E')")
+	err := tk.ExecToErr(fmt.Sprintf("SELECT * FROM quoted_bits WHERE id = 4 INTO OUTFILE %q LINES TERMINATED BY 'nn'", outfile))
+	require.ErrorContains(t, err, "cannot escape an unquoted VECTOR or BIT value")
+	cmpAndRm("", outfile, t)
 }
 
 func TestSelectIntoOutfileFromTable(t *testing.T) {
