@@ -173,6 +173,15 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 				return err
 			}
 		}
+	case *ast.UnlockTablesStmt:
+		// MySQL only implicitly commits the current transaction on UNLOCK TABLES
+		// when tables have been locked by LOCK TABLES. Otherwise (no table locks
+		// held, or table locks disabled), UNLOCK TABLES must leave the active
+		// transaction (and its savepoints) untouched, e.g. `mysqldump --single-transaction`
+		// relies on this.
+		if !config.TableLockEnabled() || !e.Ctx().HasLockedTables() {
+			return e.executeUnlockTables(s)
+		}
 	}
 
 	if err = sessiontxn.NewTxnInStmt(ctx, e.Ctx()); err != nil {
