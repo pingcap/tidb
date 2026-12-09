@@ -29,16 +29,11 @@ import (
 func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
 	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt)), xyVisitor: xyVisitor{swapXY: swapXY, check: check}}
 	p.out[0] = Version1
-	d, err := p.geometry(1, wktDims{})
-	if err != nil {
+	if _, err := p.geometry(1, wktDims{}); err != nil {
 		return nil, err
 	}
 	if p.peek() != 0 || p.broken {
 		return nil, ErrInvalid
-	}
-	// Every member has its root's dimensions, known only now.
-	for _, word := range p.words {
-		binary.LittleEndian.PutUint32(p.out[word:], binary.LittleEndian.Uint32(p.out[word:])|d.flags())
 	}
 	return finishInput(p.out, srid, p.checkErr)
 }
@@ -52,9 +47,13 @@ type wktDims struct {
 }
 
 type wktParser struct {
-	s     string
-	pos   int
-	out   []byte
+	s   string
+	pos int
+	out []byte
+	// d is the dimensions of every geometry once fixed; words holds the type words written
+	// before.
+	d     dims
+	fixed bool
 	words []int
 	xyVisitor
 	// broken is MySQL's structure rules failing, reported after any syntax error.
@@ -154,6 +153,7 @@ func (p *wktParser) position(cur *wktDims) error {
 	}
 	if !cur.known {
 		cur.d, cur.known = [...]dims{dimsXY, dimsXYZ, dimsXYZM}[n-2], true
+		p.fix(cur.d)
 	}
 	if 8*n != cur.d.size() {
 		return ErrInvalid
@@ -179,8 +179,22 @@ func (p *wktParser) list(item func() error) error {
 
 func (p *wktParser) header(typ GeomType) {
 	p.out = append(p.out, byteOrderLittle)
-	p.words = append(p.words, len(p.out))
-	p.out = binary.LittleEndian.AppendUint32(p.out, uint32(typ))
+	if !p.fixed {
+		p.words = append(p.words, len(p.out))
+	}
+	p.out = binary.LittleEndian.AppendUint32(p.out, uint32(typ)|p.d.flags())
+}
+
+// fix takes the first dimensions known as every geometry's, since a member must match its
+// parent.
+func (p *wktParser) fix(d dims) {
+	if p.fixed {
+		return
+	}
+	p.d, p.fixed = d, true
+	for _, word := range p.words {
+		binary.LittleEndian.PutUint32(p.out[word:], binary.LittleEndian.Uint32(p.out[word:])|d.flags())
+	}
 }
 
 // counted reads a list of items after a count, filled in at the end.
@@ -283,6 +297,9 @@ func (p *wktParser) geometry(depth int, parent wktDims) (dims, error) {
 		// Their members are a level deeper, and there is at least one.
 		return 0, ErrTooDeep
 	}
+	if cur.known {
+		p.fix(cur.d)
+	}
 	p.header(typ)
 	var err error
 	switch typ {
@@ -329,6 +346,7 @@ func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 			if parent.marked {
 				cur.d = parent.d
 			}
+			p.fix(cur.d)
 		}
 		return nil
 	}
