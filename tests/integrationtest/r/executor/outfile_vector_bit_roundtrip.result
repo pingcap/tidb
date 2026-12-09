@@ -79,4 +79,16 @@ SELECT HEX(required_flags) FROM bit_enclosure WHERE id > 4 ORDER BY id;
 HEX(required_flags)
 413042
 410042
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_line.txt'
+FIELDS ESCAPED BY '!' LINES TERMINATED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_line.txt' INTO TABLE bit_enclosure
+FIELDS ESCAPED BY '!' LINES TERMINATED BY '!' (required_flags) SET id = 10;
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_field.txt'
+FIELDS TERMINATED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_field.txt' INTO TABLE bit_enclosure
+FIELDS TERMINATED BY '!' ESCAPED BY '!' (required_flags) SET id = 11;
+SELECT id, HEX(required_flags) FROM bit_enclosure WHERE id IN (10, 11) ORDER BY id;
+id	HEX(required_flags)
+10	410042
+11	410042
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst, bit_enclosure;

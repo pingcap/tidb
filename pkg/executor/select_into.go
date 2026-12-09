@@ -145,6 +145,11 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			bitEnclosureNeedsLiteral = true
 		}
 	}
+	// LOAD DATA recognizes unquoted terminators before escapes. Keep the
+	// legacy VECTOR and BIT output when escaping could introduce a terminator.
+	escapeIsTerminator := len(s.FieldsEscapedBy) > 0 &&
+		(s.FieldsEscapedBy == s.FieldsTerminatedBy || s.FieldsEscapedBy == s.LinesTerminatedBy)
+	escapeUnquoted := !escapeIsTerminator && len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
 	nullTerm := []byte("\\N")
 	if len(s.FieldsEscapedBy) > 0 {
 		nullTerm[0] = s.FieldsEscapedBy[0]
@@ -211,10 +216,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 
 			isBit := typeInfo.GetType() == mysql.TypeBit
 			isVectorOrBit := et == types.ETVectorFloat32 || isBit
-			// Preserve unquoted VECTOR and BIT output with multi-byte terminators.
-			// Escaping a terminator prefix can turn a literal byte into a control escape.
-			useVectorOrBitEscaping := isVectorOrBit &&
-				(s.enclosed || (len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1))
+			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted)
 			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
