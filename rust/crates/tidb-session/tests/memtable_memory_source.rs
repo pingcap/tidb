@@ -16,7 +16,8 @@
 //! tracker its retrieval charges (`recordMemoryConsume`, Go's
 //! `types.EstimatedMemUsage` of each row), which EXPLAIN ANALYZE reports.
 //! The values are asked of Go: ENGINES' one row is six 72-byte datums and
-//! 80 bytes of text, and KEYSPACE_META's `setData` charges nothing.
+//! 80 bytes of text, SCHEMATA_EXTENSIONS charges its six schema rows (Go
+//! 7e6f73abb05), and KEYSPACE_META's `setData` charges nothing.
 
 use crate::support::testkit::TestKit;
 
@@ -37,5 +38,6 @@ fn scan_memory(tk: &mut TestKit, table: &str) -> String {
 fn a_retriever_memory_table_reports_the_memory_its_rows_take() {
     let mut tk = TestKit::new();
     assert_eq!(scan_memory(&mut tk, "engines"), "512 Bytes");
+    assert_eq!(scan_memory(&mut tk, "schemata_extensions"), "1.34 KB");
     assert_eq!(scan_memory(&mut tk, "keyspace_meta"), "0 Bytes");
 }

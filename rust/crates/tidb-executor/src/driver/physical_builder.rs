@@ -1448,7 +1448,7 @@ const MEMTABLE_RETRIEVER_TABLES: &[&str] = &[
 /// The `memtableRetriever` tables whose `setData*` never calls
 /// `recordMemoryConsume`.
 const MEMTABLE_RETRIEVER_UNCHARGED_TABLES: &[&str] =
-    &["ANALYZE_STATUS", "USER_PRIVILEGES", "KEYSPACE_META", "SCHEMATA_EXTENSIONS"];
+    &["ANALYZE_STATUS", "USER_PRIVILEGES", "KEYSPACE_META"];
 
 fn build_aggregation(
     plan: &PhysicalPlan,
