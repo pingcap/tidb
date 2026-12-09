@@ -6660,30 +6660,34 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
 
     // Go `LoadExprPushdownBlacklist`: the reload reads its table through
-    // restricted SQL under `kv.InternalTxnSysVar`.
+    // restricted SQL under `kv.InternalTxnSysVar`. Only the table's own
+    // requests count: background work (an infoschema reload, whose Go
+    // snapshot carries no source) may send `unknown` ones meanwhile.
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
+    let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "expr_pushdown_blacklist"));
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
-        let context = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            request.context.as_ref()
+        let (key, context) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+            (request.ranges.first().map(|r| r.start.to_vec()).unwrap_or_default(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
-            request.context.as_ref()
+            (request.key.clone(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            request.context.as_ref()
+            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
         } else {
             return;
         };
-        recorded
-            .lock()
-            .unwrap()
-            .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        if logical_rpc_key(&key).starts_with(&blacklist_table) {
+            recorded
+                .lock()
+                .unwrap()
+                .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        }
     })));
     rows(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -7262,4 +7266,62 @@ fn test_load_data_missing_defaults() {
     rows(&mut session, "create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)");
     load(&mut session, b"1\n", "");
     assert_eq!(text(&mut session, "select id,a,b='',d,seq from missing_defaults"), [["1", "0", "1", "0000-00-00", "1"]]);
+}
+
+/// Go `GetSnapshotWithTS`: an internal session's read at a statement
+/// timestamp (a pessimistic statement's for-update read) carries the
+/// session's request source. `completeDeleteRange`'s INSERT IGNORE checks
+/// `gc_delete_range_done` for a duplicate that way; before, that snapshot
+/// carried no source and the Get went out as `unknown`.
+#[test]
+fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
+    use tidb_ddl_build::session_pool::DdlSessionPool;
+    use tikv_client::proto::kvrpcpb;
+    let (stack, _users) = cop_backed_stack();
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
+    pool.bind(&stack.factory);
+    let sctx = pool.open_sql_session().expect("a DDL session");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let done_table =
+        tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "gc_delete_range_done"));
+    rows(&mut session, "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)");
+    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&sent);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        let any = request.as_any();
+        let (key, context) = if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            (request.key.clone(), request.context.as_ref())
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
+        } else {
+            return;
+        };
+        if logical_rpc_key(&key).starts_with(&done_table) {
+            let source = context.map(|context| context.request_source.clone()).unwrap_or_default();
+            recorded.lock().unwrap().push(source);
+        }
+    })));
+    let task = tidb_ddl::ddl_delete_range::DelRangeTask {
+        job_id: 9_001,
+        element_id: 1,
+        start_key: b"t_a".to_vec(),
+        end_key: b"t_b".to_vec(),
+    };
+    tidb_ddl::ddl_delete_range::complete_delete_range(sctx.session().get_sql_executor(), &task, true)
+        .expect("the range completes");
+    stack.rpc.set_send_hook(None);
+    let sent = sent.lock().unwrap().clone();
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"), "{sent:?}");
+}
+
+/// The id of `mysql.<name>`.
+fn system_table_id(session: &mut Session, name: &str) -> i64 {
+    let id = rows(
+        session,
+        &format!("SELECT tidb_table_id FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = '{name}'"),
+    );
+    match id.as_slice() {
+        [row] => row[0].get_int64(),
+        other => panic!("mysql.{name}: {other:?}"),
+    }
 }

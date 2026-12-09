@@ -638,6 +638,13 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(options) = &self.snapshot_read_options {
             Self::apply_snapshot_read_options(&mut transaction, options);
         }
+        // Go `GetSnapshotWithTS`: the session's `RequestSourceInternal`,
+        // `RequestSourceType` and `ExplicitRequestSourceType`, which the
+        // transaction carries since its activation.
+        let source = self.kv_txn.inner().request_source().clone();
+        transaction.set_request_source_internal(source.internal);
+        transaction.set_request_source_type(source.source_type);
+        transaction.set_explicit_request_source_type(source.explicit_source_type);
         // Go `KVTxn.GetSnapshot` shares the transaction's options and ctx.
         if let Some(ru_details) = &self.applied_kv_context.ru_details {
             transaction.set_ru_details(Arc::clone(ru_details));
