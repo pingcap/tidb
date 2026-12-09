@@ -11762,3 +11762,56 @@ fn virtual_column_estimated_from_base_column() {
         assert!((rows - want).abs() < 0.5, "{cond}: {rows}");
     }
 }
+
+/// Go `convertToPointGet`'s partition guard (`find_best_task.go`): several
+/// ranges of a partitioned table become a Batch_Point_Get only under static
+/// pruning on a HASH/KEY column, and a global index is no exception; a
+/// statement naming partitions skips `tryWhereIn2BatchPointGet`. Expected
+/// operators (sorted, with their access objects): gorun-master.
+#[test]
+fn partitioned_batch_point_get_follows_gos_partition_guard() {
+    let mut session = Session::new();
+    for sql in [
+        "create table g (a int, b int, unique key uk(b) global) partition by hash(a) partitions 4",
+        "create table r (a int primary key, b int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (100))",
+        "create table h (a int primary key, b int) partition by hash(a) partitions 4",
+        "create table ru (a int, b int, unique key k(a,b)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (100))",
+    ] {
+        session.run(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    }
+    let ops = |session: &mut Session, sql: &str| {
+        let mut ops: Vec<String> = row_text(session.run(&format!("explain format='brief' {sql}")))
+            .iter()
+            .map(|row| format!("{}[{}]", row[0].trim_start_matches(|c: char| "│└─├ ".contains(c)), row[3]))
+            .collect();
+        ops.sort();
+        ops.join(" ; ")
+    };
+    session.run("set tidb_partition_prune_mode='static'").unwrap();
+    // A RANGE partitioning has no column `getPhysID` can route a batch by.
+    assert_eq!(
+        ops(&mut session, "select * from r where a in (1,2) and b > 0"),
+        "Selection[] ; TableRangeScan[table:r, partition:p0] ; TableReader[]"
+    );
+    assert_eq!(
+        ops(&mut session, "select * from ru where (a,b) in ((1,1),(2,2)) and b > 0"),
+        "IndexRangeScan[table:ru, partition:p0, index:k(a, b)] ; IndexReader[] ; Selection[]"
+    );
+    // A HASH partitioning converts per partition.
+    assert_eq!(
+        ops(&mut session, "select * from h where a in (1,2) and b > 0"),
+        "Batch_Point_Get[table:h, partition:p1] ; Batch_Point_Get[table:h, partition:p2] ; PartitionUnion[] ; Selection[] ; Selection[]"
+    );
+    session.run("set tidb_partition_prune_mode='dynamic'").unwrap();
+    assert_eq!(
+        ops(&mut session, "select * from g where b in (1,2) and a > 0"),
+        "IndexLookUp[partition:all] ; IndexRangeScan(Build)[table:g, index:uk(b)] ; Selection(Probe)[] ; TableRowIDScan[table:g]"
+    );
+    assert_eq!(
+        ops(&mut session, "select * from g partition(p1) where b in (1,2,3)"),
+        "IndexLookUp[partition:p1] ; IndexRangeScan[table:g, index:uk(b)] ; Selection(Build)[] ; TableRowIDScan(Probe)[table:g]"
+    );
+    // One range still converts; so does the fast plan without PARTITION.
+    assert_eq!(ops(&mut session, "select * from g partition(p1) where b = 1"), "Point_Get[table:g, index:uk(b)]");
+    assert_eq!(ops(&mut session, "select * from g where b in (1,2,3)"), "Batch_Point_Get[table:g, index:uk(b)]");
+}

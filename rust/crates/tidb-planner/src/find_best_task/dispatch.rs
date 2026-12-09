@@ -4232,8 +4232,15 @@ fn find_best_task_4_logical_data_source_paths(
                     && !accesses_extra_commit_ts_column(ds)
                     && point_handle_ok
                     // Go disallows ordinary partitioned batches in dynamic
-                    // prune mode, including an explicit PARTITION(p).
-                    && (ranges.len() == 1 || ds.dynamic_partition_access.is_none())
+                    // prune mode, including an explicit PARTITION(p), and
+                    // without a HASH/KEY column under static pruning.
+                    && ds.table_info.as_ref().is_none_or(|table| {
+                        crate::point_get_plan::partitioned_batch_point_get_allowed(
+                            &table.read(),
+                            ranges.len(),
+                            ds.dynamic_partition_access.is_some(),
+                        )
+                    })
                     && !ranges.is_empty()
                     && ranges.iter().all(|range| {
                         !range.low_exclude
@@ -5112,18 +5119,18 @@ fn find_best_task_4_logical_data_source_paths(
                 // as the ordinary root Selection above it.
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
-                    && (ds.partition_definition_ids().is_empty()
-                        || ds.physical_table_id != ds.table_id()
-                        // A GLOBAL index is stored in the logical table's
-                        // keyspace and carries each row's partition ID, so a
-                        // unique-key point read does not need static pruning
-                        // to choose one physical table first.
-                        || source_index.read().global
-                        // Go `find_best_task.go:2214`: a partitioned table
-                        // still converts, one range at a time (a batch
-                        // needs a hash/key column and static pruning). The
-                        // executor routes the key to its partition.
-                        || ranges.len() == 1)
+                    // Go `convertToPointGet`: a partitioned table converts
+                    // one range (the executor routes the key to its
+                    // partition, a global index carries it), and a batch
+                    // only under static pruning on a HASH/KEY column -- a
+                    // global index is no exception.
+                    && ds.table_info.as_ref().is_none_or(|table| {
+                        crate::point_get_plan::partitioned_batch_point_get_allowed(
+                            &table.read(),
+                            ranges.len(),
+                            ds.dynamic_partition_access.is_some(),
+                        )
+                    })
                     && source_index.read().unique
                     && !declared_index_has_prefix
                     && declared_index_prefix_complete

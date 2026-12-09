@@ -4742,7 +4742,7 @@ fn partition_lock_batch_outer_join() {
 /// Go `tryPointGetPlan` / `newBatchPointGetPlan` (`globalindex/point_get.test`):
 /// the fast point plan keeps a partitioned table's global unique index and
 /// its `PARTITION (...)` names, which the reader applies to the partition the
-/// entry records. With statistics the ordinary planner would read the
+/// entry records; the batch form declines a `PARTITION` clause. With statistics the ordinary planner would read the
 /// clustered prefix instead, so only the fast plan prints TiDB's
 /// `Point_Get_1`/`Batch_Point_Get_1` (TiDB's recording).
 #[test]
@@ -4773,9 +4773,12 @@ fn a_global_unique_index_takes_the_fast_point_plan_under_a_partition_clause() {
     ] {
         assert_eq!(first_row(&mut session, sql), "Point_Get_1 table:pt, index:idx(a)", "{sql}");
     }
+    // Go `tryWhereIn2BatchPointGet` skips a statement naming partitions,
+    // global index or not: the ordinary planner reads the clustered prefix
+    // (gorun-master).
     assert_eq!(
         first_row(&mut session, "select * from pt partition(p0) where a in (1,2,3)"),
-        "Batch_Point_Get_1 table:pt, index:idx(a)"
+        "TableReader_6 partition:p0"
     );
     assert!(crate::tests_support::row_text(session.run("select a from pt partition(p1) where a = 1")).is_empty());
     assert_eq!(
