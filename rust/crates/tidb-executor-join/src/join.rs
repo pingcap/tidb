@@ -1466,7 +1466,12 @@ fn fetch_index_inner<C: Columns>(
     reuse: Option<PreparedIndexInner>,
 ) -> Result<(PreparedIndexInner, u64, bool), ExecError> {
     let fetch_started = std::time::Instant::now();
+    // Go `fetchInnerResults` (a2fb1922c5d): the inner executor is closed on
+    // errors and panics, including an OOM while the results are collected;
+    // only a bounded window that stopped short of EOF keeps it.
+    let mut inner_exec = CloseInnerOnExit { source, need_close: true };
     let fetched = (|| {
+        let source = &mut *inner_exec.source;
         let mut inner = match reuse {
             Some(mut inner) => {
                 inner.rows.reset();
@@ -1512,11 +1517,25 @@ fn fetch_index_inner<C: Columns>(
         }
         Ok((inner, rows, done))
     })();
-    // Go logs Close errors without replacing the fetch result/error.
-    if !matches!(&fetched, Ok((_, _, false))) {
-        let _ = source.close();
-    }
+    inner_exec.need_close = !matches!(&fetched, Ok((_, _, false)));
     fetched
+}
+
+/// Go `fetchInnerResults`' deferred close of `task.innerExec`, which runs
+/// on unwind too.
+struct CloseInnerOnExit<'a> {
+    source: &'a mut dyn Executor,
+    need_close: bool,
+}
+
+impl Drop for CloseInnerOnExit<'_> {
+    fn drop(&mut self) {
+        if self.need_close {
+            // Go `terror.Log(exec.Close(task.innerExec))`: a Close error
+            // never replaces the fetch result.
+            let _ = self.source.close();
+        }
+    }
 }
 
 /// Go `buildLookUpMap`: every inner row without a NULL in a `=` key, keyed
