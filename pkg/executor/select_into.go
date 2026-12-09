@@ -92,7 +92,7 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator, doubleEnclosure bool) []byte {
+func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTerminator, doubleEnclosure bool) []byte {
 	hasEscape := len(s.FieldsEscapedBy) > 0
 	if !hasEscape && !doubleEnclosure {
 		return f
@@ -101,7 +101,7 @@ func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator, doubleEnclo
 	for _, b := range f {
 		escape := false
 		switch {
-		case doubleEnclosure && b == s.FieldsEnclosedBy[0]:
+		case doubleEnclosure && b == enclosure[0]:
 			// LOAD DATA reads a doubled enclosure as one literal byte.
 			s.escapeBuf = append(s.escapeBuf, b)
 		case !hasEscape:
@@ -110,7 +110,7 @@ func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator, doubleEnclo
 			// we always escape 0
 			escape = true
 			b = '0'
-		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
+		case b == s.FieldsEscapedBy[0] || (len(enclosure) > 0 && b == enclosure[0]):
 			escape = true
 		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
 			// if field is enclosed, we only escape line terminator, otherwise both field and line terminator will be escaped
@@ -136,6 +136,14 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 		encloseByte = s.FieldsEnclosedBy[0]
 		encloseFlag = true
 		encloseOpt = s.FieldsOptEnclosed
+	}
+	// LOAD DATA decodes these bytes as control characters after an escape.
+	bitEnclosureNeedsLiteral := false
+	if len(s.FieldsEscapedBy) > 0 && encloseByte != s.FieldsEscapedBy[0] {
+		switch encloseByte {
+		case '0', 'b', 'n', 'r', 't', 'Z':
+			bitEnclosureNeedsLiteral = true
+		}
 	}
 	nullTerm := []byte("\\N")
 	if len(s.FieldsEscapedBy) > 0 {
@@ -201,7 +209,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.fieldBuf = append(s.fieldBuf, row.GetVectorFloat32(j).String()...)
 			}
 
-			isVectorOrBit := et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit
+			isBit := typeInfo.GetType() == mysql.TypeBit
+			isVectorOrBit := et == types.ETVectorFloat32 || isBit
 			// Preserve unquoted VECTOR and BIT output with multi-byte terminators.
 			// Escaping a terminator prefix can turn a literal byte into a control escape.
 			useVectorOrBitEscaping := isVectorOrBit &&
@@ -210,7 +219,14 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
 				doubleEnclosure := et == types.ETVectorFloat32 && s.enclosed
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator, doubleEnclosure)...)
+				enclosure := s.FieldsEnclosedBy
+				if isBit && bitEnclosureNeedsLiteral {
+					doubleEnclosure = s.enclosed
+					if !s.enclosed {
+						enclosure = ""
+					}
+				}
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
