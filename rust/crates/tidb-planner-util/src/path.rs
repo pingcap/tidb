@@ -113,6 +113,9 @@ pub struct AccessPath {
     /// that need the table row or a full prefix-index value, or an index
     /// merge's filters above the partial paths.
     pub table_filters: Vec<Expression>,
+    /// Go `NotNullPredicate` (15c040c615d): an explicit query filter the
+    /// index's `WHERE col IS NOT NULL` also guarantees.
+    pub not_null_predicate: Option<Expression>,
     /// Go `IndexMergeIsIntersection`.
     pub index_merge_is_intersection: bool,
     /// Go `IndexMergeAccessMVIndex`.

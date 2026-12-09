@@ -5002,6 +5002,14 @@ fn find_best_task_4_logical_data_source_paths(
                             ctx.opt_prefix_index_single_scan,
                         )
                     });
+                // Go `skylinePruning` / `getIndexCandidate` (15c040c615d):
+                // a partial index's `IS NOT NULL` predicate, whose column
+                // nothing else reads, is guaranteed by index membership, so
+                // the path is covered: a single scan over the reader schema
+                // without that column and without its table filter. IndexJoin
+                // and IndexMerge keep the shared path and its residual filter.
+                let not_null_reader_schema = filled_path.and_then(|path| ds.not_null_index_schema(path));
+                let single_scan = single_scan || not_null_reader_schema.is_some();
                 // Go `convertToIndexScan`: a single-scan index read cannot
                 // return the commit timestamp.
                 if single_scan && accesses_extra_commit_ts_column(ds) {
@@ -5028,6 +5036,7 @@ fn find_best_task_4_logical_data_source_paths(
                     && partial_order_match.is_none()
                     && !path.forced
                     && !single_scan
+                    && not_null_reader_schema.is_none()
                 {
                     continue 'paths;
                 }
@@ -5092,7 +5101,7 @@ fn find_best_task_4_logical_data_source_paths(
                     }
                 };
                 let mut index_schema = super::index_merge_union::index_scan_schema(
-                    ds, source_index, schema_path, ctx, !single_scan,
+                    ds, source_index, schema_path, ctx, !single_scan, not_null_reader_schema.as_ref(),
                 )?;
                 // Go `convertToIndexScan` (`find_best_task.go:2692`): a
                 // keep-order lookup on a dynamically pruned partitioned table
@@ -5370,6 +5379,9 @@ fn find_best_task_4_logical_data_source_paths(
                     || remained_conds.into_iter().partition(covered),
                     |path| (path.index_filters.clone(), path.table_filters.clone()),
                 );
+                // Go `getIndexCandidate`: the covered path's `TableFilters`
+                // are nil -- index membership guarantees the only one.
+                let table_filters = if not_null_reader_schema.is_some() { Vec::new() } else { table_filters };
                 // Go `constructDS2IndexScanTask` sets the scan to
                 // `tmpPath.CountAfterAccess`, which for a runtime probe is the
                 // per-outer-row count divided by the residual index-filter
@@ -5490,7 +5502,12 @@ fn find_best_task_4_logical_data_source_paths(
                     table_as_name: ds.table_as_name.clone(),
                     dynamic_partition_access: ds.dynamic_partition_access.clone(),
                     cost_columns,
-                    data_source_schema: ds.base.base.schema().cloned().map(Box::new),
+                    // Go `is.DataSourceSchema = candidate.notNullIndexReaderSchema`
+                    // (15c040c615d).
+                    data_source_schema: not_null_reader_schema
+                        .clone()
+                        .or_else(|| ds.base.base.schema().cloned())
+                        .map(Box::new),
                     index_id: source_index.read().id,
                     index_name: source_index.read().name.original().to_owned(),
                     keep_order,

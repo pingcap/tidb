@@ -193,6 +193,10 @@ pub struct DataSource {
     /// Go `ColsRequiringFullLen`; None means column pruning has not run.
     /// Some(empty) means no parent requires a full column value.
     pub cols_requiring_full_len: Option<Vec<Column>>,
+    /// Go `PartialIndexParentSchema` (15c040c615d): set after logical
+    /// pruning for the direct consumers that resolve their inputs by column
+    /// ID (Projection, Aggregation, Join, TopN, Limit).
+    pub partial_index_parent_schema: Option<Schema>,
     /// Go `AccessPathMinSelectivity`.
     pub access_path_min_selectivity: f64,
     /// Go `AskedColumnGroup`.
@@ -1005,6 +1009,12 @@ impl DataSource {
             return Vec::new();
         }
         self.all_conds = predicates;
+        // Go (15c040c615d): "TableSample does not evaluate DataSource
+        // filters. Keep them above the sample."
+        if self.sample_info.is_some() {
+            self.pushed_down_conds = Vec::new();
+            return self.all_conds.clone();
+        }
         // Go's `PushDownExprs` reports each refused scalar function through
         // the session's `PushDownContext`: the statement's warnings under
         // EXPLAIN (`warnings`), the extra warnings otherwise.
@@ -1037,18 +1047,7 @@ impl DataSource {
         let Some(schema) = self.base.base.schema().cloned() else {
             return;
         };
-        let names = self
-            .columns
-            .iter()
-            .map(|column| {
-                tidb_datatype::FieldName::new(tidb_datatype::FieldNameMetadata {
-                    table: tidb_datatype::IdentifierMetadata::new(&self.table_name()),
-                    column: tidb_datatype::IdentifierMetadata::new(column.read().name.original()),
-                    ..tidb_datatype::FieldNameMetadata::default()
-                })
-            })
-            .collect::<Vec<_>>();
-        let options = BuildOptions::new().with_input_schema_and_names(schema, names);
+        let options = BuildOptions::new().with_input_schema_and_names(schema, self.partial_index_column_names());
         let mut removed_ids = std::collections::BTreeSet::new();
         let mut partial_index_used_hint = false;
         let mut has_partial_index = false;
@@ -1075,10 +1074,14 @@ impl DataSource {
                 removed_ids.insert(metadata.read().id);
                 continue;
             }
+            path.not_null_predicate = matched_not_null_predicate(&predicates, &self.pushed_down_conds);
             if path.forced {
                 partial_index_used_hint = true;
             }
+            // A special handler for plan cache. We only do it for single IS
+            // NOT NULL constraint now.
             if use_plan_cache
+                && path.not_null_predicate.is_none()
                 && !tidb_planner_core_partidx::always_meet_constraints(&predicates, &self.pushed_down_conds)
             {
                 path.noncacheable_reason = Some("IndexScan of partial index is uncacheable".to_owned());
@@ -1095,6 +1098,138 @@ impl DataSource {
             }
             None => !partial_index_used_hint,
         });
+    }
+
+    /// Go `partialIndexColumnNames`.
+    fn partial_index_column_names(&self) -> Vec<tidb_datatype::FieldName> {
+        self.columns
+            .iter()
+            .map(|column| {
+                tidb_datatype::FieldName::new(tidb_datatype::FieldNameMetadata {
+                    table: tidb_datatype::IdentifierMetadata::new(&self.table_name()),
+                    column: tidb_datatype::IdentifierMetadata::new(column.read().name.original()),
+                    ..tidb_datatype::FieldNameMetadata::default()
+                })
+            })
+            .collect()
+    }
+
+    /// Go `partialIndexConds`: the CNF items of a partial index's WHERE
+    /// condition built on this data source's columns; empty for an
+    /// ordinary index or a condition that cannot be built here.
+    fn partial_index_conds(
+        &self,
+        resolver: &dyn ColumnResolver,
+        index: &tidb_model::IndexInfo,
+    ) -> Vec<Expression> {
+        if index.condition_expr_string.is_empty() {
+            return Vec::new();
+        }
+        let Some(schema) = self.base.base.schema().cloned() else {
+            return Vec::new();
+        };
+        let options = BuildOptions::new().with_input_schema_and_names(schema, self.partial_index_column_names());
+        parse_simple_expr(resolver, &index.condition_expr_string, &options)
+            .map(|expression| split_cnf_items(&expression))
+            .unwrap_or_default()
+    }
+
+    /// Go `HasMatchedNotNullNonKeyPredicate`: a filter index membership
+    /// guarantees, checked during index pruning before the reader's output
+    /// is known. The condition is built under the default expression
+    /// context: a `NOT(ISNULL(col))` builds the same in every zone and mode.
+    #[must_use]
+    pub fn has_matched_not_null_non_key_predicate(&self, index: &tidb_model::IndexInfo) -> bool {
+        let affected: Vec<_> = index.affect_column.iter_deref().collect();
+        let [affected] = affected.as_slice() else {
+            return false;
+        };
+        let affected = affected.read();
+        if index.find_column_by_name(affected.name.lowercase()).is_some() {
+            return false;
+        }
+        let Some(table) = self.table_info.as_ref() else {
+            return false;
+        };
+        let Some(column_id) = usize::try_from(affected.offset)
+            .ok()
+            .and_then(|offset| table.read().columns.get(offset))
+            .map(|column| column.read().id)
+        else {
+            return false;
+        };
+        // Bind the definition only if a query filter tests this column for
+        // nullness.
+        if !self
+            .pushed_down_conds
+            .iter()
+            .any(|filter| not_null_index_column(filter).is_some_and(|column| column.id == column_id))
+        {
+            return false;
+        }
+        let resolver = tidb_expr::column_resolver::ContextResolver(&tidb_exprctx::NoColumns);
+        matched_not_null_predicate(&self.partial_index_conds(&resolver, index), &self.pushed_down_conds).is_some()
+    }
+
+    /// Go `NotNullIndexSchema`: the ordinary index reader's output when the
+    /// only column the index does not cover is used solely by the index's
+    /// `IS NOT NULL` predicate; `None` keeps the lookup.
+    #[must_use]
+    pub fn not_null_index_schema(&self, path: &tidb_planner_util::path::AccessPath) -> Option<Schema> {
+        let predicate = path.not_null_predicate.as_ref()?;
+        let parent = self.partial_index_parent_schema.as_ref()?;
+        let requiring_full_len = self.cols_requiring_full_len.as_ref()?;
+        let index = path.index.as_ref()?;
+        if path.table_filters.len() != 1 || !predicate.equal(&path.table_filters[0]) {
+            return None;
+        }
+        // Keep the existing unique point/batch-point access path for
+        // complete key lookups (Go `OnlyPointRange`).
+        if index.read().unique
+            && path.ranges.iter().all(|range| {
+                range.is_point_non_nullable() && range.high_val.len() == index.read().columns.len()
+            })
+        {
+            return None;
+        }
+        let column = not_null_index_column(predicate)?;
+        let schema = self.base.base.schema()?;
+        let position = schema.columns.iter().position(|output| output.unique_id == column.unique_id)?;
+        if parent.columns.iter().any(|output| output.unique_id == column.unique_id)
+            || requiring_full_len.iter().any(|output| output.unique_id == column.unique_id)
+        {
+            return None;
+        }
+        // The reader must still return at least one column.
+        if schema.columns.len() == 1 {
+            return None;
+        }
+        for condition in &self.all_conds {
+            if !predicate.equal(condition) && !index_covers_condition(self, index, condition, true) {
+                return None;
+            }
+        }
+        let mut columns = schema.columns.clone();
+        columns.remove(position);
+        let full_idx_cols = path.full_idx_cols.as_deref().unwrap_or_default();
+        for output in &columns {
+            if output.virtual_expr.is_some() {
+                // Equal virtual expressions can have different column
+                // constraints: the reader must return the indexed value of
+                // this exact generated column.
+                let key = full_idx_cols
+                    .iter()
+                    .flatten()
+                    .find(|(key, _)| output.equal_column(&Expression::Column(key.clone())))?;
+                let flen = output.ret_type.as_ref().map(tidb_datatype::FieldType::flen);
+                if key.1 != tidb_datatype::UNSPECIFIED_LENGTH && Some(key.1) != flen {
+                    return None;
+                }
+            } else if !index_covers_expression_column(self, index, output, false) {
+                return None;
+            }
+        }
+        Some(Schema::new(columns))
     }
 
     /// Go `DataSource.PruneColumns(parentUsedCols)`'s LOCAL half
@@ -1468,6 +1603,7 @@ impl DataSource {
             is_for_update_read: self.is_for_update_read,
             contain_expr_prefix_uk: self.contain_expr_prefix_uk,
             cols_requiring_full_len: self.cols_requiring_full_len.clone(),
+            partial_index_parent_schema: self.partial_index_parent_schema.clone(),
             access_path_min_selectivity: self.access_path_min_selectivity,
             asked_column_group: self.asked_column_group.clone(),
             interesting_columns: self.interesting_columns.clone(),
@@ -1572,6 +1708,53 @@ pub fn index_covers_condition(
         }
         Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => true,
     }
+}
+
+/// Go `notNullArgument`: the argument of `NOT(ISNULL(arg))`.
+fn not_null_argument(predicate: &Expression) -> Option<&Expression> {
+    let mut predicate = predicate;
+    for name in ["not", "isnull"] {
+        let Expression::ScalarFunction(function) = predicate else {
+            return None;
+        };
+        if function.func_name.lowercase() != name || function.args.len() != 1 {
+            return None;
+        }
+        predicate = &function.args[0];
+    }
+    Some(predicate)
+}
+
+/// Go `notNullIndexColumn`: the column `NOT(ISNULL(...))` tests, through
+/// the cast ISNULL may insert when binding a bare column (for example, JSON).
+fn not_null_index_column(predicate: &Expression) -> Option<&Column> {
+    let mut argument = not_null_argument(predicate)?;
+    if let Expression::ScalarFunction(cast) = argument {
+        if cast.func_name.lowercase() == "cast" && cast.args.len() == 1 {
+            argument = &cast.args[0];
+        }
+    }
+    argument.as_column()
+}
+
+/// Go `matchedNotNullPredicate`: the filter an index's single `col IS NOT
+/// NULL` condition also guarantees.
+fn matched_not_null_predicate(index_conds: &[Expression], filters: &[Expression]) -> Option<Expression> {
+    let [index_cond] = index_conds else {
+        return None;
+    };
+    not_null_index_column(index_cond)?;
+    let bare_column = not_null_argument(index_cond).and_then(Expression::as_column);
+    filters
+        .iter()
+        .find(|condition| {
+            // SQL nullness of a bare column depends only on its binding. For a
+            // cast, require equality of the complete bound expression.
+            bare_column.is_some_and(|column| {
+                not_null_argument(condition).is_some_and(|argument| column.equal_column(argument))
+            }) || index_cond.equal(condition)
+        })
+        .cloned()
 }
 
 fn index_covers_column(

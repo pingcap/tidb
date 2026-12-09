@@ -125,10 +125,17 @@ pub(super) fn prepare_ordinary_paths<'a>(
                 let single_scan = state.is_single_scan.unwrap_or_else(|| {
                     index_path_is_single_scan(ds, index, ctx.opt_prefix_index_single_scan)
                 });
+                // Go `skylinePruning` (15c040c615d): a partial index whose
+                // `IS NOT NULL` predicate is guaranteed by membership is a
+                // covered, single-scan candidate (`getIndexCandidate`'s
+                // `readerSchema`), and is kept.
+                let reader_schema = ds.not_null_index_schema(state);
+                let single_scan = single_scan || reader_schema.is_some();
                 if state.access_conds.is_empty()
                     && prop.is_sort_item_empty()
                     && !path.forced
                     && !single_scan
+                    && reader_schema.is_none()
                     && partial.is_none()
                 {
                     continue;

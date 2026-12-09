@@ -4027,7 +4027,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .collect()
             },
         );
-        self.is_sampling |= sample_info.is_some();
+        // Go `b.isSampling = ds.SampleInfo != nil`: the data source built
+        // last decides.
+        self.is_sampling = sample_info.is_some();
 
         let mut data_source = DataSource {
             base: self.base(DataSource::TYPE),

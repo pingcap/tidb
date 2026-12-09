@@ -11815,3 +11815,138 @@ fn partitioned_batch_point_get_follows_gos_partition_guard() {
     assert_eq!(ops(&mut session, "select * from g partition(p1) where b = 1"), "Point_Get[table:g, index:uk(b)]");
     assert_eq!(ops(&mut session, "select * from g where b in (1,2,3)"), "Batch_Point_Get[table:g, index:uk(b)]");
 }
+
+/// Go `TestPartialIndexCoversItsCondition` and `testPartialIndexReaderOutput`
+/// (15c040c615d): a partial index `WHERE col IS NOT NULL` whose predicate the
+/// query repeats is read by an IndexReader when nothing else needs `col`
+/// (`NotNullIndexSchema`), and keeps the lookup when anything does; a
+/// TableSample keeps its filters above the sample. Not ported: the plan
+/// cache, `explain for connection`, Cascades runs and the text-query cases.
+#[test]
+fn partial_index_covers_its_not_null_condition() {
+    let mut s = Session::new();
+    let mut fails: Vec<String> = Vec::new();
+    let plan = |s: &mut Session, sql: &str| format!("{:?}", row_text(s.run(&format!("explain format='brief' {sql}"))));
+    macro_rules! exec { ($sql:expr) => { if let Err(e) = s.run($sql) { fails.push(format!("EXEC {} -> {:?}", $sql, e)); } } }
+    macro_rules! check_plan { ($sql:expr, $op:expr) => {{ let p = plan(&mut s, $sql); if !p.contains($op) { fails.push(format!("PLAN want {} in {}: {}", $op, $sql, p)); } }} }
+    macro_rules! check_rows { ($sql:expr, $rows:expr) => {{ let got: Vec<String> = row_text(s.run($sql)).into_iter().map(|r| r.join(" ")).collect(); let want: Vec<String> = $rows.iter().map(|r: &&str| r.to_string()).collect(); if got != want { fails.push(format!("ROWS {}: got {:?} want {:?}", $sql, got, want)); } }} }
+    exec!("create table t(a bigint not null, b bigint not null, c bigint not null, id bigint not null, j json, primary key(a,b,id,c) clustered, key idx_j(a,b,c,id) where j is not null)");
+    exec!("insert into t values(1,1,1,1,null), (1,1,1,2,'null'), (1,1,1,3,'{}'), (2,1,1,0,'[]')");
+    let count = "select count(*) from t where a=1 and b=1 and c=1 and j is not null";
+    for setting in ["0", "1"] {
+        exec!(&format!("set tidb_opt_prefix_index_single_scan={setting}"));
+        check_plan!(count, "IndexReader");
+        check_rows!(count, ["2"]);
+    }
+    for threshold in ["0", "100"] {
+        exec!(&format!("set tidb_opt_index_prune_threshold={threshold}"));
+        check_plan!(count, "IndexReader");
+        check_plan!("select count(*) from t where a=1 and j is not null", "IndexReader");
+    }
+    exec!("set tidb_opt_index_prune_threshold=default");
+    let forced = " from t force index(idx_j) where a=1 and b=1 and c=1 and j is not null";
+    check_plan!(&format!("select id{forced} order by id limit 1"), "IndexReader");
+    check_rows!(&format!("select id{forced} order by id limit 1"), ["2"]);
+    check_plan!(&format!("select j{forced}"), "IndexLookUp");
+    check_plan!(&format!("select count(*){forced} and json_type(j)='OBJECT'"), "IndexLookUp");
+    check_rows!(&format!("select count(*){forced} and json_type(j)='OBJECT'"), ["1"]);
+    check_rows!("select 1 from t force index(idx_j) where j is not null limit 1", ["1"]);
+    for (typ, value) in [("int","0"),("decimal(8,2)","1.25"),("double","2.5"),("varchar(16)","''"),("blob","x'00'"),("bit(4)","b'0000'"),("enum('x','y')","'x'"),("date","'2025-01-01'"),("timestamp","'2025-01-01 01:02:03'"),("time","'00:00:00'"),("vector(2)","'[1,2]'")] {
+        exec!("drop table if exists typed");
+        exec!(&format!("create table typed(a int, v {typ}, key ix(a) where v is not null)"));
+        exec!(&format!("insert into typed values (1,null),(2,{value})"));
+        let from = " from typed force index(ix) where v is not null";
+        check_plan!(&format!("select a{from}"), "IndexReader");
+        check_rows!(&format!("select a{from}"), ["2"]);
+        check_plan!(&format!("select v{from}"), "IndexLookUp");
+        check_rows!(&format!("select count(v){from}"), ["1"]);
+        check_rows!("select a from typed where v is not null order by a limit 1", ["2"]);
+    }
+    exec!("drop table typed");
+    exec!("create table typed(a int, b int, v set('x'), unique key ub(b), key ix(a) where v is not null)");
+    exec!("insert into typed values (1,10,null),(2,20,'x')");
+    check_plan!("select a from typed where b in (10,20) and v is not null", "Batch_Point_Get");
+    check_rows!("select a from typed where b in (10,20) and v is not null", ["2"]);
+    exec!("drop table typed");
+    exec!("create table typed(a int, v varchar(16), key ix(a) where v is not null)");
+    exec!("insert into typed values (1,'invalid'),(2,'2025-01-01'),(3,null)");
+    let with_cast = "select a from typed force index(ix) where v is not null and cast(v as date) is not null";
+    check_plan!(with_cast, "IndexLookUp");
+    check_rows!(with_cast, ["2"]);
+    exec!("create table competing(a int, v int, key ix(a) where v is not null, key broad(a,v) where a>1000)");
+    exec!("set tidb_opt_index_prune_threshold=1");
+    check_plan!("select a from competing where a between 1 and 100 and v is not null", "index:ix(a)");
+    exec!("set tidb_opt_index_prune_threshold=default");
+    exec!("create table prefix_keys(a varchar(40), v int, p int, key full_a(a), key prefix_a(a(1)) where v is not null)");
+    exec!("set tidb_opt_index_prune_threshold=1");
+    check_plan!("select p from prefix_keys where a='abc' and v is not null", "index:full_a(a)");
+    exec!("set tidb_opt_index_prune_threshold=default");
+    exec!("create table generated_cols(id int primary key, s varchar(20), v int, g varchar(20) as (lower(s)) virtual, gn varchar(20) as (lower(s)) virtual not null, key ix(gn,id) where v is not null)");
+    exec!("insert ignore into generated_cols(id,s,v) values(1,null,1),(2,'A',1)");
+    let gen_from = " from generated_cols force index(ix) where v is not null";
+    check_plan!(&format!("select g,gn{gen_from}"), "IndexLookUp");
+    exec!("alter table generated_cols drop column g");
+    check_plan!(&format!("select gn{gen_from}"), "IndexReader");
+    exec!("create table u(id int)");
+    exec!("insert into u values(1)");
+    for typ in ["int", "set('x')"] {
+        exec!(&format!("create table sampled(a int, v {typ}, payload int, key ix(a) where v is not null)"));
+        exec!("insert into sampled values(1,null,42)");
+        for hint in ["", " force index(ix)"] {
+            let from = format!(" from sampled{hint} tablesample regions() cross join u");
+            check_rows!(&format!("select sampled.*{from}"), ["1 NULL 42"]);
+            check_rows!(&format!("select sampled.*{from} where sampled.v is not null"), [] as [&str; 0]);
+        }
+        exec!("drop table sampled");
+    }
+    // gorun-master: the sampled side's filter is a root Selection right
+    // above the TableSample (below the join), not pushed into the sample.
+    exec!("create table sampled(a int, v int, payload int, key ix(a) where v is not null)");
+    check_plan!("select sampled.* from sampled tablesample regions() cross join u where sampled.v is not null", "Selection(Build)");
+    exec!("drop table sampled");
+    exec!("create table l(j json, k longblob, key ix(k(8)) where j is not null)");
+    exec!("insert into l values ('{}', null), (null, null), ('null', 'a')");
+    let sql = "select 1 from l force index(ix) where j is not null and k is null limit 1";
+    check_plan!(sql, "IndexLookUp");
+    check_rows!(sql, ["1"]);
+    exec!("set time_zone='+00:00'");
+    exec!("create table tz(a int, v time, key ix(a) where v > '2026-01-01 00:00:00+00:00')");
+    exec!("insert into tz values(1,'01:00:00')");
+    exec!("set time_zone='+02:00'");
+    check_rows!("select count(*) from tz force index(ix) where a=1 and v > '2026-01-01 00:00:00+00:00'", ["0"]);
+    exec!("set time_zone=default");
+    // reader output
+    exec!("create table s(v tinyint, a bigint, key ix(a) where v is not null)");
+    exec!("insert into s values (null,1),(1,2),(1,3)");
+    exec!("create table r(a bigint, b bigint)");
+    exec!("insert into r values (1,4),(2,4),(3,4)");
+    check_rows!("select 1 from s where v is not null order by a limit 1", ["1"]);
+    check_rows!("select count(*) from s join r on s.a=r.a and s.a+1<r.b where s.v is not null", ["1"]);
+    exec!("create table w(v varchar(128), a tinyint, key ix(a) where v is not null)");
+    exec!("insert into w values ('x',1),('y',2),(null,3)");
+    check_rows!("select sum(1) over () from w force index(ix) where a>0 and v is not null", ["2", "2"]);
+    exec!("create table m(id int primary key, a int, b int, v set('x'), key ix(a) where v is not null, key x(a), key y(b))");
+    exec!("insert into m values(1,1,1,null),(2,1,2,'x'),(3,2,1,'x')");
+    for (cond, rows) in [("(a=1 or b=1)", "2,3"), ("a=1 and b=1", "NULL")] {
+        let query = format!("select /*+ use_index_merge(m,x,y) */ group_concat(id order by id) from m where {cond} and v is not null");
+        check_plan!(&query, "IndexMerge");
+        check_rows!(&query, [rows]);
+    }
+    exec!("delete /*+ use_index_merge(m,x,y) */ from m where (a=1 or b=1) and v is not null");
+    check_rows!("select id from m", ["1"]);
+    exec!("create table payload(v tinyint, a bigint, p bigint, key ix(a) where v is not null)");
+    check_plan!("select sum(p) from payload where v is not null", "data:HashAgg");
+    check_plan!("select p from payload where v is not null order by p limit 10", "data:TopN");
+    let rows = "select a from s force index(ix) where v is not null order by a";
+    exec!("begin");
+    exec!("update s set v=1 where a=1");
+    exec!("update s set v=null where a=2");
+    exec!("delete from s where a=3");
+    exec!("insert into s values (1,4),(null,5)");
+    check_plan!(rows, "UnionScan");
+    check_plan!(rows, "IndexLookUp");
+    check_rows!(rows, ["1", "4"]);
+    exec!("rollback");
+    check_rows!(rows, ["2", "3"]);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

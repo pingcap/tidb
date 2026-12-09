@@ -1233,7 +1233,7 @@ pub(super) fn partial_index_schema(
     ctx: &DispatchContext<'_>,
 ) -> Result<Vec<tidb_expr::column::Column>, PlanError> {
     let index = path.index_info().expect("an index merge partial reads an index");
-    index_scan_schema(ds, index, path, ctx, true)
+    index_scan_schema(ds, index, path, ctx, true, None)
 }
 
 /// Go `PhysicalIndexScan.InitSchema(append(path.FullIdxCols,
@@ -1248,6 +1248,7 @@ pub(super) fn index_scan_schema(
     path: &AccessPath,
     ctx: &DispatchContext<'_>,
     is_double_read: bool,
+    data_source_schema: Option<&tidb_expr::schema::Schema>,
 ) -> Result<Vec<tidb_expr::column::Column>, PlanError> {
     let table = ds
         .table_info
@@ -1267,7 +1268,9 @@ pub(super) fn index_scan_schema(
         &index.read(),
         &table,
         &ds.columns,
-        ds.base.base.schema(),
+        // Go `is.DataSourceSchema`, a partial index's narrower reader
+        // schema when one covers the path (15c040c615d).
+        data_source_schema.or(ds.base.base.schema()),
         &idx_expr_cols,
         is_double_read,
         &|| {
