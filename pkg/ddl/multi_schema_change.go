@@ -138,6 +138,18 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		jobCtx.sharedMultiSchemaVersion = 0
 	}()
 	metaMut := jobCtx.metaMut
+	if info := job.MultiSchemaInfo; info.CollationSourceID != 0 && !job.IsRollingback() {
+		tbl, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
+		if err != nil {
+			return 0, err
+		}
+		if tbl.ID != info.CollationSourceID || tbl.Revision != info.CollationSourceRevision {
+			job.State = model.JobStateCancelled
+			return 0, dbterror.ErrRunMultiSchemaChanges.GenWithStack("Table definition changed before collation conversion; retry the ALTER TABLE")
+		}
+		info.CollationSourceID = 0
+		info.CollationSourceRevision = 0
+	}
 	if job.MultiSchemaInfo.Revertible {
 		// Handle the rolling back job.
 		if job.IsRollingback() {

@@ -2194,15 +2194,10 @@ func GetModifiableColumnJob(
 	if col == nil {
 		return nil, infoschema.ErrColumnNotExists.GenWithStackByArgs(originalColName, ident.Name)
 	}
-	err = checkColumnReferencedByPartialCondition(t.Meta(), col.ColumnInfo.Name)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
 	newColName := specNewColumn.Name.Name
 	if newColName.L == model.ExtraHandleName.L {
 		return nil, dbterror.ErrWrongColumnName.GenWithStackByArgs(newColName.L)
 	}
-	errG := checkModifyColumnWithGeneratedColumnsConstraint(t.Cols(), originalColName)
 
 	// If we want to rename the column name, we need to check whether it already exists.
 	if newColName.L != originalColName.L {
@@ -2213,8 +2208,8 @@ func GetModifiableColumnJob(
 
 		// And also check the generated columns dependency, if some generated columns
 		// depend on this column, we can't rename the column name.
-		if errG != nil {
-			return nil, errors.Trace(errG)
+		if err := checkModifyColumnWithGeneratedColumnsConstraint(t.Cols(), originalColName); err != nil {
+			return nil, errors.Trace(err)
 		}
 	}
 
@@ -2251,10 +2246,6 @@ func GetModifiableColumnJob(
 		return nil, err
 	}
 
-	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
-		return nil, errors.Trace(err)
-	}
-
 	// Copy index related options to the new spec.
 	indexFlags := col.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
 	newCol.FieldType.AddFlag(indexFlags)
@@ -2266,6 +2257,24 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	return buildModifyColumnJob(ctx, sctx, is, ident, schema, t, col, newCol, spec)
+}
+
+// buildModifyColumnJob validates the resolved column definition and builds its online DDL job.
+func buildModifyColumnJob(ctx context.Context, sctx sessionctx.Context, is infoschema.InfoSchema,
+	ident ast.Ident, schema *model.DBInfo, t table.Table, col, newCol *table.Column, spec *ast.AlterTableSpec,
+) (*JobWrapper, error) {
+	var err error
+	originalColName := col.Name
+	specNewColumn := spec.NewColumns[0]
+	err = checkColumnReferencedByPartialCondition(t.Meta(), col.ColumnInfo.Name)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+
 	if is != nil {
 		_, masked, err := is.MaskingPolicyByTableColumn(context.Background(), t.Meta().ID, col.ID)
 		if err != nil {
@@ -2335,7 +2344,7 @@ func GetModifiableColumnJob(
 	if err = checkModifyGeneratedColumn(sctx, schema.Name, t, col, newCol, specNewColumn, spec.Position); err != nil {
 		return nil, errors.Trace(err)
 	}
-	if errG != nil {
+	if errG := checkModifyColumnWithGeneratedColumnsConstraint(t.Cols(), originalColName); errG != nil {
 		// According to issue https://github.com/pingcap/tidb/issues/24321,
 		// changing the type of a column involving generating a column is prohibited.
 		return nil, dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs(errG.Error())

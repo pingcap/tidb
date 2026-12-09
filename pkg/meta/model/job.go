@@ -1165,6 +1165,11 @@ type MultiSchemaInfo struct {
 	Revertible bool      `json:"revertible"`
 	Seq        int32     `json:"seq"`
 
+	// These fields pin implicitly expanded CONVERT TO columns to the
+	// table definition from which their attributes and defaults were copied.
+	CollationSourceID       int64  `json:"collation_source_id,omitempty"`
+	CollationSourceRevision uint64 `json:"collation_source_revision,omitempty"`
+
 	// SkipVersion is used to control whether generating a new schema version for a sub-job.
 	SkipVersion bool `json:"-"`
 

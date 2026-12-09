@@ -87,6 +87,9 @@ type StaticInfo struct {
 	// 'less_than' interval selectors. Older nodes omit it, and new interval rules
 	// are rejected until every node advertises it.
 	StorageClassInterval bool `json:"storage_class_interval,omitempty"`
+	// IndexedCollationConversion advertises support for verifying the source
+	// table revision before rebuilding indexes in a table-wide conversion.
+	IndexedCollationConversion bool `json:"indexed_collation_conversion,omitempty"`
 	// GCAffinityGroups advertises that this node's GC worker deletes retired PD
 	// affinity groups during delete-range GC. Older nodes omit it, causing DDL to
 	// delete retired groups post-commit while topology shows any serving TiDB
