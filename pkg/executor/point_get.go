@@ -774,9 +774,11 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 			entry, ok := e.Ctx().GetSessionVars().TxnCtx.PessimisticLockEntry(key)
 			if ok {
 				if track {
-					err = e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS)
+					if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); err != nil {
+						return nil, err
+					}
 				}
-				return entry.Value, err
+				return entry.Value, nil
 			}
 		}
 		// fallthrough to snapshot get.
