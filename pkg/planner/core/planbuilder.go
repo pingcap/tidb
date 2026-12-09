@@ -6834,7 +6834,7 @@ func (n *planReplayerStringValueExpr) Restore(ctx *format.RestoreCtx) error {
 	str := n.GetString()
 	if n.hexNonASCII && hasNonASCIIBytes(str) {
 		cs := n.Type.GetCharset()
-		if cs == "" || !mysql.IsUTF8Charset(cs) {
+		if cs == "" {
 			cs = mysql.DefaultCharset
 		}
 		ctx.WritePlain("_")
