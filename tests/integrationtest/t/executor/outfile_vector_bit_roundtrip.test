@@ -8,6 +8,14 @@ LOAD DATA LOCAL INFILE 'outfile_vector_roundtrip.csv' INTO TABLE vector_dst
 SELECT id, emb, note FROM vector_dst ORDER BY id;
 --remove_file outfile_vector_roundtrip.csv
 
+INSERT INTO vector_src VALUES (3, '[100,2,3]', 'c');
+SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_no_escape.csv'
+  FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
+LOAD DATA LOCAL INFILE 'outfile_vector_no_escape.csv' INTO TABLE vector_dst
+  FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
+SELECT id, emb FROM vector_dst WHERE id = 3;
+--remove_file outfile_vector_no_escape.csv
+
 CREATE TABLE bit_src (id INT PRIMARY KEY, flags BIT(8));
 INSERT INTO bit_src VALUES (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000000');
 CREATE TABLE bit_dst LIKE bit_src;
