@@ -17,3 +17,15 @@ SELECT id, BIN(flags) FROM bit_dst ORDER BY id;
 --remove_file outfile_bit_roundtrip.txt
 
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
+
+CREATE TABLE quoted_bit_src (id INT PRIMARY KEY, flags BIT(32));
+INSERT INTO quoted_bit_src VALUES (1, x'41222242');
+CREATE TABLE quoted_bit_dst LIKE quoted_bit_src;
+SELECT * FROM quoted_bit_src INTO OUTFILE 'outfile_quoted_bit_roundtrip.csv'
+  FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
+LOAD DATA LOCAL INFILE 'outfile_quoted_bit_roundtrip.csv' INTO TABLE quoted_bit_dst
+  FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
+SELECT id, HEX(flags) FROM quoted_bit_dst;
+--remove_file outfile_quoted_bit_roundtrip.csv
+
+DROP TABLE quoted_bit_dst, quoted_bit_src;

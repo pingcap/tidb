@@ -139,6 +139,11 @@ func TestSelectIntoOutfileBitEscaping(t *testing.T) {
 	cmpAndRm("1\t\\\n\n2\t\\\\\n3\t\\\t\n4\t\x01\n", outfile, t)
 	tk.MustExec(fmt.Sprintf(`SELECT * FROM b ORDER BY id INTO OUTFILE %q FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'`, outfile))
 	cmpAndRm("1,\"\\\n\"\n2,\"\\\\\"\n3,\"\t\"\n4,\"\x01\"\n", outfile, t)
+
+	tk.MustExec("create table quoted_bits (id int primary key, flags bit(32))")
+	tk.MustExec("insert into quoted_bits values (1, x'41222242')")
+	tk.MustExec(fmt.Sprintf("SELECT * FROM quoted_bits INTO OUTFILE %q FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' ESCAPED BY ''", outfile))
+	cmpAndRm("1,\"A\"\"\"\"B\"\n", outfile, t)
 }
 
 func TestSelectIntoOutfileFromTable(t *testing.T) {

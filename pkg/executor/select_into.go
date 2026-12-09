@@ -197,7 +197,15 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.fieldBuf = append(s.fieldBuf, row.GetVectorFloat32(j).String()...)
 			}
 
-			if et == types.ETString || et == types.ETJson || et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit {
+			if typeInfo.GetType() == mysql.TypeBit && s.enclosed && len(s.FieldsEscapedBy) == 0 {
+				// LOAD DATA decodes doubled enclosure bytes inside quoted fields.
+				for _, b := range s.fieldBuf {
+					if b == encloseByte {
+						s.lineBuf = append(s.lineBuf, b)
+					}
+					s.lineBuf = append(s.lineBuf, b)
+				}
+			} else if et == types.ETString || et == types.ETJson || et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit {
 				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
