@@ -38,6 +38,21 @@ FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0' (emb) SET id = 3;
 SELECT emb FROM vector_dst WHERE id = 3;
 emb
 [10,2,3]
+INSERT INTO vector_src VALUES (4, '[100,2,3]', 'd');
+SELECT emb FROM vector_src WHERE id = 4 INTO OUTFILE 'outfile_vector_digit_no_escape.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
+LOAD DATA LOCAL INFILE 'outfile_vector_digit_no_escape.txt' INTO TABLE vector_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '' (emb) SET id = 4;
+SELECT emb FROM vector_dst WHERE id = 4;
+emb
+[100,2,3]
+SELECT emb FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_digit_default_escape.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_digit_default_escape.txt' INTO TABLE vector_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' (emb) SET id = 5;
+SELECT emb FROM vector_dst WHERE id = 5;
+emb
+[10,2,3]
 INSERT INTO bit_src VALUES (5, x'30');
 SELECT flags FROM bit_src WHERE id = 5 INTO OUTFILE 'outfile_bit_quoted.txt'
 FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';

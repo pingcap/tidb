@@ -92,14 +92,20 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator bool) []byte {
-	if len(s.FieldsEscapedBy) == 0 {
+func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator, doubleEnclosure bool) []byte {
+	hasEscape := len(s.FieldsEscapedBy) > 0
+	if !hasEscape && !doubleEnclosure {
 		return f
 	}
 	s.escapeBuf = s.escapeBuf[:0]
 	for _, b := range f {
 		escape := false
 		switch {
+		case doubleEnclosure && b == s.FieldsEnclosedBy[0]:
+			// LOAD DATA reads a doubled enclosure as one literal byte.
+			s.escapeBuf = append(s.escapeBuf, b)
+		case !hasEscape:
+			// Copy bytes other than the enclosure verbatim when escaping is disabled.
 		case b == 0:
 			// we always escape 0
 			escape = true
@@ -203,7 +209,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator)...)
+				doubleEnclosure := et == types.ETVectorFloat32 && s.enclosed
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator, doubleEnclosure)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
