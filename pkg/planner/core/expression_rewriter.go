@@ -3800,6 +3800,38 @@ func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
 		switch x.FnName.L {
 		case ast.UUID, ast.Rand, ast.NextVal:
 			return true
+		case ast.DateFormat:
+			if len(x.Args) != 2 {
+				return false
+			}
+			format, ok := x.Args[1].(ast.ValueExpr)
+			if !ok {
+				return false
+			}
+			// These numeric formats cannot introduce localized names or
+			// non-ASCII text, regardless of the date argument.
+			switch format.GetString() {
+			case "%Y-%m", "%Y-%m-%d", "%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H:%i:%s":
+				return true
+			}
+		case ast.Convert:
+			if len(x.Args) != 2 {
+				return false
+			}
+			targetCharset, ok := x.Args[1].(ast.ValueExpr)
+			if !ok {
+				return false
+			}
+			// Only propagate a proven ASCII input through encodings that
+			// preserve ASCII bytes.
+			switch strings.ToLower(targetCharset.GetString()) {
+			case charset.CharsetASCII, charset.CharsetLatin1, charset.CharsetUTF8, charset.CharsetUTF8MB4,
+				charset.CharsetGBK, charset.CharsetGB18030, charset.CharsetBin:
+				return defaultExprHasASCIIRepertoire(x.Args[0])
+			}
+		case ast.JSONQuote:
+			// JSON escaping adds only ASCII characters to an ASCII argument.
+			return len(x.Args) == 1 && defaultExprHasASCIIRepertoire(x.Args[0])
 		case ast.Upper, ast.Replace:
 			for _, arg := range x.Args {
 				if !defaultExprHasASCIIRepertoire(arg) {

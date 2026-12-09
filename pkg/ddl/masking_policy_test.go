@@ -405,42 +405,54 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 	}
 
 	t.Run("utf8mb4_default_repertoire", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, expr, check string
+		for _, def := range []struct {
+			name, value string
 		}{
-			{"first", "concat(default(c), _latin1'b' collate latin1_bin)", "right(%s, 1)"},
-			{"last", "concat(_latin1'b' collate latin1_bin, default(c))", "left(%s, 1)"},
+			{"uuid", "uuid()"},
+			{"date_month", "date_format(now(), '%Y-%m')"},
+			{"date_day", "date_format(now(), '%Y-%m-%d')"},
+			{"datetime_dots", "date_format(now(), '%Y-%m-%d %H.%i.%s')"},
+			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')"},
+			{"ascii_convert", "replace(convert(upper(uuid()) using utf8mb4), '-', '')"},
+			{"ascii_json", "json_quote('a')"},
 		} {
-			for _, existing := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/existing=%t", tc.name, existing), func(t *testing.T) {
-					store := testkit.CreateMockStore(t)
-					tk := testkit.NewTestKit(t, store)
-					tk.MustExec("use test")
-					columnDef := "varchar(36) character set utf8mb4 default (uuid())"
-					tk.MustExec("create table t(c " + columnDef + ")")
-					tk.MustExec("insert into t values ('secret')")
-					tk.MustQuery("select " + fmt.Sprintf(tc.check, tc.expr) + " from t").Check(testkit.Rows("b"))
-					if existing {
-						// Simulate a valid policy persisted before expression defaults
-						// were replaced with typed placeholders during validation.
-						tk.MustExec("create masking policy p on t(c) as c")
-						tk.MustExec("update mysql.tidb_masking_policy set expression = '" + strings.ReplaceAll(tc.expr, "'", "''") + "' where policy_name = 'p'")
-					} else {
-						tk.MustExec("create masking policy p on t(c) as " + tc.expr)
-					}
-					tk.MustExec("alter table t modify column c " + columnDef + " comment 'changed'")
-					tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-					tk.MustExec("create or replace masking policy p on t(c) as " + tc.expr)
-					tk.MustExec("alter table t modify masking policy p set expression = " + tc.expr)
-					tk.MustExec("alter table t rename column c to c_new")
-					tk.MustQuery("select " + fmt.Sprintf(tc.check, "c_new") + " from t").Check(testkit.Rows("b"))
-					tk.MustQuery("select column_name from mysql.tidb_masking_policy where policy_name = 'p'").Check(testkit.Rows("c_new"))
-					tk.MustExec("alter table t change column c_new c " + columnDef)
-					tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-					tk.MustGetErrCode("alter table t modify column c varchar(36) character set utf8mb4 default (replace(upper(uuid()), '-', '中'))", errno.ErrCantAggregate2collations)
-					tk.MustQuery("select locate('中', default(c)) from t").Check(testkit.Rows("0"))
-					tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-				})
+			for _, tc := range []struct {
+				name, expr, check string
+			}{
+				{"first", "concat(default(c), _latin1'b' collate latin1_bin)", "right(%s, 1)"},
+				{"last", "concat(_latin1'b' collate latin1_bin, default(c))", "left(%s, 1)"},
+			} {
+				for _, existing := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/existing=%t", def.name, tc.name, existing), func(t *testing.T) {
+						store := testkit.CreateMockStore(t)
+						tk := testkit.NewTestKit(t, store)
+						tk.MustExec("use test")
+						columnDef := "varchar(64) character set utf8mb4 default (" + def.value + ")"
+						tk.MustExec("create table t(c " + columnDef + ")")
+						tk.MustExec("insert into t values ('secret')")
+						tk.MustQuery("select " + fmt.Sprintf(tc.check, tc.expr) + " from t").Check(testkit.Rows("b"))
+						if existing {
+							// Simulate a valid policy persisted before expression defaults
+							// were replaced with typed placeholders during validation.
+							tk.MustExec("create masking policy p on t(c) as c")
+							tk.MustExec("update mysql.tidb_masking_policy set expression = '" + strings.ReplaceAll(tc.expr, "'", "''") + "' where policy_name = 'p'")
+						} else {
+							tk.MustExec("create masking policy p on t(c) as " + tc.expr)
+						}
+						tk.MustExec("alter table t modify column c " + columnDef + " comment 'changed'")
+						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
+						tk.MustExec("create or replace masking policy p on t(c) as " + tc.expr)
+						tk.MustExec("alter table t modify masking policy p set expression = " + tc.expr)
+						tk.MustExec("alter table t rename column c to c_new")
+						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c_new") + " from t").Check(testkit.Rows("b"))
+						tk.MustQuery("select column_name from mysql.tidb_masking_policy where policy_name = 'p'").Check(testkit.Rows("c_new"))
+						tk.MustExec("alter table t change column c_new c " + columnDef)
+						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
+						tk.MustGetErrCode("alter table t modify column c varchar(64) character set utf8mb4 default (replace(upper(uuid()), '-', '中'))", errno.ErrCantAggregate2collations)
+						tk.MustQuery("select locate('中', default(c)) from t").Check(testkit.Rows("0"))
+						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
+					})
+				}
 			}
 		}
 	})
@@ -470,6 +482,8 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			defaultValue, literal, columnCharset string
 		}{
 			{"json_quote(cast(nextval(test.s) as char))", "_utf8mb4'b'", "utf8mb4"},
+			{"json_quote(convert(nextval(test.s) using utf8mb4))", "_latin1'b' collate latin1_bin", "utf8mb4"},
+			{"json_quote(date_format(from_unixtime(nextval(test.s)), '%Y-%m'))", "_latin1'b' collate latin1_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b' collate latin1_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b'", "gbk"},
 			{"rand(nextval(test.s))", "_latin1'b'", "gb18030"},
