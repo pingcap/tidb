@@ -820,6 +820,18 @@ func TestLoadDataGeometry(t *testing.T) {
 			"Warning 1364 Field 'v' doesn't have a default value"))
 		tk.MustQuery("SELECT id, n, v FROM nz UNION ALL SELECT id, n, v FROM nzg").Check(testkit.Rows("1 0 "))
 	}
+
+	// An AUTO_INCREMENT column without a default keeps warning 1364 and skips the row.
+	tk.MustExec("CREATE TABLE ai (a INT AUTO_INCREMENT, b INT, g GEOMETRY, KEY (a))")
+	tk.MustExec("ALTER TABLE ai ALTER COLUMN a DROP DEFAULT")
+	for _, sql := range []string{
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE ai (b)",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE ai (b)",
+	} {
+		require.NoError(t, load("1\n", sql))
+		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1364 Field 'a' doesn't have a default value"))
+	}
+	tk.MustQuery("SELECT COUNT(*) FROM ai").Check(testkit.Rows("0"))
 }
 
 type checkKVPrioClient struct {

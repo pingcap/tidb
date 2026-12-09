@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -613,8 +614,9 @@ func (w *encodeWorker) parserData2TableData(
 			return nil, err
 		}
 		// Never warnings: geometry has no zero value. Under LOAD DATA, only a geometry column
-		// returns the last two.
-		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) || table.ErrNoDefaultValue.Equal(err) {
+		// returns 1263.
+		if table.IsGeometryValueError(err) || table.ErrWarnNullToNotnull.Equal(err) ||
+			(table.ErrNoDefaultValue.Equal(err) && w.omitsGeometryWithoutDefault()) {
 			return nil, err
 		}
 		w.handleWarning(err)
@@ -624,6 +626,17 @@ func (w *encodeWorker) parserData2TableData(
 	}
 
 	return newRow, nil
+}
+
+// omitsGeometryWithoutDefault reports whether 1364 can come from a geometry column.
+func (w *encodeWorker) omitsGeometryWithoutDefault() bool {
+	for _, col := range w.Table.Cols() {
+		if col.GetType() == mysql.TypeGeometry && mysql.HasNotNullFlag(col.GetFlag()) && col.GetDefaultValue() == nil &&
+			!col.IsGenerated() && !slices.ContainsFunc(w.insertColumns, func(c *table.Column) bool { return c.ID == col.ID }) {
+			return true
+		}
+	}
+	return false
 }
 
 // commitWorker is a sub-worker of LoadDataWorker that dedicated to commit data.
