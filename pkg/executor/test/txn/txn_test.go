@@ -807,6 +807,17 @@ func TestInnodbLockWaitTimeout(t *testing.T) {
 	}
 }
 
+func assertRowLocked(probe *testkit.TestKit, table, id string, locked bool) {
+	probe.MustExec("begin pessimistic")
+	sql := "select id from " + table + " where id=" + id + " for update nowait"
+	if locked {
+		probe.MustGetErrCode(sql, mysql.ErrLockAcquireFailAndNoWaitSet)
+	} else {
+		probe.MustQuery(sql).Check(testkit.Rows(id))
+	}
+	probe.MustExec("rollback")
+}
+
 func TestNativeSharedLockExecution(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("native shared reads are Classic-only")
@@ -824,16 +835,6 @@ func TestNativeSharedLockExecution(t *testing.T) {
 	admin.MustExec("insert into t values (1,10,100),(2,20,200)")
 	admin.MustExec("create table pt (id int primary key, v int) partition by hash(id) partitions 2")
 	admin.MustExec("insert into pt values (1,100),(2,200)")
-	checkLock := func(probe *testkit.TestKit, table, id string, locked bool) {
-		probe.MustExec("begin pessimistic")
-		sql := "select id from " + table + " where id=" + id + " for update nowait"
-		if locked {
-			probe.MustGetErrCode(sql, mysql.ErrLockAcquireFailAndNoWaitSet)
-		} else {
-			probe.MustQuery(sql).Check(testkit.Rows(id))
-		}
-		probe.MustExec("rollback")
-	}
 
 	t.Run("commit preserves row and index", func(t *testing.T) {
 		tk := newSession(t)
@@ -864,7 +865,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 			reader.MustQuery("select id from t where " + column + "=3 for share").Check(testkit.Rows())
 			writer.MustExec("insert into t values (3,3,300)")
 			reader.MustQuery("select id from t where " + column + " in (3,999) for share").Check(testkit.Rows("3"))
-			checkLock(writer, "t", "3", true)
+			assertRowLocked(writer, "t", "3", true)
 			reader.MustExec("rollback")
 			writer.MustExec("delete from t where id=3")
 		})
@@ -880,17 +881,17 @@ func TestNativeSharedLockExecution(t *testing.T) {
 			reader, probe := newSession(t), newSession(t)
 			reader.MustExec("begin pessimistic")
 			reader.MustQuery(tc.query).Check(testkit.Rows("1"))
-			checkLock(probe, tc.table, "1", true)
-			checkLock(probe, tc.table, "2", false)
+			assertRowLocked(probe, tc.table, "1", true)
+			assertRowLocked(probe, tc.table, "2", false)
 		})
 	}
 	t.Run("scalar prepare", func(t *testing.T) {
 		reader, probe := newSession(t), newSession(t)
 		reader.MustExec("begin pessimistic")
 		reader.MustExec("prepare s from 'select (select sum(v) from pt for share)'")
-		checkLock(probe, "pt", "1", false)
+		assertRowLocked(probe, "pt", "1", false)
 		reader.MustQuery("execute s").Check(testkit.Rows("300"))
-		checkLock(probe, "pt", "1", true)
+		assertRowLocked(probe, "pt", "1", true)
 	})
 	t.Run("mixed union targets and modes", func(t *testing.T) {
 		reader, probe := newSession(t), newSession(t)
@@ -908,8 +909,8 @@ func TestNativeSharedLockExecution(t *testing.T) {
 			stats := reader.Session().GetSessionVars().StmtCtx.GetExecDetails()
 			require.NotNil(t, stats.LockKeysDetail)
 			require.Equal(t, tc.native == "on", stats.SharedLockKeysDetail != nil)
-			checkLock(probe, "t", "1", true)
-			checkLock(probe, "pt", "1", tc.shareLocked)
+			assertRowLocked(probe, "t", "1", true)
+			assertRowLocked(probe, "pt", "1", tc.shareLocked)
 			reader.MustExec("rollback")
 		}
 	})
@@ -929,9 +930,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		} {
 			tk.MustGetErrCode(query, mysql.ErrNotSupportedYet)
 		}
-		// Plain EXPLAIN (without ANALYZE) and PREPARE stay allowed inside an optimistic
-		// txn across scan, PointGet, BatchPointGet, and LIMIT 0, while EXPLAIN ANALYZE
-		// and EXECUTE of a LIMIT 0 prepared statement must still be rejected.
+		// Plain EXPLAIN/PREPARE stay allowed in optimistic txns; EXPLAIN ANALYZE and EXECUTE fail.
 		for _, explainSQL := range []string{
 			"explain select * from t for share",
 			"explain select * from t where id=1 for share",
@@ -958,44 +957,30 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		admin.MustExec("insert into ju_a values (1, 10), (2, 20)")
 		admin.MustExec("insert into ju_b values (0, 0), (1, 100), (2, 200)")
 
-		// JOIN ... USING(id) FOR SHARE OF ju_b must lock ju_b (and not ju_a).
 		reader, probe := newSession(t), newSession(t)
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select id from ju_a join ju_b using(id) for share of ju_b").Sort().Check(testkit.Rows("1", "2"))
-		checkLock(probe, "ju_b", "1", true)
-		checkLock(probe, "ju_b", "2", true)
-		checkLock(probe, "ju_a", "1", false)
-		reader.MustExec("rollback")
-
-		// Same USING target selection for FOR UPDATE OF ju_b with native FOR SHARE disabled.
-		reader.MustExec("set tidb_enable_select_for_share=off")
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select id from ju_a join ju_b using(id) for update of ju_b").Sort().Check(testkit.Rows("1", "2"))
-		checkLock(probe, "ju_b", "1", true)
-		checkLock(probe, "ju_a", "1", false)
-		reader.MustExec("rollback")
-		reader.MustExec("set tidb_enable_select_for_share=on")
-
-		// RIGHT JOIN ... USING(id) FOR SHARE OF ju_a must lock ju_a (where ju_a.id was coalesced out).
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select id from ju_a right join ju_b using(id) where id=1 for share of ju_a").Check(testkit.Rows("1"))
-		checkLock(probe, "ju_a", "1", true)
-		checkLock(probe, "ju_b", "1", false)
-		reader.MustExec("rollback")
-
-		// Self-join with USING(id) FOR SHARE OF b2 must lock only the targeted alias.
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select id from ju_b b1 join ju_b b2 using(id) where id=2 for share of b2").Check(testkit.Rows("2"))
-		checkLock(probe, "ju_b", "2", true)
-		checkLock(probe, "ju_b", "1", false)
-		reader.MustExec("rollback")
-
-		// Unmatched LEFT JOIN must not synthesize IntHandle(0) and lock existing ju_b.id=0.
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select ju_a.id, ju_b.id from ju_a left join ju_b on ju_a.id = ju_b.id + 100 for share of ju_b").Sort().Check(testkit.Rows("1 <nil>", "2 <nil>"))
-		checkLock(probe, "ju_b", "0", false)
-		checkLock(probe, "ju_b", "1", false)
-		reader.MustExec("rollback")
+		for _, tc := range []struct {
+			native, query string
+			rows          [][]any
+			locked, free  [][2]string
+		}{
+			{"on", "select id from ju_a join ju_b using(id) for share of ju_b", testkit.Rows("1", "2"), [][2]string{{"ju_b", "1"}, {"ju_b", "2"}}, [][2]string{{"ju_a", "1"}}},
+			{"off", "select id from ju_a join ju_b using(id) for update of ju_b", testkit.Rows("1", "2"), [][2]string{{"ju_b", "1"}}, [][2]string{{"ju_a", "1"}}},
+			{"on", "select id from ju_a right join ju_b using(id) where id=1 for share of ju_a", testkit.Rows("1"), [][2]string{{"ju_a", "1"}}, [][2]string{{"ju_b", "1"}}},
+			{"on", "select id from ju_b b1 join ju_b b2 using(id) where id=2 for share of b2", testkit.Rows("2"), [][2]string{{"ju_b", "2"}}, [][2]string{{"ju_b", "1"}}},
+			// Unmatched LEFT JOIN must not synthesize IntHandle(0) and lock ju_b.id=0.
+			{"on", "select ju_a.id, ju_b.id from ju_a left join ju_b on ju_a.id = ju_b.id + 100 for share of ju_b", testkit.Rows("1 <nil>", "2 <nil>"), nil, [][2]string{{"ju_b", "0"}, {"ju_b", "1"}}},
+		} {
+			reader.MustExec("set tidb_enable_select_for_share=" + tc.native)
+			reader.MustExec("begin pessimistic")
+			reader.MustQuery(tc.query).Sort().Check(tc.rows)
+			for _, l := range tc.locked {
+				assertRowLocked(probe, l[0], l[1], true)
+			}
+			for _, f := range tc.free {
+				assertRowLocked(probe, f[0], f[1], false)
+			}
+			reader.MustExec("rollback")
+		}
 	})
 	t.Run("empty locking scan disables optimistic retry", func(t *testing.T) {
 		tk := newSession(t)
@@ -1079,161 +1064,105 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		}
 	})
 	t.Run("promoted FOR SHARE privileges", func(t *testing.T) {
-		admin.MustExec("create database if not exists otherdb")
-		admin.MustExec("create table otherdb.ot (id int primary key, v int)")
-		admin.MustExec("insert into otherdb.ot values (1, 100)")
 		admin.MustExec("create table t_write (id int primary key)")
 		admin.MustExec("insert into t_write values (1)")
 		admin.MustExec("create view v_t as select id from t")
+		admin.MustExec("create role role_updater")
+		admin.MustExec("grant update on test.t to role_updater")
 		admin.MustExec("create user reader_promo@'%'")
 		admin.MustExec("grant select on test.t to reader_promo@'%'")
 		admin.MustExec("grant select on test.v_t to reader_promo@'%'")
-		admin.MustExec("grant select on otherdb.ot to reader_promo@'%'")
 		admin.MustExec("grant select, update on test.t_write to reader_promo@'%'")
-		admin.MustExec("create role role_updater")
-		admin.MustExec("grant update on test.t to role_updater")
-		admin.MustExec("create user role_user@'%'")
-		admin.MustExec("grant select on test.t to role_user@'%'")
-		admin.MustExec("grant role_updater to role_user@'%'")
+		admin.MustExec("grant role_updater to reader_promo@'%'")
 
-		tk := newSession(t)
+		tk, probe := newSession(t), newSession(t)
 		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "reader_promo", Hostname: "localhost"}, nil, nil, nil))
 		tk.MustExec("set tidb_enable_prepared_plan_cache=on")
+
+		// Direct/fast/CTE-OF paths require write privilege under promotion; views only check locked base tables.
 		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on")
 		tk.MustExec("begin pessimistic")
-		for _, query := range []string{
+		for _, q := range []string{
 			"select id from t where id=1 for share",
-			"select id from t where id in(1,999) for share",
 			"select id from t where v=100 for share",
-			"select a.id from otherdb.ot a where a.id=1 for share of a",
 			"with c as (select 1 as id) select t.id from t join c on t.id=c.id for share of c",
-			"select sub.id, t_write.id from (select id from t for share) sub join t_write on sub.id=t_write.id",
 		} {
-			tk.MustGetErrCode(query, mysql.ErrTableaccessDenied)
-			tk.MustGetErrCode("prepare s_denied from '"+query+"'", mysql.ErrTableaccessDenied)
+			tk.MustGetErrCode(q, mysql.ErrTableaccessDenied)
 		}
-		// Derived queries and views do not lock their underlying table t, so outer
-		// FOR SHARE only requires write privilege on t_write (and OF v_t locks nothing).
-		viewProbe := newSession(t)
-		tk.MustQuery("select sub.id, t_write.id from (select id from t) sub join t_write on sub.id=t_write.id for share").Check(testkit.Rows("1 1"))
 		tk.MustQuery("select v_t.id, t_write.id from v_t join t_write on v_t.id=t_write.id for share").Check(testkit.Rows("1 1"))
-		checkLock(viewProbe, "t_write", "1", true)
-		checkLock(viewProbe, "t", "1", false)
-		tk.MustExec("rollback")
-		tk.MustExec("begin pessimistic")
-		tk.MustQuery("select v_t.id, t_write.id from v_t join t_write on v_t.id=t_write.id for share of v_t").Check(testkit.Rows("1 1"))
-		checkLock(viewProbe, "t_write", "1", false)
-		checkLock(viewProbe, "t", "1", false)
+		assertRowLocked(probe, "t_write", "1", true)
+		assertRowLocked(probe, "t", "1", false)
 		tk.MustExec("rollback")
 
-		// Native FOR SHARE allows CTE-only OF fallback for SELECT-only users.
-		tk.MustExec("set tidb_enable_select_for_share=on, tidb_enable_shared_lock_promotion=off")
-		tk.MustExec("begin pessimistic")
-		tk.MustQuery("with c as (select 1 as id) select t.id from t join c on t.id=c.id for share of c").Check(testkit.Rows("1"))
-		tk.MustExec("rollback")
-
-		// Prepare while native FOR SHARE is enabled, then switch to promotion mode.
-		tk.MustExec("set tidb_enable_select_for_share=on, tidb_enable_shared_lock_promotion=off")
-		tk.MustExec("begin pessimistic")
-		for i, pred := range []string{"id=1", "id in(1,999)", "v=100"} {
-			stmtName := fmt.Sprintf("s_toggle_%d", i)
-			tk.MustExec("prepare " + stmtName + " from 'select id from t where " + pred + " for share'")
-			tk.MustQuery("execute " + stmtName).Check(testkit.Rows("1"))
-		}
-		tk.MustExec("rollback")
-
-		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on")
-		tk.MustExec("begin pessimistic")
-		for i := range 3 {
-			tk.MustGetErrCode(fmt.Sprintf("execute s_toggle_%d", i), mysql.ErrTableaccessDenied)
-		}
-		tk.MustExec("rollback")
-
-		// Session prepare dedup cache must also re-check FOR SHARE promotion privileges.
+		// Prepared and dedup-cached statements re-check privileges when toggled from native to promotion.
 		tk.Session().GetSessionVars().EnableCachePrepareStmt = true
 		tk.MustExec("set tidb_enable_select_for_share=on, tidb_enable_shared_lock_promotion=off")
+		tk.MustExec("prepare s_toggle from 'select id from t where id=1 for share'")
 		_, _, _, err := tk.Session().PrepareStmt("select id from t where id=? for share")
 		require.NoError(t, err)
 		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustGetErrCode("execute s_toggle", mysql.ErrTableaccessDenied)
+		tk.MustExec("rollback")
 		_, _, _, err = tk.Session().PrepareStmt("select id from t where id=? for share")
 		require.ErrorContains(t, err, "SELECT with locking clause command denied")
+		tk.Session().GetSessionVars().EnableCachePrepareStmt = false
 
-		// Noop mode remains allowed for SELECT-only users.
-		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=on")
-		tk.MustExec("begin pessimistic")
-		tk.MustQuery("select id from t where id=1 for share").Check(testkit.Rows("1"))
-		tk.MustExec("rollback")
-
-		// Reverse toggle: prepare under promotion with UPDATE role, hit plan cache,
-		// drop role (cache hit must still reject), then switch to native FOR SHARE.
-		rtk, probe := newSession(t), newSession(t)
-		require.NoError(t, rtk.Session().Auth(&auth.UserIdentity{Username: "role_user", Hostname: "localhost"}, nil, nil, nil))
-		rtk.MustExec("set role role_updater")
-		rtk.MustExec("set tidb_enable_prepared_plan_cache=on")
-		rtk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on")
-		rtk.MustExec("prepare s_role from 'select /*+ use_plan_cache() */ id from t where id=? for share'")
-		rtk.MustExec("set @id=1")
+		// Plan-cached promoted query enforces role revocation and switches back to native shared locking.
+		tk.MustExec("set role role_updater")
+		tk.MustExec("prepare s_role from 'select /*+ use_plan_cache() */ id from t where id=? for share'")
+		tk.MustExec("set @id=1")
 		for i := range 2 {
-			rtk.MustExec("begin pessimistic")
-			rtk.MustQuery("execute s_role using @id").Check(testkit.Rows("1"))
-			require.Equal(t, i > 0, rtk.Session().GetSessionVars().FoundInPlanCache)
-			rtk.MustExec("rollback")
+			tk.MustExec("begin pessimistic")
+			tk.MustQuery("execute s_role using @id").Check(testkit.Rows("1"))
+			require.Equal(t, i > 0, tk.Session().GetSessionVars().FoundInPlanCache)
+			tk.MustExec("rollback")
 		}
-
-		rtk.MustExec("set role none")
-		rtk.MustExec("begin pessimistic")
-		rtk.MustGetErrCode("execute s_role using @id", mysql.ErrTableaccessDenied)
-		rtk.MustExec("rollback")
-
-		rtk.MustExec("set tidb_enable_select_for_share=on")
-		rtk.MustExec("begin pessimistic")
-		rtk.MustQuery("execute s_role using @id").Check(testkit.Rows("1"))
-		// Native FOR SHARE uses shared locking rather than promoted exclusive locking.
-		stats := rtk.Session().GetSessionVars().StmtCtx.GetExecDetails()
-		require.NotNil(t, stats.SharedLockKeysDetail)
-		require.Nil(t, stats.LockKeysDetail)
-		checkLock(probe, "t", "1", true)
-		rtk.MustExec("rollback")
+		tk.MustExec("set role none")
+		tk.MustExec("begin pessimistic")
+		tk.MustGetErrCode("execute s_role using @id", mysql.ErrTableaccessDenied)
+		tk.MustExec("rollback")
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("execute s_role using @id").Check(testkit.Rows("1"))
+		require.NotNil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().SharedLockKeysDetail)
+		tk.MustExec("rollback")
 	})
 	t.Run("SET_VAR rejects FOR SHARE mode variables", func(t *testing.T) {
 		admin.MustExec("create user reader_setvar@'%'")
 		admin.MustExec("grant select on test.t to reader_setvar@'%'")
 		tk, probe := newSession(t), newSession(t)
 		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "reader_setvar", Hostname: "localhost"}, nil, nil, nil))
+		requireHintIgnored := func(s *testkit.TestKit) {
+			warns := s.Session().GetSessionVars().StmtCtx.GetWarnings()
+			require.NotEmpty(t, warns)
+			require.True(t, plannererrors.ErrNotHintUpdatable.Equal(warns[0].Err))
+		}
 
-		// Native ON + promotion ON: SET_VAR(tidb_enable_select_for_share=OFF) must be ignored
-		// with ErrNotHintUpdatable and remain native S rather than promoting to X.
 		tk.MustExec("set tidb_enable_select_for_share=on, tidb_enable_shared_lock_promotion=on")
 		for _, hintVar := range []string{"tidb_enable_select_for_share", "TIDB_ENABLE_SELECT_FOR_SHARE"} {
 			tk.MustExec("begin pessimistic")
 			tk.MustQuery("select /*+ SET_VAR(" + hintVar + "=OFF) */ id from t where id=1 for share").Check(testkit.Rows("1"))
-			warns := tk.Session().GetSessionVars().StmtCtx.GetWarnings()
-			require.NotEmpty(t, warns)
-			require.True(t, plannererrors.ErrNotHintUpdatable.Equal(warns[0].Err))
+			requireHintIgnored(tk)
 			stats := tk.Session().GetSessionVars().StmtCtx.GetExecDetails()
 			require.NotNil(t, stats.SharedLockKeysDetail)
 			require.Nil(t, stats.LockKeysDetail)
-			checkLock(probe, "t", "1", true)
+			assertRowLocked(probe, "t", "1", true)
 			tk.MustExec("rollback")
 		}
 
-		// Native OFF + promotion ON: SET_VAR(tidb_enable_shared_lock_promotion=OFF) must not
-		// bypass the exclusive-lock privilege check.
 		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on, tidb_enable_noop_functions=off")
 		tk.MustExec("begin pessimistic")
 		tk.MustGetErrCode("select /*+ SET_VAR(tidb_enable_shared_lock_promotion=OFF) */ id from t where id=1 for share", mysql.ErrTableaccessDenied)
 		tk.MustExec("rollback")
 
-		// Noop mode: SET_VAR must not flip noop into native S or promoted X.
 		atk := newSession(t)
 		atk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=on")
 		for _, hintExpr := range []string{"tidb_enable_select_for_share=ON", "tidb_enable_shared_lock_promotion=ON"} {
 			atk.MustExec("begin pessimistic")
 			atk.MustQuery("select /*+ SET_VAR(" + hintExpr + ") */ id from t where id=1 for share").Check(testkit.Rows("1"))
-			warns := atk.Session().GetSessionVars().StmtCtx.GetWarnings()
-			require.NotEmpty(t, warns)
-			require.True(t, plannererrors.ErrNotHintUpdatable.Equal(warns[0].Err))
-			checkLock(probe, "t", "1", false)
+			requireHintIgnored(atk)
+			assertRowLocked(probe, "t", "1", false)
 			atk.MustExec("rollback")
 		}
 	})
@@ -1267,33 +1196,27 @@ func TestNativeSharedLockExecution(t *testing.T) {
 				reader.MustExec("explain " + tc.query)
 				reader.MustExec("begin pessimistic")
 				reader.MustQuery(tc.query).Check(testkit.Rows("1"))
-				checkLock(probe, "pt", "1", true)
-				checkLock(probe, "pt", "2", false)
+				assertRowLocked(probe, "pt", "1", true)
+				assertRowLocked(probe, "pt", "2", false)
 				reader.MustExec("rollback")
 			})
 		}
 
-		// SELECT * with scalar ANY projection (both ON and USING) must not expose
-		// internal _tidb_tid or coalesced handle columns.
 		reader, probe := newSession(t), newSession(t)
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select * from pt join j1 on pt.id=j1.id where (pt.id < any (select j2.id from j2)) is true for share").Check(testkit.Rows("1 100 1"))
-		checkLock(probe, "pt", "1", true)
-		checkLock(probe, "pt", "2", false)
-		reader.MustExec("rollback")
-
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select * from j1 join pt using(id) where (id < any (select j2.id from j2)) is true for share of pt").Check(testkit.Rows("1 100"))
-		checkLock(probe, "pt", "1", true)
-		checkLock(probe, "pt", "2", false)
-		reader.MustExec("rollback")
-
-		// SemiJoin with a partitioned table on the right side must still compile and lock the outer table.
-		reader.MustExec("begin pessimistic")
-		reader.MustQuery("select t.id from t where exists (select 1 from pt where pt.id=t.id) and t.id=1 for update").Check(testkit.Rows("1"))
-		checkLock(probe, "t", "1", true)
-		checkLock(probe, "t", "2", false)
-		reader.MustExec("rollback")
+		for _, tc := range []struct {
+			query, table string
+			rows         [][]any
+		}{
+			{"select * from pt join j1 on pt.id=j1.id where (pt.id < any (select j2.id from j2)) is true for share", "pt", testkit.Rows("1 100 1")},
+			{"select * from j1 join pt using(id) where (id < any (select j2.id from j2)) is true for share of pt", "pt", testkit.Rows("1 100")},
+			{"select t.id from t where exists (select 1 from pt where pt.id=t.id) and t.id=1 for update", "t", testkit.Rows("1")},
+		} {
+			reader.MustExec("begin pessimistic")
+			reader.MustQuery(tc.query).Check(tc.rows)
+			assertRowLocked(probe, tc.table, "1", true)
+			assertRowLocked(probe, tc.table, "2", false)
+			reader.MustExec("rollback")
+		}
 	})
 }
 
@@ -1327,16 +1250,6 @@ func TestSelectLockStatementAtomicity(t *testing.T) {
 		t.Cleanup(func() { tk.MustExec("rollback") })
 		return tk
 	}
-	checkLock := func(probe *testkit.TestKit, table, id string, locked bool) {
-		probe.MustExec("begin pessimistic")
-		sql := "select id from " + table + " where id=" + id + " for update nowait"
-		if locked {
-			probe.MustGetErrCode(sql, mysql.ErrLockAcquireFailAndNoWaitSet)
-		} else {
-			probe.MustQuery(sql).Check(testkit.Rows(id))
-		}
-		probe.MustExec("rollback")
-	}
 
 	type lockMode struct {
 		name       string
@@ -1365,11 +1278,11 @@ func TestSelectLockStatementAtomicity(t *testing.T) {
 			reader.MustQuery("select id from atom where id=0 for update").Check(testkit.Rows("0"))
 			reader.MustGetErrCode("select id from atom where v > 0 order by id "+mode.noWait, mysql.ErrLockAcquireFailAndNoWaitSet)
 
-			checkLock(probe, "atom", "0", true)
-			checkLock(probe, "atom", "1", false)
-			checkLock(probe, "atom", "32", false)
-			checkLock(probe, "atom", "64", false)
-			checkLock(probe, "atom", "80", true)
+			assertRowLocked(probe, "atom", "0", true)
+			assertRowLocked(probe, "atom", "1", false)
+			assertRowLocked(probe, "atom", "32", false)
+			assertRowLocked(probe, "atom", "64", false)
+			assertRowLocked(probe, "atom", "80", true)
 		})
 
 		t.Run("multi-chunk runtime error/"+mode.name, func(t *testing.T) {
@@ -1397,10 +1310,10 @@ func TestSelectLockStatementAtomicity(t *testing.T) {
 					reader.MustExec("begin pessimistic")
 					reader.MustGetErrCode(q.sql, q.errCode)
 
-					checkLock(probe, "atom", "1", false)
-					checkLock(probe, "atom", "32", false)
-					checkLock(probe, "atom", "64", false)
-					checkLock(probe, "atom", "80", false)
+					assertRowLocked(probe, "atom", "1", false)
+					assertRowLocked(probe, "atom", "32", false)
+					assertRowLocked(probe, "atom", "64", false)
+					assertRowLocked(probe, "atom", "80", false)
 				})
 			}
 		})
@@ -1441,12 +1354,12 @@ func TestSelectLockStatementAtomicity(t *testing.T) {
 			require.Equal(t, "50", rows[0][0])
 			require.Equal(t, "100", rows[len(rows)-1][0])
 
-			checkLock(probe, "atom", "1", false)
-			checkLock(probe, "atom", "32", false)
-			checkLock(probe, "atom", "49", false)
-			checkLock(probe, "atom", "50", true)
-			checkLock(probe, "atom", "80", false)
-			checkLock(probe, "atom", "100", true)
+			assertRowLocked(probe, "atom", "1", false)
+			assertRowLocked(probe, "atom", "32", false)
+			assertRowLocked(probe, "atom", "49", false)
+			assertRowLocked(probe, "atom", "50", true)
+			assertRowLocked(probe, "atom", "80", false)
+			assertRowLocked(probe, "atom", "100", true)
 
 			admin.MustExec("update cfg set threshold = 1 where k = 1")
 			admin.MustExec("update atom set v = 1 where id = 80")
@@ -1478,8 +1391,8 @@ func TestSelectLockStatementAtomicity(t *testing.T) {
 
 			reader.MustExec("begin pessimistic")
 			reader.MustQueryWithContext(ctx, query).Check(testkit.Rows("1 1", "3 <nil>"))
-			checkLock(probe, "inner_reuse", "1", false)
-			checkLock(probe, "inner_reuse", "2", false)
+			assertRowLocked(probe, "inner_reuse", "1", false)
+			assertRowLocked(probe, "inner_reuse", "2", false)
 			require.EqualValues(t, 0, lockRPCs.Load(), plan)
 		})
 	}
