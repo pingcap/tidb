@@ -23,7 +23,12 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/require"
@@ -102,4 +107,60 @@ func TestUpgradeVersion285TTLTaskScanIndexID(t *testing.T) {
 	require.Equal(t, 1, req.NumRows())
 	require.Equal(t, int64(1), req.GetRow(0).GetInt64(0))
 	require.NoError(t, rs.Close())
+}
+
+func TestUpgradeVersion286LegacyStorageClassTransitionHistory(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("legacy NextGen bootstrap requires the NextGen kernel")
+	}
+	originalMode := deploymode.Get()
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	t.Cleanup(func() { require.NoError(t, deploymode.Set(originalMode)) })
+
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	se := CreateSessionAndSetID(t, store)
+	RevertVersionAndVariables(t, se, version285)
+	se.Close()
+	dom.Close()
+	domap.Delete(store)
+
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
+	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		// Preserve the bootstrapped tables under a Classic database ID while
+		// omitting the table introduced by the new migration.
+		tables, err := m.ListTables(ctx, metadef.SystemDatabaseID)
+		require.NoError(t, err)
+		require.NoError(t, m.CreateSysDatabaseByID("mysql", 1))
+		for _, tbl := range tables {
+			if tbl.Name.L != metadef.TiDBStorageClassTransitionHistoryTableName {
+				require.NoError(t, m.CreateTableOrView(1, tbl))
+			}
+		}
+		require.NoError(t, m.DropDatabase(metadef.SystemDatabaseID))
+		return m.FinishBootstrap(version285)
+	}))
+	store.SetOption(StoreBootstrappedKey, nil)
+
+	dom, err := BootstrapSession(store)
+	require.NoError(t, err)
+	defer dom.Close()
+	se = CreateSessionAndSetID(t, store)
+	defer se.Close()
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("mysql"))
+	require.True(t, ok)
+	require.Equal(t, int64(1), db.ID)
+	tbl, err := dom.InfoSchema().TableByName(ctx, db.Name, ast.NewCIStr(metadef.TiDBStorageClassTransitionHistoryTableName))
+	require.NoError(t, err)
+	require.Less(t, tbl.Meta().ID, metadef.ReservedGlobalIDLowerBound)
+	MustExec(t, se, "SELECT * FROM mysql.tidb_storage_class_transition_history")
+	// Replaying the migration must preserve the existing table.
+	upgradeToVer286(se, version285)
+	replayed, err := dom.InfoSchema().TableByName(ctx, db.Name, tbl.Meta().Name)
+	require.NoError(t, err)
+	require.Equal(t, tbl.Meta().ID, replayed.Meta().ID)
+	ver, err := GetBootstrapVersion(se)
+	require.NoError(t, err)
+	require.Equal(t, int64(version286), ver)
 }
