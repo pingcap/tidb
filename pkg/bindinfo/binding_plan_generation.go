@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -33,7 +34,7 @@ import (
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(defaultSchema, sql, charset, collation, redactLog string, sqlMode mysql.SQLMode) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
@@ -46,7 +47,7 @@ type planGenerator struct {
 // redactLog is the caller's tidb_redact_log value. Plan text must follow it:
 // pooled sessions otherwise keep the process default, which does not match the
 // session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string, sqlMode mysql.SQLMode) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -57,9 +58,13 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 
 	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
 		vars := sctx.GetSessionVars()
-		origRedactLog := vars.EnableRedactLog
+		origRedactLog, origSQLMode := vars.EnableRedactLog, vars.SQLMode
 		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
+		vars.SQLMode = sqlMode
+		defer func() {
+			vars.EnableRedactLog = origRedactLog
+			vars.SQLMode = origSQLMode
+		}()
 
 		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
 		if err != nil {
@@ -283,6 +288,8 @@ func newStateWithNewFix(old *state, fixID uint64, fixVal string) *state {
 
 func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*genedPlan, err error) {
 	p := parser.New()
+	p.SetSQLMode(sctx.GetSessionVars().SQLMode)
+	p.SetParserConfig(sctx.GetSessionVars().BuildParserConfig())
 	stmt, err := p.ParseOneStmt(sql, charset, collation)
 	if err != nil {
 		return nil, err

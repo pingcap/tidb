@@ -235,6 +235,7 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		PreparedAst:         prepared,
 		ResolveCtx:          nodeW.GetResolveContext(),
 		StmtDB:              vars.CurrentDB,
+		StmtSQLMode:         vars.SQLMode,
 		StmtText:            paramSQL,
 		VisitInfos:          destBuilder.GetVisitInfo(),
 		NormalizedSQL:       normalizedSQL,
@@ -813,6 +814,7 @@ type PlanCacheStmt struct {
 	PreparedAst *ast.Prepared
 	ResolveCtx  *resolve.Context
 	StmtDB      string // which DB the statement will be processed over
+	StmtSQLMode mysql.SQLMode
 	VisitInfos  []visitInfo
 	Params      []ast.ParamMarkerExpr
 

@@ -6728,24 +6728,30 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 	}
 
 	restoreFlags := format.DefaultRestoreFlags | format.RestoreStringWithoutDefaultCharset | format.RestoreTiDBSpecialComment
-	var prepSQL strings.Builder
-	prepRestoreCtx := format.NewRestoreCtx(restoreFlags, &prepSQL)
-	prepRestoreCtx.DefaultDB = prepStmt.StmtDB
-	if err := prepStmt.PreparedAst.Stmt.Restore(prepRestoreCtx); err != nil {
-		return nil, err
+	sessVars := b.ctx.GetSessionVars()
+	sqlText := prepStmt.StmtText
+	parseMode := prepStmt.StmtSQLMode
+	if sqlText == "" {
+		sqlText = prepStmt.PreparedAst.Stmt.Text()
+		if sqlText == "" {
+			var prepSQL strings.Builder
+			prepRestoreCtx := format.NewRestoreCtx(restoreFlags, &prepSQL)
+			prepRestoreCtx.DefaultDB = prepStmt.StmtDB
+			if err := prepStmt.PreparedAst.Stmt.Restore(prepRestoreCtx); err != nil {
+				return nil, err
+			}
+			sqlText = prepSQL.String()
+			parseMode = sessVars.SQLMode &^ (mysql.ModeNoBackslashEscapes | mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeHighNotPrecedence)
+		} else {
+			parseMode = sessVars.SQLMode
+		}
 	}
 
-	sessVars := b.ctx.GetSessionVars()
 	p := utilparser.GetParser()
 	defer utilparser.DestroyParser(p)
-	// PreparedAst.Stmt.Restore always emits canonical SQL (backtick-quoted
-	// identifiers, single-quoted strings with backslash escapes, OR keywords).
-	// Parse under canonical mode so changes to ANSI_QUOTES, NO_BACKSLASH_ESCAPES,
-	// PIPES_AS_CONCAT, or HIGH_NOT_PRECEDENCE after PREPARE do not alter meaning.
-	canonicalMode := sessVars.SQLMode &^ (mysql.ModeNoBackslashEscapes | mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeHighNotPrecedence)
-	p.SetSQLMode(canonicalMode)
+	p.SetSQLMode(parseMode)
 	p.SetParserConfig(sessVars.BuildParserConfig())
-	stmts, _, err := p.ParseSQL(prepSQL.String(), sessVars.GetParseParams()...)
+	stmts, _, err := p.ParseSQL(sqlText, sessVars.GetParseParams()...)
 	if err != nil {
 		return nil, err
 	}
@@ -6753,6 +6759,16 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		return nil, errors.Errorf("plan replayer: expected single prepared statement, got %d", len(stmts))
 	}
 	clonedStmt := stmts[0]
+
+	if sctx, sctxErr := AsSctx(b.ctx); sctxErr == nil {
+		origDB := sessVars.CurrentDB
+		sessVars.CurrentDB = prepStmt.StmtDB
+		prepErr := Preprocess(ctx, sctx, resolve.NewNodeW(clonedStmt), InPrepare, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: b.is}))
+		sessVars.CurrentDB = origDB
+		if prepErr != nil {
+			return nil, prepErr
+		}
+	}
 
 	if len(paramValues) > 0 {
 		markers := ExtractAndSortParamMarkers(clonedStmt)
@@ -6773,7 +6789,9 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		clonedStmt = replacedNode.(ast.StmtNode)
 	}
 	var sb strings.Builder
-	if err := clonedStmt.Restore(format.NewRestoreCtx(restoreFlags, &sb)); err != nil {
+	restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
+	restoreCtx.DefaultDB = prepStmt.StmtDB
+	if err := clonedStmt.Restore(restoreCtx); err != nil {
 		return nil, err
 	}
 	clonedStmt.SetText(nil, sb.String())
