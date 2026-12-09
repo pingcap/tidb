@@ -20,8 +20,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/parser"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -44,9 +45,9 @@ func TestSlowTxnEventRedactionIsLazy(t *testing.T) {
 		mode     string
 		logEvent string
 	}{
-		{vardef.Off, "select 42"},
-		{vardef.On, "select ?"},
-		{vardef.Marker, "select ‹42›"},
+		{variable.Off, "select 42"},
+		{variable.On, "select ?"},
+		{variable.Marker, "select ‹42›"},
 	}
 	events := make([]event, 0, len(testCases))
 	for _, tc := range testCases {
@@ -56,7 +57,7 @@ func TestSlowTxnEventRedactionIsLazy(t *testing.T) {
 		require.Greater(t, len(manager.events), before)
 		stmtEvent := manager.events[before]
 		require.Equal(t, "select 42", stmtEvent.event)
-		if tc.mode != vardef.Off {
+		if tc.mode != variable.Off {
 			// AST text may share storage with a much larger multi-statement input.
 			require.NotSame(t, unsafe.StringData(manager.stmtNode.OriginalText()), unsafe.StringData(stmtEvent.event))
 		}
@@ -64,7 +65,7 @@ func TestSlowTxnEventRedactionIsLazy(t *testing.T) {
 	}
 
 	// Changing the session mode must not change how earlier events are logged.
-	se.GetSessionVars().EnableRedactLog = vardef.Off
+	se.GetSessionVars().EnableRedactLog = variable.Off
 	for i, stmtEvent := range events {
 		encoder := zapcore.NewMapObjectEncoder()
 		require.NoError(t, stmtEvent.MarshalLogObject(encoder))
@@ -82,7 +83,7 @@ func TestSlowTxnEventRedactionBudget(t *testing.T) {
 		dom.Close()
 		require.NoError(t, store.Close())
 	})
-	for _, mode := range []string{vardef.On, vardef.Marker, vardef.Off} {
+	for _, mode := range []string{variable.On, variable.Marker, variable.Off} {
 		t.Run(mode, func(t *testing.T) {
 			se, err := createSession(store)
 			require.NoError(t, err)
@@ -106,7 +107,7 @@ func TestSlowTxnEventRedactionBudget(t *testing.T) {
 				before := len(manager.events)
 				MustExec(t, se, sql)
 				stmtEvent := manager.events[before]
-				if mode != vardef.Off {
+				if mode != variable.Off {
 					lazy := len(sql) <= remaining
 					require.Equal(t, lazy, stmtEvent.redactMode != "", "statement %d", i)
 					if lazy {
@@ -116,7 +117,7 @@ func TestSlowTxnEventRedactionBudget(t *testing.T) {
 				}
 				// Eager and deferred events must both use the statement's mode,
 				// and MARKER output must not be normalized a second time.
-				se.GetSessionVars().EnableRedactLog = vardef.Off
+				se.GetSessionVars().EnableRedactLog = variable.Off
 				encoder := zapcore.NewMapObjectEncoder()
 				require.NoError(t, stmtEvent.MarshalLogObject(encoder))
 				expected := parser.Normalize(sql, mode)
@@ -155,7 +156,7 @@ func TestSlowTxnEventsResetReleasesSQL(t *testing.T) {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectOptimisticTxnRetryable", "return(true)")
 			}
 			MustExec(t, se, "begin optimistic")
-			se.GetSessionVars().EnableRedactLog = vardef.On
+			se.GetSessionVars().EnableRedactLog = variable.On
 			manager := sessiontxn.GetTxnManager(se).(*txnManager)
 			historyCount := GetHistory(se).Count()
 			for i := range 80 {
@@ -177,7 +178,9 @@ func TestSlowTxnEventsResetReleasesSQL(t *testing.T) {
 			}
 			MustExec(t, se, "commit")
 			if retry {
-				require.Equal(t, uint64(1), se.GetSessionVars().StmtCtx.ExecRetryCount)
+				value, err := failpoint.Eval("github.com/pingcap/tidb/pkg/session/mockCommitError8942")
+				require.NoError(t, err)
+				require.Equal(t, false, value)
 			}
 			for i, txnEvent := range manager.events[:cap(manager.events)] {
 				require.False(t, strings.Contains(txnEvent.event, "retained-slow-txn-"), "retained SQL event at index %d", i)

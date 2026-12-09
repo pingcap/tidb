@@ -151,12 +151,7 @@ go_test(
         "main_test.go",
         "session_test.go",
         "tidb_test.go",
-<<<<<<< HEAD
-=======
         "txnmanager_test.go",
-        "upgrade_backfill_test.go",
-        "upgrade_test.go",
->>>>>>> 0c2b8899464 (session: defer slow transaction event SQL redaction (#74296))
     ],
     embed = [":session"],
     flaky = True,
@@ -180,10 +175,12 @@ go_test(
         "//pkg/sessionctx",
         "//pkg/sessionctx/vardef",
         "//pkg/sessionctx/variable",
+        "//pkg/sessiontxn",
         "//pkg/statistics",
         "//pkg/store/mockstore",
         "//pkg/table/tblsession",
         "//pkg/telemetry",
+        "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
         "//pkg/types",
