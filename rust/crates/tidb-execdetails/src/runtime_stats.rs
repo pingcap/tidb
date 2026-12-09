@@ -462,8 +462,19 @@ impl<T: CanGetFloat64 + Clone + Default> Percentile<T> {
         samples.is_sorted = false;
         let mut other = p2.lock_samples();
         let Some(other_dt) = &mut other.dt else {
+            let had_values = self.size > 0;
+            let prev_min = self.min_val.get_float64();
+            let prev_max = self.max_val.get_float64();
             for v in &other.values {
                 self.add(v.clone());
+            }
+            if p2.size > 0 {
+                if !had_values || p2.min_val.get_float64() < prev_min {
+                    self.min_val = p2.min_val.clone();
+                }
+                if !had_values || p2.max_val.get_float64() > prev_max {
+                    self.max_val = p2.max_val.clone();
+                }
             }
             return;
         };
@@ -493,6 +504,60 @@ impl<T: CanGetFloat64 + Clone + Default> Percentile<T> {
     #[must_use]
     pub fn sum(&self) -> f64 {
         self.sum_val
+    }
+}
+
+impl Percentile<DurationWithAddr> {
+    /// Adds a `(duration_ns, addr)` sample without allocating `addr` for
+    /// intermediate percentile samples that only contribute their numeric
+    /// duration; `min_val.addr` and `max_val.addr` reuse their existing string
+    /// buffers in place on new extremes.
+    pub fn add_duration_with_addr(&mut self, d: i64, addr: &str) {
+        let samples = self.samples.get_mut().expect("Percentile samples mutex poisoned");
+        samples.is_sorted = false;
+        let f = d as f64;
+        self.sum_val += f;
+        self.size += 1;
+        if samples.dt.is_none() && samples.values.is_empty() {
+            self.min_val.d = d;
+            self.min_val.addr.clear();
+            self.min_val.addr.push_str(addr);
+            self.max_val.d = d;
+            self.max_val.addr.clear();
+            self.max_val.addr.push_str(addr);
+        } else {
+            if f < self.min_val.get_float64() {
+                self.min_val.d = d;
+                if self.min_val.addr != addr {
+                    self.min_val.addr.clear();
+                    self.min_val.addr.push_str(addr);
+                }
+            }
+            if f > self.max_val.get_float64() {
+                self.max_val.d = d;
+                if self.max_val.addr != addr {
+                    self.max_val.addr.clear();
+                    self.max_val.addr.push_str(addr);
+                }
+            }
+        }
+        match &mut samples.dt {
+            None => {
+                samples.values.push(DurationWithAddr {
+                    d,
+                    addr: String::new(),
+                });
+                if samples.values.len() >= MAX_DETAILS_NUMS_FOR_ONE_QUERY {
+                    let mut dt = TDigest::default();
+                    for v in &samples.values {
+                        dt.add(v.get_float64(), 1.0);
+                    }
+                    samples.values = Vec::new();
+                    samples.dt = Some(dt);
+                }
+            }
+            Some(dt) => dt.add(f, 1.0),
+        }
     }
 }
 
@@ -826,6 +891,18 @@ pub struct BasicRuntimeStats {
 }
 
 impl BasicRuntimeStats {
+    /// Resets all counters in place for reuse on the next statement when
+    /// uniquely owned.
+    #[inline]
+    pub(crate) fn reset_in_place(&self) {
+        self.executor_count.store(0, Ordering::Relaxed);
+        self.loops.store(0, Ordering::Relaxed);
+        self.consume.store(0, Ordering::Relaxed);
+        self.open.store(0, Ordering::Relaxed);
+        self.close.store(0, Ordering::Relaxed);
+        self.rows.store(0, Ordering::Relaxed);
+    }
+
     /// Go `BasicRuntimeStats.GetActRows`: total rows.
     #[must_use]
     pub fn get_act_rows(&self) -> i64 {
@@ -998,7 +1075,16 @@ impl RootRuntimeStats {
 
 #[derive(Default)]
 pub(crate) struct RuntimeStatsCollInner {
-    /// Go `RuntimeStatsColl.rootStats`.
+    /// Inline fast slots for up to 8 root executors registered on a statement
+    /// (PointGet, Projection, Sort, HashAgg, Limit, TableReader, DML), avoiding
+    /// `HashMap` hashing and per-statement `Arc<Mutex<RootRuntimeStats>>` allocations.
+    fast_roots: Vec<(i64, Arc<Mutex<RootRuntimeStats>>)>,
+    /// Uniquely-owned root stats recycled by `reset()` for the next statement.
+    spare_roots: Vec<Arc<Mutex<RootRuntimeStats>>>,
+    /// Uniquely-owned basic stats recycled separately so unopened plan nodes
+    /// keep `RootRuntimeStats.basic == None`.
+    spare_basics: Vec<Arc<BasicRuntimeStats>>,
+    /// Go `RuntimeStatsColl.rootStats` (overflow map when >8 root operators exist).
     root_stats: HashMap<i64, Arc<Mutex<RootRuntimeStats>>>,
     /// Go `RuntimeStatsColl.copStats`.
     cop_stats: HashMap<i64, Arc<Mutex<CopRuntimeStats>>>,
@@ -1010,6 +1096,89 @@ pub(crate) struct RuntimeStatsCollInner {
     cop_response_summary_expected: HashMap<i64, CopResponseSummaryExpectation>,
     /// Go `RuntimeStatsColl.stmtCopStats`.
     stmt_cop_stats: StmtCopRuntimeStats,
+}
+
+impl RuntimeStatsCollInner {
+    const INLINE_ROOT_LIMIT: usize = 8;
+
+    #[inline]
+    fn get_root(&self, plan_id: i64) -> Option<&Arc<Mutex<RootRuntimeStats>>> {
+        for (id, stats) in &self.fast_roots {
+            if *id == plan_id {
+                return Some(stats);
+            }
+        }
+        if self.root_stats.is_empty() {
+            None
+        } else {
+            self.root_stats.get(&plan_id)
+        }
+    }
+
+    #[inline]
+    fn contains_root(&self, plan_id: i64) -> bool {
+        self.fast_roots.iter().any(|(id, _)| *id == plan_id)
+            || (!self.root_stats.is_empty() && self.root_stats.contains_key(&plan_id))
+    }
+
+    #[inline]
+    fn get_or_insert_root(&mut self, plan_id: i64) -> Arc<Mutex<RootRuntimeStats>> {
+        for (id, stats) in &self.fast_roots {
+            if *id == plan_id {
+                return Arc::clone(stats);
+            }
+        }
+        if self.fast_roots.len() < Self::INLINE_ROOT_LIMIT && self.root_stats.is_empty() {
+            let entry = self
+                .spare_roots
+                .pop()
+                .unwrap_or_else(|| Arc::new(Mutex::new(RootRuntimeStats::default())));
+            self.fast_roots.push((plan_id, Arc::clone(&entry)));
+            return entry;
+        }
+        self.root_stats
+            .entry(plan_id)
+            .or_insert_with(|| {
+                self.spare_roots
+                    .pop()
+                    .unwrap_or_else(|| Arc::new(Mutex::new(RootRuntimeStats::default())))
+            })
+            .clone()
+    }
+
+    fn recycle_root(
+        spare_roots: &mut Vec<Arc<Mutex<RootRuntimeStats>>>,
+        spare_basics: &mut Vec<Arc<BasicRuntimeStats>>,
+        mut stats: Arc<Mutex<RootRuntimeStats>>,
+    ) {
+        if spare_roots.len() < Self::INLINE_ROOT_LIMIT {
+            if let Some(mutex) = Arc::get_mut(&mut stats) {
+                if let Ok(guard) = mutex.get_mut() {
+                    guard.group_rss.clear();
+                    if let Some(mut basic) = guard.basic.take() {
+                        if spare_basics.len() < Self::INLINE_ROOT_LIMIT
+                            && Arc::get_mut(&mut basic).is_some()
+                        {
+                            basic.reset_in_place();
+                            spare_basics.push(basic);
+                        }
+                    }
+                    spare_roots.push(stats);
+                }
+            }
+        }
+    }
+
+    fn reset_roots(&mut self) {
+        for (_, stats) in self.fast_roots.drain(..) {
+            Self::recycle_root(&mut self.spare_roots, &mut self.spare_basics, stats);
+        }
+        if !self.root_stats.is_empty() {
+            for (_, stats) in self.root_stats.drain() {
+                Self::recycle_root(&mut self.spare_roots, &mut self.spare_basics, stats);
+            }
+        }
+    }
 }
 
 /// Go `copResponseSummaryExpectation`.
@@ -1128,7 +1297,7 @@ impl RuntimeStatsColl {
                     .inner
                     .into_inner()
                     .expect("RuntimeStatsColl mutex poisoned");
-                inner.root_stats.clear();
+                inner.reset_roots();
                 inner.cop_stats.clear();
                 inner.tiflash_execution_units.clear();
                 inner.analyze_scan_bytes.clear();
@@ -1145,11 +1314,19 @@ impl RuntimeStatsColl {
     /// can be reused by the next statement on the same session.
     pub fn reset(&self) {
         let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        inner.root_stats.clear();
-        inner.cop_stats.clear();
-        inner.tiflash_execution_units.clear();
-        inner.analyze_scan_bytes.clear();
-        inner.cop_response_summary_expected.clear();
+        inner.reset_roots();
+        if !inner.cop_stats.is_empty() {
+            inner.cop_stats.clear();
+        }
+        if !inner.tiflash_execution_units.is_empty() {
+            inner.tiflash_execution_units.clear();
+        }
+        if !inner.analyze_scan_bytes.is_empty() {
+            inner.analyze_scan_bytes.clear();
+        }
+        if !inner.cop_response_summary_expected.is_empty() {
+            inner.cop_response_summary_expected.clear();
+        }
         inner.stmt_cop_stats = StmtCopRuntimeStats::default();
     }
 
@@ -1191,11 +1368,7 @@ impl RuntimeStatsColl {
     pub fn register_stats(&self, plan_id: i64, info: Box<dyn RuntimeStats>) {
         let stats = {
             let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            inner
-                .root_stats
-                .entry(plan_id)
-                .or_insert_with(|| Arc::new(Mutex::new(RootRuntimeStats::default())))
-                .clone()
+            inner.get_or_insert_root(plan_id)
         };
         let mut stats = stats.lock().expect("RootRuntimeStats mutex poisoned");
         let tp = info.tp();
@@ -1217,26 +1390,36 @@ impl RuntimeStatsColl {
         plan_id: i64,
         init_new_executor_stats: bool,
     ) -> Option<Arc<BasicRuntimeStats>> {
-        let stats = {
+        let (stats, mut spare_basic) = {
             let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
             if init_new_executor_stats {
-                inner
-                    .root_stats
-                    .entry(plan_id)
-                    .or_insert_with(|| Arc::new(Mutex::new(RootRuntimeStats::default())))
-                    .clone()
+                let root = inner.get_or_insert_root(plan_id);
+                let spare = inner.spare_basics.pop();
+                (root, spare)
             } else {
-                inner.root_stats.get(&plan_id)?.clone()
+                (inner.get_root(plan_id)?.clone(), None)
             }
         };
         let mut stats = stats.lock().expect("RootRuntimeStats mutex poisoned");
-        if init_new_executor_stats {
-            let basic = stats
-                .basic
-                .get_or_insert_with(|| Arc::new(BasicRuntimeStats::default()));
+        let result = if init_new_executor_stats {
+            let basic = stats.basic.get_or_insert_with(|| {
+                spare_basic
+                    .take()
+                    .unwrap_or_else(|| Arc::new(BasicRuntimeStats::default()))
+            });
             basic.executor_count.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::clone(basic))
+        } else {
+            stats.basic.clone()
+        };
+        drop(stats);
+        if let Some(unused) = spare_basic {
+            let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+            if inner.spare_basics.len() < RuntimeStatsCollInner::INLINE_ROOT_LIMIT {
+                inner.spare_basics.push(unused);
+            }
         }
-        stats.basic.clone()
+        result
     }
 
     /// Go `RuntimeStatsColl.GetStmtCopRuntimeStats`: gets execStat for a
@@ -1256,10 +1439,7 @@ impl RuntimeStatsColl {
         self.inner
             .lock()
             .expect("RuntimeStatsColl mutex poisoned")
-            .root_stats
-            .entry(plan_id)
-            .or_insert_with(|| Arc::new(Mutex::new(RootRuntimeStats::default())))
-            .clone()
+            .get_or_insert_root(plan_id)
     }
 
     /// Go `RuntimeStatsColl.GetRootStatsIfExists`: the existing root stats,
@@ -1269,8 +1449,7 @@ impl RuntimeStatsColl {
         self.inner
             .lock()
             .expect("RuntimeStatsColl mutex poisoned")
-            .root_stats
-            .get(&plan_id)
+            .get_root(plan_id)
             .cloned()
     }
 
@@ -1279,7 +1458,7 @@ impl RuntimeStatsColl {
     #[must_use]
     pub fn get_root_rows_snapshot(&self, plan_id: i64) -> RootRowsSnapshot {
         let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        let Some(root) = inner.root_stats.get(&plan_id) else {
+        let Some(root) = inner.get_root(plan_id) else {
             return RootRowsSnapshot::default();
         };
         let root = root.lock().expect("RootRuntimeStats mutex poisoned");
@@ -1354,7 +1533,7 @@ impl RuntimeStatsColl {
     /// The first registered group stat of type `T` for `plan_id`.
     fn root_group<T: RuntimeStats, R>(&self, plan_id: i64, read: impl FnOnce(&T) -> R) -> Option<R> {
         let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        let root = inner.root_stats.get(&plan_id)?;
+        let root = inner.get_root(plan_id)?;
         let root = root.lock().expect("RootRuntimeStats mutex poisoned");
         root.group_rss
             .iter()
@@ -1397,7 +1576,7 @@ impl RuntimeStatsColl {
     #[must_use]
     pub fn get_plan_act_rows(&self, plan_id: i64) -> i64 {
         let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-        match inner.root_stats.get(&plan_id) {
+        match inner.get_root(plan_id) {
             None => 0,
             Some(stats) => stats
                 .lock()
@@ -1430,6 +1609,153 @@ impl RuntimeStatsColl {
                 (cop.get_tasks(), cop.get_act_rows())
             }
         }
+    }
+
+    /// Records one TiKV coprocessor response's expected summaries, root scan/time
+    /// details, and per-operator execution summaries under a single `RuntimeStatsColl`
+    /// mutex acquisition and without heap-allocating a temporary `plan_ids` buffer.
+    ///
+    /// Returns `false` if the summary vector was non-empty and malformed (length
+    /// mismatch or missing required summary fields), after marking expectations invalid.
+    pub fn record_tikv_cop_response(
+        &self,
+        plan_ids: &[isize],
+        store_type: StoreType,
+        scan: Option<&CopScanDetail>,
+        time: &CopTimeDetail,
+        read_pool_task_details: Option<&tikv_client::util::PoolTaskDetails>,
+        execution_summaries: &[ExecutorExecutionSummary],
+    ) -> bool {
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        for &plan_id in plan_ids {
+            if plan_id <= 0 {
+                continue;
+            }
+            let expectation = inner
+                .cop_response_summary_expected
+                .entry(plan_id as i64)
+                .or_default();
+            expectation.count = expectation.count.wrapping_add(1);
+        }
+        let merge_root = |inner: &mut RuntimeStatsCollInner,
+                          summary: Option<&ExecutorExecutionSummary>| {
+            let Some(&root_plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) else {
+                return;
+            };
+            let mut plan_id = root_plan_id as i64;
+            if let Some(existing) = inner.cop_stats.get_mut(&plan_id) {
+                let mut locked_guard = None;
+                let cop: &mut CopRuntimeStats = if let Some(mutex) = Arc::get_mut(existing) {
+                    mutex.get_mut().expect("CopRuntimeStats mutex poisoned")
+                } else {
+                    locked_guard = Some(existing.lock().expect("CopRuntimeStats mutex poisoned"));
+                    locked_guard.as_mut().expect("just inserted")
+                };
+                if let Some(scan) = scan {
+                    cop.scan_detail.merge(scan);
+                }
+                cop.time_detail.merge(time);
+                crate::exec_details::merge_read_pool_task_details(
+                    &mut cop.read_pool_task_details,
+                    read_pool_task_details,
+                );
+                if let Some(summary) = summary {
+                    let override_id = get_plan_id_from_execution_summary(summary);
+                    if override_id.is_none_or(|id| id == plan_id) {
+                        cop.record_summary_evidence(summary);
+                        cop.stats.merge_exec_summary(summary);
+                        drop(locked_guard);
+                        inner.stmt_cop_stats.merge_exec_summary(summary);
+                        return;
+                    }
+                    drop(locked_guard);
+                    plan_id = override_id.unwrap();
+                } else {
+                    return;
+                }
+            } else {
+                let mut cop_val = CopRuntimeStats {
+                    time_detail: time.clone(),
+                    scan_detail: scan.cloned().unwrap_or_default(),
+                    store_type,
+                    ..CopRuntimeStats::default()
+                };
+                crate::exec_details::merge_read_pool_task_details(
+                    &mut cop_val.read_pool_task_details,
+                    read_pool_task_details,
+                );
+                if let Some(summary) = summary {
+                    let override_id = get_plan_id_from_execution_summary(summary);
+                    if override_id.is_none_or(|id| id == plan_id) {
+                        cop_val.record_summary_evidence(summary);
+                        cop_val.stats.merge_exec_summary(summary);
+                        inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                        inner.stmt_cop_stats.merge_exec_summary(summary);
+                        return;
+                    }
+                    inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                    plan_id = override_id.unwrap();
+                } else {
+                    inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                    return;
+                }
+            }
+            if let Some(summary) = summary {
+                let entry = inner.cop_stats.entry(plan_id).or_insert_with(|| {
+                    Arc::new(Mutex::new(CopRuntimeStats {
+                        store_type,
+                        ..CopRuntimeStats::default()
+                    }))
+                });
+                let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
+                cop.record_summary_evidence(summary);
+                cop.stats.merge_exec_summary(summary);
+                drop(cop);
+                inner.stmt_cop_stats.merge_exec_summary(summary);
+            }
+        };
+        if execution_summaries.is_empty() {
+            merge_root(&mut inner, None);
+            return true;
+        }
+        let valid = |summary: &ExecutorExecutionSummary| {
+            summary.time_processed_ns.is_some()
+                && summary.num_produced_rows.is_some()
+                && summary.num_iterations.is_some()
+        };
+        if execution_summaries.len() != plan_ids.len() || !execution_summaries.iter().all(valid) {
+            for &plan_id in plan_ids {
+                if plan_id <= 0 {
+                    continue;
+                }
+                inner
+                    .cop_response_summary_expected
+                    .entry(plan_id as i64)
+                    .or_default()
+                    .invalid = true;
+            }
+            return false;
+        }
+        for (index, (summary, &plan_id)) in execution_summaries.iter().zip(plan_ids).enumerate() {
+            if index + 1 == plan_ids.len() {
+                merge_root(&mut inner, Some(summary));
+            } else if plan_id > 0 {
+                let resolved_id = get_plan_id_from_execution_summary(summary)
+                    .unwrap_or_else(|| plan_id as i64);
+                let entry = inner.cop_stats.entry(resolved_id).or_insert_with(|| {
+                    Arc::new(Mutex::new(CopRuntimeStats {
+                        store_type,
+                        ..CopRuntimeStats::default()
+                    }))
+                });
+                let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
+                cop.record_summary_evidence(summary);
+                cop.stats.merge_exec_summary(summary);
+                drop(cop);
+                inner.stmt_cop_stats.merge_exec_summary(summary);
+            }
+        }
+        true
     }
 
     /// Go `RuntimeStatsColl.RecordCopStats`: records one cop task's
@@ -1534,8 +1860,7 @@ impl RuntimeStatsColl {
         self.inner
             .lock()
             .expect("RuntimeStatsColl mutex poisoned")
-            .root_stats
-            .contains_key(&plan_id)
+            .contains_root(plan_id)
     }
 
     /// Go `RuntimeStatsColl.ExistsCopStats`.
@@ -1554,7 +1879,7 @@ impl RuntimeStatsColl {
     pub fn root_runtime_info(&self, plan_id: i64) -> Option<String> {
         let stats = {
             let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            inner.root_stats.get(&plan_id)?.clone()
+            inner.get_root(plan_id)?.clone()
         };
         let text = stats.lock().expect("RootRuntimeStats mutex poisoned").string();
         (!text.is_empty()).then_some(text)
@@ -1564,7 +1889,7 @@ impl RuntimeStatsColl {
     pub fn root_group_runtime_info(&self, plan_id: i64) -> Option<String> {
         let stats = {
             let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
-            inner.root_stats.get(&plan_id)?.clone()
+            inner.get_root(plan_id)?.clone()
         };
         let stats = stats.lock().expect("RootRuntimeStats mutex poisoned");
         let groups: Vec<String> = stats
@@ -2976,5 +3301,78 @@ mod ru_runtime_stats_tests {
         let stats = RuRuntimeStats::default();
         // v1 with nil RUDetails returns empty
         assert_eq!(stats.string(), "");
+    }
+
+    #[test]
+    fn test_merge_percentile_preserves_extreme_addrs_and_tie_breaking() {
+        use super::{DurationWithAddr, Percentile};
+
+        // Non-empty self merged with p2 having strictly smaller min and larger max
+        // must preserve p2's store addresses (not overwrite them with empty addr from values).
+        let mut p1 = Percentile::<DurationWithAddr>::default();
+        p1.add_duration_with_addr(100, "store-a");
+        p1.add_duration_with_addr(200, "store-b");
+
+        let mut p2 = Percentile::<DurationWithAddr>::default();
+        p2.add_duration_with_addr(50, "store-min");
+        p2.add_duration_with_addr(300, "store-max");
+
+        p1.merge_percentile(&p2);
+        assert_eq!(p1.get_min().d, 50);
+        assert_eq!(p1.get_min().addr, "store-min");
+        assert_eq!(p1.get_max().d, 300);
+        assert_eq!(p1.get_max().addr, "store-max");
+
+        // Tie case keeps self's existing min/max addresses.
+        let mut p3 = Percentile::<DurationWithAddr>::default();
+        p3.add_duration_with_addr(100, "store-a");
+        p3.add_duration_with_addr(200, "store-b");
+
+        let mut p4 = Percentile::<DurationWithAddr>::default();
+        p4.add_duration_with_addr(100, "store-c");
+        p4.add_duration_with_addr(200, "store-d");
+
+        p3.merge_percentile(&p4);
+        assert_eq!(p3.get_min().d, 100);
+        assert_eq!(p3.get_min().addr, "store-a");
+        assert_eq!(p3.get_max().d, 200);
+        assert_eq!(p3.get_max().addr, "store-b");
+
+        // Empty self takes p2's min/max addresses.
+        let mut p5 = Percentile::<DurationWithAddr>::default();
+        p5.merge_percentile(&p2);
+        assert_eq!(p5.get_min().d, 50);
+        assert_eq!(p5.get_min().addr, "store-min");
+        assert_eq!(p5.get_max().d, 300);
+        assert_eq!(p5.get_max().addr, "store-max");
+    }
+
+    #[test]
+    fn test_recycle_root_blocks_basic_reuse_when_weak_ref_exists() {
+        use std::sync::Arc;
+        use super::RuntimeStatsColl;
+
+        let coll = RuntimeStatsColl::new(None);
+        let basic1 = coll.get_basic_runtime_stats(1, true).unwrap();
+        basic1.record(std::time::Duration::from_nanos(10), 5);
+        let weak = Arc::downgrade(&basic1);
+        drop(basic1);
+
+        // Weak handle prevents recycling basic1 into spare_basics.
+        coll.reset();
+        assert!(
+            weak.upgrade().is_none(),
+            "downgraded Weak<BasicRuntimeStats> must not upgrade into recycled stats"
+        );
+
+        let basic2 = coll.get_basic_runtime_stats(1, true).unwrap();
+        assert!(weak.upgrade().is_none());
+        let ptr2 = Arc::as_ptr(&basic2);
+        drop(basic2);
+
+        // Without any Weak or extra strong handle, basic2 is recycled cleanly.
+        coll.reset();
+        let basic3 = coll.get_basic_runtime_stats(1, true).unwrap();
+        assert_eq!(Arc::as_ptr(&basic3), ptr2);
     }
 }
