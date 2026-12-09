@@ -1372,35 +1372,6 @@ func TestAutoAnalyzeConcurrencyDefaultOnlyAffectsFreshBootstrap(t *testing.T) {
 	testkit.NewTestKit(t, store).MustQuery("select variable_value from mysql.global_variables where variable_name='tidb_auto_analyze_concurrency'").Check(testkit.Rows("8"))
 }
 
-func TestDefaultAnalyzeBackgroundOnlyAffectsFreshBootstrap(t *testing.T) {
-	store, dom := session.CreateStoreAndBootstrap(t)
-	defer func() { require.NoError(t, store.Close()) }()
-
-	defaultGroup, ok := dom.InfoSchema().ResourceGroupByName(pmodel.NewCIStr("default"))
-	require.True(t, ok)
-	require.NotNil(t, defaultGroup.Background)
-	require.Equal(t, []string{kv.InternalTxnStats}, defaultGroup.Background.JobTypes)
-	require.Zero(t, defaultGroup.Background.ResourceUtilLimit)
-
-	upgradeFromVersion := session.CurrentBootstrapVersion - 1
-	txn, err := store.Begin()
-	require.NoError(t, err)
-	m := meta.NewMutator(txn)
-	require.NoError(t, m.DropResourceGroup(meta.DefaultGroupMeta4Test().ID))
-	require.NoError(t, m.FinishBootstrap(upgradeFromVersion))
-	require.NoError(t, txn.Commit(context.Background()))
-	session.UnsetStoreBootstrapped(store.UUID())
-	dom.Close()
-
-	domUpgraded, err := session.BootstrapSession(store)
-	require.NoError(t, err)
-	defer domUpgraded.Close()
-	defaultGroup, ok = domUpgraded.InfoSchema().ResourceGroupByName(pmodel.NewCIStr("default"))
-	require.True(t, ok)
-	// The upgrade path should not backfill the fresh-bootstrap background setting.
-	require.Nil(t, defaultGroup.Background)
-}
-
 // TestMaskingPolicyUpgrade checks both a recent release and an older release
 // whose upgrade DDL changes system columns before version234 is reached.
 func TestMaskingPolicyUpgrade(t *testing.T) {

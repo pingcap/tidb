@@ -1955,7 +1955,7 @@ func TestMDLViewIDConflict(t *testing.T) {
 	require.NoError(t, err)
 	tk.MustExec("insert into t values (1)")
 
-	bigID := tbl.Meta().ID*10 + 1
+	bigID := tbl.Meta().ID * 10
 	bigTableName := ""
 	// set a hard limitation on 10000 to avoid using too much resource
 	for i := 0; i < 10000; i++ {
