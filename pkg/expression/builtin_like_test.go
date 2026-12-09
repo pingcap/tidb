@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/testkit/testutil"
 	"github.com/pingcap/tidb/pkg/types"
@@ -170,4 +172,63 @@ func TestCILike(t *testing.T) {
 		require.NoError(t, err, comment)
 		testutil.DatumEqual(t, types.NewDatum(tt.unicode0900Match), r, comment)
 	}
+}
+
+func TestLikeNonPrefixLiteralPreservedOnRebuild(t *testing.T) {
+	ctx := createContext(t)
+	strTP := func(coll string, flag uint) *types.FieldType {
+		tp := types.NewFieldType(mysql.TypeVarchar)
+		tp.SetCharset(charset.CharsetUTF8MB4)
+		tp.SetCollate(coll)
+		tp.AddFlag(flag)
+		return tp
+	}
+	binTP := types.NewFieldType(mysql.TypeVarchar)
+	binTP.SetCharset(charset.CharsetBin)
+	binTP.SetCollate(charset.CollationBin)
+	binTP.AddFlag(mysql.BinaryFlag)
+
+	srcCol := &Column{UniqueID: 1, RetType: strTP("utf8mb4_bin", 0)}
+	dstCol := &Column{UniqueID: 2, RetType: strTP("utf8mb4_bin", 0)}
+	binCol := &Column{UniqueID: 3, RetType: binTP}
+	pat := &Constant{Value: types.NewStringDatum("%x%"), RetType: strTP("utf8mb4_bin", 0)}
+	esc := NewInt64Const('\\')
+	schema := NewSchema(srcCol)
+
+	newLike := func(arg0 Expression, marked bool) *ScalarFunction {
+		sf := NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny), arg0, pat, esc).(*ScalarFunction)
+		if marked {
+			sf.MarkNonPrefixLikeLiteral(ctx.GetEvalCtx(), "%x%", '\\')
+			require.True(t, sf.IsNonPrefixLikeLiteral())
+		}
+		return sf
+	}
+
+	// ColumnSubstituteImpl rebuilds via NewFunction and must preserve AST literal-origin only when already marked.
+	emptyConst := &Constant{Value: types.NewStringDatum(""), RetType: strTP("utf8mb4_bin", 0)}
+	concat := NewFunctionInternal(ctx, ast.Concat, strTP("utf8mb4_bin", 0), dstCol, emptyConst)
+	changed, failed, rebuilt := ColumnSubstituteImpl(ctx, newLike(srcCol, true), schema, []Expression{concat}, false)
+	require.True(t, changed)
+	require.False(t, failed)
+	require.True(t, rebuilt.(*ScalarFunction).IsNonPrefixLikeLiteral())
+
+	changed, failed, rebuilt = ColumnSubstituteImpl(ctx, newLike(srcCol, false), schema, []Expression{concat}, false)
+	require.True(t, changed)
+	require.False(t, failed)
+	require.False(t, rebuilt.(*ScalarFunction).IsNonPrefixLikeLiteral())
+
+	binLike := NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny), binCol, pat, esc).(*ScalarFunction)
+	binLike.preserveNonPrefixLikeLiteral(ctx.GetEvalCtx(), newLike(srcCol, true))
+	require.False(t, binLike.IsNonPrefixLikeLiteral())
+
+	// SubstituteCorCol2Constant also rebuilds via NewFunction when remaining args keep it non-constant.
+	corCol := &CorrelatedColumn{Column: *srcCol, Data: func() *types.Datum { d := types.NewStringDatum("a"); return &d }()}
+	corArg := NewFunctionInternal(ctx, ast.Concat, strTP("utf8mb4_bin", 0), corCol, dstCol)
+	subMarked, err := SubstituteCorCol2Constant(ctx, newLike(corArg, true))
+	require.NoError(t, err)
+	require.True(t, subMarked.(*ScalarFunction).IsNonPrefixLikeLiteral())
+
+	subUnmarked, err := SubstituteCorCol2Constant(ctx, newLike(corArg, false))
+	require.NoError(t, err)
+	require.False(t, subUnmarked.(*ScalarFunction).IsNonPrefixLikeLiteral())
 }

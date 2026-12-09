@@ -524,6 +524,18 @@ func TestOrderedScanRiskIntegration(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, core.IsRiskModeMPPAlternative(execute.Plan.(base.PhysicalPlan)))
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	tk.MustExec("set tidb_enable_prepared_plan_cache=off")
+
+	// Predicate pushdown across a derived-table Projection preserves literal-origin LIKE metadata.
+	derived := "select d.label, d.id from (select tenant, label, concat(payload, '') as v, id from q03) d " +
+		"where d.tenant=1 and d.v like '%rare%' order by d.label, d.id limit 3"
+	derivedTrace := trace(derived)
+	require.Equal(t, 1, strings.Count(derivedTrace, round))
+	require.Equal(t, "ordered_scan_pressure_to_mpp", orderedScanTraceDecision(t, derivedTrace)["reason"])
+	tk.MustQuery(derived).Check(testkit.Rows())
+
+	// Collations without Pattern() support must not panic during optional LIKE marking.
+	tk.MustQuery("select label, id from q03 where 0 and (label collate utf8mb4_zh_pinyin_tidb_as_cs) like '%rare%' order by label, id limit 3").Check(testkit.Rows())
 
 	t.Run("large_range", func(t *testing.T) {
 		// Scale the analyzed table count for full-index-range costing. These

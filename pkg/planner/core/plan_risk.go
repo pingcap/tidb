@@ -203,8 +203,11 @@ func riskSignalDecision(s PlanRiskSignal) (bool, string) {
 	switch s.Kind {
 	case RiskOrderedIndexLimitLike:
 		if s.OrderedIndexLimitRisk == nil || s.statsUnusable || s.FullRangeRows == nil || s.ReducedScanRows == nil ||
-			!s.LimitAdjusted || *s.ReducedScanRows <= 0 {
+			*s.ReducedScanRows <= 0 {
 			return false, "pseudo_or_unusable_stats"
+		}
+		if !s.LimitAdjusted {
+			return false, "ordered_scan_limit_not_adjusted"
 		}
 		if s.ThresholdMatched {
 			return true, "ordered_scan_limit_reduction"

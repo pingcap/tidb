@@ -87,9 +87,18 @@ func (p patternTokens) hasLiteral() bool {
 }
 
 // PatternHasLiteral reports whether the collation's compiled LIKE pattern
-// contains a literal character.
+// contains a literal character. Collators without Pattern support return false.
 func PatternHasLiteral(c Collator, pattern string, escape byte) bool {
+	if c == nil {
+		return false
+	}
+	if _, unsupported := c.(*zhPinyinTiDBASCSCollator); unsupported {
+		return false
+	}
 	p := c.Pattern()
+	if p == nil {
+		return false
+	}
 	p.Compile(pattern, escape)
 	tokens, ok := p.(interface{ hasLiteral() bool })
 	return ok && tokens.hasLiteral()

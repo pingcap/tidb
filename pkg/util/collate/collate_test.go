@@ -246,3 +246,10 @@ func TestCampareInvalidUTF8Rune(t *testing.T) {
 		require.NotNil(t, c.Key(string([]byte{0x3e, 0xff, 0x3e})))
 	}
 }
+
+func TestPatternHasLiteralUnsupportedCollator(t *testing.T) {
+	require.False(t, PatternHasLiteral(nil, "%abc%", '\\'))
+	require.False(t, PatternHasLiteral(&zhPinyinTiDBASCSCollator{}, "%abc%", '\\'))
+	require.True(t, PatternHasLiteral(&binCollator{}, "%abc%", '\\'))
+	require.False(t, PatternHasLiteral(&binCollator{}, "%%", '\\'))
+}

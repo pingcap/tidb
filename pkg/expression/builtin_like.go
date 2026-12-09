@@ -80,6 +80,19 @@ func (sf *ScalarFunction) IsNonPrefixLikeLiteral() bool {
 	return ok && b.nonPrefixLikeLiteral
 }
 
+// preserveNonPrefixLikeLiteral propagates AST literal-origin metadata across
+// compatible ScalarFunction rebuilds without inferring it from constants.
+func (sf *ScalarFunction) preserveNonPrefixLikeLiteral(ctx EvalContext, src *ScalarFunction) {
+	if !src.IsNonPrefixLikeLiteral() {
+		return
+	}
+	dst, ok := sf.Function.(*builtinLikeSig)
+	if ok && len(dst.args) >= 2 &&
+		!types.IsBinaryStr(dst.args[0].GetType(ctx)) && !types.IsBinaryStr(dst.args[1].GetType(ctx)) {
+		dst.nonPrefixLikeLiteral = true
+	}
+}
+
 // evalInt evals a builtinLikeSig.
 // See https://dev.mysql.com/doc/refman/5.7/en/string-comparison-functions.html#operator_like
 func (b *builtinLikeSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {

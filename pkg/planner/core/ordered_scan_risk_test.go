@@ -177,7 +177,7 @@ func TestOrderedScanRiskPath(t *testing.T) {
 		{"insufficient_reduction", func(s *PhysicalIndexScan) {
 			s.StatsInfo().RowCount = RiskOrderedScanMinCoveringFullRows/RiskOrderedScanMinReductionFactor + 1
 		}, "ordered_scan_below_threshold"},
-		{"no_adjustment", func(s *PhysicalIndexScan) { s.limitAdjustedForRiskTrace = false }, "pseudo_or_unusable_stats"},
+		{"no_adjustment", func(s *PhysicalIndexScan) { s.limitAdjustedForRiskTrace = false }, "ordered_scan_limit_not_adjusted"},
 		{"pseudo", func(s *PhysicalIndexScan) { s.StatsInfo().StatsVersion = 0 }, "pseudo_or_unusable_stats"},
 		{"used_pseudo", func(s *PhysicalIndexScan) { s.usedStatsInfo = &stmtctx.UsedStatsInfoForTable{} }, "pseudo_or_unusable_stats"},
 		{"infinite", func(s *PhysicalIndexScan) { s.StatsInfo().RowCount = math.Inf(1) }, "pseudo_or_unusable_stats"},

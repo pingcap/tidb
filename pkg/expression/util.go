@@ -602,6 +602,9 @@ func ColumnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			if err != nil {
 				return true, true, v
 			}
+			if newSF, ok := newFunc.(*ScalarFunction); ok {
+				newSF.preserveNonPrefixLikeLiteral(ctx.GetEvalCtx(), v)
+			}
 			return true, hasFail, newFunc
 		}
 	}
@@ -708,6 +711,11 @@ func SubstituteCorCol2Constant(ctx BuildContext, expr Expression) (Expression, e
 			sf.CleanHashCode()
 		} else {
 			newSf, err = NewFunction(ctx, x.FuncName.L, x.GetType(ctx.GetEvalCtx()), newArgs...)
+			if err == nil {
+				if rebuilt, ok := newSf.(*ScalarFunction); ok {
+					rebuilt.preserveNonPrefixLikeLiteral(ctx.GetEvalCtx(), x)
+				}
+			}
 		}
 		return newSf, err
 	case *CorrelatedColumn:
