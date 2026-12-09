@@ -5971,6 +5971,19 @@ func (b *PlanBuilder) buildApplyWithJoinType(outerPlan, innerPlan base.LogicalPl
 	for i := outerPlan.Schema().Len(); i < ap.Schema().Len(); i++ {
 		ap.OutputNames()[i] = types.EmptyName
 	}
+	// Keep redundant columns of a USING/NATURAL join in the outer plan resolvable by
+	// name above the apply, as buildSemiJoin does for semi joins.
+	if fullSchema, fullNames := findJoinFullSchema(outerPlan); fullSchema != nil {
+		ap.FullSchema = expression.MergeSchema(fullSchema, innerPlan.Schema())
+		if tp == base.LeftOuterJoin {
+			util.ResetNotNullFlag(ap.FullSchema, fullSchema.Len(), ap.FullSchema.Len())
+		}
+		ap.FullNames = make(types.NameSlice, 0, ap.FullSchema.Len())
+		ap.FullNames = append(ap.FullNames, fullNames...)
+		for range innerPlan.Schema().Columns {
+			ap.FullNames = append(ap.FullNames, types.EmptyName)
+		}
+	}
 	ap.LogicalJoin.SetPreferredJoinTypeAndOrder(b.TableHints())
 	return ap
 }

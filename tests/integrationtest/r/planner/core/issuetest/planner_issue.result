@@ -1334,4 +1334,15 @@ select terms.term_id, terms.name from i74397_tt tt natural join i74397_t as term
 term_id	name
 41	t41
 43	t43
+select terms.term_id, count(distinct p.id) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where ((select count(1) from i74397_tr x where x.term_taxonomy_id in (16) and x.object_id = p.id) = 0 and p.id not in (select object_id from i74397_tr where term_taxonomy_id in (27))) and terms.term_id in (41, 43) and p.id in (19, 20, 30) group by terms.term_id order by terms.term_id;
+term_id	count(distinct p.id)
+41	3
+43	1
+select terms.term_id, (select count(*) from i74397_tr z where z.object_id = p.id) c from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where (select count(*) from i74397_tr z2 where z2.object_id = p.id) > 1 order by terms.term_id, c;
+term_id	c
+41	2
+41	2
+42	2
+43	2
+43	2
 drop table i74397_p, i74397_tr, i74397_tt, i74397_t;
