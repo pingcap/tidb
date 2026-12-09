@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/geocodec"
+	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
 // InternalFuncGeometryToBare turns a stored geometry value into its bare value.
@@ -109,10 +110,11 @@ func (b *builtinGeometryToBareSig) evalString(ctx EvalContext, row chunk.Row) (s
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if len(s) == 0 || s[0] != geocodec.Version1 {
-		return "", false, errors.Trace(geocodec.ErrUnsupportedVersion)
+	bare, err := geocodec.StoredToBare(hack.Slice(s))
+	if err != nil {
+		return "", false, errors.Trace(err)
 	}
-	return s[1:], false, nil
+	return string(hack.String(bare)), false, nil
 }
 
 func (b *builtinGeometryToBareSig) vectorized() bool {
