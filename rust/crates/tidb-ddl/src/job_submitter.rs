@@ -352,7 +352,10 @@ fn merge_create_table_jobs(
         return Ok(job_ws);
     }
     let mut res_job_ws = Vec::with_capacity(job_ws.len());
-    let mut mergeable: Vec<(String, Vec<JobWrapper>)> = Vec::new();
+    // Go `mergeKey`: the merged job keeps the first job's
+    // `CheckSchemaReadOnly` and `SessionVars`, so both must describe every
+    // CREATE in the batch.
+    let mut mergeable: Vec<((String, bool, Option<String>), Vec<JobWrapper>)> = Vec::new();
     for job_w in job_ws {
         // Jobs with pre-allocated ids are not merged.
         if job_w.spec.job.type_ != ActionType::ACTION_CREATE_TABLE || job_w.spec.id_allocated {
@@ -365,15 +368,23 @@ fn merge_create_table_jobs(
             continue;
         }
         // CreateTables only takes tables of one schema.
-        let schema = job_w.spec.job.schema_name.to_string();
-        match mergeable.iter_mut().find(|(name, _)| *name == schema) {
+        let key = (
+            job_w.spec.job.schema_name.to_string(),
+            job_w.spec.job.check_schema_read_only,
+            job_w
+                .spec
+                .job
+                .get_system_var(tidb_vardef::sysvar::DEFAULT_WEEK_FORMAT)
+                .map(|mode| mode.to_string()),
+        );
+        match mergeable.iter_mut().find(|(other, _)| *other == key) {
             Some((_, jobs)) => jobs.push(job_w),
-            None => mergeable.push((schema, vec![job_w])),
+            None => mergeable.push((key, vec![job_w])),
         }
     }
     const MAX_BATCH_SIZE: usize = 8;
     let mut failure = None;
-    for (schema, jobs) in mergeable {
+    for ((schema, _, _), jobs) in mergeable {
         let total = jobs.len();
         if total <= 1 {
             res_job_ws.extend(jobs);
@@ -598,6 +609,79 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("db".to_owned(), "t1".to_owned()), ("db".to_owned(), "t2".to_owned())]
         );
+    }
+
+    fn merged_groups<K: Ord>(merged: &[JobWrapper], key: impl Fn(&Job) -> K) -> std::collections::BTreeMap<K, Vec<String>> {
+        let mut groups = std::collections::BTreeMap::<K, Vec<String>>::new();
+        for job_w in merged {
+            let names: Vec<String> = match &job_w.spec.args {
+                JobArgsValue::BatchCreateTable(Some(args)) => args
+                    .read()
+                    .tables
+                    .get()
+                    .iter_deref()
+                    .map(|arg| arg.read().table_info.get().unwrap().read().name.lowercase().to_owned())
+                    .collect(),
+                JobArgsValue::CreateTable(Some(args)) => {
+                    vec![args.read().table_info.get().unwrap().read().name.lowercase().to_owned()]
+                }
+                _ => unreachable!(),
+            };
+            let mut names = names;
+            names.sort();
+            groups.entry(key(&job_w.spec.job)).or_default().extend(names);
+        }
+        groups
+    }
+
+    /// Go `TestMergeCreateTableJobs` "week mode is part of the merge key":
+    /// the merged job keeps the first job's `SessionVars`.
+    #[test]
+    fn week_mode_is_part_of_the_merge_key() {
+        let mut job_ws = Vec::new();
+        for (i, mode) in ["", "0", "3", "3"].into_iter().enumerate() {
+            let (mut job_w, _) = create_table("db", &format!("t{i}"), "create table", false);
+            if !mode.is_empty() {
+                job_w.spec.job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
+                    "default_week_format".to_owned(),
+                    mode.into(),
+                )])));
+            }
+            job_ws.push(job_w);
+        }
+        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        assert_eq!(merged.len(), 3);
+        let groups = merged_groups(&merged, |job| {
+            job.get_system_var("default_week_format").map(|mode| mode.to_string()).unwrap_or_default()
+        });
+        assert_eq!(groups[""], ["t0"]);
+        assert_eq!(groups["0"], ["t1"]);
+        assert_eq!(groups["3"], ["t2", "t3"]);
+    }
+
+    /// Go `TestMergeCreateTableJobs` "replica writer bypass is not shared
+    /// across jobs".
+    #[test]
+    fn replica_writer_bypass_is_not_shared_across_jobs() {
+        let mut job_ws = Vec::new();
+        for (i, check) in [false, true, true].into_iter().enumerate() {
+            let (mut job_w, _) = create_table("db", &format!("t{i}"), "create table", false);
+            job_w.spec.job.check_schema_read_only = check;
+            job_ws.push(job_w);
+        }
+        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        assert_eq!(merged.len(), 2);
+        for job_w in &merged {
+            let want = if job_w.spec.job.check_schema_read_only {
+                ActionType::ACTION_CREATE_TABLES
+            } else {
+                ActionType::ACTION_CREATE_TABLE
+            };
+            assert_eq!(job_w.spec.job.type_, want);
+        }
+        let groups = merged_groups(&merged, |job| job.check_schema_read_only);
+        assert_eq!(groups[&false], ["t0"]);
+        assert_eq!(groups[&true], ["t1", "t2"]);
     }
 
     /// Go `mergeCreateTableJobsOfSameSchema`: two tables of one name refuse

@@ -548,6 +548,7 @@ pub mod defaults;
 pub mod global_sysvar_initial;
 pub mod modes;
 pub mod option_values;
+pub mod sysvar;
 pub mod tidb_vars;
 pub mod txn_mode;
 

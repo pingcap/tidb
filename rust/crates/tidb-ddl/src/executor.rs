@@ -849,6 +849,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 // submits no job and remains available.
                 check_user_ddl_job_allowed(context, spec.job.type_)?;
                 let mut spec = spec;
+                add_default_week_format(&mut spec, context);
                 mark_check_schema_read_only(&mut spec, context);
                 let spec = match capture_job_for_test(spec) {
                     Ok(()) => {
@@ -1947,6 +1948,20 @@ pub fn capture_ddl_job_for_test<R>(run: impl FnOnce() -> R) -> (R, Option<crate:
     let out = run();
     let job = CAPTURED_JOB.with(|slot| slot.borrow_mut().take().flatten());
     (out, job)
+}
+
+/// Go `DoDDLJobWrapper` (3189a0ef128): the submitting session's week mode,
+/// for DDL replay consumers, which apply it before replaying the unchanged
+/// `job.Query`.
+fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+    let job = &mut spec.job;
+    if job.session_vars.is_none() {
+        job.session_vars = Some(tidb_model::GoShared::new(std::collections::BTreeMap::new()));
+    }
+    job.add_system_var(
+        tidb_vardef::sysvar::DEFAULT_WEEK_FORMAT,
+        context.default_week_format().to_string(),
+    );
 }
 
 /// Go `DoDDLJobWrapper`'s `job.CheckSchemaReadOnly` (bf712cf67f6): a job can

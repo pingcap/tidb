@@ -298,6 +298,7 @@ mod memtable_memory_source;
 mod skip_scan_source;
 mod mpp_hash_partition_keys_source;
 mod point_get_prune_partitions_source;
+mod ddl_job_week_mode_source;
 mod query_block_offset_source;
 mod merge_join_order_source;
 mod metadata_show_shapes_source;
