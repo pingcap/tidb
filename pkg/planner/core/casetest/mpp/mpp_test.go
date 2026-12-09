@@ -893,7 +893,9 @@ func TestMPPRollupRepartitionsAfterExpand(t *testing.T) {
 			from t join t2 on t.k = t2.k group by t.k with rollup
 		) g left join t3 on g.k = t3.k`).String()
 	// Rows for the grand total must be shuffled together after Expand sets the grouping key to NULL.
-	require.Regexp(t, `HashAgg.*\n.*ExchangeReceiver.*\n.*ExchangeSender.*HashPartition.*Hash Cols: \[name: Column, collate: binary\] *\n.*Expand .*level-projection:\[<nil>->Column,`, plan)
+	require.Regexp(t, `HashAgg.*\n.*ExchangeReceiver.*\n`+
+		`.*ExchangeSender.*HashPartition.*Hash Cols: \[name: Column, collate: binary\] *\n`+
+		`.*Expand .*level-projection:\[<nil>->Column,`, plan)
 }
 
 func TestMPPProjectionWithCompositeShuffleJoin(t *testing.T) {

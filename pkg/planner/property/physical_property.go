@@ -139,7 +139,9 @@ type MPPPartitionColumn struct {
 
 // IsProjectedUnchanged reports whether the projection outputs this key under
 // the same column ID and reads its value directly from the input.
-func (partitionCol *MPPPartitionColumn) IsProjectedUnchanged(schema *expression.Schema, exprs []expression.Expression) bool {
+func (partitionCol *MPPPartitionColumn) IsProjectedUnchanged(
+	schema *expression.Schema, exprs []expression.Expression,
+) bool {
 	idx := schema.ColumnIndex(partitionCol.Col)
 	return idx >= 0 && partitionCol.Col.EqualColumn(exprs[idx])
 }

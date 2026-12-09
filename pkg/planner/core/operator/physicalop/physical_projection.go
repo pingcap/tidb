@@ -210,7 +210,8 @@ func (p *PhysicalProjection) Attach2MPPTask(t *MppTask) base.Task {
 			}
 			// The child may have satisfied its requirement with an equivalent key
 			// that is now gone. Enforce the requirement above the projection.
-			if len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil && p.childrenReqProps[0].MPPPartitionTp == property.HashType {
+			if len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil &&
+				p.childrenReqProps[0].MPPPartitionTp == property.HashType {
 				return base.InvalidTask
 			}
 			t.partTp, t.HashCols = property.AnyType, nil

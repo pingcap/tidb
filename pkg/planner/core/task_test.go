@@ -359,7 +359,11 @@ func TestMPPProjectionPreservesHashKeys(t *testing.T) {
 		{Col: a, CollateID: mysql.UTF8MB4DefaultCollationID},
 		{Col: b, CollateID: mysql.BinaryDefaultCollationID},
 	}
-	required := &property.PhysicalProperty{TaskTp: property.MppTaskType, MPPPartitionTp: property.HashType, MPPPartitionCols: keys}
+	required := &property.PhysicalProperty{
+		TaskTp:           property.MppTaskType,
+		MPPPartitionTp:   property.HashType,
+		MPPPartitionCols: keys,
+	}
 	scan := (physicalop.PhysicalTableScan{}).Init(ctx, 0)
 	scan.SetSchema(expression.NewSchema(a, b))
 	child := physicalop.NewMppTask(scan, property.HashType, keys, nil)
@@ -380,7 +384,9 @@ func TestMPPProjectionPreservesHashKeys(t *testing.T) {
 			logical := (logicalop.LogicalProjection{Exprs: tc.exprs}).Init(ctx, 0)
 			logical.SetSchema(tc.schema)
 			parentProp := required.CloneEssentialFields()
-			parentProp.MPPPartitionCols = []*property.MPPPartitionColumn{keys[0], {Col: tc.parentKey, CollateID: keys[1].CollateID}}
+			parentProp.MPPPartitionCols = []*property.MPPPartitionColumn{
+				keys[0], {Col: tc.parentKey, CollateID: keys[1].CollateID},
+			}
 			_, ok := logical.TryToGetChildProp(parentProp)
 			require.Equal(t, tc.preserves, ok)
 
