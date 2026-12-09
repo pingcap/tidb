@@ -12757,6 +12757,9 @@ CollationName:
 			yylex.AppendError(err)
 			return 1
 		}
+		if _, ok := charset.ResolveCollationAlias($1); ok {
+			yylex.AppendWarn(charset.WarnCollationAlias.FastGenByArgs($1, info.Name))
+		}
 		$$ = info.Name
 	}
 |	binaryType

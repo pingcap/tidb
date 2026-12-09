@@ -1,0 +1,70 @@
+# utf8mb4_unicode_520_ci / utf8_unicode_520_ci are accepted as aliases of
+# utf8mb4_0900_ai_ci / utf8_unicode_ci, e.g. for WordPress (issue #49309).
+
+# SET NAMES ... COLLATE
+SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_520_ci';
+show warnings;
+select @@character_set_connection, @@collation_connection;
+SET NAMES utf8mb3 COLLATE utf8mb3_unicode_520_ci;
+show warnings;
+select @@character_set_connection, @@collation_connection;
+--error 1253
+SET NAMES utf8mb4 COLLATE utf8_unicode_520_ci;
+SET NAMES utf8mb4;
+
+# SET collation_* variables, e.g. in mysqldump output.
+SET collation_connection = utf8mb4_unicode_520_ci;
+show warnings;
+select @@character_set_connection, @@collation_connection;
+SET collation_connection = utf8mb4_bin;
+
+# CREATE DATABASE
+drop database if exists collation_alias_db;
+CREATE DATABASE collation_alias_db DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+show create database collation_alias_db;
+drop database collation_alias_db;
+
+# CREATE TABLE with table-level and column-level collation, as WordPress does.
+drop table if exists wp_terms, t;
+CREATE TABLE wp_terms (
+  term_id bigint(20) unsigned NOT NULL auto_increment,
+  name varchar(200) NOT NULL default '',
+  slug varchar(200) NOT NULL default '',
+  PRIMARY KEY (term_id),
+  KEY slug (slug(191)),
+  KEY name (name(191))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+show create table wp_terms;
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, b varchar(20) charset utf8mb3 collate utf8mb3_unicode_520_ci, c varchar(20) charset utf8 collate utf8_unicode_520_ci);
+show warnings;
+show create table t;
+select column_name, collation_name from information_schema.columns where table_schema = database() and table_name = 't' order by column_name;
+--error 1253
+create table t1 (a varchar(20) charset latin1 collate utf8mb4_unicode_520_ci);
+
+# ALTER TABLE ... CONVERT TO CHARACTER SET ... COLLATE
+drop table if exists t;
+create table t (a varchar(20)) charset latin1;
+ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+show create table t;
+ALTER TABLE t MODIFY a varchar(20) COLLATE utf8mb4_unicode_520_ci;
+show create table t;
+
+# Emoji strings remain distinct under a unique key.
+drop table if exists t;
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, unique key(a));
+insert into t values ('😀'), ('😃');
+select a from t order by a;
+select count(*) from t where a = '😀';
+
+# Expressions
+select collation('a' collate utf8mb4_unicode_520_ci);
+show warnings;
+
+# The aliases are not listed as real collations.
+show collation like '%520%';
+select collation_name from information_schema.collations where collation_name like '%520%';
+drop table t, wp_terms;

@@ -4783,6 +4783,56 @@ func TestHintError(t *testing.T) {
 	require.Len(t, warns, 0)
 }
 
+func TestCollationAlias(t *testing.T) {
+	p := parser.New()
+	cases := []struct {
+		sql      string
+		restored string
+		warns    []string
+	}{
+		{
+			"create table t (a varchar(10) collate utf8mb4_unicode_520_ci) default charset=utf8mb4 collate=UTF8MB4_UNICODE_520_CI",
+			"CREATE TABLE `t` (`a` VARCHAR(10) COLLATE utf8mb4_0900_ai_ci) DEFAULT CHARACTER SET = UTF8MB4 DEFAULT COLLATE = UTF8MB4_0900_AI_CI",
+			[]string{
+				"[ddl:1273]Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'",
+				"[ddl:1273]Collation 'UTF8MB4_UNICODE_520_CI' is treated as 'utf8mb4_0900_ai_ci'",
+			},
+		},
+		{
+			"create database d default character set utf8mb3 collate utf8mb3_unicode_520_ci",
+			"CREATE DATABASE `d` CHARACTER SET = utf8 COLLATE = utf8_unicode_ci",
+			[]string{"[ddl:1273]Collation 'utf8mb3_unicode_520_ci' is treated as 'utf8_unicode_ci'"},
+		},
+		{
+			"alter table t convert to character set utf8 collate utf8_unicode_520_ci",
+			"ALTER TABLE `t` CONVERT TO CHARACTER SET UTF8 COLLATE UTF8_UNICODE_CI",
+			[]string{"[ddl:1273]Collation 'utf8_unicode_520_ci' is treated as 'utf8_unicode_ci'"},
+		},
+		{
+			"select 'a' collate utf8mb4_unicode_520_ci",
+			"SELECT _UTF8MB4'a' COLLATE utf8mb4_0900_ai_ci",
+			[]string{"[ddl:1273]Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'"},
+		},
+		{
+			"create table t (a varchar(10) collate utf8mb4_0900_ai_ci)",
+			"CREATE TABLE `t` (`a` VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)",
+			nil,
+		},
+	}
+	for _, c := range cases {
+		stmts, warns, err := p.Parse(c.sql, "", "")
+		require.NoError(t, err, c.sql)
+		require.Len(t, stmts, 1)
+		require.Len(t, warns, len(c.warns), c.sql)
+		for i, w := range c.warns {
+			require.Equal(t, w, warns[i].Error(), c.sql)
+		}
+		var sb strings.Builder
+		require.NoError(t, stmts[0].Restore(NewRestoreCtx(DefaultRestoreFlags, &sb)))
+		require.Equal(t, c.restored, sb.String(), c.sql)
+	}
+}
+
 func TestErrorMsg(t *testing.T) {
 	p := parser.New()
 	_, _, err := p.Parse("select1 1", "", "")

@@ -1,0 +1,115 @@
+SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_520_ci';
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+select @@character_set_connection, @@collation_connection;
+@@character_set_connection	@@collation_connection
+utf8mb4	utf8mb4_0900_ai_ci
+SET NAMES utf8mb3 COLLATE utf8mb3_unicode_520_ci;
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb3_unicode_520_ci' is treated as 'utf8_unicode_ci'
+select @@character_set_connection, @@collation_connection;
+@@character_set_connection	@@collation_connection
+utf8	utf8_unicode_ci
+SET NAMES utf8mb4 COLLATE utf8_unicode_520_ci;
+Error 1253 (42000): COLLATION 'utf8_unicode_ci' is not valid for CHARACTER SET 'utf8mb4'
+SET NAMES utf8mb4;
+SET collation_connection = utf8mb4_unicode_520_ci;
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+select @@character_set_connection, @@collation_connection;
+@@character_set_connection	@@collation_connection
+utf8mb4	utf8mb4_0900_ai_ci
+SET collation_connection = utf8mb4_bin;
+drop database if exists collation_alias_db;
+CREATE DATABASE collation_alias_db DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+show create database collation_alias_db;
+Database	Create Database
+collation_alias_db	CREATE DATABASE `collation_alias_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */
+drop database collation_alias_db;
+drop table if exists wp_terms, t;
+CREATE TABLE wp_terms (
+term_id bigint(20) unsigned NOT NULL auto_increment,
+name varchar(200) NOT NULL default '',
+slug varchar(200) NOT NULL default '',
+PRIMARY KEY (term_id),
+KEY slug (slug(191)),
+KEY name (name(191))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+Level	Code	Message
+Warning	1681	Integer display width is deprecated and will be removed in a future release.
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+show create table wp_terms;
+Table	Create Table
+wp_terms	CREATE TABLE `wp_terms` (
+  `term_id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `name` varchar(200) COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '',
+  `slug` varchar(200) COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '',
+  PRIMARY KEY (`term_id`) /*T![clustered_index] CLUSTERED */,
+  KEY `slug` (`slug`(191)),
+  KEY `name` (`name`(191))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, b varchar(20) charset utf8mb3 collate utf8mb3_unicode_520_ci, c varchar(20) charset utf8 collate utf8_unicode_520_ci);
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+Warning	1273	Collation 'utf8mb3_unicode_520_ci' is treated as 'utf8_unicode_ci'
+Warning	1273	Collation 'utf8_unicode_520_ci' is treated as 'utf8_unicode_ci'
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` varchar(20) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL,
+  `b` varchar(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci DEFAULT NULL,
+  `c` varchar(20) CHARACTER SET utf8 COLLATE utf8_unicode_ci DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select column_name, collation_name from information_schema.columns where table_schema = database() and table_name = 't' order by column_name;
+column_name	collation_name
+a	utf8mb4_0900_ai_ci
+b	utf8_unicode_ci
+c	utf8_unicode_ci
+create table t1 (a varchar(20) charset latin1 collate utf8mb4_unicode_520_ci);
+Error 1253 (42000): COLLATION 'utf8mb4_0900_ai_ci' is not valid for CHARACTER SET 'latin1'
+drop table if exists t;
+create table t (a varchar(20)) charset latin1;
+ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` varchar(20) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE t MODIFY a varchar(20) COLLATE utf8mb4_unicode_520_ci;
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` varchar(20) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+drop table if exists t;
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, unique key(a));
+insert into t values ('😀'), ('😃');
+select a from t order by a;
+a
+😀
+😃
+select count(*) from t where a = '😀';
+count(*)
+1
+select collation('a' collate utf8mb4_unicode_520_ci);
+collation('a' collate utf8mb4_unicode_520_ci)
+utf8mb4_0900_ai_ci
+show warnings;
+Level	Code	Message
+Warning	1273	Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'
+show collation like '%520%';
+Collation	Charset	Id	Default	Compiled	Sortlen	Pad_attribute
+select collation_name from information_schema.collations where collation_name like '%520%';
+collation_name
+drop table t, wp_terms;

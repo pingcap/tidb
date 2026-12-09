@@ -122,6 +122,9 @@ func TestGetCharsetDesc(t *testing.T) {
 
 func TestGetCollationByName(t *testing.T) {
 	for _, collation := range collations {
+		if _, ok := ResolveCollationAlias(collation.Name); ok {
+			continue
+		}
 		coll, err := GetCollationByName(collation.Name)
 		require.NoError(t, err)
 		require.Equal(t, collation, coll)
@@ -129,6 +132,54 @@ func TestGetCollationByName(t *testing.T) {
 
 	_, err := GetCollationByName("non_exist")
 	require.EqualError(t, err, "[ddl:1273]Unknown collation: 'non_exist'")
+}
+
+func TestCollationAlias(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  string
+		charset string
+	}{
+		{"utf8mb4_unicode_520_ci", "utf8mb4_0900_ai_ci", "utf8mb4"},
+		{"UTF8MB4_Unicode_520_CI", "utf8mb4_0900_ai_ci", "utf8mb4"},
+		{"utf8_unicode_520_ci", "utf8_unicode_ci", "utf8"},
+		{"utf8mb3_unicode_520_ci", "utf8_unicode_ci", "utf8"},
+	}
+	for _, tt := range tests {
+		target, ok := ResolveCollationAlias(tt.name)
+		require.True(t, ok, tt.name)
+		require.Equal(t, tt.target, target)
+
+		coll, err := GetCollationByName(tt.name)
+		require.NoError(t, err, tt.name)
+		require.Equal(t, tt.target, coll.Name)
+		require.Equal(t, tt.charset, coll.CharsetName)
+
+		require.True(t, ValidCharsetAndCollation(tt.charset, tt.name), tt.name)
+	}
+	// The alias does not make the collation valid for other charsets.
+	require.False(t, ValidCharsetAndCollation("utf8mb4", "utf8_unicode_520_ci"))
+	require.False(t, ValidCharsetAndCollation("utf8", "utf8mb4_unicode_520_ci"))
+	require.False(t, ValidCharsetAndCollation("latin1", "utf8mb4_unicode_520_ci"))
+
+	// Other collations are not aliases.
+	for _, name := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb3_bin", "utf16_unicode_520_ci", "non_exist"} {
+		_, ok := ResolveCollationAlias(name)
+		require.False(t, ok, name)
+	}
+
+	// The aliased collation is still known by its ID (e.g. sent by a client in the handshake),
+	// and it is not listed as a supported collation.
+	coll, err := GetCollationByID(246)
+	require.NoError(t, err)
+	require.Equal(t, "utf8mb4_unicode_520_ci", coll.Name)
+	for _, c := range GetSupportedCollations() {
+		_, ok := ResolveCollationAlias(c.Name)
+		require.False(t, ok, c.Name)
+	}
+
+	require.Equal(t, "[ddl:1273]Collation 'utf8mb4_unicode_520_ci' is treated as 'utf8mb4_0900_ai_ci'",
+		WarnCollationAlias.FastGenByArgs("utf8mb4_unicode_520_ci", "utf8mb4_0900_ai_ci").Error())
 }
 
 func TestValidCustomCharset(t *testing.T) {
