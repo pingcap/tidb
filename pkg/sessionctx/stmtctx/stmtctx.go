@@ -84,6 +84,7 @@ type LogicalPlanBuildState struct {
 	maskingPolicyChecks  []MaskingPolicyCheck
 	warnings             []SQLWarn
 	extraWarnings        []SQLWarn
+	disableSkipScan      bool
 	tables               []TableEntry
 	tableStats           map[int64]any
 	lockTableIDs         map[int64]struct{}
@@ -240,6 +241,8 @@ func (s *stmtCache) reset() *stmtCache {
 // StatementContext contains variables for a statement.
 // It should be reset before executing a statement.
 type StatementContext struct {
+	// DisableSkipScan prevents StreamAgg from producing strict Skip Scan requests.
+	DisableSkipScan bool
 	// NoCopy indicates that this struct cannot be copied because
 	// copying this object will make the copied TypeCtx field to refer a wrong `AppendWarnings` func.
 	_ nocopy.NoCopy
@@ -703,6 +706,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 		maskingPolicyChecks:  slices.Clone(sc.MaskingPolicyChecks),
 		warnings:             slices.Clone(sc.GetWarnings()),
 		extraWarnings:        slices.Clone(sc.GetExtraWarnings()),
+		disableSkipScan:      sc.DisableSkipScan,
 		tables:               slices.Clone(sc.Tables),
 		tableStats:           maps.Clone(sc.TableStats),
 		lockTableIDs:         maps.Clone(sc.LockTableIDs),
@@ -723,6 +727,7 @@ func (sc *StatementContext) SaveLogicalPlanBuildState() LogicalPlanBuildState {
 // discarded logical plan build attempt.
 func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildState) {
 	sc.MaskingPolicyChecks = slices.Clone(state.maskingPolicyChecks)
+	sc.DisableSkipScan = state.disableSkipScan
 	sc.SetWarnings(slices.Clone(state.warnings))
 	sc.SetExtraWarnings(slices.Clone(state.extraWarnings))
 	sc.Tables = slices.Clone(state.tables)

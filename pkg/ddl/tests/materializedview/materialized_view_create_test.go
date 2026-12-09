@@ -312,21 +312,25 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 		require.NoError(t, failpoint.Disable(buildErrFP))
 	}()
 
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/forceStepSavepointFallback", "return(true)")
+
 	var updateVersionErrOnce sync.Once
+	var updateVersionErrInjected atomic.Bool
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
 		if job.Type == model.ActionCreateMaterializedView && job.IsRollbackDone() {
 			updateVersionErrOnce.Do(func() {
+				updateVersionErrInjected.Store(true)
 				*err = fmt.Errorf("mock materialized view rollback schema version error")
 			})
 		}
 	})
 
 	tkConcurrent := newMViewTestKit(t, store)
-	var expectedErrorCount int64
+	var expectedErrorCount atomic.Int64
 	concurrentUpdateDone := make(chan struct{})
 	var concurrentUpdateOnce sync.Once
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
-		if job.Type != model.ActionCreateMaterializedView || !job.IsRollingback() {
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterStepSavepointFallbackRollback", func(job *model.Job) {
+		if job.Type != model.ActionCreateMaterializedView || !updateVersionErrInjected.Load() {
 			return
 		}
 		concurrentUpdateOnce.Do(func() {
@@ -335,7 +339,7 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 			concurrentJob := &model.Job{}
 			require.NoError(t, concurrentJob.Decode(jobBytes))
 			concurrentJob.ErrorCount++
-			expectedErrorCount = concurrentJob.ErrorCount
+			expectedErrorCount.Store(concurrentJob.ErrorCount)
 			updatedJobBytes, err := concurrentJob.Encode(false)
 			require.NoError(t, err)
 			tkConcurrent.MustExec(fmt.Sprintf(
@@ -344,6 +348,20 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 			))
 			close(concurrentUpdateDone)
 		})
+	})
+
+	var bypassedRecheck atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+		if job.Type != model.ActionCreateMaterializedView || !updateVersionErrInjected.Load() {
+			return
+		}
+		select {
+		case <-concurrentUpdateDone:
+			if job.ErrorCount < expectedErrorCount.Load() {
+				bypassedRecheck.Store(true)
+			}
+		default:
+		}
 	})
 
 	retryStarted := make(chan struct{})
@@ -366,7 +384,7 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 		default:
 			return
 		}
-		if job.ErrorCount != expectedErrorCount {
+		if job.ErrorCount != expectedErrorCount.Load() {
 			return
 		}
 		retryOnce.Do(func() {
@@ -388,6 +406,8 @@ func TestCreateMaterializedViewRollbackRechecksJobMetaAfterReopenTxn(t *testing.
 
 	releaseRetry()
 	require.Error(t, <-ddlErrCh)
+	require.True(t, updateVersionErrInjected.Load())
+	require.False(t, bypassedRecheck.Load())
 }
 
 func TestCreateMaterializedViewRefreshInfoUpsertFailureRollback(t *testing.T) {
@@ -690,9 +710,14 @@ func TestCreateMaterializedViewRetryWithResidualBuildRowsRollback(t *testing.T) 
 	checkTK := newMViewTestKit(t, store)
 	checkSession := ddlsess.NewSession(checkTK.Session())
 	callbackErrors := make(chan error, 1)
-	var removed atomic.Bool
+	var buildResultCommitted, removed atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit", func(_ int64, _ uint64, err *error) {
+		if *err == nil {
+			buildResultCommitted.Store(true)
+		}
+	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, _ *error) {
-		if job.Type == model.ActionCreateMaterializedView && job.SchemaState == model.StateWriteReorganization && job.SnapshotVer != 0 && removed.CompareAndSwap(false, true) {
+		if job.Type == model.ActionCreateMaterializedView && job.SchemaState == model.StateWriteReorganization && buildResultCommitted.Load() && removed.CompareAndSwap(false, true) {
 			// An imported table without a durable success result is still unsafe to reuse.
 			if _, err := checkSession.Execute(context.Background(), "delete from mysql.tidb_ddl_reorg where job_id = %?", "test-remove-mview-result", job.ID); err != nil {
 				callbackErrors <- err
@@ -706,6 +731,7 @@ func TestCreateMaterializedViewRetryWithResidualBuildRowsRollback(t *testing.T) 
 		require.NoError(t, callbackErr)
 	default:
 	}
+	require.True(t, removed.Load())
 	require.Error(t, err)
 	require.ErrorContains(t, err, "detected residual build rows on retry")
 	require.NotContains(t, err.Error(), "Duplicate entry")

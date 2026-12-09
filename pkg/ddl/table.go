@@ -399,7 +399,6 @@ func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64)
 	// transaction so a rollback restores the delete-range entries.
 	var err error
 	if w.sess != nil {
-		jobCtx.mustRollbackTxnOnError = true
 		err = w.delRangeManager.removeFromGCDeleteRangeWithSession(jobCtx.stepCtx, w.sess.Session(), dropJobID)
 	} else {
 		err = w.delRangeManager.removeFromGCDeleteRange(jobCtx.stepCtx, dropJobID)
@@ -2690,9 +2689,6 @@ func (w *worker) migrateMViewRefreshInfoForOutOfPlaceCutover(
 	if ctx == nil {
 		ctx = w.workCtx
 	}
-	// SQL statement commits release mutations into the transaction buffer, so
-	// later cutover errors must roll back the entire DDL transaction.
-	jobCtx.mustRollbackTxnOnError = true
 
 	oldRows, err := w.sess.Execute(
 		ctx,
