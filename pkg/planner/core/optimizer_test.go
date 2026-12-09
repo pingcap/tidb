@@ -16,7 +16,9 @@ package core
 
 import (
 	"math"
+	"math/bits"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/rule"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -42,6 +45,22 @@ import (
 // LogicalOptimize exports the `logicalOptimize` function for test packages and
 // doesn't affect the normal package and access control of Golang (tricky ^_^)
 var LogicalOptimize = logicalOptimize
+
+func TestFTSOptRuleListFlagAlignment(t *testing.T) {
+	require.Len(t, optRuleFlags, len(optRuleList))
+	for _, testCase := range []struct {
+		flag uint64
+		rule base.LogicalOptRule
+	}{
+		{rule.FlagFullTextIndexResolveTopN, &FullTextIndexResolverTopN{}},
+		{rule.FlagFullTextIndexResolveProjection, &FullTextIndexResolverProjection{}},
+		{rule.FlagFullTextIndexResolveReject, &FullTextIndexResolverRejectRemaining{}},
+	} {
+		ruleIndex := slices.Index(optRuleFlags, testCase.flag)
+		require.GreaterOrEqual(t, ruleIndex, 0)
+		require.IsType(t, testCase.rule, optRuleList[ruleIndex])
+	}
+}
 
 func testDecimalConvert(t *testing.T, lDec, lLen, rDec, rLen int, lConvert, rConvert bool, cDec, cLen int) {
 	lType := types.NewFieldType(mysql.TypeNewDecimal)
@@ -643,4 +662,29 @@ func TestCanTiFlashUseHashJoinV2(t *testing.T) {
 	hashJoin.IsNullEQ = append(hashJoin.IsNullEQ, true)
 	// can not use hash join v2 due to null eq
 	require.False(t, hashJoin.CanTiFlashUseHashJoinV2(sctx))
+}
+
+func TestOptRuleListFlagAlignment(t *testing.T) {
+	// Each position in optRuleList is gated by the corresponding entry in
+	// optRuleFlags. Flag values are stable bitmasks, so a rule can be inserted
+	// into the execution order without changing existing flag values.
+	require.Equalf(t, len(optRuleList), len(optRuleFlags),
+		"optRuleList length (%d) does not match optRuleFlags length (%d); "+
+			"did you add a rule without a flag or vice versa?",
+		len(optRuleList), len(optRuleFlags))
+
+	seenFlags := make(map[uint64]struct{}, len(optRuleFlags))
+	for i, flag := range optRuleFlags {
+		require.NotZerof(t, flag, "optRuleFlags[%d] must not be zero", i)
+		require.Zerof(t, flag&(flag-1), "optRuleFlags[%d] must contain exactly one bit", i)
+		_, ok := seenFlags[flag]
+		require.Falsef(t, ok, "optRuleFlags[%d] duplicates flag %d", i, flag)
+		seenFlags[flag] = struct{}{}
+	}
+
+	numFlags := bits.Len64(rule.FlagFullTextIndexResolveReject)
+	require.Equalf(t, numFlags, len(seenFlags),
+		"unique optRuleFlags count (%d) does not match Flag* count (%d); "+
+			"did you add a flag without mapping it to a rule or vice versa?",
+		len(seenFlags), numFlags)
 }

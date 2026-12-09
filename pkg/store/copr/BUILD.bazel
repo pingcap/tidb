@@ -98,6 +98,7 @@ go_test(
     race = "on",
     shard_count = 50,
     deps = [
+        "//pkg/config",
         "//pkg/kv",
         "//pkg/store/driver/backoff",
         "//pkg/testkit/testsetup",

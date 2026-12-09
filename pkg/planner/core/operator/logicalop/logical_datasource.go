@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	base2 "github.com/pingcap/tidb/pkg/planner/cascades/base"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/partidx"
 	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
@@ -63,7 +65,9 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
-	// PushedDownConds are the conditions that will be pushed down to coprocessor.
+	// PushedDownConds are the logical conditions eligible for coprocessor execution.
+	// They include predicates executed by a columnar index; the chosen AccessPath
+	// separates index execution from residual filters without removing logical facts.
 	PushedDownConds []expression.Expression `hash64-equals:"true"`
 	// AllConds contains all the filters on this table. For now it's maintained
 	// in predicate push down and used in partition pruning/index merge.
@@ -137,6 +141,10 @@ type DataSource struct {
 	// NOTE: This list does not distinguish between the type of predicate or usage. It is used in
 	// index pruning early in the planning phase - which is an approximate heuristic.
 	InterestingColumns []*expression.Column
+
+	// ftsResolveErr is recorded at the DataSource-local predicate-pushdown
+	// boundary and reported by the final FTS rejection rule.
+	ftsResolveErr error
 }
 
 // Init initializes DataSource.
@@ -181,7 +189,16 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 		return nil, dual, nil
 	}
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
+	if ds.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		ds.ftsResolveErr = ds.resolveFTSWherePredicate()
+	}
 	return predicates, ds, nil
+}
+
+// FTSResolveError returns an error captured while resolving the local FTS
+// predicate after ordinary predicate pushdown.
+func (ds *DataSource) FTSResolveError() error {
+	return ds.ftsResolveErr
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
@@ -307,6 +324,11 @@ func (ds *DataSource) PredicateSimplification() base.LogicalPlan {
 	p := ds.Self().(*DataSource)
 	p.PushedDownConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.PushedDownConds, true, nil)
 	p.AllConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.AllConds, true, nil)
+	if p.FTSQueryInfo() != nil {
+		path := p.PossibleAccessPaths[0]
+		path.AccessConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), path.AccessConds, true, nil)
+		p.ftsResolveErr = p.resolveFTSWherePredicate()
+	}
 	return p
 }
 
@@ -857,4 +879,23 @@ func UsedHypoTiFlashReplicas(ctx *variable.SessionVars, dbName ast.CIStr, tblInf
 		}
 	}
 	return false
+}
+
+// hashFTSQuery includes the selected FTS query in the generated DataSource hash.
+func (ds *DataSource) hashFTSQuery(h base2.Hasher) {
+	if ds.FTSQueryInfo() == nil {
+		h.HashByte(base2.NilFlag)
+		return
+	}
+	h.HashByte(base2.NotNilFlag)
+	encoded, err := proto.Marshal(ds.FTSQueryInfo())
+	if err != nil {
+		h.HashString(ds.FTSQueryInfo().String())
+	} else {
+		h.HashBytes(encoded)
+	}
+}
+
+func (ds *DataSource) equalFTSQuery(other *DataSource) bool {
+	return proto.Equal(ds.FTSQueryInfo(), other.FTSQueryInfo())
 }

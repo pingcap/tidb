@@ -209,7 +209,8 @@ func (d *SchemaTracker) CreateTable(ctx sessionctx.Context, s *ast.CreateTableSt
 	if s.ReferTable != nil {
 		tbInfo, err = ddl.BuildTableInfoWithLike(ident, referTbl, s)
 	} else {
-		tbInfo, err = ddl.BuildTableInfoWithStmt(metaBuildCtx, s, schema.Charset, schema.Collate, nil)
+		buildStmt := normalizeFullTextConstraints(s)
+		tbInfo, err = ddl.BuildTableInfoWithStmt(metaBuildCtx, buildStmt, schema.Charset, schema.Collate, nil)
 	}
 	if err != nil {
 		return errors.Trace(err)
@@ -229,6 +230,38 @@ func (d *SchemaTracker) CreateTable(ctx sessionctx.Context, s *ast.CreateTableSt
 	return d.CreateTableWithInfo(ctx, schema.Name, tbInfo, nil, ddl.WithOnExist(onExist))
 }
 
+// The tracker consumes raw parser output. Normalize inline full-text
+// constraints so they reserve the same anonymous names as upstream DDL.
+func normalizeFullTextConstraints(stmt *ast.CreateTableStmt) *ast.CreateTableStmt {
+	hasFullText := slices.ContainsFunc(stmt.Constraints, func(c *ast.Constraint) bool {
+		return c.Tp == ast.ConstraintFulltext
+	})
+	if !hasFullText {
+		return stmt
+	}
+
+	cloned := *stmt
+	cloned.Constraints = make([]*ast.Constraint, len(stmt.Constraints))
+	for i, constraint := range stmt.Constraints {
+		c := *constraint
+		cloned.Constraints[i] = &c
+		if c.Tp != ast.ConstraintFulltext {
+			continue
+		}
+		if len(c.FullTextIndexPartSpecifications) > 0 {
+			c.Keys = ast.FullTextIndexPartsToIndexParts(c.FullTextIndexPartSpecifications)
+		}
+		var option ast.IndexOption
+		if c.Option != nil {
+			option = *c.Option
+		}
+		c.Tp = ast.ConstraintColumnar
+		option.Tp = ast.IndexTypeFulltext
+		c.Option = &option
+	}
+	return &cloned
+}
+
 // CreateTableWithInfo implements the DDL interface.
 func (d *SchemaTracker) CreateTableWithInfo(
 	_ sessionctx.Context,
@@ -242,6 +275,15 @@ func (d *SchemaTracker) CreateTableWithInfo(
 	schema := d.SchemaByName(dbName)
 	if schema == nil {
 		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(dbName)
+	}
+
+	// Full-text indexes participate in name allocation but are outside the
+	// schema tracker's index model.
+	isFullText := func(idx *model.IndexInfo) bool { return idx.FullTextInfo != nil }
+	if slices.ContainsFunc(info.Indices, isFullText) {
+		cloned := *info
+		cloned.Indices = slices.DeleteFunc(slices.Clone(info.Indices), isFullText)
+		info = &cloned
 	}
 
 	oldTable, _ := d.TableByName(context.Background(), dbName, info.Name)
@@ -364,6 +406,10 @@ func (d *SchemaTracker) DropView(_ sessionctx.Context, stmt *ast.DropTableStmt) 
 
 // CreateIndex implements the DDL interface.
 func (d *SchemaTracker) CreateIndex(ctx sessionctx.Context, stmt *ast.CreateIndexStmt) error {
+	if stmt.KeyType == ast.IndexKeyTypeFulltext ||
+		(stmt.KeyType == ast.IndexKeyTypeColumnar && stmt.IndexOption != nil && stmt.IndexOption.Tp == ast.IndexTypeFulltext) {
+		return nil
+	}
 	ident := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
 	return d.createIndex(ctx, ident, stmt.KeyType, ast.NewCIStr(stmt.IndexName),
 		stmt.IndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
@@ -428,6 +474,7 @@ func (d *SchemaTracker) createIndex(
 		unique,
 		model.ColumnarIndexTypeNA,
 		indexPartSpecifications,
+		nil,
 		indexOption,
 		model.StatePublic,
 	)
@@ -859,6 +906,7 @@ func (d *SchemaTracker) createPrimaryKey(
 		true,
 		model.ColumnarIndexTypeNA,
 		indexPartSpecifications,
+		nil,
 		indexOption,
 		model.StatePublic,
 	)
@@ -928,6 +976,7 @@ func (d *SchemaTracker) AlterTable(ctx context.Context, sctx sessionctx.Context,
 			case ast.ConstraintPrimaryKey:
 				err = d.createPrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintForeignKey,
+				ast.ConstraintColumnar,
 				ast.ConstraintFulltext,
 				ast.ConstraintCheck:
 			default:

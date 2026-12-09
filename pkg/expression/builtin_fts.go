@@ -16,6 +16,7 @@ package expression
 
 import (
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tipb/go-tipb"
@@ -31,14 +32,16 @@ var (
 
 type ftsMatchWordFunctionClass struct {
 	baseFunctionClass
+	expropt.SessionVarsPropReader
 }
 
 type builtinFtsMatchWordSig struct {
 	baseBuiltinFunc
+	options *FTSMatchWordOptions
 }
 
 func (b *builtinFtsMatchWordSig) Clone() builtinFunc {
-	newSig := &builtinFtsMatchWordSig{}
+	newSig := &builtinFtsMatchWordSig{options: b.options.clone()}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
 	return newSig
 }
@@ -47,7 +50,6 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
-
 	argAgainst := args[0]
 	argAgainstConstant, ok := argAgainst.(*Constant)
 	if !ok {
@@ -64,15 +66,23 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		}
 	}
 
-	argTps := make([]types.EvalType, 0, len(args))
-	argTps = append(argTps, types.ETString, types.ETString)
+	argTps := make([]types.EvalType, len(args))
+	for i := range argTps {
+		argTps[i] = types.ETString
+	}
 
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETReal, argTps...)
 	if err != nil {
 		return nil, err
 	}
 
-	sig := &builtinFtsMatchWordSig{bf}
+	sessionVars, err := c.GetSessionVars(ctx.GetEvalCtx())
+	if err != nil {
+		return nil, err
+	}
+	sessionVars.StmtCtx.FTSFunctionIsUsed = true
+
+	sig := &builtinFtsMatchWordSig{baseBuiltinFunc: bf}
 	sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
 	return sig, nil
 }

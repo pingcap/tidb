@@ -215,6 +215,8 @@ go_test(
     shard_count = 50,
     deps = [
         "//pkg/config",
+        "//pkg/config/deploymode",
+        "//pkg/config/kerneltype",
         "//pkg/errctx",
         "//pkg/errno",
         "//pkg/expression/exprctx",
