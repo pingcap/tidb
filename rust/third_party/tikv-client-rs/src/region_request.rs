@@ -1158,7 +1158,7 @@ where
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None).await
+    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
 }
 
 /// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
@@ -1170,6 +1170,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    predicted_read_bytes: u64,
 ) -> crate::Result<(Req::Response, Option<String>)>
 where
     PdC: crate::pd::PdClient,
@@ -1195,9 +1196,12 @@ where
     }
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
+    // client-go `tikvrpc.Request.PredictedReadBytes`: the caller's read-size
+    // hint, which resource control pre-charges (`MakeRequestInfo`).
     let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
-        .region_request_runtime_stats(stats);
+        .region_request_runtime_stats(stats)
+        .predicted_read_bytes(predicted_read_bytes);
     if let Some(interceptors) = caller_interceptor {
         builder = builder.rpc_interceptor(interceptors);
     }

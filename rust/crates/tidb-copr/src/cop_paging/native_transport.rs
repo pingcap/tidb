@@ -525,7 +525,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .region_epoch
             .ok_or_else(|| "prepared task has no region epoch".to_owned())?;
         let region = (task.region_id, epoch.conf_ver, epoch.version);
-        self.runtime
+        // Go `handleTaskOnce`: `req.PredictedReadBytes =
+        // worker.predictedReadBytes()`, the resource-control pre-charge hint.
+        let predicted_read_bytes = self
+            .runtime
             .task_predicted_read_bytes(logical_task_id)
             .ok_or_else(|| "active task has no read-byte prediction".to_owned())?;
         let mut context = build_tikv_unary_context(
@@ -571,6 +574,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
             &self.kv_context,
             Some(Arc::clone(&req_stats)),
+            predicted_read_bytes,
         );
         // Go `err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)`.
         let sent = match (sent, &self.metadata.runaway_checker) {
@@ -1629,5 +1633,203 @@ mod lock_hint_tests {
                 assert_eq!(store.cleaned_keys.load(Ordering::SeqCst), expected_cleaned_keys, "{case}");
             }
         }
+    }
+}
+
+/// Go `handleTaskOnce`'s `req.PredictedReadBytes = worker.predictedReadBytes()`
+/// (ab7d93b603b): the transport hands the shared EMA's prediction to the
+/// store with every RPC once the request has a byte budget.
+#[cfg(test)]
+mod pre_charge_hint_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tidb_proto::{
+        CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorRequest, CoprocessorResponse,
+        CoprocessorScanDetailV2, KvrpcLockInfo,
+    };
+    use tidb_kv::lock::LockRecoveryResult;
+    use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
+
+    /// Answers the first page with 4096 read bytes and a remaining range,
+    /// the second as the last page; records each send's hint.
+    #[derive(Default)]
+    struct PagingStore {
+        hints: Mutex<Vec<u64>>,
+    }
+
+    impl NativeCopStore for PagingStore {
+        fn cluster_id(&self) -> u64 {
+            0
+        }
+
+        fn locate<'a>(
+            &self,
+            _ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
+            _kv_context: &tidb_kv::StatementKvContext,
+        ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
+            unreachable!("the worker's tasks are built from a fixed topology")
+        }
+
+        fn send(
+            &self,
+            _backoffer: &CopBackoffer,
+            _request: CoprocessorRequest,
+            _region: (u64, u64, u64),
+            _timeout: Duration,
+            _kv_context: &tidb_kv::StatementKvContext,
+            _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+        ) -> Result<NativeCopSend, tikv_client::Error> {
+            unreachable!("the transport sends prepared envelopes")
+        }
+
+        fn send_prepared(
+            &self,
+            _backoffer: &CopBackoffer,
+            _request: &crate::coprocessor_request::CoprocessorRequestEnvelope,
+            _context: &tidb_proto::KvrpcContext,
+            _region: (u64, u64, u64),
+            _timeout: Duration,
+            _kv_context: &tidb_kv::StatementKvContext,
+            _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+            predicted_read_bytes: u64,
+        ) -> Result<NativeCopSend, tikv_client::Error> {
+            let mut hints = self.hints.lock().unwrap();
+            hints.push(predicted_read_bytes);
+            let first = hints.len() == 1;
+            Ok(NativeCopSend::Response(
+                CoprocessorResponse {
+                    data: b"page".to_vec().into(),
+                    range: first.then(|| CoprocessorKeyRange { start: b"a".to_vec().into(), end: b"b".to_vec().into() }),
+                    exec_details_v2: Some(Box::new(CoprocessorExecDetailsV2 {
+                        scan_detail_v2: Some(CoprocessorScanDetailV2 {
+                            processed_versions_size: 4096,
+                            total_versions_size: 4096,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                None,
+            ))
+        }
+
+        fn resolve_lock(
+            &self,
+            _backoffer: &CopBackoffer,
+            _context: &tidb_proto::KvrpcContext,
+            _locks: Vec<KvrpcLockInfo>,
+            _lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
+            _caller_start_ts: u64,
+            _kv_context: &tidb_kv::StatementKvContext,
+        ) -> Result<LockRecoveryResult, tikv_client::Error> {
+            unreachable!("no lock")
+        }
+
+        fn backoff_region_miss(&self, _backoffer: &CopBackoffer, reason: String) -> Result<(), tikv_client::Error> {
+            panic!("unexpected region miss: {reason}")
+        }
+
+        fn backoff_lock_fast(
+            &self,
+            _backoffer: &CopBackoffer,
+            _max_sleep_ms: u64,
+            _reason: String,
+        ) -> Result<(), tikv_client::Error> {
+            Ok(())
+        }
+
+        fn update_buckets_if_needed(&self, _region: (u64, u64, u64), _request: u64, _latest: u64) {}
+
+        fn invalidate_region(&self, _region: (u64, u64, u64)) {}
+
+        fn check_visibility(&self, _start_ts: u64) -> Result<(), tikv_client::Error> {
+            Ok(())
+        }
+    }
+
+    fn hints_for(size_bytes: u64) -> Vec<u64> {
+        let store = Arc::new(PagingStore::default());
+        let topology = vec![RegionTaskTopology {
+            region_id: 1,
+            region_epoch: Some(RegionTaskEpoch::default()),
+            peer: Some(RegionTaskPeer { id: 1, store_id: 1, ..Default::default() }),
+            start_key: b"a".to_vec(),
+            end_key: b"z".to_vec(),
+            ..Default::default()
+        }];
+        let mut metadata = KvRequestMetadata::default();
+        metadata.request_type = RequestType::Dag;
+        metadata.store_type = StoreType::TiKv;
+        metadata.data = Some(vec![42; 16].into());
+        metadata.start_ts = 100;
+        metadata.keep_order = true;
+        metadata.paging.enabled = true;
+        metadata.paging.min_size = 2;
+        metadata.paging.max_size = 8;
+        metadata.paging.size_bytes = size_bytes;
+        metadata.key_ranges = Some(
+            PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                start_key: b"a".to_vec().into(),
+                end_key: b"z".to_vec().into(),
+            }])
+            .into(),
+        );
+        let runtime = CopReadTaskRuntime::prepare_for_transport(
+            &metadata,
+            &topology,
+            None,
+            super::super::ReadEngineGeneration::Classic,
+            0,
+        )
+        .unwrap();
+        let mut logical_order = Vec::new();
+        let mut active_attempts = BTreeMap::new();
+        for (attempt_id, task) in runtime.initial_tasks() {
+            logical_order.push(task.task_id);
+            active_attempts.insert(task.task_id, attempt_id);
+        }
+        let cancellation = Arc::new(CancelHandle::default());
+        let call = cancellation.context();
+        let mut worker = NativeCopResponse {
+            store: Arc::clone(&store),
+            cluster_id: 0,
+            trace: None,
+            trace_parent: None,
+            event_callback: None,
+            cancellation,
+            call,
+            rpc_interceptor: Default::default(),
+            kv_context: tidb_kv::StatementKvContext::default(),
+            variables: None,
+            timeout: Duration::from_secs(60),
+            metadata: Arc::new(runtime.request_metadata().clone()),
+            runtime,
+            response_charge: 0,
+            logical_order,
+            active_attempts,
+            logical_index: 0,
+            closed: false,
+            backoffers: BTreeMap::new(),
+            exceeds_bound: BTreeMap::new(),
+            snapshot_locks: Arc::default(),
+            build_task_elapsed: Duration::ZERO,
+            kv_client_stats: None,
+        };
+        let logical_task_id = worker.logical_order[0];
+        for _ in 0..2 {
+            let attempt_id = worker.active_attempts[&logical_task_id];
+            worker.dispatch(logical_task_id, attempt_id).unwrap();
+        }
+        let hints = store.hints.lock().unwrap().clone();
+        hints
+    }
+
+    #[test]
+    fn every_rpc_carries_the_shared_ema_prediction_under_a_byte_budget() {
+        // The first page is sent before any observation: zero (b8214940378).
+        assert_eq!(hints_for(4 * 1024 * 1024), [0, 4096]);
+        // Row-count paging alone sends no hint.
+        assert_eq!(hints_for(0), [0, 0]);
     }
 }

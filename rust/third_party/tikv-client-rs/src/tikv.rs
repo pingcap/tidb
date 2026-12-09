@@ -1418,7 +1418,8 @@ impl<PdC: PdClient> KvStore<PdC> {
     }
 
     /// [`Self::send_req_ctx`] recording every physical RPC in `stats`
-    /// (client-go `RegionRequestSender.Stats`).
+    /// (client-go `RegionRequestSender.Stats`), with the caller's
+    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint.
     pub async fn send_req_ctx_with_stats<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
@@ -1426,6 +1427,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         region: &crate::region::RegionVerId,
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
     ) -> Result<(Req::Response, Option<String>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
@@ -1439,6 +1441,7 @@ impl<PdC: PdClient> KvStore<PdC> {
             backoffer,
             timeout,
             stats,
+            predicted_read_bytes,
         )
         .await
     }
@@ -3524,5 +3527,81 @@ mod tests {
         assert_eq!(control.override_priority, 9);
         assert_eq!(ru_details.read_ru(), 5.0);
         assert_eq!(ru_details.ru_wait_duration(), Duration::from_millis(7));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn send_req_ctx_with_stats_carries_the_predicted_read_bytes_hint() {
+        // client-go `tikvrpc.Request.PredictedReadBytes` -> `MakeRequestInfo`:
+        // resource control sees the caller's read-size hint for a read.
+        struct RecordingController {
+            predicted: Arc<StdMutex<Vec<u64>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for RecordingController {
+            async fn on_request_wait(
+                &self,
+                _resource_group_name: &str,
+                request: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                self.predicted.lock().unwrap().push(request.predicted_read_bytes());
+                // Refuse admission: the request never reaches the mock
+                // store, which does not serve coprocessor reads.
+                Err(Error::StringError("recorded".to_owned()))
+            }
+
+            fn on_response_wait(
+                &self,
+                _resource_group_name: &str,
+                _request: crate::resource_control::RequestInfo,
+                _response: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                Ok(crate::resource_control::ResponseWaitResult::default())
+            }
+        }
+
+        let (_client, cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+        let store = KvStore::new_with_pd_client(
+            Arc::new(pd),
+            Arc::new(MockSafePointKv::new()),
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        let region = store
+            .pd_client()
+            .region_for_key(&Key::from(b"k".to_vec()))
+            .await
+            .unwrap();
+        let region_id = region.ver_id();
+        let request = crate::proto::coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: "rg1".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            tp: 103,
+            ..Default::default()
+        };
+        let predicted = Arc::new(StdMutex::new(Vec::new()));
+        crate::set_resource_control_interceptor(Arc::new(RecordingController {
+            predicted: Arc::clone(&predicted),
+        }));
+        crate::enable_resource_control();
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::default(),
+            1_000,
+        )));
+        let result = store
+            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096)
+            .await;
+        crate::disable_resource_control();
+        crate::unset_resource_control_interceptor();
+        assert!(result.is_err(), "admission was refused");
+        assert_eq!(*predicted.lock().unwrap(), [4096]);
     }
 }

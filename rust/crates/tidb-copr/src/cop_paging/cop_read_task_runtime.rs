@@ -751,13 +751,14 @@ impl CopReadTaskRuntime {
         self.ema.predict()
     }
 
-    /// Returns one task's view of the shared EMA prediction.
+    /// Go `copIteratorWorker.predictedReadBytes` for one task: the byte
+    /// budget (`tidb_paging_size_bytes`) is the only switch for pre-charge --
+    /// row-count paging alone sends no hint -- and with it the shared EMA's
+    /// prediction is sent even when row-count paging is off.
     #[must_use]
     pub fn task_predicted_read_bytes(&self, logical_task_id: u64) -> Option<u64> {
-        self.tasks
-            .iter()
-            .find(|task| task.task.task_id == logical_task_id)
-            .map(|task| task.paging.predicted_read_bytes())
+        let task = self.tasks.iter().find(|task| task.task.task_id == logical_task_id)?;
+        Some(if self.metadata.paging.size_bytes == 0 { 0 } else { task.paging.predicted_read_bytes() })
     }
 
     /// Returns the bounded cache owner for exact-key inspection.
