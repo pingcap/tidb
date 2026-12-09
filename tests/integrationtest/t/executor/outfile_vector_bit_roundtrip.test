@@ -16,4 +16,30 @@ LOAD DATA LOCAL INFILE 'outfile_bit_roundtrip.txt' INTO TABLE bit_dst;
 SELECT id, BIN(flags) FROM bit_dst ORDER BY id;
 --remove_file outfile_bit_roundtrip.txt
 
-DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
+CREATE TABLE bit_multibyte_src (flags BIT(32));
+INSERT INTO bit_multibyte_src VALUES (x'416E0042');
+CREATE TABLE bit_multibyte_dst LIKE bit_multibyte_src;
+SELECT flags FROM bit_multibyte_src INTO OUTFILE 'outfile_bit_multibyte.txt'
+  FIELDS ESCAPED BY '!' LINES TERMINATED BY 'n!';
+LOAD DATA LOCAL INFILE 'outfile_bit_multibyte.txt' INTO TABLE bit_multibyte_dst
+  FIELDS ESCAPED BY '!' LINES TERMINATED BY 'n!';
+SELECT HEX(flags) FROM bit_multibyte_dst;
+--remove_file outfile_bit_multibyte.txt
+
+INSERT INTO vector_src VALUES (3, '[10,2,3]', 'c');
+SELECT emb FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_quoted.txt'
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_quoted.txt' INTO TABLE vector_dst
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0' (emb) SET id = 3;
+SELECT emb FROM vector_dst WHERE id = 3;
+--remove_file outfile_vector_quoted.txt
+
+INSERT INTO bit_src VALUES (5, x'30');
+SELECT flags FROM bit_src WHERE id = 5 INTO OUTFILE 'outfile_bit_quoted.txt'
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_quoted.txt' INTO TABLE bit_dst
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0' (flags) SET id = 5;
+SELECT HEX(flags) FROM bit_dst WHERE id = 5;
+--remove_file outfile_bit_quoted.txt
+
+DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst;
