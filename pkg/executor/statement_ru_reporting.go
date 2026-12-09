@@ -215,14 +215,6 @@ func (calculator statementRUCalculator) engineUnits() StatementUnits {
 	}
 }
 
-func (units StatementUnits) add(other StatementUnits) StatementUnits {
-	return StatementUnits{TiDB: units.TiDB.Add(other.TiDB), TiKV: units.TiKV.Add(other.TiKV), TiFlash: units.TiFlash.Add(other.TiFlash)}
-}
-
-func (units StatementUnits) sub(other StatementUnits) StatementUnits {
-	return StatementUnits{TiDB: units.TiDB.Sub(other.TiDB), TiKV: units.TiKV.Sub(other.TiKV), TiFlash: units.TiFlash.Sub(other.TiFlash)}
-}
-
 // freeze adds statement-level evidence to an independent copy of the operator report.
 func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFullReport {
 	hasWrite := units.WriteStatement != 0

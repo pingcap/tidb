@@ -1033,12 +1033,12 @@ func calculateStatementRUPlanChildFirst(
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
 		engineUnits := calculator.engineUnits()
-		selfEngineUnits := engineUnits.sub(beforeOperatorEngineUnits)
-		cumEngineUnits := engineUnits.sub(beforeSubtree)
+		selfEngineUnits := engineUnits.Sub(beforeOperatorEngineUnits)
+		cumEngineUnits := engineUnits.Sub(beforeSubtree)
 		if operatorIndex == 0 {
 			rootEngineUnits := (statementRUCalculator{units: rootOwnedUnits}).engineUnits()
-			selfEngineUnits = selfEngineUnits.add(rootEngineUnits)
-			cumEngineUnits = cumEngineUnits.add(rootEngineUnits)
+			selfEngineUnits = selfEngineUnits.Add(rootEngineUnits)
+			cumEngineUnits = cumEngineUnits.Add(rootEngineUnits)
 		}
 		_, _, _, selfRU, err := formula.Calculate(selfEngineUnits)
 		if err != nil || selfRU < 0 || math.IsNaN(selfRU) || math.IsInf(selfRU, 0) {

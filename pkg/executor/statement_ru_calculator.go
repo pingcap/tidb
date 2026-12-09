@@ -17,11 +17,7 @@ package executor
 import "github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 
 // StatementUnits contains the raw work attributed to each execution engine.
-type StatementUnits struct {
-	TiDB    ruv2.StmtUnits
-	TiKV    ruv2.StmtUnits
-	TiFlash ruv2.StmtUnits
-}
+type StatementUnits = ruv2.StatementUnits
 
 // FormulaCalculator calculates statement RU from raw units.
 // Calculate must be safe for concurrent use.
@@ -40,9 +36,7 @@ const (
 	maxRUFormulaDepth = ruv2.MaxRUFormulaDepth
 )
 
-type formulaCalculator struct {
-	calculator *ruv2.CompiledFormula
-}
+var _ FormulaCalculator = (*ruv2.CompiledFormula)(nil)
 
 // CompileFormula compiles the statement RU formulas into an immutable calculator.
 func CompileFormula(formula string) (FormulaCalculator, error) {
@@ -50,11 +44,5 @@ func CompileFormula(formula string) (FormulaCalculator, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &formulaCalculator{calculator: calculator}, nil
-}
-
-func (calculator *formulaCalculator) Calculate(units StatementUnits) (tidbRU, tikvRU, tiflashRU, totalRU float64, err error) {
-	return calculator.calculator.Calculate(ruv2.StatementUnits{
-		TiDB: units.TiDB, TiKV: units.TiKV, TiFlash: units.TiFlash,
-	})
+	return calculator, nil
 }

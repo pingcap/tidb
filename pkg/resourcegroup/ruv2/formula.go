@@ -31,6 +31,16 @@ type StatementUnits struct {
 	TiFlash StmtUnits
 }
 
+// Add returns the engine-by-engine sum of units and other.
+func (units StatementUnits) Add(other StatementUnits) StatementUnits {
+	return StatementUnits{TiDB: units.TiDB.Add(other.TiDB), TiKV: units.TiKV.Add(other.TiKV), TiFlash: units.TiFlash.Add(other.TiFlash)}
+}
+
+// Sub subtracts other from units engine by engine.
+func (units StatementUnits) Sub(other StatementUnits) StatementUnits {
+	return StatementUnits{TiDB: units.TiDB.Sub(other.TiDB), TiKV: units.TiKV.Sub(other.TiKV), TiFlash: units.TiFlash.Sub(other.TiFlash)}
+}
+
 const (
 	// MaxRUFormulaBytes limits the size of a formula configuration.
 	MaxRUFormulaBytes = 16 * 1024
