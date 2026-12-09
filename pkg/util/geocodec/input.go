@@ -89,6 +89,7 @@ func splitInputType(word uint32) (typ GeomType, d dims, hasSRID, ok bool) {
 	return typ, dims(word / 1000), false, word < 4000 && typ >= TypePoint && typ <= TypeGeometryCollection
 }
 
+// Same walk as validator.geometry, plus conversion; separate to keep column writes fast.
 func (c *inputConverter) geometry(depth int) error {
 	if depth > MaxDepth {
 		return ErrTooDeep
