@@ -191,7 +191,7 @@ func TestGeometryWKB(t *testing.T) {
 	requireSQLError(t, tk, "SELECT ST_GeomFromWKB(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040))",
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_GeometryFromWKB('x')",
-		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geometryfromwkb."})
+		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary also refuses
 	// the 3-point ring, but returns the 1-point linestring.
@@ -331,10 +331,10 @@ func TestGeometryOptions(t *testing.T) {
 	} {
 		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, '%s')", opts), want)
 	}
-	// Each spelling names itself, but ST_AsBinary is st_aswkb, as in MySQL.
+	// Both spellings of a function share one name; MySQL names ST_GeometryFromWKB itself.
 	for sql, fn := range map[string]string{
 		"SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":        "st_geomfromwkb",
-		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geometryfromwkb",
+		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geomfromwkb",
 		"SELECT ST_AsBinary(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')": "st_aswkb",
 		"SELECT ST_AsWKB(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')":    "st_aswkb",
 	} {

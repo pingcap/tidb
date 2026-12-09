@@ -36,7 +36,6 @@ var (
 
 var (
 	_ builtinFunc = &builtinStGeomFromWKBSig{}
-	_ builtinFunc = &builtinStGeometryFromWKBSig{}
 	_ builtinFunc = &builtinStGeomFromEWKBSig{}
 	_ builtinFunc = &builtinStAsBinarySig{}
 	_ builtinFunc = &builtinStAsEWKBSig{}
@@ -152,24 +151,31 @@ func (c *stGeomFromWKBFunctionClass) getFunction(ctx BuildContext, args []Expres
 		return nil, err
 	}
 	setGeometryResultType(bf)
-	// MySQL names each spelling in its errors, so each has a signature of its own.
-	if c.funcName == ast.StGeometryFromWKB {
-		return &builtinStGeometryFromWKBSig{bf}, nil
-	}
 	return &builtinStGeomFromWKBSig{bf}, nil
 }
 
-// evalGeomFromWKB: a geometry argument is ERROR 3037 unless NULL, as in MySQL 8.4 and 9.7.
-// Z and M are taken, unlike in MySQL.
-func evalGeomFromWKB(ctx EvalContext, fn string, args []Expression, row chunk.Row) (string, bool, error) {
-	wkb, isNull, err := args[0].EvalString(ctx, row)
+type builtinStGeomFromWKBSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStGeomFromWKBSig) Clone() builtinFunc {
+	newSig := &builtinStGeomFromWKBSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalString names both spellings st_geomfromwkb in errors. A geometry argument is ERROR 3037
+// unless NULL, as in MySQL 8.4 and 9.7. Z and M are taken, unlike in MySQL.
+func (b *builtinStGeomFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StGeomFromWKB
+	wkb, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if IsGeometry(ctx, args[0]) {
+	if IsGeometry(ctx, b.args[0]) {
 		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
 	}
-	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, args, row)
+	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, b.args, row)
 	if isNull || err != nil {
 		return "", isNull, err
 	}
@@ -186,34 +192,6 @@ func evalGeomFromWKB(ctx EvalContext, fn string, args []Expression, row chunk.Ro
 		return "", false, errGeometryData(fn)
 	}
 	return string(hack.String(stored)), false, nil
-}
-
-type builtinStGeomFromWKBSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeomFromWKBSig) Clone() builtinFunc {
-	newSig := &builtinStGeomFromWKBSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeomFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromWKB(ctx, ast.StGeomFromWKB, b.args, row)
-}
-
-type builtinStGeometryFromWKBSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeometryFromWKBSig) Clone() builtinFunc {
-	newSig := &builtinStGeometryFromWKBSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeometryFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromWKB(ctx, ast.StGeometryFromWKB, b.args, row)
 }
 
 func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) (bare []byte, swap, isNull bool, err error) {
