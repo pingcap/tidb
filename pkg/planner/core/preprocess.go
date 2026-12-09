@@ -1648,8 +1648,11 @@ func checkIndexOptions(isColumnar bool, indexOptions *ast.IndexOption) error {
 		case ast.IndexTypeVector, ast.IndexTypeInverted:
 			// Accepted
 		case ast.IndexTypeFulltext:
-			if indexOptions.ParserName.L != "" && model.GetFullTextParserTypeBySQLName(indexOptions.ParserName.L) == model.FullTextParserTypeInvalid {
-				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.ParserName.O)
+			if indexOptions.FullTextParser != nil && indexOptions.FullTextParser.ParserType == ast.FullTextParserTypeInvalid {
+				if indexOptions.FullTextParser.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.FullTextParser.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
 			}
 		case ast.IndexTypeInvalid:
 			return dbterror.ErrUnsupportedIndexType.FastGen("COLUMNAR INDEX must specify 'USING <index_type>'")
@@ -1687,8 +1690,27 @@ func checkIndexSpecs(indexOptions *ast.IndexOption, partSpecs []*ast.IndexPartSp
 			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("COLUMNAR INDEX of INVERTED type must specify one column name")
 		}
 	case ast.IndexTypeFulltext:
-		if len(partSpecs) != 1 || partSpecs[0].Column == nil {
-			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify one column name")
+		if len(partSpecs) == 0 {
+			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify at least one column name")
+		}
+		for _, partSpec := range partSpecs {
+			if partSpec.Column == nil {
+				return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify column names")
+			}
+		}
+	}
+	return nil
+}
+
+func checkFullTextColumnParserNames(parts []*ast.FullTextIndexPartSpecification) error {
+	for _, part := range parts {
+		for _, spec := range part.ParserSpecs {
+			if spec != nil && spec.ParserType == ast.FullTextParserTypeInvalid {
+				if spec.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", spec.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
+			}
 		}
 	}
 	return nil
@@ -1703,6 +1725,13 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 	if stmt.IndexName == "" {
 		p.err = dbterror.ErrWrongNameForIndex.GenWithStackByArgs(stmt.IndexName)
 		return
+	}
+	if stmt.KeyType == ast.IndexKeyTypeFulltext {
+		stmt.IndexPartSpecifications = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 	}
 	p.err = checkIndexInfo(stmt.IndexName, stmt.IndexPartSpecifications)
 	if p.err != nil {
@@ -1750,6 +1779,11 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 		stmt.Option.Tp = ast.IndexTypeVector
 	}
 	if stmt.Tp == ast.ConstraintFulltext {
+		stmt.Keys = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 		if stmt.Option.Tp != ast.IndexTypeInvalid {
 			p.err = dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for FULLTEXT INDEX", stmt.Option.Tp)
 			return
@@ -2735,6 +2769,47 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 	if IsAutoCommitTxn(sctx.GetSessionVars()) && sctx.GetSessionVars().StmtCtx.IsReadOnly {
 		return tbl, nil
 	}
+	// Internal sessions do not take MDL on DDL framework system tables
+	// (`mysql.tidb_ddl_job`, `tidb_ddl_reorg`, `tidb_ddl_history`, `tidb_mdl_info`,
+	// `tidb_ddl_notifier`): the DDL framework and MDL syncer read/write them on
+	// internal sessions, so taking MDL there risks circular blocking when upgrade
+	// DDL alters those tables (for example `mysql.tidb_mdl_info`). Place this above
+	// the read-only skip so optimistic DDL transactions keep retry eligibility and
+	// latest-table refresh, and validate non-readonly writes at commit via schema
+	// deltas. Other system and user tables still take MDL, see issue #71055.
+	if sctx.GetSessionVars().InRestrictedSQL && isDDLSystemTable(dbName.L, tbl.Meta().Name.L) {
+		skipLock = true
+		if !sctx.GetSessionVars().StmtCtx.IsReadOnly && tbl.Meta().TempTableType == model.TempTableNone {
+			sctx.GetSessionVars().RecordSkippedMDL(tbl.Meta(), false)
+		}
+	}
+	// Non-pessimistic read-only statements in internal explicit transactions skip MDL so
+	// long scans (such as TTL scans) do not stall DDL. Active internal sessions keep GC
+	// blocked at their startTS, keeping snapshot reads safe; if the transaction later
+	// writes, the recorded table IDs are validated against schema deltas at commit and
+	// transparent write-only retry is disabled.
+	if sctx.GetSessionVars().InRestrictedSQL &&
+		sctx.GetSessionVars().StmtCtx.IsReadOnly &&
+		!sctx.GetSessionVars().TxnCtx.IsPessimistic &&
+		!sctx.GetSessionVars().BulkDMLEnabled &&
+		!isTxnPipelined(sctx) &&
+		!skipLock {
+		if _, locked := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tbl.Meta().ID); locked {
+			return tbl, nil
+		}
+		roTables := sctx.GetSessionVars().GetRelatedTableForReadOnly()
+		if _, loaded := roTables.LoadOrStore(tbl.Meta().ID, dbName); !loaded {
+			dbInfo, exists := is.SchemaByName(dbName)
+			latestIS := sctx.GetLatestISWithoutSessExt()
+			latestDB, latestExists := latestIS.SchemaByName(dbName)
+			if exists && latestExists && dbInfo.ReadOnly != latestDB.ReadOnly {
+				roTables.Delete(tbl.Meta().ID)
+				return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+			}
+		}
+		sctx.GetSessionVars().RecordSkippedMDL(tbl.Meta(), true)
+		return tbl, nil
+	}
 	tableInfo := tbl.Meta()
 	dbInfo, _ := is.SchemaByName(dbName)
 	// Activation must recheck these accesses even with MDL: a database-level
@@ -2821,10 +2896,28 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			logutil.BgLogger().Error("InfoSchema is not SessionExtendedInfoSchema", zap.Stack("stack"))
 			return nil, errors.New("InfoSchema is not SessionExtendedInfoSchema")
 		}
+		if se.MdlTables != nil {
+			if attachedTbl, attached := se.MdlTables.TableByID(tbl.Meta().ID); attached {
+				if attachedTbl.Meta().Revision != tbl.Meta().Revision {
+					return nil, domain.ErrInfoSchemaChanged.GenWithStack("table %s.%s has changed", dbName.L, tbl.Meta().Name.L)
+				}
+				return attachedTbl, nil
+			}
+		}
 		db, _ := infoschema.SchemaByTable(latestIS, tbl.Meta())
 		err = se.UpdateTableInfo(db, tbl)
 		if err != nil {
 			return nil, err
+		}
+		if tbl.Meta().ID != tableInfo.ID || hasNewColumnID(tableInfo, tbl.Meta()) {
+			// The table was replaced under a new ID, for example by TRUNCATE
+			// TABLE or EXCHANGE PARTITION, or has a column under an ID the
+			// transaction's schema does not have, for example after a MODIFY
+			// COLUMN that rewrites the rows. The DDL moved the masking policies
+			// to the new IDs, which the transaction's schema has no policy for,
+			// so resolve the policies of the table in the schema it was taken
+			// from.
+			se.SetMaskingPolicySchema(tableInfo.ID, tbl.Meta().ID, latestIS)
 		}
 		curTxn, err := sctx.Txn(false)
 		if err != nil {
@@ -2854,6 +2947,52 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		}
 	}
 	return tbl, nil
+}
+
+// hasNewColumnID reports whether newInfo has a public column whose ID is not
+// a public column of oldInfo. During an online MODIFY COLUMN the new column
+// takes its ID before it becomes public, and the policy moves to that ID only
+// when it does, so only public columns are compared.
+func hasNewColumnID(oldInfo, newInfo *model.TableInfo) bool {
+	if oldInfo == newInfo || oldInfo.UpdateTS == newInfo.UpdateTS {
+		return false
+	}
+	public := make(map[int64]struct{}, len(oldInfo.Columns))
+	for _, col := range oldInfo.Columns {
+		if col.State == model.StatePublic {
+			public[col.ID] = struct{}{}
+		}
+	}
+	for _, col := range newInfo.Columns {
+		if col.State != model.StatePublic {
+			continue
+		}
+		if _, ok := public[col.ID]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isTxnPipelined(sctx base.PlanContext) bool {
+	txn, err := sctx.Txn(false)
+	return err == nil && txn != nil && txn.Valid() && txn.IsPipelined()
+}
+
+func isDDLSystemTable(dbLowerName, tblLowerName string) bool {
+	if !metadef.IsSystemDB(dbLowerName) {
+		return false
+	}
+	switch tblLowerName {
+	case metadef.TiDBDDLJobTableName,
+		metadef.TiDBDDLReorgTableName,
+		metadef.TiDBDDLHistoryTableName,
+		metadef.TiDBMDLInfoTableName,
+		metadef.TiDBDDLNotifierTableName:
+		return true
+	default:
+		return false
+	}
 }
 
 // skipLockMDL returns true if the preprocessor should skip the lock of MDL.

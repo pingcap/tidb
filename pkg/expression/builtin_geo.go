@@ -26,40 +26,37 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/set"
 )
 
-func isGeometry(ctx EvalContext, e Expression) bool {
-	return e.GetType(ctx).GetType() == mysql.TypeGeometry
-}
-
-// geometryOrderingNames maps each operation MySQL 9.7.2 refuses a geometry in, with ERROR
-// 1210, to the name its message gives: those that order their operands or compute on them
-// as numbers. The keys are TiDB's function names and the SQL spellings of
-// checkGeometryOrderingSpelling.
-var geometryOrderingNames = map[string]string{
+// geometryOrderingOperators and geometryOrderingFuncs refuse a geometry (1210): they order
+// their operands or compute on them as numbers. An operator is named by its symbol.
+var geometryOrderingOperators = map[string]string{
 	ast.LT: "<", ast.LE: "<=", ast.GT: ">", ast.GE: ">=",
-	ast.Greatest: "greatest", ast.Least: "least", ast.Like: "like",
-	ast.Plus: "+", ast.Minus: "-", ast.UnaryMinus: "-", ast.Mul: "*", ast.Div: "/", ast.IntDiv: "DIV", ast.Mod: "%",
+	ast.Plus: "+", ast.Minus: "-", ast.UnaryMinus: "-", ast.Mul: "*", ast.Div: "/", ast.IntDiv: "DIV",
 	ast.Or: "|", ast.And: "&", ast.Xor: "^", ast.BitNeg: "~", ast.LeftShift: "<<", ast.RightShift: ">>",
-	ast.Abs: "abs", ast.Acos: "acos", ast.Asin: "asin", ast.Atan: "atan", ast.Atan2: "atan",
-	ast.Ceil: "ceiling", ast.Ceiling: "ceiling", ast.Cos: "cos", ast.Cot: "cot", ast.Degrees: "degrees",
-	ast.Exp: "exp", ast.Floor: "floor", ast.Ln: "ln", ast.Log: "log", ast.Log2: "log2", ast.Log10: "log10",
-	ast.Pow: "pow", ast.Power: "pow", ast.Radians: "radians", ast.Rand: "rand", ast.Round: "round",
-	ast.Sign: "sign", ast.Sin: "sin", ast.Sqrt: "sqrt", ast.Tan: "tan", ast.Truncate: "truncate",
-	ast.Conv: "conv", ast.Bin: "conv", ast.Oct: "conv", ast.Format: "format",
-	ast.DateAdd: "date_add_interval", ast.DateSub: "date_add_interval", ast.AddDate: "date_add_interval",
-	ast.SubDate: "date_add_interval", ast.TimestampAdd: "date_add_interval",
-	ast.AggFuncMin: "min", ast.AggFuncMax: "max", ast.AggFuncSum: "sum", ast.AggFuncAvg: "avg",
-	ast.AggFuncStddevPop: "std", ast.AggFuncStddevSamp: "stddev_samp", ast.AggFuncVarPop: "variance", ast.AggFuncVarSamp: "var_samp",
-	ast.AggFuncJsonArrayagg: "json_arrayagg", ast.AggFuncJsonObjectAgg: "json_objectagg",
-	"<": "<", "<=": "<=", ">": ">", ">=": ">=", "BETWEEN": "between",
 }
 
-// checkGeometryOrderingSpelling checks BETWEEN and quantified comparisons, which the
-// planner rewrites without reporting errors. BETWEEN's operands may already be cast to the
-// type they compare as, so such a cast, and the geometry_to_bare under it, count as their
-// argument.
-func checkGeometryOrderingSpelling(ctx EvalContext, funcName string, args []Expression) error {
+var geometryOrderingFuncs = set.NewStringSet(
+	ast.Greatest, ast.Least, ast.Like, ast.Mod,
+	ast.Abs, ast.Acos, ast.Asin, ast.Atan, ast.Atan2, ast.Ceil, ast.Ceiling, ast.Cos, ast.Cot, ast.Degrees,
+	ast.Exp, ast.Floor, ast.Ln, ast.Log, ast.Log2, ast.Log10, ast.Pow, ast.Power, ast.Radians, ast.Rand,
+	ast.Round, ast.Sign, ast.Sin, ast.Sqrt, ast.Tan, ast.Truncate, ast.Conv, ast.Bin, ast.Oct, ast.Format,
+	ast.DateAdd, ast.DateSub, ast.AddDate, ast.SubDate, ast.TimestampAdd,
+	ast.AggFuncMin, ast.AggFuncMax, ast.AggFuncSum, ast.AggFuncAvg, ast.AggFuncStddevPop, ast.AggFuncStddevSamp,
+	ast.AggFuncVarPop, ast.AggFuncVarSamp, ast.AggFuncJsonArrayagg, ast.AggFuncJsonObjectAgg,
+)
+
+func geometryOrderingName(fn string) (string, bool) {
+	if symbol, ok := geometryOrderingOperators[fn]; ok {
+		return symbol, true
+	}
+	return fn, geometryOrderingFuncs.Exist(fn)
+}
+
+// checkGeometryOrderingBeforeRewrite checks BETWEEN and quantified comparisons, named in SQL,
+// before the planner rewrites them. Under BETWEEN it looks through a CAST and geometry_to_bare.
+func checkGeometryOrderingBeforeRewrite(ctx EvalContext, funcName string, args []Expression) error {
 	switch funcName {
 	case "<", "<=", ">", ">=":
 	case "BETWEEN":
@@ -76,27 +73,30 @@ func checkGeometryOrderingSpelling(ctx EvalContext, funcName string, args []Expr
 	default:
 		return nil
 	}
-	return CheckGeometryOrdering(ctx, funcName, args)
+	return refuseGeometry(ctx, funcName, args)
 }
 
-// CheckGeometryOrdering returns ERROR 1210 if fn is in geometryOrderingNames and an
-// argument is a geometry.
+// CheckGeometryOrdering returns ERROR 1210 if fn refuses a geometry and an argument is one.
 func CheckGeometryOrdering(ctx EvalContext, fn string, args []Expression) error {
-	name, ok := geometryOrderingNames[fn]
+	name, ok := geometryOrderingName(fn)
 	if !ok {
 		return nil
 	}
+	return refuseGeometry(ctx, name, args)
+}
+
+func refuseGeometry(ctx EvalContext, name string, args []Expression) error {
 	for _, arg := range args {
-		if isGeometry(ctx, arg) {
+		if IsGeometry(ctx, arg) {
 			return errIncorrectArgs.GenWithStackByArgs(name)
 		}
 	}
 	return nil
 }
 
-// checkGeometryOrderingCall reports a wrong argument count first, as MySQL does.
+// checkGeometryOrderingCall reports a wrong argument count before 1210.
 func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
-	if _, ok := geometryOrderingNames[fn]; !ok {
+	if _, ok := geometryOrderingName(fn); !ok {
 		return nil
 	}
 	if err := fc.verifyArgsByCount(len(args)); err != nil {
@@ -112,8 +112,7 @@ func setGeometryResultType(bf baseBuiltinFunc) {
 	bf.tp.SetDecimal(0)
 }
 
-// setLongStringResultType types the result LONGTEXT, or LONGBLOB if binary, as MySQL types
-// a geometry's WKT and WKB.
+// setLongStringResultType types a WKT (LONGTEXT) or WKB (LONGBLOB) result, as MySQL does.
 func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	bf.tp.SetType(mysql.TypeLongBlob)
 	bf.tp.SetFlen(mysql.MaxLongBlobWidth)
@@ -122,21 +121,19 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
-// evalBare evaluates a geometry argument of fn into a bare value that CheckBare accepted: a
-// GEOMETRY value is stored, any other bytes are a bare value.
+// evalBare reads a GEOMETRY value as stored, and other bytes as a geometry column takes them.
 func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
 	val, isNull, err := arg.EvalString(ctx, row)
 	if isNull || err != nil {
 		return nil, isNull, err
 	}
 	b := hack.Slice(val)
-	stored := isGeometry(ctx, arg)
-	bare := b
+	stored := IsGeometry(ctx, arg)
+	var bare []byte
 	if stored {
 		bare, err = geocodec.StoredToBare(b)
-	}
-	if err == nil {
-		err = geocodec.CheckBare(bare)
+	} else {
+		bare, _, _, err = geocodec.ParseColumnValue(b)
 	}
 	if err != nil {
 		return nil, false, errGeometryBytes(fn, b, stored)
@@ -144,8 +141,7 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 	return bare, false, nil
 }
 
-// errGeometryBytes is MySQL's error for bytes given as a geometry: 3055 for a bare value of
-// 13 bytes or more whose root is not little-endian, else 3037.
+// errGeometryBytes is 3055 for a bare value of 13+ bytes with a root not little-endian, else 3037.
 func errGeometryBytes(fn string, b []byte, stored bool) error {
 	if !stored && len(b) >= 13 && b[4] != 1 {
 		return ErrGISDataWrongEndianess.GenWithStackByArgs()
@@ -157,7 +153,7 @@ func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
 }
 
-// evalSRID evaluates an SRID argument, which must fit in 32 bits unsigned (ERROR 1690).
+// evalSRID: an SRID must fit in 32 bits unsigned, else ERROR 1690.
 func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32, bool, error) {
 	v, isNull, err := arg.EvalInt(ctx, row)
 	if isNull || err != nil {
@@ -170,8 +166,7 @@ func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32
 	return uint32(v), false, nil
 }
 
-// errCoordinateRange converts a *geosrs.RangeError into ERROR 3616 or 3617, which print a
-// geographic SRS's range as (-180, 180] and [-90, 90] on every path.
+// errCoordinateRange turns a *geosrs.RangeError into 3616 or 3617; other errors pass through.
 func errCoordinateRange(fn string, err error) error {
 	var re *geosrs.RangeError
 	if !errors.As(err, &re) {

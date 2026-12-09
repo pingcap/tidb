@@ -919,7 +919,8 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		outer := skipAdaptiveLimitProjections(indexJoin.Children(0))
 		outerIndexLookup := adaptiveLimitIndexLookupCandidate(outer)
-		if outerIndexLookup == nil && !adaptiveLimitSingleReadEligible(outer) {
+		nestedJoins := adaptiveLimitNestedIndexJoins(outer)
+		if outerIndexLookup == nil && nestedJoins == nil && !adaptiveLimitSingleReadEligible(outer) {
 			return
 		}
 		demandRows := limitPlan.Offset + limitPlan.Count
@@ -942,6 +943,17 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 		}
 		indexJoin.AdaptiveLimitController = controller
 		limitExec.adaptiveLimitController = controller
+		// Each nested join keeps its parent's window supplied, so admission at the
+		// top join also bounds the lookups queued by the joins below it.
+		parent := controller
+		for _, nestedJoin := range nestedJoins {
+			parent = exec.NewAdaptiveLimitNestedJoinController(exec.AdaptiveLimitConfig{
+				DemandRows:         demandRows,
+				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
+				MaxOuterWindow:     maxOuterWindow,
+			}, parent)
+			nestedJoin.AdaptiveLimitController = parent
+		}
 		return
 	}
 
@@ -1007,6 +1019,29 @@ func adaptiveLimitIndexLookupCandidate(executor exec.Executor) *IndexLookUpExecu
 		return nil
 	}
 	return indexLookup
+}
+
+// adaptiveLimitNestedIndexJoins returns the chain of ordered IndexJoins that feed
+// the outer side of an adaptive IndexJoin, from the one nearest the Limit down to
+// the one that reads a single-read outer input. It returns nil unless every join
+// in the chain keeps its outer order and the chain ends in such a reader.
+func adaptiveLimitNestedIndexJoins(outer exec.Executor) []*join.IndexLookUpJoin {
+	var nestedJoins []*join.IndexLookUpJoin
+	for {
+		nestedJoin, ok := outer.(*join.IndexLookUpJoin)
+		if !ok || nestedJoin == nil {
+			break
+		}
+		if !nestedJoin.AdaptiveLimitEligible || nestedJoin.AdaptiveLimitController != nil {
+			return nil
+		}
+		nestedJoins = append(nestedJoins, nestedJoin)
+		outer = skipAdaptiveLimitProjections(nestedJoin.Children(0))
+	}
+	if len(nestedJoins) == 0 || !adaptiveLimitSingleReadEligible(outer) {
+		return nil
+	}
+	return nestedJoins
 }
 
 func skipAdaptiveLimitProjections(executor exec.Executor) exec.Executor {
@@ -2933,10 +2968,11 @@ func (b *executorBuilder) buildMemTable(v *physicalop.PhysicalMemTable) exec.Exe
 				BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 				table:        v.Table,
 				retriever: &memtableRetriever{
-					table:      v.Table,
-					columns:    v.Columns,
-					extractor:  v.Extractor,
-					memTracker: memTracker,
+					table:        v.Table,
+					columns:      v.Columns,
+					extractor:    v.Extractor,
+					memTracker:   memTracker,
+					historicalIS: historicalStmtInfoSchema(b.sctx, b.is),
 				},
 			}
 		case strings.ToLower(infoschema.TableTiDBTrx),
@@ -6270,6 +6306,7 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		handles:            handles,
 		idxVals:            plan.IndexValues,
 		partitionNames:     plan.PartitionNames,
+		MaskingExprs:       plan.MaskingExprs,
 	}
 
 	e.snapshot, err = b.getSnapshot()

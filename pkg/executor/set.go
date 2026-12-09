@@ -93,8 +93,8 @@ func (e *SetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 		name := strings.ToLower(v.Name)
 		if !v.IsSystem {
-			// Set user variable. It holds a geometry as its bare value.
-			expr := expression.GeometryAsBytes(sctx.GetExprCtx(), v.Expr)
+			// Set user variable.
+			expr := expression.ToBareIfGeometry(sctx.GetExprCtx(), v.Expr)
 			value, err := expr.Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.Row{})
 			if err != nil {
 				return err
@@ -433,7 +433,7 @@ func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) 
 		zap.Uint64("conn", vars.ConnectionID),
 		zap.Uint64("SnapshotTS", snapshotTS))
 	dom := domain.GetDomain(sctx)
-	snapInfo, err := dom.GetSnapshotInfoSchema(snapshotTS)
+	snapInfo, err := dom.GetHistoricalInfoSchema(snapshotTS)
 	if err != nil {
 		return err
 	}

@@ -44,9 +44,8 @@ import (
 )
 
 var (
-	_ scheduler.Cleaner            = (*ImportCleaner)(nil)
-	_ scheduler.BatchCleaner       = (*ImportCleaner)(nil)
-	_ scheduler.ExpiredFileCleaner = (*ImportCleaner)(nil)
+	_ scheduler.Cleaner      = (*ImportCleaner)(nil)
+	_ scheduler.BatchCleaner = (*ImportCleaner)(nil)
 )
 
 // Metering sends use little CPU and memory, so four concurrent workers are a
@@ -218,7 +217,7 @@ func cleanExternalFiles(ctx context.Context, fileGroup cleanFileGroup) error {
 	return nil
 }
 
-// CleanExpiredFiles implements scheduler.ExpiredFileCleaner.
+// CleanExpiredFiles removes expired conflict-row files.
 func (*ImportCleaner) CleanExpiredFiles(
 	ctx context.Context,
 	taskInfoGetter storage.TaskCleanupInfoGetter,

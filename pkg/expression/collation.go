@@ -246,8 +246,10 @@ func deriveCollation(ctx BuildContext, funcName string, args []Expression, retTy
 	switch funcName {
 	case ast.Concat, ast.ConcatWS, ast.Lower, ast.Lcase, ast.Reverse, ast.Upper, ast.Ucase, ast.Quote, ast.Soundex, ast.Coalesce, ast.Greatest, ast.Least:
 		return CheckAndDeriveCollationFromExprs(ctx, funcName, retType, args...)
-	case ast.Left, ast.Right, ast.Repeat, ast.Trim, ast.LTrim, ast.RTrim, ast.Substr, ast.SubstringIndex, ast.Replace, ast.Substring, ast.Mid, ast.Translate:
+	case ast.Left, ast.Right, ast.Repeat, ast.Trim, ast.LTrim, ast.RTrim, ast.Substr, ast.SubstringIndex, ast.Replace, ast.Substring, ast.Mid, ast.Translate, ast.MaskFull, ast.MaskNull:
 		return CheckAndDeriveCollationFromExprs(ctx, funcName, retType, args[0])
+	case ast.MaskPartial:
+		return CheckAndDeriveCollationFromExprs(ctx, funcName, retType, args[0], args[3])
 	case ast.InsertFunc:
 		return CheckAndDeriveCollationFromExprs(ctx, funcName, retType, args[0], args[3])
 	case ast.Lpad, ast.Rpad:
@@ -353,7 +355,7 @@ func deriveCollation(ctx BuildContext, funcName string, args []Expression, retTy
 
 // CheckAndDeriveCollationFromExprs derives collation information from these expressions, return error if derives collation error.
 func CheckAndDeriveCollationFromExprs(ctx BuildContext, funcName string, evalType types.EvalType, args ...Expression) (et *ExprCollation, err error) {
-	if err := checkGeometryOrderingSpelling(ctx.GetEvalCtx(), funcName, args); err != nil {
+	if err := checkGeometryOrderingBeforeRewrite(ctx.GetEvalCtx(), funcName, args); err != nil {
 		return nil, err
 	}
 	ec := inferCollation(ctx.GetEvalCtx(), args...)

@@ -36,8 +36,6 @@ func TestConvertInput(t *testing.T) {
 			want: "00000000 01 04000080 02000000 01 01000080 " + p12 + " 0000000000000840 01 01000080 " + p12 + " 0000000000000840"},
 		{in: "01 D2070000 01000000 " + p12 + " 0000000000000840",
 			want: "00000000 01 02000040 01000000 " + p12 + " 0000000000000840"},
-		// POINT EMPTY gets emptyPointNaN, in either byte order.
-		{in: "00 00000001 7FF8000000000001 FFF8000000000000", want: "00000000 01 01000000 000000000000F87F 000000000000F87F"},
 		// An EWKB root SRID moves into the prefix; without one the SRID is 0.
 		{in: "00 20000001 000010E6 " + be12, want: "E6100000 01 01000000 " + p12, ewkb: true},
 		{in: "01 01000000 " + p12, want: "00000000 01 01000000 " + p12, ewkb: true},
@@ -55,9 +53,6 @@ func TestConvertInput(t *testing.T) {
 	for name, in := range map[string]string{
 		"unclosed ring":        ring("0000000000000000 000000000000F03F"),
 		"ring closed by -0":    ring("0000000000000080 0000000000000000"),
-		"member dims differ":   "01 04000080 01000000 01 01000000 " + p12,
-		"member ISO dims":      "01 EC030000 01000000 01 01000000 " + p12,
-		"member type":          "01 04000000 01000000 01 02000000 00000000",
 		"CircularString":       "01 08000000 03000000 0000000000000000 0000000000000000 000000000000F03F 000000000000F03F 0000000000000040 0000000000000000",
 		"ISO 4000s":            "01 A10F0000 " + p12,
 		"ISO code with a flag": "01 E9030080 " + p12 + " 0000000000000840",
@@ -71,6 +66,16 @@ func TestConvertInput(t *testing.T) {
 		_, err := convertInput(mustHex(t, in), false)
 		require.ErrorIs(t, err, ErrInvalid, name)
 	}
+	// CheckBare refuses a member of the wrong type or dimensions.
+	for name, in := range map[string]string{
+		"member dims differ": "01 04000080 01000000 01 01000000 " + p12,
+		"member ISO dims":    "01 EC030000 01000000 01 01000000 " + p12,
+		"member type":        "01 04000000 01000000 01 02000000 00000000",
+	} {
+		got, err := convertInput(mustHex(t, in), false)
+		require.NoError(t, err, name)
+		require.ErrorIs(t, CheckBare(got[1:]), ErrInvalid, name)
+	}
 	_, err = convertInput(mustHex(t, "01 04000000 01000000 01 01000020 E6100000 "+p12), true)
 	require.ErrorIs(t, err, ErrInvalid, "member SRID")
 	_, err = convertInput(nestedCollections(MaxDepth+1), false)
@@ -80,8 +85,8 @@ func TestConvertInput(t *testing.T) {
 	require.Equal(t, BareToStored(bareOf(0, nestedCollections(MaxDepth))), got)
 }
 
-// TestConvertGenerated converts generated values with big-endian members: each that has no
-// polygon, whose generated rings are not closed, gives the generator's canonical form.
+// TestConvertGenerated checks FromEWKB against the generator's canonical form. Unclosed rings
+// and 1-point linestrings fail.
 func TestConvertGenerated(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(20261127, 3))
 	accepted := 0
@@ -89,7 +94,7 @@ func TestConvertGenerated(t *testing.T) {
 		gen := wkbGen{rnd: rnd, d: d, empty: 0.15, big: 0.4}
 		for i := range 400 {
 			wkb, _ := gen.geometry(allTypes[i%len(allTypes)], 1)
-			got, err := convertInput(wkb, false)
+			got, _, _, err := FromEWKB(wkb)
 			if err != nil {
 				require.ErrorIs(t, err, ErrInvalid, "%X", wkb)
 				continue
@@ -114,7 +119,7 @@ func FuzzConvertInput(f *testing.F) {
 			}
 			require.Equal(t, 1+sridSize+len(b), cap(got), "%X", b)
 			require.LessOrEqual(t, len(got), cap(got))
-			// The output is in CheckBare's form unless a coordinate breaks its rules.
+			// CheckBare must not panic on any output.
 			_ = CheckBare(got[1:])
 		}
 	})

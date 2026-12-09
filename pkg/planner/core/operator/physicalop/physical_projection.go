@@ -64,7 +64,7 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 	pushDownCtx := util.GetPushDownCtx(ctx)
 	sessionVars := ctx.GetSessionVars()
 	// lift the recursive check of canPushToCop(tiFlash)
-	if util.ShouldCheckTiFlashPushDown(ctx, logicalop.GetHasTiFlash(p)) &&
+	if newProp.SkipScanInfo == nil && util.ShouldCheckTiFlashPushDown(ctx, logicalop.GetHasTiFlash(p)) &&
 		newProp.TaskTp != property.MppTaskType && sessionVars.IsMPPAllowed() &&
 		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiFlash) {
 		mppProp := newProp.CloneEssentialFields()
@@ -77,6 +77,7 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {
 		copProp := newProp.CloneEssentialFields()
 		copProp.TaskTp = property.CopSingleReadTaskType
+		copProp.SkipScanInfo = newProp.SkipScanInfo
 		newProps = append(newProps, copProp)
 	}
 
@@ -132,7 +133,7 @@ func (p *PhysicalProjection) MemoryUsage() (sum int64) {
 // ExplainInfo implements Plan interface.
 func (p *PhysicalProjection) ExplainInfo() string {
 	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-	enableRedactLog := p.SCtx().GetSessionVars().EnableRedactLog
+	enableRedactLog := p.SCtx().GetSessionVars().PlanRedactLog()
 	exprStr := expression.ExplainExpressionList(evalCtx, p.Exprs, p.Schema(), enableRedactLog)
 	if p.TiFlashFineGrainedShuffleStreamCount > 0 {
 		exprStr += fmt.Sprintf(", stream_count: %d", p.TiFlashFineGrainedShuffleStreamCount)
@@ -196,4 +197,9 @@ func (p *PhysicalProjection) ToPB(ctx *base.BuildPBContext, storeType kv.StoreTy
 // Attach2Task implements PhysicalPlan interface.
 func (p *PhysicalProjection) Attach2Task(tasks ...base.Task) base.Task {
 	return utilfuncp.Attach2Task4PhysicalProjection(p, tasks...)
+}
+
+// RequiresSkipScan reports whether the projection was planned over a Skip Scan subtree.
+func (p *PhysicalProjection) RequiresSkipScan() bool {
+	return len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil && p.childrenReqProps[0].SkipScanInfo != nil
 }

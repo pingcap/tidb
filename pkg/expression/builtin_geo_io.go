@@ -17,8 +17,6 @@ package expression
 import (
 	"encoding/binary"
 	"errors"
-	"maps"
-	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -28,9 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
-
-// WKT and WKB present a geographic SRS latitude first and the stored value is longitude
-// first, so they swap X and Y unless axis-order says otherwise. EWKB is longitude first.
 
 var (
 	_ functionClass = &stGeomFromTextFunctionClass{}
@@ -43,9 +38,7 @@ var (
 
 var (
 	_ builtinFunc = &builtinStGeomFromTextSig{}
-	_ builtinFunc = &builtinStGeometryFromTextSig{}
 	_ builtinFunc = &builtinStGeomFromWKBSig{}
-	_ builtinFunc = &builtinStGeometryFromWKBSig{}
 	_ builtinFunc = &builtinStGeomFromEWKBSig{}
 	_ builtinFunc = &builtinStAsTextSig{}
 	_ builtinFunc = &builtinStAsBinarySig{}
@@ -60,53 +53,31 @@ const (
 	axisLongLat
 )
 
-// parseAxisOrderOptions parses options such as 'axis-order=long-lat' with MySQL's errors,
-// in MySQL's order. Keys and values are case-insensitive.
+// parseAxisOrderOptions parses options such as 'axis-order=long-lat', case-insensitive. A
+// malformed string is ERROR 3560.
 func parseAxisOrderOptions(fn, opts string) (axisOrder, error) {
-	s := strings.TrimSpace(opts)
-	if s == "" {
-		return axisSRIDDefined, nil
+	order, seen := axisSRIDDefined, false
+	if strings.TrimSpace(opts) == "" {
+		return order, nil
 	}
-	if c := s[:1]; c == "," || c == "=" {
-		return axisSRIDDefined, ErrInvalidOptionStartCharacter.GenWithStackByArgs(fn, c)
-	}
-	if c := s[len(s)-1:]; c == "," || c == "=" {
-		return axisSRIDDefined, ErrInvalidOptionEndCharacter.GenWithStackByArgs(fn, c)
-	}
-	// A separator twice in a row, with only white space between, is an error, ",," first.
-	compact := strings.Join(strings.Fields(s), "")
-	for _, seq := range []string{",,", "=="} {
-		if strings.Contains(compact, seq) {
-			return axisSRIDDefined, ErrInvalidOptionCharacters.GenWithStackByArgs(fn, seq)
-		}
-	}
-	values := make(map[string]string, 1)
-	for item := range strings.SplitSeq(s, ",") {
-		item = strings.TrimSpace(item)
+	for item := range strings.SplitSeq(opts, ",") {
 		key, value, ok := strings.Cut(item, "=")
-		if !ok {
-			return axisSRIDDefined, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(item, "=", fn)
+		key, value = strings.ToLower(strings.TrimSpace(key)), strings.ToLower(strings.TrimSpace(value))
+		if !ok || key == "" || value == "" || strings.Contains(value, "=") {
+			bad := strings.TrimSpace(item)
+			if bad == "" {
+				bad = strings.TrimSpace(opts)
+			}
+			return order, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(bad, "=", fn)
 		}
-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-		if key == "" {
-			return axisSRIDDefined, ErrInvalidOptionStartCharacter.GenWithStackByArgs(fn, "=")
-		}
-		if value == "" || strings.Contains(value, "=") {
-			return axisSRIDDefined, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(key+"="+value, "=", fn)
-		}
-		key = strings.ToLower(key)
-		if _, ok := values[key]; ok {
-			return axisSRIDDefined, ErrDuplicateOptionKey.GenWithStackByArgs(key, fn)
-		}
-		values[key] = strings.ToLower(value)
-	}
-	// MySQL checks the options in the order of their keys.
-	order := axisSRIDDefined
-	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if key != "axis-order" {
-			return axisSRIDDefined, ErrInvalidOptionKey.GenWithStackByArgs(key, fn)
+			return order, ErrInvalidOptionKey.GenWithStackByArgs(key, fn)
 		}
-		switch value := values[key]; value {
+		if seen {
+			return order, ErrDuplicateOptionKey.GenWithStackByArgs(key, fn)
+		}
+		seen = true
+		switch value {
 		case "srid-defined":
 			order = axisSRIDDefined
 		case "lat-long":
@@ -114,7 +85,7 @@ func parseAxisOrderOptions(fn, opts string) (axisOrder, error) {
 		case "long-lat":
 			order = axisLongLat
 		default:
-			return axisSRIDDefined, ErrInvalidOptionValue.GenWithStackByArgs(value, key, fn)
+			return order, ErrInvalidOptionValue.GenWithStackByArgs(value, key, fn)
 		}
 	}
 	return order, nil
@@ -130,7 +101,8 @@ func evalAxisOrder(ctx EvalContext, fn string, arg Expression, row chunk.Row) (a
 	return order, false, err
 }
 
-// swapXY: WKT and WKB present a geographic SRS latitude first unless axis-order is long-lat.
+// swapXY: WKT and WKB are latitude first on a geographic SRS unless axis-order is long-lat;
+// the stored value and EWKB are longitude first.
 func swapXY(srid uint32, order axisOrder) bool {
 	return geosrs.Geographic(srid) && order != axisLongLat
 }
@@ -183,24 +155,31 @@ func (c *stGeomFromWKBFunctionClass) getFunction(ctx BuildContext, args []Expres
 		return nil, err
 	}
 	setGeometryResultType(bf)
-	// MySQL names each spelling in its errors, so each has a signature of its own.
-	if c.funcName == ast.StGeometryFromWKB {
-		return &builtinStGeometryFromWKBSig{bf}, nil
-	}
 	return &builtinStGeomFromWKBSig{bf}, nil
 }
 
-// evalGeomFromWKB: a geometry argument is ERROR 3037 unless NULL, as in MySQL 8.4 and 9.7.
-// Z and M are taken, unlike in MySQL.
-func evalGeomFromWKB(ctx EvalContext, fn string, args []Expression, row chunk.Row) (string, bool, error) {
-	wkb, isNull, err := args[0].EvalString(ctx, row)
+type builtinStGeomFromWKBSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStGeomFromWKBSig) Clone() builtinFunc {
+	newSig := &builtinStGeomFromWKBSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalString names both spellings st_geomfromwkb in errors. A geometry argument is ERROR 3037
+// unless NULL, as in MySQL 8.4 and 9.7. Z and M are taken, unlike in MySQL.
+func (b *builtinStGeomFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StGeomFromWKB
+	wkb, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if isGeometry(ctx, args[0]) {
+	if IsGeometry(ctx, b.args[0]) {
 		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
 	}
-	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, args, row)
+	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, b.args, row)
 	if isNull || err != nil {
 		return "", isNull, err
 	}
@@ -239,25 +218,7 @@ func (c *stGeomFromTextFunctionClass) getFunction(ctx BuildContext, args []Expre
 		return nil, err
 	}
 	setGeometryResultType(bf)
-	if c.funcName == ast.StGeometryFromText {
-		return &builtinStGeometryFromTextSig{bf}, nil
-	}
 	return &builtinStGeomFromTextSig{bf}, nil
-}
-
-// evalGeomFromText checks only the structure, as MySQL: a self-intersecting polygon is
-// accepted.
-func evalGeomFromText(ctx EvalContext, fn string, args []Expression, row chunk.Row) (string, bool, error) {
-	wkt, isNull, err := args[0].EvalString(ctx, row)
-	if isNull || err != nil {
-		return "", isNull, err
-	}
-	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, args, row)
-	if isNull || err != nil {
-		return "", isNull, err
-	}
-	stored, err := geocodec.FromWKT(wkt, srid, swapXY(srid, order), rangeCheck(srid))
-	return storedResult(fn, stored, err)
 }
 
 type builtinStGeomFromTextSig struct {
@@ -270,56 +231,24 @@ func (b *builtinStGeomFromTextSig) Clone() builtinFunc {
 	return newSig
 }
 
+// evalString names both spellings st_geomfromtext in errors. It checks only the structure, as
+// MySQL does: a self-intersecting polygon is accepted.
 func (b *builtinStGeomFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromText(ctx, ast.StGeomFromText, b.args, row)
+	const fn = ast.StGeomFromText
+	wkt, isNull, err := b.args[0].EvalString(ctx, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, b.args, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	stored, err := geocodec.FromWKT(wkt, srid, swapXY(srid, order), rangeCheck(srid))
+	return storedResult(fn, stored, err)
 }
 
-type builtinStGeometryFromTextSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeometryFromTextSig) Clone() builtinFunc {
-	newSig := &builtinStGeometryFromTextSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeometryFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromText(ctx, ast.StGeometryFromText, b.args, row)
-}
-
-type builtinStGeomFromWKBSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeomFromWKBSig) Clone() builtinFunc {
-	newSig := &builtinStGeomFromWKBSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeomFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromWKB(ctx, ast.StGeomFromWKB, b.args, row)
-}
-
-type builtinStGeometryFromWKBSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeometryFromWKBSig) Clone() builtinFunc {
-	newSig := &builtinStGeometryFromWKBSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeometryFromWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromWKB(ctx, ast.StGeometryFromWKB, b.args, row)
-}
-
-// evalAsArgs returns the bare value and whether ST_AsText and ST_AsBinary present it with X
-// and Y swapped.
-func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) ([]byte, bool, bool, error) {
-	bare, isNull, err := evalBare(ctx, fn, args[0], row)
+func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) (bare []byte, swap, isNull bool, err error) {
+	bare, isNull, err = evalBare(ctx, fn, args[0], row)
 	if isNull || err != nil {
 		return nil, false, isNull, err
 	}
@@ -405,8 +334,8 @@ func (b *builtinStAsBinarySig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_AsBinary and ST_AsWKB, named st_aswkb in errors. An empty
-// geometry other than a GEOMETRYCOLLECTION is ERROR 3037.
+// evalString names both spellings st_aswkb in errors, as MySQL does. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ERROR 3037: MySQL has no other.
 func (b *builtinStAsBinarySig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsWKB
 	bare, swap, isNull, err := evalAsArgs(ctx, fn, b.args, row)
@@ -446,23 +375,12 @@ func (b *builtinStAsEWKBSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_AsEWKB(g), TiDB's: little-endian EWKB with the SRID, longitude
-// first, Z and M included. Bytes that are not typed GEOMETRY are checked as a bare value.
+// evalString writes little-endian EWKB.
 func (b *builtinStAsEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsEWKB
-	val, isNull, err := b.args[0].EvalString(ctx, row)
+	bare, isNull, err := evalBare(ctx, fn, b.args[0], row)
 	if isNull || err != nil {
 		return "", isNull, err
-	}
-	in := hack.Slice(val)
-	var bare []byte
-	if isGeometry(ctx, b.args[0]) {
-		bare, err = geocodec.StoredToBare(in)
-	} else {
-		bare, _, _, err = geocodec.ParseColumnValue(in)
-	}
-	if err != nil {
-		return "", false, errGeometryBytes(fn, in, isGeometry(ctx, b.args[0]))
 	}
 	ewkb, err := geocodec.ToEWKB(bare)
 	if err != nil {
@@ -497,16 +415,14 @@ func (b *builtinStGeomFromEWKBSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_GeomFromEWKB(ewkb), TiDB's: EWKB in either byte order, Z, M and
-// any SRID included, longitude first; on 4326 in range. A geometry argument is ERROR 3037
-// unless NULL, as for ST_GeomFromWKB.
+// evalString refuses a GEOMETRY argument with 3037, as ST_GeomFromWKB does.
 func (b *builtinStGeomFromEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StGeomFromEWKB
 	val, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if isGeometry(ctx, b.args[0]) {
+	if IsGeometry(ctx, b.args[0]) {
 		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
 	}
 	stored, srid, env, err := geocodec.FromEWKB(hack.Slice(val))

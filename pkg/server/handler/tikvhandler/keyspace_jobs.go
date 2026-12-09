@@ -114,14 +114,14 @@ func (h *KeyspaceActiveJobsHandler) ServeHTTP(w http.ResponseWriter, req *http.R
 		return
 	}
 	// Keep admission until workers actually exit: a started store open or runtime
-	// initialization can outlive request cancellation.
+	// initialization or teardown can outlive request cancellation.
 	admissionHeld := true
 	defer func() {
 		if admissionHeld {
 			activeJobsRequestRunning.Store(false)
 		}
 	}()
-	concurrency := min(max(input.Concurrency, 1), max(cpu.GetCPUCount(), 1), len(results))
+	concurrency := min(max(input.Concurrency, 1), 4*max(cpu.GetCPUCount(), 1), len(results))
 	ctx, cancel := context.WithTimeout(req.Context(), activeJobsBatchTimeout)
 	defer cancel()
 	var next atomic.Int64
@@ -173,8 +173,9 @@ func (h *KeyspaceActiveJobsHandler) countKeyspace(ctx context.Context, targetKS 
 	if err != nil {
 		return keyspaceJobCounts{}, err
 	}
-	// Reuse the runtime for later polls and DXF work until normal idle eviction.
-	defer runtime.Release(false)
+	// Complete last-holder teardown before the worker exits so the response and
+	// admission both include cleanup.
+	defer runtime.Release(true)
 	if err := ctx.Err(); err != nil {
 		return keyspaceJobCounts{}, err
 	}

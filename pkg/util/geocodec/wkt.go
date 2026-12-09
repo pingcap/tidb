@@ -22,12 +22,12 @@ import (
 	"strings"
 )
 
-// FromWKT converts WKT, as ST_GeomFromText takes it, into the stored format at srid, then
-// as FromWKB does. MySQL's WKT: keywords in any case, only a GEOMETRYCOLLECTION empty, a
-// MULTIPOINT's points all in parentheses or none, numbers as strtod reads them; plus
-// PostGIS's Z, M and ZM.
+// FromWKT converts WKT, as ST_GeomFromText takes it, into the stored format at srid, with
+// swapXY and check as in FromWKB. It reads MySQL's WKT plus PostGIS's Z, M and ZM: keywords in
+// any case, no empty geometry except GEOMETRYCOLLECTION EMPTY, a MULTIPOINT's points all in
+// parentheses or none.
 func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
-	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt))}
+	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt)), xyVisitor: xyVisitor{swapXY: swapXY, check: check}}
 	p.out[0] = Version1
 	d, err := p.geometry(1, wktDims{})
 	if err != nil {
@@ -40,7 +40,7 @@ func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) erro
 	for _, word := range p.words {
 		binary.LittleEndian.PutUint32(p.out[word:], binary.LittleEndian.Uint32(p.out[word:])|d.flags())
 	}
-	return finishInput(p.out, srid, swapXY, check)
+	return finishInput(p.out, srid, p.checkErr)
 }
 
 // wktDims is what fixes a geometry's dimensions: a Z, M or ZM marker, else its first
@@ -56,6 +56,7 @@ type wktParser struct {
 	pos   int
 	out   []byte
 	words []int
+	xyVisitor
 	// broken is MySQL's structure rules failing, reported after any syntax error.
 	broken bool
 }
@@ -103,9 +104,7 @@ func (p *wktParser) sign() {
 	}
 }
 
-// number reads an optional sign, digits with an optional fraction and at least one digit in
-// all, then an optional exponent. Too large for a double is ErrInvalid; too small is zero,
-// as strtod reads it.
+// number: too large for a double is ErrInvalid, too small is zero, as in MySQL.
 func (p *wktParser) number() (float64, error) {
 	p.peek()
 	start := p.pos
@@ -159,6 +158,7 @@ func (p *wktParser) position(cur *wktDims) error {
 	if 8*n != cur.d.size() {
 		return ErrInvalid
 	}
+	p.visit(p.out[len(p.out)-8*n:], 8*n)
 	return nil
 }
 
@@ -196,7 +196,6 @@ func (p *wktParser) counted(item func() error) (int, error) {
 	return n, err
 }
 
-// point reads one position in parentheses.
 func (p *wktParser) point(cur *wktDims) error {
 	if err := p.expect('('); err != nil {
 		return err
@@ -207,7 +206,7 @@ func (p *wktParser) point(cur *wktDims) error {
 	return p.expect(')')
 }
 
-// line reads a linestring or ring of at least least points; a ring must also close on X and Y.
+// line sets broken for fewer than least points, or a ring not closed on X and Y.
 func (p *wktParser) line(cur *wktDims, least int, ring bool) error {
 	start := len(p.out) + 4
 	n, err := p.counted(func() error { return p.position(cur) })
