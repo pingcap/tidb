@@ -239,14 +239,14 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         },
         finish_attempted: false,
     })?;
-    let columns = source
-        .fields()
-        .map(|fields| crate::column_convert::convert_column_infos(&fields))
-        .map_err(|message| binary_failure(message, sink, false))?;
     let mut options = options;
     if let Some(status) = source.statement_status() {
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
+    let columns = source
+        .fields()
+        .map(crate::column_convert::convert_column_infos_owned)
+        .map_err(|message| binary_failure(message, sink, false))?;
     let mut stream = BinaryResultSetStream::new(columns, options)
         .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     if chunk.is_some() {
@@ -256,10 +256,47 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     }
     // Go `writeColumnInfo` + `writeChunks`: reuse one scratch buffer across
     // column headers, rows, and terminal EOF while the connection sink owns
-    // packet coalescing.
-    let mut payload = Vec::with_capacity(1024);
+    // packet coalescing. Borrow from thread-local pool to avoid 1KB malloc/free
+    // on every SELECT.
+    thread_local! {
+        static BINARY_PAYLOAD_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::with_capacity(1024));
+    }
+    struct ScratchPayloadGuard(Vec<u8>);
+    impl Drop for ScratchPayloadGuard {
+        fn drop(&mut self) {
+            let mut buf = std::mem::take(&mut self.0);
+            buf.clear();
+            if buf.capacity() > 65536 {
+                buf.shrink_to(1024);
+            }
+            let _ = BINARY_PAYLOAD_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.capacity() < buf.capacity() {
+                        *slot = buf;
+                    }
+                }
+            });
+        }
+    }
+    let mut payload_guard = ScratchPayloadGuard(
+        BINARY_PAYLOAD_SCRATCH
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut slot| {
+                        let mut buf = std::mem::take(&mut *slot);
+                        if buf.capacity() < 1024 {
+                            buf.reserve(1024);
+                        }
+                        buf
+                    })
+                    .unwrap_or_else(|_| Vec::with_capacity(1024))
+            })
+            .unwrap_or_else(|_| Vec::with_capacity(1024)),
+    );
+    let payload = &mut payload_guard.0;
     stream
-        .write_metadata_into(&mut payload, |frame| {
+        .write_metadata_into(payload, |frame| {
             write_binary_payload(sink, frame, false)
         })
         .map_err(|error| binary_failure(error.to_string(), sink, false))??;
@@ -272,9 +309,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             }
             for index in 0..chunk.num_rows() {
                 stream
-                    .row_packet_chunk_into(chunk.get_row(index), &mut payload)
+                    .row_packet_chunk_into(chunk.get_row(index), payload)
                     .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-                write_binary_payload(sink, &payload, false)?;
+                write_binary_payload(sink, payload, false)?;
                 rows_written += 1;
             }
             source
@@ -317,9 +354,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|message| binary_failure(message, sink, false))?;
             stream
-                .row_packet_owned_into(cells, &mut payload)
+                .row_packet_owned_into(cells, payload)
                 .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-            write_binary_payload(sink, &payload, false)?;
+            write_binary_payload(sink, payload, false)?;
             rows_written += 1;
         }
         batch = source
@@ -334,9 +371,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         stream.update_statement_status(|options| crate::resultset_writer::apply_statement_status(&status, options));
     }
     stream
-        .finish_packet_into(&mut payload)
+        .finish_packet_into(payload)
         .map_err(|error| binary_failure(error.to_string(), sink, true))?;
-    write_binary_payload(sink, &payload, true)?;
+    write_binary_payload(sink, payload, true)?;
     flush_binary_payload(sink, true)?;
     Ok(ResultSetWriteOutcome {
         rows_written,

@@ -591,7 +591,7 @@ impl QuerySession for PreparedSession {
                 },
             }))
             .with_statement_status(0, self.wire_status())
-            .with_cursor_materialization(vec![FieldType::new(FieldTypeCode::LongLong)], authority),
+            .with_cursor_materialization(vec![FieldType::new(FieldTypeCode::LongLong)].into(), authority),
         ))
     }
 
@@ -696,7 +696,7 @@ impl QuerySession for CursorEncodingSession {
                 emitted: false,
                 lifecycle: Arc::clone(&self.lifecycle),
             }))
-            .with_cursor_materialization(vec![field], authority),
+            .with_cursor_materialization(vec![field].into(), authority),
         ))
     }
 }
@@ -915,7 +915,7 @@ impl QuerySession for CursorReaderFailureSession {
                 lifecycle: Arc::clone(&self.lifecycle),
                 spill_path: self.spill_path.clone(),
             }))
-            .with_cursor_materialization(vec![field], authority),
+            .with_cursor_materialization(vec![field].into(), authority),
         ))
     }
 }
