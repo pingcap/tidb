@@ -2149,30 +2149,58 @@ func unionJoinFieldType(a, b *types.FieldType) *types.FieldType {
 
 // Set the flen of the union column using the max flen in children.
 func (b *PlanBuilder) setUnionFlen(resultTp *types.FieldType, cols []expression.Expression) {
-	if resultTp.GetFlen() == types.UnspecifiedLength && resultTp.EvalType() != types.ETString {
-		return
-	}
 	evalCtx := b.ctx.GetExprCtx().GetEvalCtx()
 	isBinary := resultTp.GetCharset() == charset.CharsetBin
+	if resultTp.EvalType() != types.ETString {
+		if resultTp.GetFlen() == types.UnspecifiedLength {
+			return
+		}
+		for i := range cols {
+			childTp := cols[i].GetType(evalCtx)
+			childTpCharLen := 1
+			if isBinary {
+				if charsetInfo, ok := charset.CharacterSetInfos[childTp.GetCharset()]; ok {
+					childTpCharLen = charsetInfo.Maxlen
+				}
+			}
+			resultTp.SetFlen(max(resultTp.GetFlen(), childTpCharLen*childTp.GetFlen()))
+		}
+		return
+	}
+	resolveUnspecified := resultTp.GetFlen() == types.UnspecifiedLength
+	var probeBaseTp *types.FieldType
 	maxFlen := resultTp.GetFlen()
+	hasUnknownWidth := false
 	for i := range cols {
 		childTp := cols[i].GetType(evalCtx)
 		if childTp.GetType() == mysql.TypeNull {
 			continue
 		}
 		childFlen := childTp.GetFlen()
+		if childTp.Hybrid() && childFlen == types.UnspecifiedLength {
+			hasUnknownWidth = true
+			continue
+		}
 		childTpCharLen := 1
-		if childFlen == types.UnspecifiedLength {
-			probeTp := resultTp.Clone()
-			probeTp.SetFlen(types.UnspecifiedLength)
-			castTp := expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), cols[i], probeTp).GetType(evalCtx)
-			childFlen = castTp.GetFlen()
-			if childFlen == types.UnspecifiedLength {
-				resultTp.SetFlen(types.UnspecifiedLength)
-				return
+		// Probe via CAST when the child's Flen is unspecified or does not bound its
+		// rendered string width (for example, VECTOR(N) stores dimensions, and
+		// numeric/JSON branches can widen or promote when cast to string).
+		needProbe := childFlen == types.UnspecifiedLength ||
+			childTp.GetType() == mysql.TypeTiDBVectorFloat32 ||
+			(resolveUnspecified && childTp.EvalType() != types.ETString && !childTp.Hybrid())
+		if needProbe {
+			if probeBaseTp == nil {
+				probeBaseTp = resultTp.Clone()
+				probeBaseTp.SetFlen(types.UnspecifiedLength)
 			}
+			castTp := expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), cols[i], probeBaseTp.Clone()).GetType(evalCtx)
 			if types.IsTypeBlob(castTp.GetType()) && !types.IsTypeBlob(resultTp.GetType()) {
 				resultTp.SetType(castTp.GetType())
+			}
+			childFlen = castTp.GetFlen()
+			if childFlen == types.UnspecifiedLength {
+				hasUnknownWidth = true
+				continue
 			}
 		} else if isBinary {
 			if charsetInfo, ok := charset.CharacterSetInfos[childTp.GetCharset()]; ok {
@@ -2181,7 +2209,9 @@ func (b *PlanBuilder) setUnionFlen(resultTp *types.FieldType, cols []expression.
 		}
 		maxFlen = max(maxFlen, childTpCharLen*childFlen)
 	}
-	if maxFlen != types.UnspecifiedLength {
+	if hasUnknownWidth {
+		resultTp.SetFlen(types.UnspecifiedLength)
+	} else if maxFlen != types.UnspecifiedLength {
 		resultTp.SetFlen(maxFlen)
 	}
 }
