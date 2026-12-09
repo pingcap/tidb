@@ -224,6 +224,7 @@ tidb-expr = { path = "../tidb-expr" }
 tidb-expropt = { path = "../tidb-expropt" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }
+tidb-util-regionsplit = { path = "../tidb-util-regionsplit" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-planner = { path = "../tidb-planner" }

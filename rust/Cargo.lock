@@ -7126,6 +7126,7 @@ dependencies = [
  "tidb-unistore-tikv",
  "tidb-util",
  "tidb-util-config",
+ "tidb-util-regionsplit",
  "tidb-vardef",
  "tidb-variable",
  "tikv-client",

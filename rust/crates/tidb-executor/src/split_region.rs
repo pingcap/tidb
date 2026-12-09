@@ -28,7 +28,6 @@ use tidb_table::tables::Index;
 use crate::{DriverError, ExecError, MysqlError, StmtContext};
 use tidb_tablecodec::table_key::{encode_record_key, encode_table_index_prefix, RecordHandle};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
-use tidb_errno::errcode;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 
@@ -210,7 +209,7 @@ fn plan_index_split<'a>(
             .zip(&index.column_offsets)
             .map(|(value, offset)| {
                 let column = &table.columns()[*offset];
-                converter.convert(value, column.read().name.original(), &column.read().field_type)
+                converter.convert(value, &column.read())
             })
             .collect::<Result<Vec<_>, _>>()
     };
@@ -256,28 +255,13 @@ fn plan_index_split<'a>(
     }
 }
 
-/// Go `buildSplitTableRegion` over `buildHandleColumnInfos`.
+/// Go `buildSplitTableRegion` over `regionsplit.GetHandleColumnInfos`.
 fn plan_table_split(
     stmt: &tidb_ast::SplitRegionStmt,
     table: &TableCommon,
     converter: &ValueConverter<'_>,
 ) -> Result<SplitValues, DriverError> {
-    let handle_columns: Vec<(String, FieldType)> = if let Some(offset) = table.pk_handle_offset() {
-        let column = &table.columns()[offset];
-        vec![(column.read().name.original().to_owned(), column.read().field_type.clone())]
-    } else if !table.common_handle_offsets().is_empty() {
-        table
-            .common_handle_offsets()
-            .iter()
-            .map(|offset| {
-                let column = &table.columns()[*offset];
-                (column.read().name.original().to_owned(), column.read().field_type.clone())
-            })
-            .collect()
-    } else {
-        // Go `model.NewExtraHandleColInfo`.
-        vec![("_tidb_rowid".to_owned(), FieldType::new(FieldTypeCode::LongLong))]
-    };
+    let handle_columns = tidb_util_regionsplit::get_handle_column_infos(&table.meta().read());
     // Go `convertValueListToData`: a value-count mismatch names the bound, or
     // the row by its ZERO-based position.
     let convert_list = |values: &[tidb_ast::Expr], mismatch: DriverError| {
@@ -287,12 +271,13 @@ fn plan_table_split(
         values
             .iter()
             .zip(&handle_columns)
-            .map(|(value, (name, field_type))| {
-                let converted = converter.convert(value, name, field_type)?;
+            .map(|(value, column)| {
+                let column = column.read();
+                let converted = converter.convert(value, &column)?;
                 if converted.is_null() {
                     return Err(DriverError::from(
                         tidb_table::table_errors::ERR_COLUMN_CANT_NULL
-                            .gen_with_stack_by_args(&[((*name).to_owned()).into()]),
+                            .gen_with_stack_by_args(&[column.name.original().to_owned().into()]),
                     ));
                 }
                 Ok(converted)
@@ -607,12 +592,7 @@ struct ValueConverter<'a> {
 }
 
 impl ValueConverter<'_> {
-    fn convert(
-        &self,
-        value: &tidb_ast::Expr,
-        column_name: &str,
-        target: &FieldType,
-    ) -> Result<Datum, DriverError> {
+    fn convert(&self, value: &tidb_ast::Expr, column: &tidb_model::ColumnInfo) -> Result<Datum, DriverError> {
         let built = tidb_expr::column_resolver::rewrite_expr_resolved(value, &self.resolver)
             .map_err(ExecError::Eval)?;
         if !matches!(built, tidb_expr::expression::Expression::Constant(_)) {
@@ -636,35 +616,9 @@ impl ValueConverter<'_> {
             tidb_datatype::ConversionLocation::from_time_zone(&zone),
             &warnings,
         );
-        let converted = value
-            .convert_to_in_context(target, &context, &zone)
-            .map_err(|error| unknown(error.to_string()))?;
-        let Some(error) = converted.error else {
-            return Ok(converted.value);
-        };
-        let reported = error.to_sql_error();
-        if !matches!(
-            reported.code,
-            errcode::WarnDataTruncated | errcode::ErrTruncatedWrongValue | errcode::ErrBadNumber
-        ) {
-            return Err(DriverError::Mysql(MysqlError::from_sql_error(reported)));
-        }
-        let Ok(text) = value.sql_string() else {
-            return Err(DriverError::Mysql(MysqlError::from_sql_error(reported)));
-        };
-        Err(DriverError::Mysql(MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
-                "Incorrect value: '{}' for column '{}'",
-                truncate_chars(&text, 128),
-                truncate_chars(column_name, 192)
-            )),
-        )))
+        tidb_util_regionsplit::convert_value_to_column_type(&value, column, &context, &zone)
+            .map_err(DriverError::Mysql)
     }
-}
-
-/// Go's `%-.Ns` verb: at most `limit` characters.
-fn truncate_chars(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
 }
 
 /// The statement's warning buffer as the conversion's warning sink.
@@ -690,8 +644,6 @@ fn unknown(message: String) -> DriverError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn values_list_spaces_keys_over_the_bytes_after_the_common_prefix() {
         let mut keys = Vec::new();
