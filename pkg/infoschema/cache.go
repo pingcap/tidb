@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	infoschema_metrics "github.com/pingcap/tidb/pkg/infoschema/metrics"
@@ -48,6 +49,7 @@ type InfoCache struct {
 
 	lastCheckVersion int64
 	lastCheckTime    time.Time
+	gcRunning        atomic.Bool
 }
 
 type schemaAndTimestamp struct {
@@ -328,7 +330,9 @@ func (h *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
 	} else if version > h.lastCheckVersion+gcCheckInterval && time.Since(h.lastCheckTime) > time.Minute {
 		h.lastCheckVersion = version
 		h.lastCheckTime = time.Now()
-		go h.gcOldVersion()
+		if h.gcRunning.CompareAndSwap(false, true) {
+			go h.gcOldVersion(version)
+		}
 	}
 
 	// assume this is the timestamp order as well
@@ -403,7 +407,8 @@ func (h *InfoCache) InsertEmptySchemaVersion(version int64) {
 	}
 }
 
-func (h *InfoCache) gcOldVersion() {
+func (h *InfoCache) gcOldVersion(currentVersion int64) {
+	defer h.gcRunning.Store(false)
 	tikvStore, ok := h.store.(helper.Storage)
 	if !ok {
 		return
@@ -416,9 +421,18 @@ func (h *InfoCache) gcOldVersion() {
 		return
 	}
 	start := time.Now()
-	deleted, total := h.Data.GCOldVersion(version)
+	var deleted int
+	var total int64
+	for {
+		batchDeleted, curTotal, hasMore := h.Data.gcOldVersionBatch(version)
+		deleted += batchDeleted
+		total = curTotal
+		if !hasMore || batchDeleted == 0 {
+			break
+		}
+	}
 	logutil.BgLogger().Info("GC compact old schema version",
-		zap.Int64("current version", h.lastCheckVersion),
+		zap.Int64("current version", currentVersion),
 		zap.Int64("oldest version", version),
 		zap.Int("deleted", deleted),
 		zap.Int64("total", total),

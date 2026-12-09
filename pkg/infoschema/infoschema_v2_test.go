@@ -1183,6 +1183,20 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	// Normal table without special attributes must not pollute tableInfoResident with tombstones.
 	require.Equal(t, 0, data.tableInfoResident.Load().Len())
 
+	// Direct TableItemByID on a historical snapshot must report recentMinTS and survive GC at that cutoff.
+	oldTblSnap := NewInfoSchemaV2(r, nil, data)
+	oldTblSnap.ts = 200
+	oldTblSnap.base().schemaMetaVersion = truncatedVers[0]
+	data.recentMinTS.Store(math.MaxUint64)
+	gotItem, ok := oldTblSnap.TableItemByID(truncatedIDs[0])
+	require.True(t, ok)
+	require.Equal(t, TableItem{DBName: dbName, TableName: tblName}, gotItem)
+	require.Equal(t, uint64(200), data.recentMinTS.Load())
+	data.GCOldVersion(truncatedVers[0])
+	gotItem, ok = oldTblSnap.TableItemByID(truncatedIDs[0])
+	require.True(t, ok)
+	require.Equal(t, TableItem{DBName: dbName, TableName: tblName}, gotItem)
+
 	// GC with cutVer after all truncates: byName, byID, and tableCache should only retain the latest table.
 	cutVer := ver + 1
 	deleted, total := data.GCOldVersion(cutVer)
@@ -1489,4 +1503,24 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	kept, ok := testTree.Load().Get(liveItem)
 	require.True(t, ok)
 	require.Equal(t, liveItem, kept)
+
+	// 8. gcOldVersionBatch keeps the per-batch cap and signals hasMore until the backlog is drained.
+	drainData := NewData()
+	const obsoletePartitions = gcBatchSize + 300
+	for i := int64(1); i <= obsoletePartitions; i++ {
+		btreeSet(&drainData.pid2tid, partitionItem{partitionID: i, schemaVersion: 1, tableID: 10, tomb: false})
+		btreeSet(&drainData.pid2tid, partitionItem{partitionID: i, schemaVersion: 2, tableID: 10, tomb: true})
+	}
+	firstDeleted, _, hasMore := drainData.gcOldVersionBatch(3)
+	require.Equal(t, gcBatchSize, firstDeleted)
+	require.True(t, hasMore)
+	totalDeleted := firstDeleted
+	for hasMore {
+		var batchDeleted int
+		batchDeleted, _, hasMore = drainData.gcOldVersionBatch(3)
+		require.Greater(t, batchDeleted, 0)
+		totalDeleted += batchDeleted
+	}
+	require.Equal(t, obsoletePartitions*2, totalDeleted)
+	require.Equal(t, 0, drainData.pid2tid.Load().Len())
 }

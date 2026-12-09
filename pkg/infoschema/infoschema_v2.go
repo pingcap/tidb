@@ -520,10 +520,7 @@ func gcBTree[T comparable](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]],
 	return deleted
 }
 
-func (isd *Data) gcOldTableInfoResidentVersion(schemaVersion int64) int {
-	dels := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, 1024)
-	return gcBTree(&isd.writeMu, &isd.tableInfoResident, dels)
-}
+const gcBatchSize = 1024
 
 func gcCollectPartitionItem(bt *btree.BTreeG[partitionItem], cutVer int64, maxItems int) []partitionItem {
 	return gcCollectOldItems(
@@ -564,19 +561,24 @@ func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], 
 
 // gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
 func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
-	rfDels := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, 1024)
+	rfDels := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, gcBatchSize)
 	return gcBTree(&isd.writeMu, &isd.referredForeignKeys, rfDels)
 }
 
 // GCOldVersion compacts btree nodes by removing items older than schema version.
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
+	deleted, total, _ := isd.gcOldVersionBatch(schemaVersion)
+	return deleted, total
+}
+
+func (isd *Data) gcOldVersionBatch(schemaVersion int64) (int, int64, bool) {
 	deleted := 0
 
-	delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024)
+	delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, gcBatchSize)
 	deleted += gcBTree(&isd.writeMu, &isd.byName, delsByName)
 
-	delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, 1024)
+	delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, gcBatchSize)
 	deleted += gcBTree(&isd.writeMu, &isd.byID, delsByID)
 	for _, ti := range delsByID {
 		if !ti.tomb {
@@ -584,13 +586,30 @@ func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
 		}
 	}
 
-	deleted += isd.gcOldTableInfoResidentVersion(schemaVersion)
-	deleted += gcBTree(&isd.writeMu, &isd.pid2tid, gcCollectPartitionItem(isd.pid2tid.Load(), schemaVersion, 1024))
-	deleted += gcBTree(&isd.writeMu, &isd.schemaMap, gcCollectSchemaItem(isd.schemaMap.Load(), schemaVersion, 1024))
-	deleted += gcBTree(&isd.writeMu, &isd.schemaID2Name, gcCollectSchemaIDName(isd.schemaID2Name.Load(), schemaVersion, 1024))
-	_ = isd.gcOldFKVersion(schemaVersion)
+	delsResident := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, gcBatchSize)
+	deleted += gcBTree(&isd.writeMu, &isd.tableInfoResident, delsResident)
 
-	return deleted, int64(isd.byName.Load().Len())
+	delsPID := gcCollectPartitionItem(isd.pid2tid.Load(), schemaVersion, gcBatchSize)
+	deleted += gcBTree(&isd.writeMu, &isd.pid2tid, delsPID)
+
+	delsSchema := gcCollectSchemaItem(isd.schemaMap.Load(), schemaVersion, gcBatchSize)
+	deleted += gcBTree(&isd.writeMu, &isd.schemaMap, delsSchema)
+
+	delsSchemaID := gcCollectSchemaIDName(isd.schemaID2Name.Load(), schemaVersion, gcBatchSize)
+	deleted += gcBTree(&isd.writeMu, &isd.schemaID2Name, delsSchemaID)
+
+	delsFK := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, gcBatchSize)
+	deleted += gcBTree(&isd.writeMu, &isd.referredForeignKeys, delsFK)
+
+	hasMore := len(delsByName) >= gcBatchSize ||
+		len(delsByID) >= gcBatchSize ||
+		len(delsResident) >= gcBatchSize ||
+		len(delsPID) >= gcBatchSize ||
+		len(delsSchema) >= gcBatchSize ||
+		len(delsSchemaID) >= gcBatchSize ||
+		len(delsFK) >= gcBatchSize
+
+	return deleted, int64(isd.byName.Load().Len()), hasMore
 }
 
 // resetBeforeFullLoad is called before a full recreate operation within builder.InitWithDBInfos().
@@ -1025,6 +1044,7 @@ func (is *infoschemaV2) TableByID(ctx context.Context, id int64) (val table.Tabl
 // TableItemByID implements the InfoSchema interface.
 // It only contains memory operations, no worries about accessing the storage.
 func (is *infoschemaV2) TableItemByID(tableID int64) (TableItem, bool) {
+	is.keepAlive()
 	itm, ok := is.searchTableItemByID(tableID)
 	if !ok {
 		return TableItem{}, false
@@ -1042,6 +1062,7 @@ type TableItem struct {
 // Used by executor/infoschema_reader.go to handle reading from INFORMATION_SCHEMA.TABLES.
 // If visit return false, stop the iterate process.
 func (is *infoschemaV2) IterateAllTableItems(visit func(TableItem) bool) {
+	is.keepAlive()
 	maxv, ok := is.byName.Load().Max()
 	if !ok {
 		return
@@ -1365,6 +1386,7 @@ func (is *infoschemaV2) SchemaSimpleTableInfos(ctx context.Context, schema ast.C
 
 	// Ascend is much more difficult than Descend.
 	// So the data is taken out first and then dedup in Descend order.
+	is.keepAlive()
 	var tableItems []*tableItem
 	is.byName.Load().AscendGreaterOrEqual(&tableItem{dbName: schema}, func(item *tableItem) bool {
 		if item.dbName.L != schema.L {
