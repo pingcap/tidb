@@ -22,6 +22,10 @@ show warnings;
 explain format='brief' select /*+ stream_agg() skip_scan(s, idx_ng) */ g, min(n) from skip_scan_hints s group by g;
 show warnings;
 
+# A bound hint must warn when a predicate prevents Skip Scan before path matching.
+explain format='brief' select /*+ skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s where g > 0 group by g;
+show warnings;
+
 # Statement, table, and index scopes.
 explain format='brief' select /*+ stream_agg() no_skip_scan() */ g, min(n) from skip_scan_hints group by g;
 explain format='brief' select /*+ stream_agg() no_skip_scan(s) */ g, min(n) from skip_scan_hints s group by g;

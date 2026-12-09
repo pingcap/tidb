@@ -40,6 +40,16 @@ show warnings;
 Level	Code	Message
 Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
 Warning	1815	skip_scan is inapplicable because the index cannot match the skip scan query pattern
+explain format='brief' select /*+ skip_scan(s, idx_gn) */ g, min(n) from skip_scan_hints s where g > 0 group by g;
+id	estRows	task	access object	operator info
+Projection	2.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4
+└─StreamAgg	2.00	root		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(Column#7)->Column#4, funcs:firstrow(planner__core__skip_scan_hints.skip_scan_hints.g)->planner__core__skip_scan_hints.skip_scan_hints.g
+  └─TableReader	2.00	root		data:StreamAgg
+    └─StreamAgg	2.00	cop[tikv]		group by:planner__core__skip_scan_hints.skip_scan_hints.g, funcs:min(planner__core__skip_scan_hints.skip_scan_hints.n)->Column#7
+      └─TableRangeScan	81.00	cop[tikv]	table:s	range:(0,+inf], keep order:true
+show warnings;
+Level	Code	Message
+Warning	1815	skip_scan(planner__core__skip_scan_hints.s, idx_gn) is inapplicable because the query does not meet the Skip Scan requirements
 explain format='brief' select /*+ stream_agg() no_skip_scan() */ g, min(n) from skip_scan_hints group by g;
 id	estRows	task	access object	operator info
 Projection	3.00	root		planner__core__skip_scan_hints.skip_scan_hints.g, Column#4

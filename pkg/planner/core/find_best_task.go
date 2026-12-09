@@ -2081,10 +2081,12 @@ func skylinePruning(ds *logicalop.DataSource, prop *property.PhysicalProperty) [
 	var skipNDV float64
 	if skip != nil {
 		if !skipScanSkylineChecking(ds, prop) {
+			warnSkipScanBeforePathMatching(ds, "the query does not meet the Skip Scan requirements")
 			return nil
 		}
 		skipNDV = estimateSkipScanNDV(ds, prop.SortItems)
 		if !(skipNDV > 0) {
+			warnSkipScanBeforePathMatching(ds, "statistics for the grouping columns are unavailable")
 			return nil
 		}
 	}
@@ -2706,6 +2708,28 @@ func skipScanSkylineChecking(ds *logicalop.DataSource, prop *property.PhysicalPr
 		return false
 	}
 	return true
+}
+
+// warnSkipScanBeforePathMatching reports an early rejection of a bound hint.
+// The planner can evaluate several physical properties for the same hint.
+func warnSkipScanBeforePathMatching(ds *logicalop.DataSource, reason string) {
+	if ds.SkipScanHint == "" || !slices.ContainsFunc(ds.PossibleAccessPaths, func(path *util.AccessPath) bool {
+		return path.ForceSkipScan
+	}) {
+		return
+	}
+	tableName := ds.TableInfo.Name
+	if ds.TableAsName != nil && ds.TableAsName.L != "" {
+		tableName = *ds.TableAsName
+	}
+	message := fmt.Sprintf("skip_scan(%s.%s, %s) is inapplicable because %s", ds.DBName, tableName, ds.SkipScanHint, reason)
+	stmtCtx := ds.SCtx().GetSessionVars().StmtCtx
+	for _, existing := range stmtCtx.GetWarnings() {
+		if warning, ok := errors.Cause(existing.Err).(*errors.Error); ok && warning.GetMsg() == message {
+			return
+		}
+	}
+	stmtCtx.SetHintWarning(message)
 }
 
 // estimateSkipScanNDV estimates the number of distinct prefixes of the access path's key.

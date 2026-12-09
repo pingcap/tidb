@@ -256,12 +256,46 @@ func TestSkipScanCandidateProperties(t *testing.T) {
 		require.Empty(t, indexPath.GroupedRanges)
 		require.Empty(t, indexPath.GroupByColIdxs)
 
+		stmtCtx := ctx.GetSessionVars().StmtCtx
+		require.Empty(t, stmtCtx.GetWarnings())
+
+		t.Run("early rejection warns once for a bound hint", func(t *testing.T) {
+			statsVersion := ds.TableStats.StatsVersion
+			t.Cleanup(func() {
+				ds.AllConds = nil
+				indexPath.ForceSkipScan = true
+				ds.TableStats.StatsVersion = statsVersion
+				stmtCtx.SetWarnings(nil)
+			})
+			ds.AllConds = []expression.Expression{expression.NewOne()}
+			for range 2 {
+				require.Empty(t, skylinePruning(ds, withTarget))
+			}
+			require.Len(t, stmtCtx.GetWarnings(), 1)
+			require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because the query does not meet the Skip Scan requirements")
+
+			stmtCtx.SetWarnings(nil)
+			indexPath.ForceSkipScan = false
+			require.Empty(t, skylinePruning(ds, withTarget))
+			require.Empty(t, stmtCtx.GetWarnings())
+			indexPath.ForceSkipScan = true
+			ds.AllConds = nil
+
+			ds.TableStats.StatsVersion = statistics.PseudoVersion
+			for range 2 {
+				require.Empty(t, skylinePruning(ds, withTarget))
+			}
+			require.Len(t, stmtCtx.GetWarnings(), 1)
+			require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because statistics for the grouping columns are unavailable")
+		})
+
 		flash := withTarget.CloneEssentialFields()
 		flash.SkipScanInfo = withTarget.SkipScanInfo
 		flash.TaskTp = property.MppTaskType
 		require.Empty(t, skylinePruning(ds, flash))
-		stmtCtx := ctx.GetSessionVars().StmtCtx
-		require.Empty(t, stmtCtx.GetWarnings())
+		require.Len(t, stmtCtx.GetWarnings(), 1)
+		require.ErrorContains(t, stmtCtx.GetWarnings()[0].Err, "is inapplicable because the query does not meet the Skip Scan requirements")
+		stmtCtx.SetWarnings(nil)
 
 		require.Empty(t, skylinePruning(ds, reversedPrefix))
 		require.Empty(t, stmtCtx.GetWarnings(), "the hinted index can match another grouping order")
