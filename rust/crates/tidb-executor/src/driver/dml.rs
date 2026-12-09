@@ -889,7 +889,7 @@ fn run_insert_rows(
     // A source query supplies already-evaluated values; a VALUES list
     // supplies expressions. Both fill the same target offsets.
     if insert.source.is_none() {
-        crate::notify_before_executor_first_run(ctx);
+        crate::notify_before_executor_first_run(ctx)?;
     }
     // Go `ResetContextOfStmt`'s `ast.InsertStmt` arm:
     //   ErrGroupBadNull  = error when !IgnoreErr && (strict || len(stmt.Lists) == 1)

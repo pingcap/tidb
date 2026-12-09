@@ -66,3 +66,23 @@ fn a_query_kill_during_a_cop_rpc_answers_interrupted() {
     let error = kill_during_cop(tidb_sqlkiller::KillSignal::QueryInterrupted).unwrap_err();
     assert_eq!(error.code, 1317, "{}", error.message);
 }
+
+/// Go `ExecStmt.Exec`'s `checkMaxExecutionTimeExceeded` before Open
+/// (b82bed1eca2): the process info's `Time` is the statement's start before
+/// `Compile` (`SetProcessInfo` keeps it), so a deadline spent while planning
+/// -- here an uncorrelated scalar subquery evaluated by the rewriter --
+/// fails the statement before its executor opens (gorun-master: 3024 for
+/// both forms; the same statements run without the limit).
+#[test]
+fn a_deadline_spent_while_planning_fails_before_open() {
+    let mut session = Session::new();
+    session.run("create table tt (a int)").unwrap();
+    session.run("insert into tt values (1)").unwrap();
+    session.run("set max_execution_time = 100").unwrap();
+    for sql in ["select a, (select sleep(0.3)) from tt", "select a from tt where a > (select sleep(0.3))"] {
+        let error = session.run(sql).map(drop).unwrap_err().to_mysql_error();
+        assert_eq!(error.code, 3024, "{sql}: {}", error.message);
+    }
+    session.run("set max_execution_time = 0").unwrap();
+    assert_eq!(crate::tests_support::row_text(session.run("select a, (select sleep(0.3)) from tt")), [["1", "0"]]);
+}

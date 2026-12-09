@@ -373,12 +373,15 @@ pub(crate) mod test_temp_storage {
 use tidb_infoschema::tidb_decode_key::TidbDecodeKeySnapshot;
 
 /// Go `ExecStmt.Exec` immediately after `buildExecutor` and before
-/// `openExecutor`: `breakpoint.Inject(a.Ctx, sessiontxn.BreakPointBeforeExecutorFirstRun)`,
-/// once per statement.
-pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) {
+/// `openExecutor`, once per statement: `checkMaxExecutionTimeExceeded`
+/// rejects a statement whose deadline passed while it was planned, then
+/// `breakpoint.Inject(a.Ctx, sessiontxn.BreakPointBeforeExecutorFirstRun)`.
+pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) -> Result<(), DriverError> {
     if ctx.claim_before_executor_first_run() {
+        select_lock::check_max_execution_time_exceeded(ctx)?;
         tidb_breakpoint::inject_stored_value(ctx.breakpoint_notify(), "beforeExecutorFirstRun");
     }
+    Ok(())
 }
 
 pub mod brie;

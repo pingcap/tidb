@@ -384,3 +384,29 @@ mod tests {
         }
     }
 }
+
+/// Go `checkMaxExecutionTimeExceeded` (`executor/select.go`, b82bed1eca2):
+/// once the statement's deadline (`getMaxExecutionDeadline`: the process
+/// info's start before `Compile` plus `max_execution_time`) has passed, a
+/// pending kill answers first, then `ErrMaxExecTimeExceeded`.
+pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Result<(), crate::DriverError> {
+    let Some(deadline) = ctx
+        .statement_kv_context()
+        .and_then(|cell| cell.get().max_execution_deadline)
+    else {
+        return Ok(());
+    };
+    if std::time::SystemTime::now() < deadline {
+        return Ok(());
+    }
+    let memory = ctx.statement_memory();
+    let killer = memory.sql_killer();
+    if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal {
+        if let Some(error) = killer.handle_signal() {
+            return Err(crate::DriverError::from(error));
+        }
+    }
+    Err(crate::DriverError::from(
+        tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
+    ))
+}

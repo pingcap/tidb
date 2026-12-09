@@ -8101,7 +8101,7 @@ pub(super) fn open_query(
         .map(|name| name.names.clone())
         .collect();
     let current_db = ctx.current_database_name().unwrap_or_default();
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
@@ -8122,7 +8122,7 @@ pub(super) fn open_show(
         .map(|name| name.names.clone())
         .collect();
     let current_db = ctx.current_database_name().unwrap_or_default();
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
@@ -8142,7 +8142,7 @@ pub(crate) fn execute_for_explain(
         ..BuildState::default()
     };
     let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let result = (|| {
         // Go `ExplainExec.Open` opens the analyzed tree; the connection then
         // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
@@ -8217,7 +8217,7 @@ pub(crate) fn execute_dml_source(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_row_chunks(
         root,
@@ -8244,7 +8244,7 @@ pub(crate) fn execute_dml_source_writing(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_rows_writing(
         root,
@@ -8267,7 +8267,7 @@ pub(crate) fn build_dml_source(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     Ok(root)
 }
 
