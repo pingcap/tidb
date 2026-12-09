@@ -1955,11 +1955,21 @@ impl<'s> ClusterServerSession<'s> {
         // Go `ExplainExec.getAnalyzeExecToExecutedNoDelay`: `EXPLAIN ANALYZE
         // ALTER TABLE ...`'s `DDLExec` has an empty schema, so it runs in
         // `handleNoDelay` with the DDL's own semantics (the job's query is
-        // the whole statement), and the EXPLAIN then renders its plan.
+        // the whole statement), and the EXPLAIN then renders its plan. It
+        // runs inside the EXPLAIN's statement: the EXPLAIN alone is
+        // compiled, counted, logged and summarized.
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() {
                 if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
-                    self.run_statement(sql, target, record_failure)?;
+                    let executed = self
+                        .compile(sql, target)
+                        .and_then(|compiled| self.run_without_result(compiled, sql, target));
+                    if let Err(error) = executed {
+                        if record_failure {
+                            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
