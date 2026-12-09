@@ -68,7 +68,7 @@ pub fn set_advisor_hypo_index(
     let name = index.name.lowercase().to_owned();
     let _ = hypo_indexes.remove(database, table_name, &name, true);
     hypo_indexes
-        .add(database, table_name, index)
+        .add(database, table_name, index, Vec::new())
         .map_err(DriverError::Mysql)
 }
 

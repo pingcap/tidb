@@ -5259,21 +5259,38 @@ pub fn clustered_primary_metadata(table: &TableCommon) -> Option<std::borrow::Co
     }))
 }
 
-/// `hypo`'s indexes for `table` (`HypoIndexes::table_indexes`) resolved
-/// against its columns, for the readers that work over the loaded table
-/// (EXPLAIN's access objects, `SHOW CREATE TABLE`). An index naming a column
-/// the table no longer has is left out.
+/// Go `GetHypoIndexTableInfo` + `TableFromMeta` (c09f6278deb): `table` with
+/// the hidden columns of `hypo`'s expression indexes on it, or `None` when
+/// none is needed. Readers that render the table as an EXPLAIN plans it
+/// (`SHOW CREATE TABLE`, EXPLAIN's access objects) use it in its place.
+#[must_use]
+pub fn hypo_table(
+    hypo: &tidb_variable::hypo_index::HypoIndexes,
+    database: &str,
+    table: &TableCommon,
+) -> Option<TableCommon> {
+    let (info, _) = hypo.table_info_for(database, &table.meta().read());
+    crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
+}
+
+/// `hypo`'s indexes for `table` (Go `GetHypoIndexTableInfo`'s indexes)
+/// resolved against the columns of the table EXPLAIN plans -- `table`, or
+/// [`hypo_table`] when an expression index adds hidden columns. An index
+/// naming a column the table no longer has is left out.
 #[must_use]
 pub fn hypo_kv_indexes(
     hypo: &tidb_variable::hypo_index::HypoIndexes,
     database: &str,
     table: &TableCommon,
 ) -> Vec<Index> {
-    hypo.table_indexes(database, &table.name())
+    let (info, indexes) = hypo.table_info_for(database, &table.meta().read());
+    let hypo_table = info.and_then(|info| {
+        crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
+    });
+    let columns = hypo_table.as_ref().unwrap_or(table).deletable_columns();
+    indexes
         .into_iter()
-        .filter_map(|index| {
-            crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index.clone()), table.deletable_columns()).ok()
-        })
+        .filter_map(|index| crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index), columns).ok())
         .collect()
 }
 

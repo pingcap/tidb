@@ -201,8 +201,9 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
-        StmtContext::add_hypo_index(self, schema, table, index)
+        StmtContext::add_hypo_index(self, schema, table, index, hidden_columns)
     }
 
     fn drop_hypo_index(

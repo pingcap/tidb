@@ -778,6 +778,15 @@ fn index_access(
         }
         return table_access;
     };
+    // A hypothetical index's parts name the columns of the table EXPLAIN
+    // planned (Go `GetHypoIndexTableInfo`, c09f6278deb).
+    let hypo_table = (!table.indexes().iter().any(|stored| stored.read().id == index_id))
+        .then(|| {
+            let database = catalog.physical_kv_table_database_by_id(table_id)?;
+            tidb_table::tables::hypo_table(hypo_indexes?, &database, &table)
+        })
+        .flatten();
+    let table: &tidb_table::tables::TableCommon = hypo_table.as_ref().unwrap_or(&table);
     // Go `PhysicalIndexScan.AccessObject`: a hidden expression-index column
     // prints its `GeneratedExprString`.
     let cols = index

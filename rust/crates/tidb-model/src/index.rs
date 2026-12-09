@@ -2151,3 +2151,45 @@ mod full_text_index_info_tests {
         );
     }
 }
+
+/// Go `HypoIndexInfo` (c09f6278deb): a session-local hypothetical index with
+/// the hidden columns its expression key parts name. Go embeds `IndexInfo`,
+/// so the JSON is an index object with an optional `hidden_columns` array.
+#[derive(Clone, Debug, Default)]
+pub struct HypoIndexInfo {
+    /// The embedded index.
+    pub index: IndexInfo,
+    /// `HiddenColumns`: the expression columns, empty for a column index.
+    pub hidden_columns: Vec<crate::ColumnInfo>,
+}
+
+impl Serialize for HypoIndexInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Embedded<'a> {
+            #[serde(flatten)]
+            index: &'a IndexInfo,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            hidden_columns: &'a [crate::ColumnInfo],
+        }
+        Embedded { index: &self.index, hidden_columns: &self.hidden_columns }.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HypoIndexInfo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        // The model decoders read raw JSON text, so each part is decoded
+        // from its own text.
+        let mut object =
+            std::collections::BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+        let hidden_columns = match object.remove("hidden_columns") {
+            None => Vec::new(),
+            Some(raw) if raw.get() == "null" => Vec::new(),
+            Some(raw) => serde_json::from_str::<Vec<crate::ColumnInfo>>(raw.get()).map_err(D::Error::custom)?,
+        };
+        let text = serde_json::to_string(&object).map_err(D::Error::custom)?;
+        let index = serde_json::from_str::<IndexInfo>(&text).map_err(D::Error::custom)?;
+        Ok(Self { index, hidden_columns })
+    }
+}

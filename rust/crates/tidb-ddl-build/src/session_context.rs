@@ -130,14 +130,16 @@ pub trait DdlSessionContext: Send + Sync {
     /// TiFlash replica in `SessionVars.HypoTiFlashReplicas`, by lowercase
     /// schema and table name.
     fn set_hypo_tiflash_replica(&self, schema: &str, table: &str, add: bool);
-    /// Go `addHypoIndexIntoCtx`: `index` joins `SessionVars.HypoIndexes`
-    /// under the lowercase schema and table name; a name already there is
-    /// Go's "conflict hypo index name" error.
+    /// Go `addHypoIndexIntoCtx`: `index` and the hidden columns its
+    /// expression parts name join `SessionVars.HypoIndexes` under the
+    /// lowercase schema and table name; a name already there is Go's
+    /// "conflict hypo index name" error.
     fn add_hypo_index(
         &self,
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError>;
     /// Go `dropHypoIndexFromCtx`: 1091 for a missing index unless
     /// `if_exists`.
@@ -318,8 +320,9 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
-        (**self).add_hypo_index(schema, table, index)
+        (**self).add_hypo_index(schema, table, index, hidden_columns)
     }
 
     fn drop_hypo_index(

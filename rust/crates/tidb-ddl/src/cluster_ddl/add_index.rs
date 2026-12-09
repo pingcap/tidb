@@ -579,17 +579,6 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         ));
     }
     let hypo = index.tp == tidb_ast::IndexType::HYPO && !index.primary;
-    // Go builds a hypothetical expression index over `finalColumns`, a COPY
-    // of the table's columns with the hidden ones appended, and keeps only
-    // the `IndexInfo`, whose parts then name columns the table does not
-    // hold; the planner here resolves a key part against the table.
-    if hypo && expressions.iter().any(Option::is_some) {
-        return Err(DdlPlanError::Admission(
-            tidb_ddl_build::table_info_build::DdlAdmissionError::unsupported(
-                "a hypothetical expression index is not supported",
-            ),
-        ));
-    }
     let mut candidate = stored.clone_like_go();
     let added = tidb_ddl_build::index::build_index_info(
         &mut candidate,
@@ -609,11 +598,18 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
             ]),
         ));
     }
-    // Go `createIndex`'s hypo branch: `BuildIndexInfo` and
-    // `addHypoIndexIntoCtx`, no job.
+    // Go `createIndex`'s hypo branch (c09f6278deb): `BuildIndexInfo` over
+    // the table with the expression parts' hidden columns appended, and
+    // `addHypoIndexIntoCtx` with those columns, no job.
     if hypo {
+        let hidden_columns = candidate
+            .columns
+            .iter_deref()
+            .skip(stored.columns.len())
+            .map(|column| column.read().clone_like_go())
+            .collect();
         job_context
-            .add_hypo_index(&schema.go_to_lower(), stored.name.lowercase(), added)
+            .add_hypo_index(&schema.go_to_lower(), stored.name.lowercase(), added, hidden_columns)
             .map_err(DdlPlanError::from_mysql_error)?;
         return Ok(Some(AddIndexSubmission::AlreadySatisfied {
             detail: format!("hypothetical index `{name}` added to the session"),

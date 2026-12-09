@@ -5438,8 +5438,9 @@ impl StmtContext {
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
-        self.with_hypo_index_writes(|indexes| indexes.add(schema, table, index))
+        self.with_hypo_index_writes(|indexes| indexes.add(schema, table, index, hidden_columns))
     }
 
     /// Go `dropHypoIndexFromCtx`.

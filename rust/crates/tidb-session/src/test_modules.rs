@@ -43,6 +43,7 @@ mod tests_collation;
 mod tests_column_defaults;
 mod tests_column_prune;
 mod tests_stmt_cancellation;
+mod tests_hypo_index_states;
 mod tests_columnar_index;
 mod tests_compare_refinement;
 mod tests_compile_path;

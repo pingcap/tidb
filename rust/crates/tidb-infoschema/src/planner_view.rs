@@ -476,13 +476,30 @@ impl crate::table_source::TableSource for PlannerCatalog {
         let Some(hypo) = self.hypo_indexes.as_deref() else {
             return Vec::new();
         };
-        if self.find_table(db_name, table_name).is_none() {
+        // Go `getPossibleAccessPaths`: the indexes of
+        // `GetHypoIndexTableInfo`, their parts pointing at the hidden
+        // columns of the table EXPLAIN plans.
+        let Some(info) = self.find_table(db_name, table_name).and_then(|table| table.table_info.clone()) else {
             return Vec::new();
-        }
-        hypo.table_indexes(db_name, table_name)
-            .into_iter()
-            .map(|index| tidb_model::GoShared::new(index.clone()))
-            .collect()
+        };
+        let (_, indexes) = hypo.table_info_for(db_name, &info.read());
+        indexes.into_iter().map(tidb_model::GoShared::new).collect()
+    }
+
+    fn hypo_source_table(
+        &self,
+        db_name: &str,
+        table: &crate::table_source::SourceTable,
+    ) -> Option<crate::table_source::SourceTable> {
+        let hypo = self.hypo_indexes.as_deref()?;
+        let info = table.table_info.as_ref()?;
+        let (hypo_info, _) = hypo.table_info_for(db_name, &info.read());
+        let common = tidb_table::table_from_meta::table_from_meta(
+            &hypo_info?,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .ok()?;
+        Some(kv_source_table(&std::sync::Arc::new(common), db_name, table.db_info.clone()?))
     }
 
     fn uses_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {

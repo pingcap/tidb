@@ -364,11 +364,16 @@ pub fn construct_result_of_show_create_table(
     }
 
     // Go `ConstructResultOfShowCreateTable` appends the session's
-    // hypothetical indexes after the public ones, sorted by name.
+    // hypothetical indexes after the public ones, sorted by name, over
+    // `GetHypoIndexTableInfo`'s table: an expression part names a hidden
+    // column the stored table does not hold (c09f6278deb).
     let hypo_indexes = ctx
         .hypo_indexes()
         .map(|hypo| tidb_table::tables::hypo_kv_indexes(hypo, database, table))
         .unwrap_or_default();
+    let hypo_table = ctx
+        .hypo_indexes()
+        .and_then(|hypo| tidb_table::tables::hypo_table(hypo, database, table));
     let indexes = table
         .indexes()
         .iter()
@@ -406,6 +411,7 @@ pub fn construct_result_of_show_create_table(
             info.parser_type.is_empty() && info.index_fields.as_ref().is_some_and(|fields| !fields.is_empty())
         });
         let no_backslash_escapes = ctx.sql_mode().no_backslash_escapes;
+        let table = if is_hypo { hypo_table.as_ref().unwrap_or(table) } else { table };
         let columns = index
             .column_offsets
             .iter()

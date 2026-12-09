@@ -3670,6 +3670,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ]),
             ));
         };
+        // Go `buildDataSource` (c09f6278deb): under EXPLAIN the table is
+        // `TableFromMeta` of `GetHypoIndexTableInfo`, which carries the hidden
+        // columns of the session's hypothetical expression indexes.
+        let hypo_table = self.source.hypo_source_table(&db_name, table);
+        let table = hypo_table.as_ref().unwrap_or(table);
         // `:4957` `tryLockMDLAndUpdateSchemaIfNecessary`: a stored table joins
         // the transaction's metadata-lock map. A temporary table is never
         // locked (a LOCAL one is not attached, a GLOBAL one skips the lock),
@@ -3759,9 +3764,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .gen_with_stack_by_args(&[]),
             ));
         }
+        // Go `getPossibleAccessPaths` (`planbuilder.go:1332`, `:1419`): an
+        // EXPLAIN also plans the session's hypothetical TiFlash replica and
+        // hypothetical indexes, as public paths after the real ones.
+        let (hypo_indexes, hypo_tiflash_replica) = self.hypo_access_paths(&db_name, table);
         // `:5102` "Try to substitute generate column only if there is an index
-        // on generate column."
-        if table.table_indices().iter().any(|index| {
+        // on generate column." Go master walks the possible paths, so a
+        // hypothetical expression index counts (c09f6278deb).
+        if table.table_indices().iter().chain(&hypo_indexes).any(|index| {
             index.read().is_public()
                 && index.read().columns.iter_deref().any(|index_column| {
                     table
@@ -3771,11 +3781,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }) {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
-
-        // Go `getPossibleAccessPaths` (`planbuilder.go:1332`, `:1419`): an
-        // EXPLAIN also plans the session's hypothetical TiFlash replica and
-        // hypothetical indexes, as public paths after the real ones.
-        let (hypo_indexes, hypo_tiflash_replica) = self.hypo_access_paths(&db_name, table);
         let as_name = table_ref.alias.clone();
         let visible_table = as_name.clone().unwrap_or_else(|| table.table_name());
         let mut force_no_index_lookup_push_down = false;

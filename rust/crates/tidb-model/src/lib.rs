@@ -78,7 +78,7 @@ pub use index::{
     find_index_by_columns_for_foreign_key, find_index_info_by_id, gen_unique_changing_index_name,
     indexable_distance_metric_to_fn_name, indexable_fn_name_to_distance_metric,
     is_index_prefix_covered, is_index_prefix_covered_for_foreign_key, ColumnarIndexType,
-    FullTextIndexInfo, IndexColumn, IndexInfo, InvertedIndexInfo, RegionSplitPolicy,
+    FullTextIndexInfo, HypoIndexInfo, IndexColumn, IndexInfo, InvertedIndexInfo, RegionSplitPolicy,
     VectorIndexInfo, VEC_COSINE_DISTANCE_FN, VEC_L2_DISTANCE_FN,
 };
 pub use job::{

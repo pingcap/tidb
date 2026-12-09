@@ -388,16 +388,45 @@ impl IndexLookUpExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
-        let table_info = table.meta().read().clone();
-        // Go: a temporary table's lookup is a dummy; its rows are the union
-        // scan's.
-        let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
-        let index = table_info
+        let mut table_info = table.meta().read().clone();
+        let stored_index = table_info
             .indices
             .iter_deref()
             .find(|index| index.read().id == scan.index_id)
-            .map(|index| index.read().clone())
-            .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+            .map(|index| index.read().clone());
+        let (table, index) = match stored_index {
+            Some(index) => (table, index),
+            // Go builds over the plan's own `ts.Table` and `is.Index`: under
+            // EXPLAIN, `GetHypoIndexTableInfo`'s table and one of the
+            // session's hypothetical indexes (c09f6278deb).
+            None => {
+                let hypo = ctx
+                    .hypo_indexes()
+                    .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+                let database = is.physical_kv_table_database_by_id(scan.physical_table_id).unwrap_or_default();
+                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_info);
+                let index = indexes
+                    .into_iter()
+                    .find(|index| index.id == scan.index_id)
+                    .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+                let table = match hypo_info {
+                    Some(info) => {
+                        let common = tidb_table::table_from_meta::table_from_meta(
+                            &info,
+                            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+                        )
+                        .map_err(|error| ExecError::Internal(error.into()))?;
+                        table_info = info;
+                        std::sync::Arc::new(common)
+                    }
+                    None => table,
+                };
+                (table, index)
+            }
+        };
+        // Go: a temporary table's lookup is a dummy; its rows are the union
+        // scan's.
+        let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
         // Go `ExtraHandleCol` / `CommonHandleCols`, resolved against the
         // table side's schema.
         let (handle_cols, primary_key_index): (Vec<Column>, _) = match &v.extra_handle_col {
