@@ -103,8 +103,12 @@ impl QuerySession for Session {
         Some(self)
     }
 
-    fn retry_after_query_error(&mut self, code: u16) -> bool {
-        Session::retry_after_query_error(self, code)
+    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        Session::retry_after_query_error(self, error)
+    }
+
+    fn retrying(&self) -> bool {
+        Session::retrying(self)
     }
 
     fn enable_lazy_cursor_fetch(&self) -> bool {

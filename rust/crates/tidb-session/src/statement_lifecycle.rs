@@ -480,24 +480,24 @@ impl StatementLifecycle<'_> {
         }
     }
 
-    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)`: whether the
-    /// transaction's provider asks the connection to retry a statement that
-    /// failed with `code` before any row reached the client.
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
+    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`: whether the
+    /// transaction's provider asks the connection to retry the failed
+    /// statement, or the classification's own error.
+    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
         let in_txn = self.session.in_transaction();
         let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
-            return false;
+            return Ok(false);
         };
         let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
-        matches!(
+        Ok(matches!(
             provider.on_stmt_error_for_next_action(
                 &mut cx,
                 tidb_sessiontxn::StmtErrorHandlePoint::AfterQuery,
-                SqlQueryError::new(code, *b"HY000", ""),
-            ),
-            Ok(tidb_sessiontxn::StmtErrorAction::RetryReady)
-        )
+                error.clone(),
+            )?,
+            tidb_sessiontxn::StmtErrorAction::RetryReady
+        ))
     }
 
     /// Go `OnPessimisticStmtStart` on the session transaction's provider.

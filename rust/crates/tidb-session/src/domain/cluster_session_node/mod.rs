@@ -752,8 +752,8 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
-        self.lifecycle().retry_after_query_error(code)
+    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        self.lifecycle().retry_after_query_error(error)
     }
 
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {

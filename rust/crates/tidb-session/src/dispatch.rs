@@ -3077,13 +3077,22 @@ impl Session {
     }
 
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)` on the transaction's
-    /// provider, for a statement that failed before any of its rows reached
-    /// the client: whether the connection retries it.
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
+    /// provider, which the connection asks for every failed statement:
+    /// whether it is `StmtActionRetryReady`, or the classification's error.
+    pub fn retry_after_query_error(
+        &mut self,
+        error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
+    ) -> Result<bool, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         if self.node.is_none() {
-            return false;
+            return Ok(false);
         }
-        self.node_conn().retry_after_query_error(code)
+        self.node_conn().retry_after_query_error(error)
+    }
+
+    /// Go `RetryInfo.Retrying`.
+    #[must_use]
+    pub fn retrying(&self) -> bool {
+        self.retrying
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {

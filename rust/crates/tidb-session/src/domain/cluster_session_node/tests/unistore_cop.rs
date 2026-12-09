@@ -662,17 +662,17 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
             .expect("peer commit");
         // The conflict surfaces at the first fetch, before any row reached
         // a client: Go's `writeChunks` reports it retryable there.
-        let code = {
+        let error = {
             let mut result = reader.node_conn().execute(read).expect("the read opens");
-            let source = crate::domain::resultset_source::ResultSetSource::next_batch(
+            crate::domain::resultset_source::ResultSetSource::next_batch(
                 result.source(),
                 8,
             )
-            .expect_err("the newer row conflicts with the latest timestamp");
-            source.code
+            .expect_err("the newer row conflicts with the latest timestamp")
         };
-        assert_eq!(code, 9007, "{read}");
-        assert!(reader.retry_after_query_error(code), "{read}: StmtActionRetryReady");
+        assert_eq!(error.code, 9007, "{read}");
+        let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+        assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{read}: StmtActionRetryReady");
         reader.set_retrying(true);
         let now = displayed(rows(&mut reader, read));
         reader.set_retrying(false);
