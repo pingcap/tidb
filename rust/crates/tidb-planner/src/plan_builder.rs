@@ -2171,9 +2171,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.dynamic_prune_fallback = Some(fallback);
     }
 
-    fn begin_hint_build(&mut self, query: &tidb_ast::QueryStmt) -> bool {
+    /// Go `optimize`'s `ast.Walk(node, hintProcessor)` before the build: the
+    /// walk stamps every SelectStmt's `QueryBlockOffset` in Go's visit order
+    /// (the select list before FROM). The query root then builds from the
+    /// stamped copy, as Go builds from the stamped AST; `None` when an
+    /// enclosing build already owns the hints.
+    fn begin_hint_build(&mut self, query: &tidb_ast::QueryStmt) -> Option<tidb_ast::QueryStmt> {
         if self.qb_hint_handler.is_some() {
-            return false;
+            return None;
         }
         let mut query = query.clone();
         let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
@@ -2187,7 +2192,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
-        true
+        Some(query)
     }
 
     fn end_hint_build(&mut self) {
@@ -5952,10 +5957,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any clause's error, or an unported clause (`INTO OUTFILE`) or
     /// unported shape inside one, each naming its Go symbol.
     pub fn build_select(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        let owns_hint_build =
-            self.begin_hint_build(&tidb_ast::QueryStmt::Select(Box::new(select.clone())));
-        self.next_qb_offset += 1;
-        self.qb_offset.push(self.next_qb_offset);
+        let stamped = self.begin_hint_build(&tidb_ast::QueryStmt::Select(Box::new(select.clone())));
+        let owns_hint_build = stamped.is_some();
+        let select = match &stamped {
+            Some(tidb_ast::QueryStmt::Select(stamped)) => stamped.as_ref(),
+            _ => select,
+        };
+        // Go `b.pushSelectOffset(sel.QueryBlockOffset)`. A SELECT no walk
+        // numbered (an UPDATE/DELETE source under its own handler) takes
+        // the next offset in build order.
+        let offset = if select.query_block_offset > 0 {
+            self.next_qb_offset = self.next_qb_offset.max(select.query_block_offset);
+            select.query_block_offset
+        } else {
+            self.next_qb_offset += 1;
+            self.next_qb_offset
+        };
+        self.qb_offset.push(offset);
         let result = self.build_select_in_query_block(select);
         self.qb_offset.pop();
         if owns_hint_build {

@@ -202,10 +202,15 @@ fn test_stream_agg_skip_scan() {
         assert!(ordered_max.contains("keep order:true, desc"), "{ordered_max}");
         assert!(ordered_max.contains("Sort"), "{ordered_max}");
     }
-    // Go's Apply variant (an outer root aggregation over a skip scan) waits
-    // on the registered NO_DECORRELATE divergence: Rust decorrelates
-    // `select q.g, (select /*+ no_decorrelate() */ count(*) ... where n = q.n)`
-    // into a hash join.
+    // Apply keeps the outer aggregation at root, while its scan can skip.
+    for (table, scan) in [("skip_idx", "IndexFullScan"), ("skip_pk_only", "TableFullScan")] {
+        let sql = format!(
+            "select q.g, (select /*+ no_decorrelate() */ count(*) from skip_pseudo where n = q.n) \
+             from (select /*+ stream_agg() */ g, min(n) as n from {table} group by g) q"
+        );
+        assert!(explain(&mut tk, &sql).contains("Apply"), "{sql}");
+        scan_cost(&mut tk, &sql, scan, true, false);
+    }
     let both_sql = "select /*+ stream_agg() */ g from skip_pk group by g";
     // Both paths satisfy the same required property and compete on cost.
     tk.must_exec("set tidb_opt_index_scan_cost_factor = 1000");
