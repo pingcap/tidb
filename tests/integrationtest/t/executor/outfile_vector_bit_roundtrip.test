@@ -36,6 +36,14 @@ LOAD DATA LOCAL INFILE 'outfile_bit_roundtrip.txt' INTO TABLE bit_dst;
 SELECT id, BIN(flags) FROM bit_dst ORDER BY id;
 --remove_file outfile_bit_roundtrip.txt
 
+INSERT INTO bit_src VALUES (5, x'30'), (6, x'00');
+SELECT * FROM bit_src WHERE id IN (5, 6) ORDER BY id INTO OUTFILE 'outfile_bit_line_terminator.txt'
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_line_terminator.txt' INTO TABLE bit_dst
+  FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6) ORDER BY id;
+--remove_file outfile_bit_line_terminator.txt
+
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
 
 CREATE TABLE quoted_bit_src (id INT PRIMARY KEY, flags BIT(32));

@@ -196,7 +196,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.fieldBuf = append(s.fieldBuf, row.GetVectorFloat32(j).String()...)
 			}
 
-			if (et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit) && s.enclosed && len(s.FieldsEscapedBy) == 0 {
+			isVectorOrBit := et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit
+			if isVectorOrBit && s.enclosed && len(s.FieldsEscapedBy) == 0 {
 				// LOAD DATA decodes doubled enclosure bytes inside quoted fields.
 				for _, b := range s.fieldBuf {
 					if b == encloseByte {
@@ -204,10 +205,10 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					}
 					s.lineBuf = append(s.lineBuf, b)
 				}
-			} else if et == types.ETString || et == types.ETJson || et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit {
-				// The quoted reader treats line terminators inside a VECTOR as data.
+			} else if et == types.ETString || et == types.ETJson || isVectorOrBit {
+				// The quoted reader treats line terminators inside VECTOR and BIT fields as data.
 				// Escaping a literal '0' would turn it into NUL on LOAD DATA.
-				escapeLineTerminator := !s.enclosed || et != types.ETVectorFloat32
+				escapeLineTerminator := !s.enclosed || !isVectorOrBit
 				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
