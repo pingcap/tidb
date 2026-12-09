@@ -58,7 +58,7 @@ pub type GetAllServerInfoForTest =
     Box<dyn Fn(&Context) -> Result<HashMap<String, Option<ServerInfo>>, String> + Send + Sync>;
 
 fn in_test() -> bool {
-    cfg!(test) || tidb_intest::IN_TEST
+    cfg!(test) || tidb_intest::in_test()
 }
 
 /// Go `getServerInfoForTTLJob`.

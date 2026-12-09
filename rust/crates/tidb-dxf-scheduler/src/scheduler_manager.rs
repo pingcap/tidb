@@ -96,7 +96,7 @@ impl Manager {
         server_info: Arc<dyn ServerInfoSource>,
     ) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             logger = logger.with_fields(&[str_field("server-id", server_id)]);
         }
         let (sub_ctx, cancel) = Context::with_cancel(ctx);
@@ -637,7 +637,7 @@ impl Manager {
         let mut const_labels = HashMap::new();
         // we might create multiple domains in the same process in tests, we will
         // add a unique label to avoid conflict.
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             static NEXT_COLLECTOR: AtomicU64 = AtomicU64::new(1);
             const_labels.insert("server_id".to_owned(), NEXT_COLLECTOR.fetch_add(1, Ordering::Relaxed).to_string());
         }

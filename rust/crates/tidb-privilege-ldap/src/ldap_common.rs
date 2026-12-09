@@ -289,7 +289,7 @@ fn connection_factory(config: &ConnectConfig) -> Result<Conn, ldap_conn::Error> 
     if config.enable_tls {
         return match try_connect_ldap_through_start_tls(config, &address) {
             Ok(conn) => Ok(conn),
-            Err(error) if tidb_intest::IN_TEST && SKIP_TLS_FOR_TEST.load(Ordering::Relaxed) => {
+            Err(error) if tidb_intest::in_test() && SKIP_TLS_FOR_TEST.load(Ordering::Relaxed) => {
                 Err(error)
             }
             Err(_) => try_connect_ldap_through_tls(config, &address)

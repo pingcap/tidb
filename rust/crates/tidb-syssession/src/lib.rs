@@ -785,7 +785,7 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
                     // retry: the internal session is only registered
                     // explicitly in tests, so a missing session manager must
                     // not spin a test forever.
-                    if tidb_intest::IN_TEST && !force_block_gc_in_test() {
+                    if tidb_intest::in_test() && !force_block_gc_in_test() {
                         break;
                     }
                     if cancelled() {
@@ -900,7 +900,7 @@ impl<C: SessionContext + ?Sized + 'static> Pool<C> for AdvancedSessionPool<C> {
             if !context.contains_internal_session() {
                 while !context.store_internal_session() {
                     // As in `AdvancedSessionPool::with_force_block_gc_session`.
-                    if tidb_intest::IN_TEST && !force_block_gc_in_test() {
+                    if tidb_intest::in_test() && !force_block_gc_in_test() {
                         break;
                     }
                     if cancelled() {
@@ -1108,7 +1108,7 @@ mod tests {
     /// `WithForceBlockGCSession` retry until the session manager takes it.
     #[test]
     fn force_block_gc_in_test_retries_the_registration() {
-        assert!(tidb_intest::IN_TEST, "the loop only breaks in a test build");
+        assert!(tidb_intest::in_test(), "the loop only breaks in a test build");
         let run = |refusals: usize| {
             let context = Arc::new(MockContext::new());
             context.store_refusals.store(refusals, Ordering::SeqCst);

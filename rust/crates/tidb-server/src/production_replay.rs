@@ -497,6 +497,10 @@ fn replay_topics() {
     let Ok(topics) = std::env::var("INTEGRATION_TOPIC") else {
         return;
     };
+    // The recordings come from Go's `make server` binary, built without the
+    // `intest` tag; this test binary has it (one test feature set), so the
+    // process takes the untagged behavior before it boots a store.
+    tidb_intest::set_in_test(false);
     for topic in topics
         .split(',')
         .map(str::trim)

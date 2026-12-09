@@ -350,7 +350,7 @@ impl SqlKiller {
         self.inject_random_panic();
 
         if let Some(fn_alive) = self.alive_probe() {
-            let check_dur = if intest::IN_TEST {
+            let check_dur = if intest::in_test() {
                 Duration::from_millis(1)
             } else {
                 Duration::from_secs(1)

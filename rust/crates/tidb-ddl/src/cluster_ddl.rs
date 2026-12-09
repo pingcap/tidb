@@ -3277,7 +3277,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         // the job in place (for example rewriting RawArgs to simulate an
         // older DDL owner) without rewriting its bytes. Re-encoding captures
         // that effective entry baseline (741a24acaf2).
-        if bytes.is_empty() || tidb_intest::IN_TEST {
+        if bytes.is_empty() || tidb_intest::in_test() {
             active.job.clone().encode(false).map_err(|error| DdlPlanError::Encode(error.to_string()))?
         } else {
             bytes
@@ -6613,7 +6613,7 @@ fn append_schema_change_mutations(
     // existing test cases that expect events to be delivered through
     // channels. In production, DDL events are handled by the notifier system
     // instead."
-    if tidb_intest::IN_TEST {
+    if tidb_intest::in_test() {
         if let Some(ch) = txn.session().pool.ddl_event_ch() {
             for (_, event) in events {
                 // Try sending the event to the channel with a backoff strategy

@@ -37,7 +37,7 @@ impl Drop for TtlJobManagerGuard {
     fn drop(&mut self) {
         tidb_logutil::bg_logger().info("stopping ttlJobManager", &[]);
         self.manager.stop();
-        let timeout = if tidb_intest::IN_TEST {
+        let timeout = if tidb_intest::in_test() {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(30)

@@ -344,7 +344,7 @@ where
     match result {
         Ok(result) => result,
         Err(payload)
-            if tidb_intest::IN_TEST
+            if tidb_intest::in_test()
                 && panic_text(payload.as_ref()).contains("assert failed") =>
         {
             resume_unwind(payload)
@@ -444,7 +444,7 @@ pub fn exec_rows_with_ctx<C: StatsSessionContext + ?Sized>(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout").is_some() {
         return Err(error("inject timeout error"));
     }
-    if tidb_intest::IN_TEST {
+    if tidb_intest::in_test() {
         if let Some(mock) = context.mock_restricted_sql_executor() {
             return mock.exec_restricted_sql(
                 &*STATS_CONTEXT,

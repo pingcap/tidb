@@ -46,7 +46,7 @@ impl NodeManager {
     pub(crate) fn new(server_id: &str) -> Self {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             fields.push(Field::new("server-id", Value::Str(server_id.to_owned())));
             logger = logger.with_fields(&fields);
         }

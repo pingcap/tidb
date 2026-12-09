@@ -163,7 +163,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         }
         // HACK: test binaries have no real RPC peer to broadcast to; dump
         // locally instead.
-        if tidb_intest::IN_TEST
+        if tidb_intest::in_test()
             && self.flush_analyze_stats_delta_for_test(column_task_tables, service)?
         {
             return Ok(());

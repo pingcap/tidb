@@ -840,7 +840,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         // Go `Server.Run`: the plaintext slow-query worker is independent of
         // tidb_redact_log. Tests start it explicitly when they exercise
         // slow-query cache behavior.
-        if !tidb_intest::IN_TEST {
+        if !tidb_intest::in_test() {
             tidb_executor::slow_query_cache::start_slow_query_cache();
         }
         // Go `Server.Run`: `s.health.Store(true)`.

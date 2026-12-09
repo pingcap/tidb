@@ -34,8 +34,35 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
-/// Whether this build is running with TiDB's `intest` behavior.
-pub const IN_TEST: bool = cfg!(any(feature = "intest", test));
+/// Go `intest.InTest`. Go fixes it with the `intest` build tag; here the
+/// same-named feature sets its initial value, and every test build of the
+/// workspace enables that feature (one test feature set, see
+/// `scripts/dev-unify.py`). The integration-corpus replay, which stands in
+/// for Go's non-intest `make server` binary, clears it with [`set_in_test`]
+/// before it boots anything.
+static IN_TEST: AtomicBool = AtomicBool::new(cfg!(any(feature = "intest", test)));
+
+/// Whether this process runs with TiDB's `intest` behavior.
+#[inline]
+#[must_use]
+pub fn in_test() -> bool {
+    IN_TEST.load(Ordering::Relaxed)
+}
+
+/// Gives this process the behavior of a binary built with (`true`) or
+/// without (`false`) Go's `intest` tag: [`in_test`] and the assertion
+/// switches take that build's values. Call it before anything reads them.
+pub fn set_in_test(in_test: bool) {
+    IN_TEST.store(in_test, Ordering::Relaxed);
+    let enabled = tagged_assertions() || *ENVIRONMENT_FAILPOINT_ENABLED;
+    ENABLE_ASSERT.store(enabled, Ordering::Relaxed);
+    ENABLE_INTERNAL_CHECK.store(enabled, Ordering::Relaxed);
+}
+
+/// Go's `intest || enableassert` build tags.
+fn tagged_assertions() -> bool {
+    in_test() || cfg!(feature = "enableassert")
+}
 
 static ENVIRONMENT_FAILPOINT_ENABLED: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("GO_FAILPOINTS").is_some_and(|value| {
@@ -48,23 +75,15 @@ static ENVIRONMENT_FAILPOINT_ENABLED: LazyLock<bool> = LazyLock::new(|| {
 });
 
 /// Whether ordinary assertions are enabled.
-pub static ENABLE_ASSERT: LazyLock<AtomicBool> = LazyLock::new(|| {
-    AtomicBool::new(
-        cfg!(any(feature = "intest", feature = "enableassert", test))
-            || *ENVIRONMENT_FAILPOINT_ENABLED,
-    )
-});
+pub static ENABLE_ASSERT: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(tagged_assertions() || *ENVIRONMENT_FAILPOINT_ENABLED));
 
 /// General runtime switch for internal checks.
-pub static ENABLE_INTERNAL_CHECK: LazyLock<AtomicBool> = LazyLock::new(|| {
-    AtomicBool::new(
-        cfg!(any(feature = "intest", feature = "enableassert", test))
-            || *ENVIRONMENT_FAILPOINT_ENABLED,
-    )
-});
+pub static ENABLE_INTERNAL_CHECK: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(tagged_assertions() || *ENVIRONMENT_FAILPOINT_ENABLED));
 
 fn assertions_enabled() -> bool {
-    if cfg!(any(feature = "intest", feature = "enableassert", test)) {
+    if tagged_assertions() {
         ENABLE_ASSERT.load(Ordering::Relaxed) || ENABLE_INTERNAL_CHECK.load(Ordering::Relaxed)
     } else {
         ENABLE_INTERNAL_CHECK.load(Ordering::Relaxed)
@@ -213,7 +232,7 @@ mod tests {
 
     #[test]
     fn TestAssert() {
-        const { assert!(IN_TEST) };
+        assert!(in_test());
 
         check(|| super::assert(true), None);
         check(|| super::assert(false), Some("assert failed"));

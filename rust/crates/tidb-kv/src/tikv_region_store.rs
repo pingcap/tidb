@@ -698,7 +698,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         let pd = self.store.store().pd_client();
         // Go `splitRawKeyRanges`' `tikv.NewBackofferWithVars(ctx, maxSleep,
         // nil)`: 20000ms, reduced to 500ms in test.
-        let max_sleep = if tidb_intest::IN_TEST { 500 } else { 20_000 };
+        let max_sleep = if tidb_intest::in_test() { 500 } else { 20_000 };
         let mut backoffer = tikv_client::retry::RetryBackoffer::new(
             tikv_client::async_util::Cancellation::default(),
             max_sleep,

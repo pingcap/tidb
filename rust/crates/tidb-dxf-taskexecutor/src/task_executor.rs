@@ -202,7 +202,7 @@ impl BaseTaskExecutor {
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
         let mut fields = vec![i64_field("task-id", task.base.id), str_field("task-key", task.base.key.clone())];
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             fields.push(str_field("server-id", param.exec_id.clone()));
         }
         let logger = tidb_logutil::err_verbose_logger().with_fields(&fields);

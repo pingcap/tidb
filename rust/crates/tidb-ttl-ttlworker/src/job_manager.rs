@@ -324,7 +324,7 @@ impl JobManager {
     ) -> Arc<Self> {
         let base = BaseWorker::new(());
         let mut logger = bg_logger().with_fields(&[field("ttl-worker", "job-manager")]);
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             // in test environment, in the same log there will be multiple ttl managers, so we need to distinguish them
             logger = logger.with_fields(&[field("ttl-worker", id)]);
         }
@@ -348,7 +348,7 @@ impl JobManager {
         // job manager's own owner key and leads by it.
         let mut leader_func = leader_func;
         let mut owner_manager: Option<Arc<dyn tidb_owner::Manager>> = None;
-        if tidb_extworkload::is_ttl_task_worker(ext_workload.as_deref()) && !tidb_intest::IN_TEST {
+        if tidb_extworkload::is_ttl_task_worker(ext_workload.as_deref()) && !tidb_intest::in_test() {
             if let Some(etcd_cli) = &etcd_cli {
                 let manager: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
                     tidb_owner::Context::background(),
@@ -648,7 +648,7 @@ impl JobManagerState {
         let (last_sync_time, last_sync_ver) = syncer.get_last_sync_info();
         let since_last_sync = now.sub(&last_sync_time);
         // in test, we can set the minSyncDuration to 1ms to boost the test speed
-        let min_sync_duration = if tidb_intest::IN_TEST { 1_000_000 } else { 5 * tidb_timer::go_time::SECOND };
+        let min_sync_duration = if tidb_intest::in_test() { 1_000_000 } else { 5 * tidb_timer::go_time::SECOND };
         if since_last_sync < min_sync_duration {
             // limit timer sync frequency by every 5 seconds
             return;

@@ -56,7 +56,7 @@ impl Balancer {
     /// Go `newBalancer`.
     pub(crate) fn new(param: Param) -> Self {
         let mut logger = tidb_logutil::err_verbose_logger();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             logger = logger.with_fields(&[Field::new("server-id", Value::Str(param.server_id.clone()))]);
         }
         Self { param, logger, curr_used_slots: Mutex::new(HashMap::new()), actual_used_slots: Mutex::new(None) }

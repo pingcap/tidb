@@ -335,7 +335,7 @@ impl GcWorker {
             has_finished_first_gc_job: false,
             done_tx,
             done_rx,
-            in_test: tidb_intest::IN_TEST,
+            in_test: tidb_intest::in_test(),
         }
     }
 

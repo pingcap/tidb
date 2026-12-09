@@ -293,7 +293,7 @@ pub trait SqlBindExec:
                       query_sample_text, charset, collation, plan_hint, plan_digest";
         let literal = plan_digest.replace('\\', "\\\\").replace('\'', "\\'");
         // Go reads this node's tables under `intest.InTest`.
-        let prefix = if tidb_intest::IN_TEST { "" } else { "cluster_" };
+        let prefix = if tidb_intest::in_test() { "" } else { "cluster_" };
         let sql = format!(
             "select {fields} from information_schema.{prefix}tidb_statements_stats \
              where plan_digest = '{literal}' union distinct \

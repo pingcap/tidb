@@ -71,7 +71,7 @@ impl Manager {
     pub fn new(ctx: &Context, id: &str, task_table: Arc<dyn TaskTable>, resource: NodeResource) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             fields.push(str_field("server-id", id));
             logger = logger.with_fields(&fields);
         }

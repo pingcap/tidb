@@ -2739,7 +2739,7 @@ pub fn global_system_variable_initial_value(def: &SysVarDef) -> String {
         tidb_vardef::global_sysvar_initial::GlobalSysvarEnvironment {
             store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
                 == tidb_config::store::STORE_TYPE_TIKV,
-            in_test: tidb_intest::IN_TEST,
+            in_test: tidb_intest::in_test(),
             next_gen: tidb_config_kerneltype::is_next_gen(),
         },
     )

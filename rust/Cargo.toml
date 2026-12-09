@@ -6,6 +6,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/tidb-dev-unify",
     "crates/tidb-metering-sdk",
     "crates/tidb-oss-sdk",
     "crates/tidb-aws-sdk",

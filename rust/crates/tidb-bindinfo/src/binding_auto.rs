@@ -351,7 +351,7 @@ fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> R
         return Ok(None);
     }
     // Tests need not read the cluster table.
-    let stmt_stats_table = if tidb_intest::IN_TEST {
+    let stmt_stats_table = if tidb_intest::in_test() {
         "information_schema.tidb_statements_stats"
     } else {
         "information_schema.cluster_tidb_statements_stats"

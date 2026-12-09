@@ -471,7 +471,7 @@ fn global_config() -> &'static RwLock<Arc<Config>> {
 /// Go `initByLDFlags`: nextgen tests start with a valid SYSTEM configuration.
 fn initial_global_config() -> Config {
     let mut config = new_config();
-    if tidb_intest::IN_TEST && tidb_config_kerneltype::is_next_gen() {
+    if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() {
         config.keyspace_name = "SYSTEM".to_owned();
     }
     config
@@ -1178,7 +1178,7 @@ mod tests {
             init_by_ld_flags(edition, flag);
 
             assert_eq!(get_global_config().keyspace_name,
-                if tidb_intest::IN_TEST && tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" });
+                if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" });
             assert!(new_config().keyspace_name.is_empty());
 
             assert_eq!(get_global_config().enable_telemetry, enable_telemetry);
