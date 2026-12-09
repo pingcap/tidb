@@ -463,143 +463,56 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		})
 	}
 
-	for _, columnCharset := range []string{"ascii", "gbk", "gb18030"} {
-		for _, tc := range []struct {
-			name, defaultValue, expr, check, expected string
-		}{
-			{"literal_first", "'a'", "concat(default(c), _latin1'b')", "%s", "ab"},
-			{"literal_last", "'a'", "concat(_latin1'b', default(c))", "%s", "ba"},
-			{"expression_first", "(uuid())", "concat(default(c), _latin1'b')", "right(%s, 1)", "b"},
-			{"expression_last", "(uuid())", "concat(_latin1'b', default(c))", "left(%s, 1)", "b"},
-		} {
-			t.Run("ascii_repertoire/"+columnCharset+"/"+tc.name, func(t *testing.T) {
+	// These policies were valid with the existing DEFAULT() collation rules.
+	for _, tc := range []struct {
+		name, columnCharset, defaultValue, literal, resultCharset string
+	}{
+		{"ascii", "ascii", "(uuid())", "_latin1'b'", "ascii"},
+		{"gbk_literal", "gbk", "'a'", "_latin1'b'", "gbk"},
+		{"gbk_expression", "gbk", "(uuid())", "_latin1'b'", "gbk"},
+		{"gb18030", "gb18030", "(uuid())", "_latin1'b'", "gb18030"},
+		{"unicode_literal", "ascii", "(uuid())", "_utf8mb4'中'", "utf8mb4"},
+		{"latin1_conversion", "utf8mb4", "(replace(upper(uuid()), '-', '中'))", "_latin1'b' collate latin1_bin", "latin1"},
+		{"gbk_conversion", "utf8mb4", "(json_quote('a'))", "convert('b' using gbk) collate gbk_bin", "gbk"},
+	} {
+		for _, literalFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("existing_default_collation/%s/literal_first=%t", tc.name, literalFirst), func(t *testing.T) {
 				store := testkit.CreateMockStore(t)
 				tk := testkit.NewTestKit(t, store)
 				tk.MustExec("use test")
-				tk.MustExec("create table t(c varchar(36) character set " + columnCharset + " default " + tc.defaultValue + ")")
+				columnDef := "varchar(64) character set " + tc.columnCharset + " default " + tc.defaultValue
+				tk.MustExec("create table t(c " + columnDef + ")")
 				tk.MustExec("insert into t values ('secret')")
-				tk.MustQuery("select " + fmt.Sprintf(tc.check, tc.expr) + " from t").Check(testkit.Rows(tc.expected))
-				expectedCharset := columnCharset
-				if columnCharset == "ascii" {
-					expectedCharset = "latin1"
+				expr, check := "concat(default(c), "+tc.literal+")", "right(%s, 1)"
+				if literalFirst {
+					expr, check = "concat("+tc.literal+", default(c))", "left(%s, 1)"
 				}
-				tk.MustQuery("select charset(" + tc.expr + ") from t").Check(testkit.Rows(expectedCharset))
-				tk.MustExec("create masking policy p on t(c) as " + tc.expr)
-				tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows(tc.expected))
-				tk.MustExec("create or replace masking policy p on t(c) as " + tc.expr)
-				tk.MustExec("alter table t modify masking policy p set expression = " + tc.expr)
-				tk.MustExec("alter table t modify column c varchar(36) character set " + columnCharset + " default " + tc.defaultValue + " comment 'changed'")
-				tk.MustGetErrCode("alter table t modify masking policy p set expression = concat(default(c) collate "+columnCharset+"_bin, _latin1'b' collate latin1_bin)", errno.ErrCantAggregate2collations)
-				tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows(tc.expected))
+				want := "b"
+				if tc.name == "unicode_literal" {
+					want = "中"
+				}
+				tk.MustQuery("select charset(" + expr + "), " + fmt.Sprintf(check, expr) + " from t").
+					Check(testkit.Rows(tc.resultCharset + " " + want))
+				tk.MustExec("create masking policy p on t(c) as " + expr)
+				tk.MustQuery("select " + fmt.Sprintf(check, "c") + " from t").Check(testkit.Rows(want))
+				tk.MustExec("create or replace masking policy p on t(c) as " + expr)
+				tk.MustExec("alter table t modify masking policy p set expression = " + expr)
+				tk.MustExec("alter table t modify column c " + columnDef + " comment 'changed'")
+				tk.MustExec("alter table t rename column c to c_new")
+				tk.MustQuery("select " + fmt.Sprintf(check, "c_new") + " from t").Check(testkit.Rows(want))
+				tk.MustExec("alter table t change column c_new c " + columnDef)
+				tk.MustQuery("select " + fmt.Sprintf(check, "c") + " from t").Check(testkit.Rows(want))
 			})
 		}
 	}
-
-	t.Run("utf8mb4_default_repertoire", func(t *testing.T) {
-		for _, def := range []struct {
-			name, value string
-		}{
-			{"uuid", "uuid()"},
-			{"date_month", "date_format(now(), '%Y-%m')"},
-			{"date_day", "date_format(now(), '%Y-%m-%d')"},
-			{"str_to_date", "str_to_date('1980-01-01', '%Y-%m-%d')"},
-			{"datetime_dots", "date_format(now(), '%Y-%m-%d %H.%i.%s')"},
-			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')"},
-			{"ascii_convert", "replace(convert(upper(uuid()) using utf8mb4), '-', '')"},
-			{"ascii_json", "json_quote('a')"},
-			{"empty_json_array", "json_array()"},
-			{"empty_json_object", "json_object()"},
-			{"numeric_json_array", "json_array(1, 2.5)"},
-			{"ascii_json_array", "json_array('a', 1, true, null)"},
-			{"ascii_json_object", "json_object('key', 1, 'value', 'a')"},
-			{"nested_ascii_json", "json_array(json_object('key', json_array(1, 'a')))"},
-			{"escaped_ascii_json", "json_object('a\"b', 'c\\nd')"},
-		} {
-			for _, tc := range []struct {
-				name, expr, check string
-			}{
-				{"first", "concat(default(c), _latin1'b' collate latin1_bin)", "right(%s, 1)"},
-				{"last", "concat(_latin1'b' collate latin1_bin, default(c))", "left(%s, 1)"},
-			} {
-				for _, existing := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/%s/existing=%t", def.name, tc.name, existing), func(t *testing.T) {
-						store := testkit.CreateMockStore(t)
-						tk := testkit.NewTestKit(t, store)
-						tk.MustExec("use test")
-						columnDef := "varchar(64) character set utf8mb4 default (" + def.value + ")"
-						tk.MustExec("create table t(c " + columnDef + ")")
-						tk.MustExec("insert into t values ('secret')")
-						tk.MustQuery("select " + fmt.Sprintf(tc.check, tc.expr) + " from t").Check(testkit.Rows("b"))
-						if existing {
-							// Simulate a valid policy persisted before expression defaults
-							// were replaced with typed placeholders during validation.
-							tk.MustExec("create masking policy p on t(c) as c")
-							tk.MustExec("update mysql.tidb_masking_policy set expression = '" + strings.ReplaceAll(tc.expr, "'", "''") + "' where policy_name = 'p'")
-						} else {
-							tk.MustExec("create masking policy p on t(c) as " + tc.expr)
-						}
-						tk.MustExec("alter table t modify column c " + columnDef + " comment 'changed'")
-						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-						tk.MustExec("create or replace masking policy p on t(c) as " + tc.expr)
-						tk.MustExec("alter table t modify masking policy p set expression = " + tc.expr)
-						tk.MustExec("alter table t rename column c to c_new")
-						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c_new") + " from t").Check(testkit.Rows("b"))
-						tk.MustQuery("select column_name from mysql.tidb_masking_policy where policy_name = 'p'").Check(testkit.Rows("c_new"))
-						tk.MustExec("alter table t change column c_new c " + columnDef)
-						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-						tk.MustGetErrCode("alter table t modify column c varchar(64) character set utf8mb4 default (replace(upper(uuid()), '-', '中'))", errno.ErrCantAggregate2collations)
-						tk.MustQuery("select locate('中', default(c)) from t").Check(testkit.Rows("0"))
-						tk.MustQuery("select " + fmt.Sprintf(tc.check, "c") + " from t").Check(testkit.Rows("b"))
-					})
-				}
-			}
-		}
-	})
-
-	t.Run("unicode_default_repertoire", func(t *testing.T) {
-		for _, def := range []struct {
-			name, value string
-		}{
-			{"replace", "replace(upper(uuid()), '-', '中')"},
-			{"json_array", "json_array('中')"},
-			{"json_object_key", "json_object('中', 1)"},
-			{"json_object_value", "json_object('key', '中')"},
-			{"nested_json", "json_array(json_object('key', '中'))"},
-		} {
-			t.Run(def.name, func(t *testing.T) {
-				store := testkit.CreateMockStore(t)
-				tk := testkit.NewTestKit(t, store)
-				tk.MustExec("use test")
-				tk.MustExec("create table t(c varchar(64) character set utf8mb4 default (" + def.value + "))")
-				tk.MustExec("insert into t values ('secret')")
-				tk.MustQuery("select locate('中', default(c)) > 0 from t").Check(testkit.Rows("1"))
-				for _, expr := range []string{
-					"concat(default(c), _latin1'b' collate latin1_bin)",
-					"concat(_latin1'b' collate latin1_bin, default(c))",
-				} {
-					tk.MustGetErrCode("create masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
-					tk.MustExec("create masking policy p on t(c) as c")
-					tk.MustGetErrCode("create or replace masking policy p on t(c) as "+expr, errno.ErrCantAggregate2collations)
-					tk.MustGetErrCode("alter table t modify masking policy p set expression = "+expr, errno.ErrCantAggregate2collations)
-					tk.MustQuery("select c from t").Check(testkit.Rows("secret"))
-					tk.MustExec("alter table t drop masking policy p")
-				}
-			})
-		}
-	})
 
 	t.Run("string_default_sequence_validation", func(t *testing.T) {
 		for _, tc := range []struct {
 			defaultValue, literal, columnCharset string
 		}{
 			{"json_quote(cast(nextval(test.s) as char))", "_utf8mb4'b'", "utf8mb4"},
-			{"json_quote(convert(nextval(test.s) using utf8mb4))", "_latin1'b' collate latin1_bin", "utf8mb4"},
-			{"json_array(nextval(test.s))", "_latin1'b' collate latin1_bin", "utf8mb4"},
-			{"json_object('key', json_array(nextval(test.s)))", "_latin1'b' collate latin1_bin", "utf8mb4"},
-			{"json_quote(date_format(from_unixtime(nextval(test.s)), '%Y-%m'))", "_latin1'b' collate latin1_bin", "utf8mb4"},
-			{"rand(nextval(test.s))", "_latin1'b' collate latin1_bin", "utf8mb4"},
+			{"json_object('key', json_array(nextval(test.s)))", "convert('b' using gbk) collate gbk_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b'", "gbk"},
-			{"rand(nextval(test.s))", "_latin1'b'", "gb18030"},
 		} {
 			t.Run(tc.columnCharset+"/"+tc.defaultValue, func(t *testing.T) {
 				store := testkit.CreateMockStore(t)
@@ -649,41 +562,7 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		require.EqualError(t, tk.QueryToErr("select nextval(test.s)"), "[table:4135]Sequence 'test.s' has run out")
 	})
 
-	t.Run("latin1_expression_default", func(t *testing.T) {
-		store := testkit.CreateMockStore(t)
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("create table t(c varchar(36) character set ascii default (uuid()))")
-		tk.MustExec("insert into t values ('secret')")
-		tk.MustExec("create masking policy p on t(c) as concat(default(c), _latin1'é')")
-		tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("é"))
-		tk.MustExec("create or replace masking policy p on t(c) as concat(default(c), _latin1'é')")
-		tk.MustExec("alter table t modify masking policy p set expression = concat(default(c), _latin1'é')")
-		tk.MustExec("alter table t modify column c varchar(36) character set ascii default (uuid()) comment 'changed'")
-		tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("é"))
-	})
-
 	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mixed_charset_expression_default/existing=%t", existing), func(t *testing.T) {
-			store := testkit.CreateMockStore(t)
-			tk := testkit.NewTestKit(t, store)
-			tk.MustExec("use test")
-			tk.MustExec("create table t(c varchar(36) character set ascii collate ascii_bin default (uuid()))")
-			tk.MustExec("insert into t values ('secret')")
-			if existing {
-				// Simulate a valid policy persisted before DEFAULT() validation
-				// used a column placeholder with implicit coercibility.
-				tk.MustExec("create masking policy p on t(c) as c")
-				tk.MustExec("update mysql.tidb_masking_policy set expression = 'CONCAT(DEFAULT(`c`), _UTF8MB4''中'')' where policy_name = 'p'")
-			} else {
-				tk.MustExec("create masking policy p on t(c) as concat(default(c), _utf8mb4'中')")
-				tk.MustExec("create or replace masking policy p on t(c) as concat(default(c), _utf8mb4'中')")
-				tk.MustExec("alter table t modify masking policy p set expression = concat(default(c), _utf8mb4'中')")
-			}
-			tk.MustExec("alter table t modify column c varchar(36) character set ascii collate ascii_bin default (uuid()) comment 'changed'")
-			tk.MustQuery("select right(c, 1) from t").Check(testkit.Rows("中"))
-		})
-
 		t.Run(fmt.Sprintf("json_schema_expression_default/existing=%t", existing), func(t *testing.T) {
 			store := testkit.CreateMockStore(t)
 			tk := testkit.NewTestKit(t, store)

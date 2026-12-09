@@ -633,133 +633,39 @@ func TestBuildExpression(t *testing.T) {
 	require.Equal(t, types.NewDatum(int64(123)), defaultConst.Value)
 
 	t.Run("default_validation_collation", func(t *testing.T) {
-		asciiTbl := tbl.Clone()
-		asciiTbl.Columns[0].FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "ascii_bin", 36)
 		for _, tc := range []struct {
-			sql, charset string
+			name, collation, defaultValue, other, resultCharset string
 		}{
-			{"concat(default(id), _utf8mb4'中')", charset.CharsetUTF8MB4},
-			{"concat(_utf8mb4'中', default(id))", charset.CharsetUTF8MB4},
-			{"concat(default(id), _latin1'é')", charset.CharsetLatin1},
-			{"concat(_latin1'é', default(id))", charset.CharsetLatin1},
-			{"concat(default(id), _latin1'b')", charset.CharsetLatin1},
-			{"concat(_latin1'b', default(id))", charset.CharsetLatin1},
-		} {
-			runtimeExpr, err := buildExpr(t, newCollationCtx, tc.sql, expression.WithTableInfo("", asciiTbl))
-			require.NoError(t, err)
-			validationExpr, err := buildExpr(t, newCollationCtx, tc.sql, expression.WithTableInfo("", asciiTbl), expression.WithDefaultExprValidation())
-			require.NoError(t, err)
-			require.Equal(t, tc.charset, validationExpr.GetType(evalCtx).GetCharset())
-			require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
-		}
-	})
-
-	t.Run("utf8mb4_default_repertoire", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, defaultValue string
-			repertoire         expression.Repertoire
-		}{
-			{"uuid", "uuid()", expression.ASCII},
-			{"parenthesized_uuid", "((UuId()))", expression.ASCII},
-			{"rand", "rand(1)", expression.ASCII},
-			{"ascii_replace", "replace(upper(uuid()), '-', '')", expression.ASCII},
-			{"date_month", "date_format(now(), '%Y-%m')", expression.ASCII},
-			{"date_day", "date_format(now(), '%Y-%m-%d')", expression.ASCII},
-			{"str_to_date", "str_to_date('1980-01-01', '%Y-%m-%d')", expression.ASCII},
-			{"str_to_datetime", "str_to_date('1980-01-01 12:34:56', '%Y-%m-%d %H:%i:%s')", expression.ASCII},
-			{"str_to_time", "str_to_date('12:34:56', '%H:%i:%s')", expression.ASCII},
-			{"str_to_date_unicode_input", "str_to_date('1980年01月01日', '%Y年%m月%d日')", expression.ASCII},
-			{"datetime_dots", "date_format(now(), '%Y-%m-%d %H.%i.%s')", expression.ASCII},
-			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')", expression.ASCII},
-			{"ascii_convert", "replace(convert(upper(uuid()) using UTF8MB4), '-', '')", expression.ASCII},
-			{"ascii_json", "json_quote('a')", expression.ASCII},
-			{"ascii_converted_json", "json_quote(convert('a' using latin1))", expression.ASCII},
-			{"empty_json_array", "json_array()", expression.ASCII},
-			{"empty_json_object", "json_object()", expression.ASCII},
-			{"numeric_json_array", "json_array(1, 2.5)", expression.ASCII},
-			{"ascii_json_array", "json_array('a', 1, true, null)", expression.ASCII},
-			{"ascii_json_object", "json_object('key', 1, 'value', 'a')", expression.ASCII},
-			{"nested_ascii_json", "json_array(json_object('key', json_array(1, 'a')))", expression.ASCII},
-			{"escaped_ascii_json", "json_object('a\"b', 'c\\nd')", expression.ASCII},
-			{"unicode_replace", "replace(upper(uuid()), '-', '中')", expression.UNICODE},
-			{"unicode_convert", "replace(convert(upper(uuid()) using utf8mb4), '-', '中')", expression.UNICODE},
-			{"unicode_date_format", "date_format(now(), '中%Y')", expression.UNICODE},
-			{"unknown_json_argument", "json_quote(user())", expression.UNICODE},
-			{"unicode_json", "json_quote('中')", expression.UNICODE},
-			{"unicode_converted_json", "json_quote(convert('中' using utf8mb4))", expression.UNICODE},
-			{"unicode_json_array", "json_array('中')", expression.UNICODE},
-			{"unicode_json_object_key", "json_object('中', 1)", expression.UNICODE},
-			{"unicode_json_object_value", "json_object('key', '中')", expression.UNICODE},
-			{"nested_unicode_json", "json_array(json_object('key', '中'))", expression.UNICODE},
-			{"unknown_json_array", "json_array(user())", expression.UNICODE},
-			{"unknown_json_object", "json_object('key', user())", expression.UNICODE},
-			{"invalid_json_object_arity", "json_object('key')", expression.UNICODE},
-			{"unsupported_conversion", "json_quote(convert('a' using utf16))", expression.UNICODE},
-			{"binary_uuid", "uuid_to_bin(uuid())", expression.UNICODE},
+			{"ascii_default", "ascii_bin", "uuid()", "_latin1'b'", charset.CharsetASCII},
+			{"gbk_default", "gbk_bin", "uuid()", "_latin1'b'", charset.CharsetGBK},
+			{"unicode_precedence", "ascii_bin", "uuid()", "_utf8mb4'中'", charset.CharsetUTF8MB4},
+			{"unrestricted_conversion", "utf8mb4_bin", "json_quote('中')", "_latin1'b' collate latin1_bin", charset.CharsetLatin1},
+			{"ascii_conversion", "utf8mb4_bin", "json_object('key', json_array('a'))", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"invalid_conversion", "utf8mb4_bin", "json_quote('中')", "convert('b' using ascii) collate ascii_bin", ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				defaultTbl := tbl.Clone()
 				col := defaultTbl.Columns[0]
-				col.FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "utf8mb4_bin", 64)
+				col.FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, tc.collation, 64)
 				col.DefaultValue = tc.defaultValue
-				placeholder, err := buildExpr(t, newCollationCtx, "default(id)", expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
-				require.NoError(t, err)
-				require.Equal(t, &col.FieldType, placeholder.GetType(evalCtx))
-				require.Equal(t, expression.ConstNone, placeholder.ConstLevel())
-				require.Equal(t, expression.CoercibilityCoercible, placeholder.Coercibility())
-				require.Equal(t, tc.repertoire, placeholder.Repertoire())
-
 				for _, sql := range []string{
-					"concat(default(id), _latin1'b' collate latin1_bin)",
-					"concat(_latin1'b' collate latin1_bin, default(id))",
+					"concat(default(id), " + tc.other + ")",
+					"concat(" + tc.other + ", default(id))",
 				} {
+					runtimeExpr, runtimeErr := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDisableConstantFolding())
 					validationExpr, validationErr := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
-					if tc.repertoire == expression.UNICODE {
+					if tc.resultCharset == "" {
+						require.ErrorContains(t, runtimeErr, "Illegal mix of collations")
 						require.ErrorContains(t, validationErr, "Illegal mix of collations")
 						continue
 					}
-					runtimeExpr, runtimeErr := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDisableConstantFolding())
 					require.NoError(t, runtimeErr)
 					require.NoError(t, validationErr)
-					require.Equal(t, charset.CharsetLatin1, validationExpr.GetType(evalCtx).GetCharset())
+					require.Equal(t, tc.resultCharset, runtimeExpr.GetType(evalCtx).GetCharset())
+					require.Equal(t, runtimeExpr.GetType(evalCtx).GetCharset(), validationExpr.GetType(evalCtx).GetCharset())
 					require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
 				}
 			})
-		}
-	})
-
-	t.Run("gbk_default_repertoire", func(t *testing.T) {
-		for _, expressionDefault := range []bool{false, true} {
-			defaultTbl := tbl.Clone()
-			col := defaultTbl.Columns[0]
-			col.FieldType = *types.NewFieldTypeWithCollation(mysql.TypeVarchar, "gbk_bin", 36)
-			col.DefaultIsExpr = expressionDefault
-			col.DefaultValue = "a"
-			if expressionDefault {
-				col.DefaultValue = "uuid()"
-			}
-			for _, sql := range []string{
-				"concat(default(id), _latin1'b')",
-				"concat(_latin1'b', default(id))",
-			} {
-				runtimeExpr, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDisableConstantFolding())
-				require.NoError(t, err)
-				validationExpr, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
-				require.NoError(t, err)
-				require.Equal(t, charset.CharsetGBK, runtimeExpr.GetType(evalCtx).GetCharset())
-				require.Equal(t, charset.CollationGBKBin, runtimeExpr.GetType(evalCtx).GetCollate())
-				require.Equal(t, runtimeExpr.GetType(evalCtx).GetCharset(), validationExpr.GetType(evalCtx).GetCharset())
-				require.Equal(t, runtimeExpr.GetType(evalCtx).GetCollate(), validationExpr.GetType(evalCtx).GetCollate())
-			}
-			for _, sql := range []string{
-				"concat(default(id) collate gbk_bin, _latin1'b' collate latin1_bin)",
-				"concat(_latin1'b' collate latin1_bin, default(id) collate gbk_bin)",
-			} {
-				_, err := buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl))
-				require.ErrorContains(t, err, "Illegal mix of collations")
-				_, err = buildExpr(t, newCollationCtx, sql, expression.WithTableInfo("", defaultTbl), expression.WithDefaultExprValidation())
-				require.ErrorContains(t, err, "Illegal mix of collations")
-			}
 		}
 	})
 

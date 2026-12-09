@@ -427,6 +427,15 @@ func safeConvert(ctx BuildContext, ec *ExprCollation, args ...Expression) bool {
 			continue
 		}
 
+		if col, ok := arg.(*Column); ok && col.isDefaultExprValidation {
+			// DEFAULT() constants are checked after the collation is chosen.
+			// ASCII fits the destination, and the latin1 encoding accepts all
+			// byte sequences. Neither check needs the actual default value.
+			if col.repertoire == ASCII || ec.Charset == charset.CharsetLatin1 {
+				continue
+			}
+		}
+
 		if c, ok := arg.(*Constant); ok {
 			str, isNull, err := c.EvalString(ctx.GetEvalCtx(), chunk.Row{})
 			if err != nil {
@@ -520,19 +529,6 @@ func inferCollation(ctx EvalContext, exprs ...Expression) *ExprCollation {
 				} else if repertoire != ASCII && arg.Repertoire() == ASCII {
 					repertoire |= arg.Repertoire()
 					continue
-				} else if coercibility != CoercibilityExplicit && repertoire == ASCII && arg.Repertoire() == ASCII {
-					dstInfo, dstErr := charset.GetCharsetInfo(dstCharset)
-					argInfo, argErr := charset.GetCharsetInfo(argCharset)
-					if dstErr == nil && argErr == nil {
-						// Both ASCII values fit either supported charset. Prefer the
-						// larger character width as a tie-breaker (GBK over latin1),
-						// and any other charset over ascii when widths are equal.
-						if dstCharset == charset.CharsetASCII || argInfo.Maxlen > dstInfo.Maxlen {
-							dstCharset, dstCollation = argCharset, argCollation
-						}
-						repertoire |= arg.Repertoire()
-						continue
-					}
 				}
 			case coercibility > arg.Coercibility():
 				if repertoire == ASCII || coercibility >= CoercibilitySysconst || isUnicodeCollation(argCharset) {

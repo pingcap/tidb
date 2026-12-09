@@ -3725,27 +3725,17 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		// Treat the default as an unknown typed input. Even without constant
 		// folding, function construction can inspect or simplify constants.
 		// Evaluating the real default could consume a sequence value.
-		val = &expression.Column{
-			ID:       col.ID,
-			UniqueID: er.sctx.AllocPlanColumnID(),
-			RetType:  col.FieldType.Clone(),
-		}
-		if col.FieldType.EvalType() == types.ETString {
-			// DEFAULT() yields a constant at runtime. Preserve its coercibility
-			// so validation derives the same collation without evaluating it.
-			val.SetCoercibility(expression.CoercibilityCoercible)
-			// A UTF8MB4 column can still have an ASCII-only default, such as
-			// UUID(). Prove that range from syntax without building functions
-			// or evaluating their arguments; otherwise keep the column's range.
+		ascii := col.GetCharset() == charset.CharsetASCII
+		if !ascii && col.FieldType.EvalType() == types.ETString {
+			// Prove safe conversion of ASCII defaults without evaluating them.
 			if defaultValue, ok := col.GetDefaultValue().(string); ok {
 				// #nosec G202: default here is parsed as SQL AST for character-range inference, not executed against storage.
 				stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
 				selectStmt, ok := stmt.(*ast.SelectStmt)
-				if err == nil && ok && len(selectStmt.Fields.Fields) == 1 && defaultExprHasASCIIRepertoire(selectStmt.Fields.Fields[0].Expr) {
-					val.SetRepertoire(expression.ASCII)
-				}
+				ascii = err == nil && ok && len(selectStmt.Fields.Fields) == 1 && defaultExprHasASCIIRepertoire(selectStmt.Fields.Fields[0].Expr)
 			}
 		}
+		val = expression.NewDefaultExprValidationColumn(col.ID, er.sctx.AllocPlanColumnID(), &col.FieldType, ascii)
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
 		if err != nil {
@@ -3769,11 +3759,6 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 	}
 	if er.err != nil {
 		return
-	}
-	if c, ok := val.(*expression.Constant); ok && c.RetType.EvalType() == types.ETString {
-		// Match literal strings when inferring collations from the already
-		// evaluated default, without evaluating validation placeholders.
-		initConstantRepertoire(er.sctx.GetEvalCtx(), c)
 	}
 	er.ctxStackAppend(val, types.EmptyName)
 }

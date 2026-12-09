@@ -308,9 +308,24 @@ type Column struct {
 	// from `[not] in (subq)`.
 	InOperand bool
 
+	isDefaultExprValidation bool
+
 	collationInfo
 
 	CorrelatedColUniqueID int64
+}
+
+// NewDefaultExprValidationColumn represents an unevaluated DEFAULT() value
+// during validation. ASCII is recorded only as proof of safe conversion.
+func NewDefaultExprValidationColumn(id, uniqueID int64, tp *types.FieldType, ascii bool) *Column {
+	col := &Column{ID: id, UniqueID: uniqueID, RetType: tp.Clone(), isDefaultExprValidation: true}
+	if tp.EvalType() == types.ETString {
+		col.SetCoercibility(CoercibilityCoercible)
+	}
+	if ascii {
+		col.SetRepertoire(ASCII)
+	}
+	return col
 }
 
 // SafeToShareAcrossSession returns if the function can be shared across different sessions.
@@ -539,6 +554,9 @@ func (col *Column) Hash64(h base.Hasher) {
 	h.HashBool(col.InOperand)
 	col.collationInfo.Hash64(h)
 	h.HashInt64(col.CorrelatedColUniqueID)
+	if col.isDefaultExprValidation {
+		h.HashBool(true)
+	}
 }
 
 // Equals implements HashEquals.<1st> interface.
@@ -565,6 +583,7 @@ func (col *Column) Equals(other any) bool {
 		col.IsHidden == col2.IsHidden &&
 		col.IsPrefix == col2.IsPrefix &&
 		col.InOperand == col2.InOperand &&
+		col.isDefaultExprValidation == col2.isDefaultExprValidation &&
 		col.collationInfo.Equals(&col2.collationInfo) &&
 		col.CorrelatedColUniqueID == col2.CorrelatedColUniqueID
 }
@@ -813,6 +832,11 @@ func (col *Column) Coercibility() Coercibility {
 
 // Repertoire returns the repertoire value which is used to check collations.
 func (col *Column) Repertoire() Repertoire {
+	if col.isDefaultExprValidation {
+		// A regular DEFAULT() constant has no repertoire set. Use the
+		// same input when selecting a collation for validation.
+		return 0
+	}
 	if col.repertoire != 0 {
 		return col.repertoire
 	}
