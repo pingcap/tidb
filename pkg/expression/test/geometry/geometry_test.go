@@ -194,10 +194,7 @@ func TestGeometryWKB(t *testing.T) {
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geometryfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 
-	// Bytes in MySQL's binary format long enough to hold a geometry must have a
-	// little-endian root, else ERROR 3055 comes first, in every function. MySQL 9.7.2 raises
-	// it in ST_AsText, ST_AsBinary and ST_SRID(g, srid), but reads such a value in ST_X,
-	// ST_Y, ST_SRID(g) and the SRID 0 setters.
+	// 13 bytes or more with a root not little-endian are ERROR 3055, as in MySQL 9.7.2.
 	wrongEndianess := sqlError{errno.ErrGISDataWrongEndianess, "HY000", "Geometry byte string must be little endian."}
 	for _, b := range []string{
 		"0x0000000000000000013FF00000000000004000000000000000", // POINT(1 2), big-endian
@@ -226,9 +223,8 @@ func TestGeometryWKB(t *testing.T) {
 		ST_GeometryFromWKB(NULL) IS NULL, ST_AsBinary(NULL) IS NULL, ST_AsWKB(NULL, 'x=1') IS NULL`).Check(testkit.Rows("1 1 1 1 1"))
 }
 
-// TestGeometryWKBAxisOrderAndSRID checks WKB's axis order and the SRID argument: on 4326 WKB
-// is latitude first unless axis-order says long-lat, and the stored value is longitude
-// first.
+// TestGeometryWKBAxisOrderAndSRID: on 4326, WKB is latitude first unless axis-order is
+// long-lat; the stored value is longitude first.
 func TestGeometryWKBAxisOrderAndSRID(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -253,6 +249,16 @@ func TestGeometryWKBAxisOrderAndSRID(t *testing.T) {
 		// Every ring of a polygon is checked, in order, at any depth.
 		"SELECT ST_GeomFromWKB(0x01070000000100000001060000000100000001030000000200000005000000000000000000000000000000000000000000000000000000000000000000244000000000000024400000000000002440000000000000244000000000000000000000000000000000000000000000000004000000000000000000F03F000000000000F03F000000000000F03F00000000000000400000000000C057400000000000000040000000000000F03F000000000000F03F, 4326)": {
 			errno.ErrLatitudeOutOfRange, "22S03", "Latitude 95.000000 is out of range in function st_geomfromwkb. It must be within [-90.000000, 90.000000]."},
+		// The first position out of range, longitude before latitude.
+		"SELECT ST_GeomFromWKB(0x010400000002000000010100000000000000000024400000000000006940010100000000000000000024400000000000C07240, 4326)": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 200.000000 is out of range in function st_geomfromwkb. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromWKB(0x01010000000000000000C057400000000000006940, 4326)": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 200.000000 is out of range in function st_geomfromwkb. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromWKB(0x01040000000200000001010000000000000000002440000000000000694001010000000000000000C057400000000000002440, 4326)": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 200.000000 is out of range in function st_geomfromwkb. It must be within (-180.000000, 180.000000]."},
+		// Malformed after a position out of range.
+		"SELECT ST_GeomFromWKB(0x0107000000020000000101000000000000000000244000000000000069400102000000010000000000000000000000000000000000000000, 4326)": {
+			errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."},
 		"SELECT ST_GeomFromWKB(" + p12 + ", -1)":         {errno.ErrDataOutOfRange, "22003", "SRID value is out of range in 'st_geomfromwkb'"},
 		"SELECT ST_GeomFromWKB(" + p12 + ", 4294967296)": {errno.ErrDataOutOfRange, "22003", "SRID value is out of range in 'st_geomfromwkb'"},
 		// MySQL has 3857 in its catalog, TiDB only 0 and 4326.
@@ -319,8 +325,7 @@ func TestGeometryOptions(t *testing.T) {
 	} {
 		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, '%s')", opts), want)
 	}
-	// Each function names itself, and the synonyms of ST_AsText and ST_AsBinary are named
-	// as those.
+	// Each spelling names itself, but ST_AsBinary is st_aswkb, as in MySQL.
 	for sql, fn := range map[string]string{
 		"SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":        "st_geomfromwkb",
 		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geometryfromwkb",
@@ -519,8 +524,8 @@ func TestGeometryOrdering(t *testing.T) {
 	tk.MustQuery("SELECT GROUP_CONCAT(id ORDER BY g, id) FROM m").Check(testkit.Rows("2,3,5,1,4,6"))
 }
 
-// nestedMultiPoint returns, in MySQL's binary format at SRID 0, depth-1 nested
-// GEOMETRYCOLLECTIONs, each holding the next, around a MULTIPOINT of n points.
+// nestedMultiPoint is a bare value at SRID 0: depth-1 nested GEOMETRYCOLLECTIONs around a
+// MULTIPOINT of n points.
 func nestedMultiPoint(depth, n int) []byte {
 	b := make([]byte, 4, 4+9*depth+21*n)
 	for range depth - 1 {
@@ -540,9 +545,8 @@ func nestedMultiPoint(depth, n int) []byte {
 	return b
 }
 
-// TestGeometryNestedValues checks that the functions take values whose collections nest
-// deep around much of their data, as MySQL 9.7.2 does, in time that grows with the value's
-// size, not its depth times its size.
+// TestGeometryNestedValues: deep nesting around much data, which MySQL 9.7.2 takes, costs
+// time linear in the value's size, not depth times size.
 func TestGeometryNestedValues(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

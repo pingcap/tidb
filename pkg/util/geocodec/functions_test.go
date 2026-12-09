@@ -226,6 +226,10 @@ func TestWKBPositions(t *testing.T) {
 	})
 	require.ErrorIs(t, err, stop)
 	require.Equal(t, []float64{1, 2, 0, 0, 10, 0}, seen)
+
+	malformed := collectionOf(TypeGeometryCollection, dimsXY, le(TypePoint, dimsXY, coords(1, 2)), line(dimsXY, 0, 0))
+	_, err = FromWKB(malformed, 4326, false, func(x, y float64) error { return stop })
+	require.ErrorIs(t, err, ErrInvalid)
 }
 
 func FuzzWKB(f *testing.F) {

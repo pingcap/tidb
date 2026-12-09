@@ -29,9 +29,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
-// WKT and WKB present a geographic SRS latitude first and the stored value is longitude
-// first, so they swap X and Y unless axis-order says otherwise. EWKB is longitude first.
-
 var (
 	_ functionClass = &stGeomFromWKBFunctionClass{}
 	_ functionClass = &stGeomFromEWKBFunctionClass{}
@@ -125,7 +122,8 @@ func evalAxisOrder(ctx EvalContext, fn string, arg Expression, row chunk.Row) (a
 	return order, false, err
 }
 
-// swapXY: WKT and WKB present a geographic SRS latitude first unless axis-order is long-lat.
+// swapXY: WKT and WKB are latitude first on a geographic SRS unless axis-order is long-lat;
+// the stored value and EWKB are longitude first.
 func swapXY(srid uint32, order axisOrder) bool {
 	return geosrs.Geographic(srid) && order != axisLongLat
 }
@@ -242,10 +240,8 @@ func (b *builtinStGeometryFromWKBSig) evalString(ctx EvalContext, row chunk.Row)
 	return evalGeomFromWKB(ctx, ast.StGeometryFromWKB, b.args, row)
 }
 
-// evalAsArgs returns the bare value and whether ST_AsBinary presents it with X and Y
-// swapped.
-func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) ([]byte, bool, bool, error) {
-	bare, isNull, err := evalBare(ctx, fn, args[0], row)
+func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) (bare []byte, swap, isNull bool, err error) {
+	bare, isNull, err = evalBare(ctx, fn, args[0], row)
 	if isNull || err != nil {
 		return nil, false, isNull, err
 	}
@@ -289,8 +285,8 @@ func (b *builtinStAsBinarySig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_AsBinary and ST_AsWKB, named st_aswkb in errors. An empty
-// geometry other than a GEOMETRYCOLLECTION is ERROR 3037.
+// evalString names both spellings st_aswkb in errors, as MySQL does. An empty geometry but a
+// GEOMETRYCOLLECTION is ERROR 3037: WKB has no form for it.
 func (b *builtinStAsBinarySig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsWKB
 	bare, swap, isNull, err := evalAsArgs(ctx, fn, b.args, row)

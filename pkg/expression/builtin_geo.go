@@ -121,8 +121,7 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
-// evalBare evaluates a geometry argument of fn into a bare value that CheckBare accepted: a
-// GEOMETRY value is stored, any other bytes are a bare value.
+// evalBare reads a GEOMETRY value as stored and other bytes as bare; the result passed CheckBare.
 func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
 	val, isNull, err := arg.EvalString(ctx, row)
 	if isNull || err != nil {
@@ -155,7 +154,7 @@ func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
 }
 
-// evalSRID evaluates an SRID argument, which must fit in 32 bits unsigned (ERROR 1690).
+// evalSRID: an SRID must fit in 32 bits unsigned, else ERROR 1690.
 func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32, bool, error) {
 	v, isNull, err := arg.EvalInt(ctx, row)
 	if isNull || err != nil {

@@ -6,7 +6,6 @@ go_library(
         "functions.go",
         "geocodec.go",
         "input.go",
-        "wkb.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/util/geocodec",
     visibility = ["//visibility:public"],
