@@ -11950,3 +11950,18 @@ fn partial_index_covers_its_not_null_condition() {
     check_rows!(rows, ["2", "3"]);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// Go `PhysicalTableSample` implements no `AccessObject`, so EXPLAIN prints
+/// none for it (gorun-master: `TableSample|1.00|root||`).
+#[test]
+fn table_sample_has_no_access_object() {
+    let mut session = Session::new();
+    session.run("create table ts1(a int primary key, b int)").unwrap();
+    assert_eq!(
+        row_text(session.run("explain format='brief' select * from ts1 tablesample regions()")),
+        [
+            ["Projection", "10000.00", "root", "", "test.ts1.a, test.ts1.b"],
+            ["└─TableSample", "1.00", "root", "", ""],
+        ]
+    );
+}

@@ -985,11 +985,9 @@ fn physical_access(
             access.indexes.extend(columnar_index_accesses(scan));
             Some(AccessObject::Scan(access))
         }
-        PhysicalPlan::TableSample(sample) => Some(AccessObject::Scan(table_access(
-            catalog,
-            sample.physical_table_id,
-            None,
-        ))),
+        // Go `PhysicalTableSample` is no `dataAccesser`: its access object
+        // is empty (gorun-master).
+        PhysicalPlan::TableSample(_) => None,
         PhysicalPlan::MemTable(scan) => Some(AccessObject::Scan(ScanAccessObject {
             database: scan.db_name.clone(),
             table: scan.table.read().name.original().to_owned(),
