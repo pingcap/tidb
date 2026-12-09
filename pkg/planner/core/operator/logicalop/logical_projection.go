@@ -518,7 +518,7 @@ func (p *LogicalProjection) buildSchemaByExprs(selfSchema *expression.Schema) *e
 	return schema
 }
 
-// TryToGetChildProp will check if this sort property can be pushed or not.
+// TryToGetChildProp translates required properties to the input of the projection.
 // When a sort column will be replaced by scalar function, we refuse it.
 // When a sort column will be replaced by a constant, we just remove it.
 func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (*property.PhysicalProperty, bool) {
@@ -530,6 +530,14 @@ func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (
 			return nil, false
 		}
 		newProp.SortItems = newSortItems
+	}
+
+	if prop.MPPPartitionTp == property.HashType {
+		for _, key := range prop.MPPPartitionCols {
+			if !key.IsProjectedUnchanged(p.Schema(), p.Exprs) {
+				return nil, false
+			}
+		}
 	}
 
 	// If PartialOrderInfo is present, check if it can be passed through this projection.
