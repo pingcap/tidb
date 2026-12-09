@@ -420,19 +420,35 @@ type RUV2Config struct {
 	// calculation outcomes; result reports total, SQL-type and per-engine RU consumption.
 	ReportMode string `toml:"report-mode" json:"report-mode"`
 
-	// Statement weights convert RU v2 raw work units to RU. They must be finite
-	// and non-negative; zero disables the corresponding charge. Their defaults
-	// are uncalibrated internal placeholders, not billing values.
+	// RUFormula contains the startup-only statement RU formulas.
+	RUFormula RUFormula `toml:"ru_formula" json:"-"`
+
+	// StmtWeights retains the legacy statement RU configuration. Statement RU
+	// calculation uses a formula calculator instead; these weights remain validated for compatibility.
 	ruv2.StmtWeights `toml:"stmt-weights" json:"stmt-weights"`
 
 	// DDLWeights convert DDL RU v2 byte units to RU.
 	DDLWeights ruv2.DDLWeights `toml:"ddl-weights" json:"ddl-weights"`
 }
 
+// RUFormula holds the startup-only statement RU formulas.
+type RUFormula struct {
+	TotalRU   string `toml:"total_ru" json:"-"`
+	TiDBRU    string `toml:"tidb_ru" json:"-"`
+	TiKVRU    string `toml:"tikv_ru" json:"-"`
+	TiFlashRU string `toml:"tiflash_ru" json:"-"`
+}
+
+// DefaultRUFormula returns formulas that charge zero RU.
+func DefaultRUFormula() RUFormula {
+	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
+}
+
 // DefaultRUV2Config returns the default legacy, statement, and DDL RU v2 configuration.
 func DefaultRUV2Config() RUV2Config {
 	return RUV2Config{
 		ReportMode: RUReportModeResult,
+		RUFormula:  DefaultRUFormula(),
 
 		StmtWeights: ruv2.DefaultWeights(),
 		DDLWeights:  ruv2.DefaultDDLWeights(),
@@ -1457,7 +1473,8 @@ func isAllRemovedConfigItems(items []string) bool {
 // The function enforceCmdArgs is used to merge the config file with command arguments:
 // For example, if you start TiDB by the command "./tidb-server --port=3000", the port number should be
 // overwritten to 3000 and ignore the port number in the config file.
-func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCmdArgs func(*Config, *flag.FlagSet), fset *flag.FlagSet) {
+// Additional validators run before the config-check success is reported.
+func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCmdArgs func(*Config, *flag.FlagSet), fset *flag.FlagSet, validators ...func(*Config) error) {
 	cfg := GetGlobalConfig()
 	var err error
 	if confPath != "" {
@@ -1497,7 +1514,15 @@ func InitializeConfig(confPath string, configCheck, configStrict bool, enforceCm
 	}
 	enforceCmdArgs(cfg, fset)
 
-	if err := cfg.Valid(); err != nil {
+	err = cfg.Valid()
+	if err == nil {
+		for _, validate := range validators {
+			if err = validate(cfg); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
 		if !filepath.IsAbs(confPath) {
 			if tmp, err := filepath.Abs(confPath); err == nil {
 				confPath = tmp

@@ -105,6 +105,24 @@ totalRU = tidbRU + tikvRU + tiflashRU`
 		require.Equal(t, float64(6), tiflash)
 		require.Equal(t, float64(41), total)
 	})
+
+	t.Run("total formula uses summed raw units", func(t *testing.T) {
+		formula := statementRUFormulaForTest("cpuwork", "scanbyte", "(cpuwork + scanbyte) * 10",
+			"cpuwork * 1.5 + scanbyte * 0.15 + tidbRU")
+		calculator, err := CompileFormula(formula)
+		require.NoError(t, err)
+		units := StatementUnits{
+			TiDB:    ruv2.StmtUnits{CPUWork: 8, ScanBytes: 100},
+			TiKV:    ruv2.StmtUnits{CPUWork: 100, ScanBytes: 40},
+			TiFlash: ruv2.StmtUnits{CPUWork: 2, ScanBytes: 3},
+		}
+		tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+		require.NoError(t, err)
+		require.Equal(t, float64(8), tidb)
+		require.Equal(t, float64(40), tikv)
+		require.Equal(t, float64(50), tiflash)
+		require.InDelta(t, 194.45, total, 1e-9) // 110*1.5 + 143*0.15 + 8
+	})
 }
 
 func TestFormulaCalculatorUnitNames(t *testing.T) {
@@ -156,7 +174,7 @@ func TestFormulaCompilerRejectsInvalidFormulas(t *testing.T) {
 		{"invalid syntax", statementRUFormulaForTest("cpuwork *", "1", "1", "1")},
 		{"unknown variable", statementRUFormulaForTest("unknown", "1", "1", "1")},
 		{"engine result in engine formula", statementRUFormulaForTest("tikvRU", "1", "1", "1")},
-		{"raw unit in total formula", statementRUFormulaForTest("1", "1", "1", "cpuwork")},
+		{"unknown variable in total formula", statementRUFormulaForTest("1", "1", "1", "unknown")},
 		{"function call", statementRUFormulaForTest("sqrt(cpuwork)", "1", "1", "1")},
 		{"division", statementRUFormulaForTest("cpuwork / 2", "1", "1", "1")},
 		{"string literal", statementRUFormulaForTest(`"1"`, "1", "1", "1")},
@@ -186,6 +204,9 @@ func TestFormulaCalculatorRejectsInvalidResults(t *testing.T) {
 		{"negative total result", "cpuwork", "tidbRU - 2", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: 1}}},
 		{"engine overflow", "cpuwork * 2", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: math.MaxFloat64}}},
 		{"total overflow", "cpuwork", "tidbRU * 2", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: math.MaxFloat64}}},
+		{"summed raw unit overflow", "0", "cpuwork", StatementUnits{
+			TiDB: ruv2.StmtUnits{CPUWork: math.MaxFloat64}, TiKV: ruv2.StmtUnits{CPUWork: math.MaxFloat64},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calculator, err := CompileFormula(statementRUFormulaForTest(tc.tidb, "0", "0", tc.total))

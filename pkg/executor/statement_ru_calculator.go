@@ -61,8 +61,9 @@ var _ FormulaCalculator = (*formulaCalculator)(nil)
 
 // CompileFormula compiles four newline-separated assignments named tidbRU,
 // tikvRU, tiflashRU and totalRU into an immutable calculator. Engine formulas
-// use raw unit names; totalRU uses the three engine result names. Expressions
-// support +, -, * and parentheses, including nonlinear combinations of variables.
+// use raw unit names; totalRU can use the summed raw units and the three engine
+// result names. Expressions support +, -, * and parentheses, including
+// nonlinear combinations of variables.
 func CompileFormula(formula string) (FormulaCalculator, error) {
 	if len(formula) > maxRUFormulaBytes {
 		return nil, fmt.Errorf("RU formula exceeds %d bytes", maxRUFormulaBytes)
@@ -185,7 +186,8 @@ func ruFormulaVariable(name string, total bool) (int, bool) {
 		case "tiflashRU":
 			return 2, true
 		default:
-			return 0, false
+			index, ok := ruFormulaVariable(name, false)
+			return index + 3, ok
 		}
 	}
 	switch name {
@@ -229,7 +231,11 @@ func (expr *ruFormulaExpr) eval(values []float64) (float64, error) {
 	case '#':
 		return expr.value, nil
 	case '$':
-		return values[expr.variable], nil
+		value := values[expr.variable]
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return 0, fmt.Errorf("non-finite formula variable")
+		}
+		return value, nil
 	}
 	left, err := expr.left.eval(values)
 	if err != nil {
@@ -284,8 +290,11 @@ func (calculator *formulaCalculator) Calculate(units StatementUnits) (tidbRU, ti
 			return 0, 0, 0, 0, fmt.Errorf("invalid %s result", item.name)
 		}
 	}
-	results := [3]float64{tidbRU, tikvRU, tiflashRU}
-	totalRU, err = calculator.total.eval(results[:])
+	totalUnits := units.TiDB.Add(units.TiKV).Add(units.TiFlash)
+	rawValues := ruFormulaValues(totalUnits)
+	values := [14]float64{tidbRU, tikvRU, tiflashRU}
+	copy(values[3:], rawValues[:])
+	totalRU, err = calculator.total.eval(values[:])
 	if err != nil {
 		return 0, 0, 0, 0, fmt.Errorf("calculate totalRU: %w", err)
 	}
