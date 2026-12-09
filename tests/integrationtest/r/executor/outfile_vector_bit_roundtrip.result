@@ -9,41 +9,6 @@ SELECT id, emb, note FROM vector_dst ORDER BY id;
 id	emb	note
 1	[1,2,3]	a
 2	[0.5,-1,2]	b
-INSERT INTO vector_src VALUES (3, '[100,2,3]', 'c');
-SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_no_escape.csv'
-FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
-LOAD DATA LOCAL INFILE 'outfile_vector_no_escape.csv' INTO TABLE vector_dst
-FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
-SELECT id, emb FROM vector_dst WHERE id = 3;
-id	emb
-3	[100,2,3]
-DELETE FROM vector_dst WHERE id = 3;
-SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_digit_enclosure.csv'
-FIELDS OPTIONALLY ENCLOSED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_vector_digit_enclosure.csv' INTO TABLE vector_dst
-FIELDS OPTIONALLY ENCLOSED BY '0';
-SELECT id, emb FROM vector_dst WHERE id = 3;
-id	emb
-3	[100,2,3]
-DELETE FROM vector_dst WHERE id = 3;
-SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_multibyte_line.txt'
-LINES TERMINATED BY '0|';
-LOAD DATA LOCAL INFILE 'outfile_vector_multibyte_line.txt' INTO TABLE vector_dst
-LINES TERMINATED BY '0|';
-SELECT id, emb FROM vector_dst WHERE id = 3;
-id	emb
-3	[100,2,3]
-CREATE TABLE vector_line_src (emb VECTOR(3));
-INSERT INTO vector_line_src VALUES ('[10,2,3]');
-CREATE TABLE vector_line_dst LIKE vector_line_src;
-SELECT emb FROM vector_line_src INTO OUTFILE 'outfile_vector_line_terminator.txt'
-FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_vector_line_terminator.txt' INTO TABLE vector_line_dst
-FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
-SELECT emb FROM vector_line_dst;
-emb
-[10,2,3]
-DROP TABLE vector_line_dst, vector_line_src;
 CREATE TABLE bit_src (id INT PRIMARY KEY, flags BIT(8));
 INSERT INTO bit_src VALUES (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000000');
 CREATE TABLE bit_dst LIKE bit_src;
@@ -55,76 +20,4 @@ id	BIN(flags)
 2	1011100
 3	1001
 4	0
-INSERT INTO bit_src VALUES (5, x'30'), (6, x'00');
-SELECT * FROM bit_src WHERE id IN (5, 6) ORDER BY id INTO OUTFILE 'outfile_bit_line_terminator.txt'
-FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_bit_line_terminator.txt' INTO TABLE bit_dst
-FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
-SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6) ORDER BY id;
-id	flags_hex
-5	30
-6	00
-DELETE FROM bit_dst WHERE id IN (5, 6);
-SELECT * FROM bit_src WHERE id IN (5, 6) ORDER BY id INTO OUTFILE 'outfile_bit_digit_enclosure.txt'
-FIELDS OPTIONALLY ENCLOSED BY '0';
-LOAD DATA LOCAL INFILE 'outfile_bit_digit_enclosure.txt' INTO TABLE bit_dst
-FIELDS OPTIONALLY ENCLOSED BY '0';
-SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6) ORDER BY id;
-id	flags_hex
-5	30
-6	00
-INSERT INTO bit_src VALUES (7, x'6E');
-DELETE FROM bit_dst WHERE id IN (5, 6);
-SELECT * FROM bit_src WHERE id IN (5, 6, 7) ORDER BY id INTO OUTFILE 'outfile_bit_multibyte_terminators.txt'
-FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
-LOAD DATA LOCAL INFILE 'outfile_bit_multibyte_terminators.txt' INTO TABLE bit_dst
-FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
-SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6, 7) ORDER BY id;
-id	flags_hex
-5	30
-6	00
-7	6E
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
-CREATE TABLE quoted_bit_src (id INT PRIMARY KEY, flags BIT(32));
-INSERT INTO quoted_bit_src VALUES (1, x'41222242');
-CREATE TABLE quoted_bit_dst LIKE quoted_bit_src;
-SELECT * FROM quoted_bit_src INTO OUTFILE 'outfile_quoted_bit_roundtrip.csv'
-FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
-LOAD DATA LOCAL INFILE 'outfile_quoted_bit_roundtrip.csv' INTO TABLE quoted_bit_dst
-FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
-SELECT id, HEX(flags) FROM quoted_bit_dst;
-id	HEX(flags)
-1	41222242
-INSERT INTO quoted_bit_src VALUES (2, x'417C0042'), (3, x'413B0042');
-SELECT * FROM quoted_bit_src WHERE id IN (2, 3) ORDER BY id INTO OUTFILE 'outfile_bit_escaped_terminators.txt'
-FIELDS TERMINATED BY ';!' ESCAPED BY '!' LINES TERMINATED BY '|!';
-LOAD DATA LOCAL INFILE 'outfile_bit_escaped_terminators.txt' INTO TABLE quoted_bit_dst
-FIELDS TERMINATED BY ';!' ESCAPED BY '!' LINES TERMINATED BY '|!';
-SELECT id, HEX(flags) FROM quoted_bit_dst WHERE id IN (2, 3) ORDER BY id;
-id	HEX(flags)
-2	417C0042
-3	413B0042
-DROP TABLE quoted_bit_dst, quoted_bit_src;
-CREATE TABLE bit_boundary_src (flags BIT(16));
-INSERT INTO bit_boundary_src VALUES (x'4178');
-CREATE TABLE bit_boundary_dst LIKE bit_boundary_src;
-SELECT flags FROM bit_boundary_src INTO OUTFILE 'outfile_bit_boundary.txt'
-LINES TERMINATED BY 'xx';
-LOAD DATA LOCAL INFILE 'outfile_bit_boundary.txt' INTO TABLE bit_boundary_dst
-LINES TERMINATED BY 'xx';
-SELECT HEX(flags) AS flags_hex FROM bit_boundary_dst;
-flags_hex
-4178
-DROP TABLE bit_boundary_dst, bit_boundary_src;
-CREATE TABLE bit_terminator_src (flags BIT(24), id INT);
-INSERT INTO bit_terminator_src VALUES (x'6E7C41', 1), (x'307C41', 2);
-CREATE TABLE bit_terminator_dst LIKE bit_terminator_src;
-SELECT * FROM bit_terminator_src ORDER BY id INTO OUTFILE 'outfile_bit_reversible.txt'
-FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
-LOAD DATA LOCAL INFILE 'outfile_bit_reversible.txt' INTO TABLE bit_terminator_dst
-FIELDS TERMINATED BY 'n|' LINES TERMINATED BY '0|';
-SELECT id, HEX(flags) AS flags_hex FROM bit_terminator_dst ORDER BY id;
-id	flags_hex
-1	6E7C41
-2	307C41
-DROP TABLE bit_terminator_dst, bit_terminator_src;
