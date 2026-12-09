@@ -293,45 +293,41 @@ func TestGeometryOptions(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	const prefix = "The options argument in function st_geomfromwkb "
-	// MySQL keeps the options in a map ordered by key: a duplicate is found as the options
-	// are read, then each key is checked in key order, then its value.
+	pair := func(s string) sqlError {
+		return sqlError{errno.ErrInvalidOptionKeyValuePair, "22023", "The string '" + s + "' is not a valid key = value pair in function st_geomfromwkb."}
+	}
 	for opts, want := range map[string]sqlError{
 		"foo=bar":               {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'foo' in function st_geomfromwkb."},
 		"FOO=bar":               {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'foo' in function st_geomfromwkb."},
 		"axis order=long-lat":   {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'axis order' in function st_geomfromwkb."},
-		"zeta=1,alpha=2":        {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'alpha' in function st_geomfromwkb."},
-		"axis-order=bad,aa=1":   {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'aa' in function st_geomfromwkb."},
-		"axis-order=bad,zz=1":   {errno.ErrInvalidOptionValue, "22023", "Invalid value 'bad' for option 'axis-order' in function 'st_geomfromwkb'."},
 		"axis-order=BAD":        {errno.ErrInvalidOptionValue, "22023", "Invalid value 'bad' for option 'axis-order' in function 'st_geomfromwkb'."},
 		"axis-order = long lat": {errno.ErrInvalidOptionValue, "22023", "Invalid value 'long lat' for option 'axis-order' in function 'st_geomfromwkb'."},
-		"axis-order":            {errno.ErrInvalidOptionKeyValuePair, "22023", "The string 'axis-order' is not a valid key = value pair in function st_geomfromwkb."},
-		"axis-order=bad,a":      {errno.ErrInvalidOptionKeyValuePair, "22023", "The string 'a' is not a valid key = value pair in function st_geomfromwkb."},
-		"a=,b":                  {errno.ErrInvalidOptionKeyValuePair, "22023", "The string 'a=' is not a valid key = value pair in function st_geomfromwkb."},
-		" a = b = c ":           {errno.ErrInvalidOptionKeyValuePair, "22023", "The string 'a=b = c' is not a valid key = value pair in function st_geomfromwkb."},
-		",axis-order=long-lat":  {errno.ErrInvalidOptionStartCharacter, "22023", prefix + "starts with the invalid character ','."},
-		" =x":                   {errno.ErrInvalidOptionStartCharacter, "22023", prefix + "starts with the invalid character '='."},
-		"a=b,=c,d":              {errno.ErrInvalidOptionStartCharacter, "22023", prefix + "starts with the invalid character '='."},
-		"axis-order=long-lat,":  {errno.ErrInvalidOptionEndCharacter, "22023", prefix + "ends with the invalid character ','."},
-		"x= ":                   {errno.ErrInvalidOptionEndCharacter, "22023", prefix + "ends with the invalid character '='."},
-		"axis-order==long-lat":  {errno.ErrInvalidOptionCharacters, "22023", prefix + "contains the invalid character sequence '=='."},
-		"a= =b":                 {errno.ErrInvalidOptionCharacters, "22023", prefix + "contains the invalid character sequence '=='."},
-		"a==b,,c":               {errno.ErrInvalidOptionCharacters, "22023", prefix + "contains the invalid character sequence ',,'."},
+		"axis-order":            pair("axis-order"),
+		"a=,b":                  pair("a="),
 		// MySQL misspells "function" here.
 		"axis-order=long-lat,axis-order=lat-long": {errno.ErrDuplicateOptionKey, "22023", "Duplicate option key 'axis-order' in function 'st_geomfromwkb'."},
-		"foo=1,axis-order=x,axis-order=y":         {errno.ErrDuplicateOptionKey, "22023", "Duplicate option key 'axis-order' in function 'st_geomfromwkb'."},
+		// TiDB only: the first fault in reading order, where MySQL checks the keys sorted.
+		"zeta=1,alpha=2":                  {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'zeta' in function st_geomfromwkb."},
+		"axis-order=bad,aa=1":             {errno.ErrInvalidOptionValue, "22023", "Invalid value 'bad' for option 'axis-order' in function 'st_geomfromwkb'."},
+		"foo=1,axis-order=x,axis-order=y": {errno.ErrInvalidOptionKey, "22023", "Invalid option key 'foo' in function st_geomfromwkb."},
+		// TiDB only: any other malformed string is 3560, where MySQL raises 3561 to 3563; an
+		// empty item is reported as the whole string.
+		"axis-order==long-lat": pair("axis-order==long-lat"),
+		"a==b,,c":              pair("a==b"),
+		",axis-order=long-lat": pair(",axis-order=long-lat"),
+		"axis-order=long-lat,": pair("axis-order=long-lat,"),
+		" =x":                  pair("=x"),
+		"x= ":                  pair("x="),
 	} {
 		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, '%s')", opts), want)
 	}
-	requireSQLError(t, tk, "SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 5)",
-		sqlError{errno.ErrInvalidOptionKeyValuePair, "22023", "The string '5' is not a valid key = value pair in function st_geomfromwkb."})
+	requireSQLError(t, tk, "SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 5)", pair("5"))
 	// A user string in the message is cut at 192 characters, as MySQL's %.192s cuts it.
 	long, cut := strings.Repeat("a", 300), strings.Repeat("a", 192)
 	for opts, want := range map[string]sqlError{
-		long + "=1":                {errno.ErrInvalidOptionKey, "22023", "Invalid option key '" + cut + "' in function st_geomfromwkb."},
-		"axis-order=" + long:       {errno.ErrInvalidOptionValue, "22023", "Invalid value '" + cut + "' for option 'axis-order' in function 'st_geomfromwkb'."},
-		long:                       {errno.ErrInvalidOptionKeyValuePair, "22023", "The string '" + cut + "' is not a valid key = value pair in function st_geomfromwkb."},
-		long + "=1," + long + "=2": {errno.ErrDuplicateOptionKey, "22023", "Duplicate option key '" + cut + "' in function 'st_geomfromwkb'."},
+		long + "=1":          {errno.ErrInvalidOptionKey, "22023", "Invalid option key '" + cut + "' in function st_geomfromwkb."},
+		"axis-order=" + long: {errno.ErrInvalidOptionValue, "22023", "Invalid value '" + cut + "' for option 'axis-order' in function 'st_geomfromwkb'."},
+		long:                 pair(cut),
 	} {
 		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, '%s')", opts), want)
 	}

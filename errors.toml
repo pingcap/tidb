@@ -2251,21 +2251,6 @@ error = '''
 The string '%.192s' is not a valid key %s value pair in function %.192s.
 '''
 
-["expression:3561"]
-error = '''
-The options argument in function %.192s starts with the invalid character '%s'.
-'''
-
-["expression:3562"]
-error = '''
-The options argument in function %.192s ends with the invalid character '%s'.
-'''
-
-["expression:3563"]
-error = '''
-The options argument in function %.192s contains the invalid character sequence '%.192s'.
-'''
-
 ["expression:3564"]
 error = '''
 Duplicate option key '%.192s' in function '%.192s'.

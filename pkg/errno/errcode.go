@@ -873,9 +873,6 @@ const (
 	ErrInvalidOptionKey                                      = 3558
 	ErrInvalidOptionValue                                    = 3559
 	ErrInvalidOptionKeyValuePair                             = 3560
-	ErrInvalidOptionStartCharacter                           = 3561
-	ErrInvalidOptionEndCharacter                             = 3562
-	ErrInvalidOptionCharacters                               = 3563
 	ErrDuplicateOptionKey                                    = 3564
 	ErrLockAcquireFailAndNoWaitSet                           = 3572
 	ErrCTERecursiveRequiresUnion                             = 3573

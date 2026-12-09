@@ -17,8 +17,6 @@ package expression
 import (
 	"encoding/binary"
 	"errors"
-	"maps"
-	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -52,53 +50,31 @@ const (
 	axisLongLat
 )
 
-// parseAxisOrderOptions parses options such as 'axis-order=long-lat' with MySQL's errors,
-// in MySQL's order. Keys and values are case-insensitive.
+// parseAxisOrderOptions parses options such as 'axis-order=long-lat', case-insensitive. A
+// malformed string is ERROR 3560.
 func parseAxisOrderOptions(fn, opts string) (axisOrder, error) {
-	s := strings.TrimSpace(opts)
-	if s == "" {
-		return axisSRIDDefined, nil
+	order, seen := axisSRIDDefined, false
+	if strings.TrimSpace(opts) == "" {
+		return order, nil
 	}
-	if c := s[:1]; c == "," || c == "=" {
-		return axisSRIDDefined, ErrInvalidOptionStartCharacter.GenWithStackByArgs(fn, c)
-	}
-	if c := s[len(s)-1:]; c == "," || c == "=" {
-		return axisSRIDDefined, ErrInvalidOptionEndCharacter.GenWithStackByArgs(fn, c)
-	}
-	// A separator twice in a row, with only white space between, is an error, ",," first.
-	compact := strings.Join(strings.Fields(s), "")
-	for _, seq := range []string{",,", "=="} {
-		if strings.Contains(compact, seq) {
-			return axisSRIDDefined, ErrInvalidOptionCharacters.GenWithStackByArgs(fn, seq)
-		}
-	}
-	values := make(map[string]string, 1)
-	for item := range strings.SplitSeq(s, ",") {
-		item = strings.TrimSpace(item)
+	for item := range strings.SplitSeq(opts, ",") {
 		key, value, ok := strings.Cut(item, "=")
-		if !ok {
-			return axisSRIDDefined, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(item, "=", fn)
+		key, value = strings.ToLower(strings.TrimSpace(key)), strings.ToLower(strings.TrimSpace(value))
+		if !ok || key == "" || value == "" || strings.Contains(value, "=") {
+			bad := strings.TrimSpace(item)
+			if bad == "" {
+				bad = strings.TrimSpace(opts)
+			}
+			return order, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(bad, "=", fn)
 		}
-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-		if key == "" {
-			return axisSRIDDefined, ErrInvalidOptionStartCharacter.GenWithStackByArgs(fn, "=")
-		}
-		if value == "" || strings.Contains(value, "=") {
-			return axisSRIDDefined, ErrInvalidOptionKeyValuePair.GenWithStackByArgs(key+"="+value, "=", fn)
-		}
-		key = strings.ToLower(key)
-		if _, ok := values[key]; ok {
-			return axisSRIDDefined, ErrDuplicateOptionKey.GenWithStackByArgs(key, fn)
-		}
-		values[key] = strings.ToLower(value)
-	}
-	// MySQL checks the options in the order of their keys.
-	order := axisSRIDDefined
-	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if key != "axis-order" {
-			return axisSRIDDefined, ErrInvalidOptionKey.GenWithStackByArgs(key, fn)
+			return order, ErrInvalidOptionKey.GenWithStackByArgs(key, fn)
 		}
-		switch value := values[key]; value {
+		if seen {
+			return order, ErrDuplicateOptionKey.GenWithStackByArgs(key, fn)
+		}
+		seen = true
+		switch value {
 		case "srid-defined":
 			order = axisSRIDDefined
 		case "lat-long":
@@ -106,7 +82,7 @@ func parseAxisOrderOptions(fn, opts string) (axisOrder, error) {
 		case "long-lat":
 			order = axisLongLat
 		default:
-			return axisSRIDDefined, ErrInvalidOptionValue.GenWithStackByArgs(value, key, fn)
+			return order, ErrInvalidOptionValue.GenWithStackByArgs(value, key, fn)
 		}
 	}
 	return order, nil
