@@ -745,6 +745,21 @@ func TestBackendOptionsRedacted(t *testing.T) {
 	require.Equal(t, "AKID", opts.S3.AccessKey)
 	require.Equal(t, BackendOptions{}.Redacted(), BackendOptions{})
 
+	for _, formatted := range []string{
+		fmt.Sprintf("%v", opts),
+		fmt.Sprintf("%+v", opts),
+		opts.String(),
+		fmt.Sprintf("%#v", opts),
+	} {
+		for _, secret := range []string{"AKID", "SKEY", "TOKEN", "context-value", "AZKEY", "sig=SAS", "ENC"} {
+			require.NotContains(t, formatted, secret)
+		}
+		require.NotContains(t, formatted, `SASToken:SAS`)
+		require.NotContains(t, formatted, `SASToken:"SAS"`)
+		require.Contains(t, formatted, "us-east-1")
+		require.Contains(t, formatted, "account")
+	}
+
 	for _, tc := range []struct {
 		endpoint string
 		expected string

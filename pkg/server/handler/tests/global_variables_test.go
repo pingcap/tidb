@@ -93,14 +93,13 @@ func TestGlobalVariables(t *testing.T) {
 	t.Run("sensitive values are masked", func(t *testing.T) {
 		originalRedactMode := errors.RedactLogEnabled.Load()
 		t.Cleanup(func() { tk.MustExec("SET GLOBAL tidb_redact_log = '" + originalRedactMode + "'") })
-		names := []string{
-			vardef.TiDBExpEmbedJinaAIAPIKey, vardef.TiDBExpEmbedOpenAIAPIKey,
-			vardef.TiDBExpEmbedCohereAPIKey, vardef.TiDBExpEmbedHuggingFaceAPIKey,
-			vardef.TiDBExpEmbedNvidiaNIMAPIKey, vardef.TiDBExpEmbedGeminiAPIKey,
-			vardef.AuthenticationLDAPSASLBindRootPWD, vardef.AuthenticationLDAPSimpleBindRootPWD,
-			vardef.TiDBConfig, vardef.TiDBTraceEvent, vardef.InitConnect,
-			vardef.ValidatePasswordDictionary, "init_slave",
+		var names []string
+		for name, sv := range variable.GetSysVars() {
+			if sv.IsSensitive && sv.Scope != vardef.ScopeSession {
+				names = append(names, name)
+			}
 		}
+		require.NotEmpty(t, names)
 		oldNoop := vardef.EnableNoopVariables.Swap(true)
 		t.Cleanup(func() { vardef.EnableNoopVariables.Store(oldNoop) })
 		var called atomic.Int64
@@ -122,6 +121,19 @@ func TestGlobalVariables(t *testing.T) {
 			}
 		}
 		require.Equal(t, int64(3*len(names)), called.Load())
+
+		// Empty sensitive values must remain empty (unset), not masked.
+		for _, name := range names {
+			cur := *variable.GetSysVar(name)
+			cur.GetGlobal = func(context.Context, *variable.SessionVars) (string, error) {
+				return "", nil
+			}
+			variable.RegisterSysVar(&cur)
+		}
+		emptyResult := fetch()
+		for _, name := range names {
+			require.Equal(t, "", emptyResult[name], name)
+		}
 	})
 
 	t.Run("noop visibility", func(t *testing.T) {

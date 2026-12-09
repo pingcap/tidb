@@ -69,3 +69,28 @@ func TestIsValidStep(t *testing.T) {
 	require.False(t, IsValidBusinessStep(Backfill, StepPrepared))
 	require.False(t, IsValidBusinessStep(Backfill, 123))
 }
+
+func TestStepNumericStability(t *testing.T) {
+	// Step integer values are persisted in mysql.tidb_global_task and must never be renumbered.
+	require.Equal(t, Step(-1), StepInit)
+	require.Equal(t, Step(-2), StepDone)
+	require.Equal(t, Step(-3), StepPrepared)
+
+	require.Equal(t, Step(1), StepOne)
+	require.Equal(t, Step(2), StepTwo)
+	require.Equal(t, Step(3), StepThree)
+
+	require.Equal(t, Step(1), ImportStepImport)
+	require.Equal(t, Step(2), ImportStepPostProcess)
+	require.Equal(t, Step(3), ImportStepEncodeAndSort)
+	require.Equal(t, Step(4), ImportStepMergeSort)
+	require.Equal(t, Step(5), ImportStepWriteAndIngest)
+	require.Equal(t, Step(6), ImportStepCollectConflicts)
+	require.Equal(t, Step(7), ImportStepConflictResolution)
+	require.Equal(t, Step(8), ImportStepQuery)
+
+	require.Equal(t, Step(1), BackfillStepReadIndex)
+	require.Equal(t, Step(2), BackfillStepMergeSort)
+	require.Equal(t, Step(3), BackfillStepWriteAndIngest)
+	require.Equal(t, Step(4), BackfillStepMergeTempIndex)
+}
