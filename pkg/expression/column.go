@@ -309,6 +309,8 @@ type Column struct {
 	InOperand bool
 
 	isDefaultExprValidation bool
+	// Bitset indexed by charset.EncodingTp, used only during DEFAULT() validation.
+	defaultExprValidationCharsets uint16
 
 	collationInfo
 
@@ -316,14 +318,15 @@ type Column struct {
 }
 
 // NewDefaultExprValidationColumn represents an unevaluated DEFAULT() value
-// during validation. ASCII is recorded only as proof of safe conversion.
-func NewDefaultExprValidationColumn(id, uniqueID int64, tp *types.FieldType, ascii bool) *Column {
+// during validation. Safe charsets are recorded only as proof of conversion,
+// without affecting the collation chosen for the enclosing expression.
+func NewDefaultExprValidationColumn(id, uniqueID int64, tp *types.FieldType, safeCharsets ...string) *Column {
 	col := &Column{ID: id, UniqueID: uniqueID, RetType: tp.Clone(), isDefaultExprValidation: true}
 	if tp.EvalType() == types.ETString {
 		col.SetCoercibility(CoercibilityCoercible)
 	}
-	if ascii {
-		col.SetRepertoire(ASCII)
+	for _, cs := range safeCharsets {
+		col.defaultExprValidationCharsets |= 1 << charset.FindEncoding(cs).Tp()
 	}
 	return col
 }
@@ -556,6 +559,7 @@ func (col *Column) Hash64(h base.Hasher) {
 	h.HashInt64(col.CorrelatedColUniqueID)
 	if col.isDefaultExprValidation {
 		h.HashBool(true)
+		h.HashUint64(uint64(col.defaultExprValidationCharsets))
 	}
 }
 
@@ -584,6 +588,7 @@ func (col *Column) Equals(other any) bool {
 		col.IsPrefix == col2.IsPrefix &&
 		col.InOperand == col2.InOperand &&
 		col.isDefaultExprValidation == col2.isDefaultExprValidation &&
+		col.defaultExprValidationCharsets == col2.defaultExprValidationCharsets &&
 		col.collationInfo.Equals(&col2.collationInfo) &&
 		col.CorrelatedColUniqueID == col2.CorrelatedColUniqueID
 }

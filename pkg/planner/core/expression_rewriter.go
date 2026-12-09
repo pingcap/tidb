@@ -3725,17 +3725,29 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 		// Treat the default as an unknown typed input. Even without constant
 		// folding, function construction can inspect or simplify constants.
 		// Evaluating the real default could consume a sequence value.
-		ascii := col.GetCharset() == charset.CharsetASCII
-		if !ascii && col.FieldType.EvalType() == types.ETString {
-			// Prove safe conversion of ASCII defaults without evaluating them.
+		var safeCharsets []string
+		if col.GetCharset() == charset.CharsetASCII {
+			safeCharsets = append(safeCharsets, charset.CharsetASCII)
+		} else if col.FieldType.EvalType() == types.ETString {
+			// Prove conversion to non-Unicode charsets without evaluating defaults.
 			if defaultValue, ok := col.GetDefaultValue().(string); ok {
 				// #nosec G202: default here is parsed as SQL AST for character-range inference, not executed against storage.
 				stmt, err := parser.New().ParseOneStmt("SELECT "+defaultValue, "", "")
 				selectStmt, ok := stmt.(*ast.SelectStmt)
-				ascii = err == nil && ok && len(selectStmt.Fields.Fields) == 1 && defaultExprHasASCIIRepertoire(selectStmt.Fields.Fields[0].Expr)
+				if err == nil && ok && len(selectStmt.Fields.Fields) == 1 {
+					for _, cs := range []string{charset.CharsetASCII, charset.CharsetGBK, charset.CharsetGB18030} {
+						if defaultExprCanConvertToCharset(selectStmt.Fields.Fields[0].Expr, cs) {
+							safeCharsets = append(safeCharsets, cs)
+							if cs == charset.CharsetASCII {
+								// ASCII is sufficient proof for every supported charset.
+								break
+							}
+						}
+					}
+				}
 			}
 		}
-		val = expression.NewDefaultExprValidationColumn(col.ID, er.sctx.AllocPlanColumnID(), &col.FieldType, ascii)
+		val = expression.NewDefaultExprValidationColumn(col.ID, er.sctx.AllocPlanColumnID(), &col.FieldType, safeCharsets...)
 	case isCurrentTimestamp && (col.GetType() == mysql.TypeDatetime || col.GetType() == mysql.TypeTimestamp):
 		t, err := expression.GetTimeValue(er.sctx, ast.CurrentTimestamp, col.GetType(), col.GetDecimal(), nil)
 		if err != nil {
@@ -3763,23 +3775,27 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 	er.ctxStackAppend(val, types.EmptyName)
 }
 
-// defaultExprHasASCIIRepertoire conservatively proves a default's character
-// range. Unknown functions may produce non-ASCII output even with ASCII inputs.
-func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
+// defaultExprCanConvertToCharset proves a default's character range without
+// evaluating it. Unknown operations cannot establish safe conversion.
+func defaultExprCanConvertToCharset(expr ast.ExprNode, targetCharset string) bool {
 	switch x := expr.(type) {
 	case *ast.ParenthesesExpr:
-		return defaultExprHasASCIIRepertoire(x.Expr)
+		return defaultExprCanConvertToCharset(x.Expr, targetCharset)
 	case ast.ValueExpr:
 		switch x.GetType().EvalType() {
 		case types.ETInt, types.ETReal, types.ETDecimal:
 			return true
 		case types.ETString:
-			for _, c := range x.GetString() {
-				if c >= 0x80 {
-					return false
-				}
-			}
+			return charset.FindEncoding(targetCharset).IsValid([]byte(x.GetString()))
+		}
+	case *ast.FuncCastExpr:
+		switch x.Tp.EvalType() {
+		case types.ETInt, types.ETReal, types.ETDecimal, types.ETDatetime, types.ETTimestamp, types.ETDuration:
 			return true
+		case types.ETString:
+			// A string cast preserves ASCII input, including sequence integers.
+			// Do not infer arbitrary non-ASCII conversions through binary casts.
+			return defaultExprCanConvertToCharset(x.Expr, charset.CharsetASCII)
 		}
 	case *ast.FuncCallExpr:
 		switch x.FnName.L {
@@ -3807,28 +3823,30 @@ func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
 			if len(x.Args) != 2 {
 				return false
 			}
-			targetCharset, ok := x.Args[1].(ast.ValueExpr)
+			conversionCharset, ok := x.Args[1].(ast.ValueExpr)
 			if !ok {
 				return false
 			}
 			// Only propagate a proven ASCII input through encodings that
 			// preserve ASCII bytes.
-			switch strings.ToLower(targetCharset.GetString()) {
+			switch strings.ToLower(conversionCharset.GetString()) {
 			case charset.CharsetASCII, charset.CharsetLatin1, charset.CharsetUTF8, charset.CharsetUTF8MB4,
 				charset.CharsetGBK, charset.CharsetGB18030, charset.CharsetBin:
-				return defaultExprHasASCIIRepertoire(x.Args[0])
+				return defaultExprCanConvertToCharset(x.Args[0], charset.CharsetASCII)
 			}
 		case ast.JSONQuote:
-			// JSON escaping adds only ASCII characters to an ASCII argument.
-			return len(x.Args) == 1 && defaultExprHasASCIIRepertoire(x.Args[0])
-		case ast.Upper, ast.Replace, ast.JSONArray, ast.JSONObject:
+			// JSON escaping adds only ASCII characters to its argument.
+			return len(x.Args) == 1 && defaultExprCanConvertToCharset(x.Args[0], targetCharset)
+		case ast.Upper:
+			// Case mapping may introduce characters absent from the input.
+			return len(x.Args) == 1 && defaultExprCanConvertToCharset(x.Args[0], charset.CharsetASCII)
+		case ast.Concat, ast.Replace, ast.JSONArray, ast.JSONObject:
 			if x.FnName.L == ast.JSONObject && len(x.Args)%2 != 0 {
 				return false
 			}
-			// JSON punctuation and escaping preserve an ASCII character range
-			// when every key and value is ASCII, including empty containers.
+			// These operations copy their inputs and may add ASCII punctuation.
 			for _, arg := range x.Args {
-				if !defaultExprHasASCIIRepertoire(arg) {
+				if !defaultExprCanConvertToCharset(arg, targetCharset) {
 					return false
 				}
 			}

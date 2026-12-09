@@ -453,6 +453,19 @@ func TestColumnHashEquals(t *testing.T) {
 	col2.Hash64(hasher2)
 	require.NotEqual(t, hasher1.Sum64(), hasher2.Sum64())
 	require.False(t, col1.Equals(col2))
+
+	t.Run("default_validation_charsets", func(t *testing.T) {
+		tp := types.NewFieldType(mysql.TypeVarchar)
+		gbk := NewDefaultExprValidationColumn(1, 1, tp, "gbk")
+		gb18030 := NewDefaultExprValidationColumn(1, 1, tp, "gb18030")
+		hasher1.Reset()
+		hasher2.Reset()
+		gbk.Hash64(hasher1)
+		gb18030.Hash64(hasher2)
+		require.NotEqual(t, hasher1.Sum64(), hasher2.Sum64())
+		require.False(t, gbk.Equals(gb18030))
+		require.True(t, gbk.Equals(gbk.Clone()))
+	})
 }
 
 func TestColumnHashEuqals4VirtualExpr(t *testing.T) {

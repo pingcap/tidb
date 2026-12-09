@@ -428,10 +428,10 @@ func safeConvert(ctx BuildContext, ec *ExprCollation, args ...Expression) bool {
 		}
 
 		if col, ok := arg.(*Column); ok && col.isDefaultExprValidation {
-			// DEFAULT() constants are checked after the collation is chosen.
-			// ASCII fits the destination, and the latin1 encoding accepts all
-			// byte sequences. Neither check needs the actual default value.
-			if col.repertoire == ASCII || ec.Charset == charset.CharsetLatin1 {
+			// Use the default AST's conversion proof after choosing the collation.
+			// ASCII fits every destination; latin1 accepts all byte sequences.
+			safeCharsets := uint16(1<<charset.EncodingTpASCII | 1<<enc.Tp())
+			if col.defaultExprValidationCharsets&safeCharsets != 0 || ec.Charset == charset.CharsetLatin1 {
 				continue
 			}
 		}

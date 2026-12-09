@@ -474,6 +474,9 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		{"unicode_literal", "ascii", "(uuid())", "_utf8mb4'中'", "utf8mb4"},
 		{"latin1_conversion", "utf8mb4", "(replace(upper(uuid()), '-', '中'))", "_latin1'b' collate latin1_bin", "latin1"},
 		{"gbk_conversion", "utf8mb4", "(json_quote('a'))", "convert('b' using gbk) collate gbk_bin", "gbk"},
+		{"non_ascii_gbk_conversion", "utf8mb4", "(json_quote('中文'))", "convert('b' using gbk) collate gbk_bin", "gbk"},
+		{"non_ascii_gb18030_conversion", "utf8mb4", "(json_quote('中文'))", "convert('b' using gb18030) collate gb18030_bin", "gb18030"},
+		{"nested_concat_ascii_conversion", "utf8mb4", "(json_quote(concat('a', 'b')))", "convert('b' using ascii) collate ascii_bin", "ascii"},
 	} {
 		for _, literalFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("existing_default_collation/%s/literal_first=%t", tc.name, literalFirst), func(t *testing.T) {
@@ -511,6 +514,7 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			defaultValue, literal, columnCharset string
 		}{
 			{"json_quote(cast(nextval(test.s) as char))", "_utf8mb4'b'", "utf8mb4"},
+			{"json_quote(cast(nextval(test.s) as char))", "convert('b' using gbk) collate gbk_bin", "utf8mb4"},
 			{"json_object('key', json_array(nextval(test.s)))", "convert('b' using gbk) collate gbk_bin", "utf8mb4"},
 			{"rand(nextval(test.s))", "_latin1'b'", "gbk"},
 		} {

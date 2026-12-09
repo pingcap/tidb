@@ -641,7 +641,12 @@ func TestBuildExpression(t *testing.T) {
 			{"unicode_precedence", "ascii_bin", "uuid()", "_utf8mb4'中'", charset.CharsetUTF8MB4},
 			{"unrestricted_conversion", "utf8mb4_bin", "json_quote('中')", "_latin1'b' collate latin1_bin", charset.CharsetLatin1},
 			{"ascii_conversion", "utf8mb4_bin", "json_object('key', json_array('a'))", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"non_ascii_gbk_conversion", "utf8mb4_bin", "json_quote('中文')", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
+			{"non_ascii_gb18030_conversion", "utf8mb4_bin", "json_quote('中文')", "convert('b' using gb18030) collate gb18030_bin", charset.CharsetGB18030},
+			{"nested_concat_ascii_conversion", "utf8mb4_bin", "json_quote(concat('a', 'b'))", "convert('b' using ascii) collate ascii_bin", charset.CharsetASCII},
+			{"numeric_cast_gbk_conversion", "utf8mb4_bin", "json_quote(cast(11 as char))", "convert('b' using gbk) collate gbk_bin", charset.CharsetGBK},
 			{"invalid_conversion", "utf8mb4_bin", "json_quote('中')", "convert('b' using ascii) collate ascii_bin", ""},
+			{"invalid_gbk_conversion", "utf8mb4_bin", "json_quote('À')", "convert('b' using gbk) collate gbk_bin", ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				defaultTbl := tbl.Clone()
