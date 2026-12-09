@@ -827,6 +827,7 @@ func (w *worker) updateMaskingPolicyNamesInSysTable(jobCtx *jobContext, policy *
 // mysql.tidb_masking_policy when a column is renamed or its ID changes.
 func (w *worker) syncMaskingPolicyForModifiedColumn(
 	jobCtx *jobContext,
+	job *model.Job,
 	tblInfo *model.TableInfo,
 	oldCol *model.ColumnInfo,
 	newCol *model.ColumnInfo,
@@ -847,35 +848,12 @@ func (w *worker) syncMaskingPolicyForModifiedColumn(
 			continue
 		}
 
-		// Reject type changes that are unsupported by masking policy.
-		if err := checkMaskingPolicyColumn(newCol); err != nil {
-			return err
-		}
-
-		newPolicy := policy.Clone()
-		newPolicy.TableName = tblInfo.Name
-		newPolicy.ColumnID = newCol.ID
-		newPolicy.ColumnName = newCol.Name
-		if policy.ColumnName.L != newCol.Name.L {
-			newExpr, err := rewriteMaskingPolicyExprColumnName(policy.Expression, policy.ColumnName, newCol.Name)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			newPolicy.Expression = newExpr
-		}
-		// The reorg path has not published the new column yet. Validate its
-		// final name and public state without changing the in-progress table.
-		validationTbl := tblInfo.Clone()
-		for i, col := range validationTbl.Columns {
-			if col.ID == oldCol.ID || col.ID == newCol.ID {
-				validationCol := newCol.Clone()
-				validationCol.Offset = col.Offset
-				validationCol.State = model.StatePublic
-				validationTbl.Columns[i] = validationCol
-				break
-			}
-		}
-		if err := validateMaskingPolicyExpression(w.sess.Context, validationTbl, newCol, newPolicy.Expression); err != nil {
+		newPolicy, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, newCol, policy)
+		if err != nil {
+			// A deterministic validation error cannot succeed on retry. Keep
+			// storage errors on their existing path, but roll back invalid jobs
+			// that reached publication, including jobs started on older binaries.
+			job.State = model.JobStateRollingback
 			return errors.Trace(err)
 		}
 		newPolicy.UpdatedAt = time.Now().UTC()
@@ -885,6 +863,44 @@ func (w *worker) syncMaskingPolicyForModifiedColumn(
 		}
 	}
 	return nil
+}
+
+// buildModifiedColumnMaskingPolicy validates the final binding without changing
+// the in-progress table or persisting the policy before column publication.
+func buildModifiedColumnMaskingPolicy(
+	ctx sessionctx.Context,
+	tblInfo *model.TableInfo,
+	oldCol, newCol *model.ColumnInfo,
+	policy *model.MaskingPolicyInfo,
+) (*model.MaskingPolicyInfo, error) {
+	if err := checkMaskingPolicyColumn(newCol); err != nil {
+		return nil, err
+	}
+	newPolicy := policy.Clone()
+	newPolicy.TableName = tblInfo.Name
+	newPolicy.ColumnID = newCol.ID
+	newPolicy.ColumnName = newCol.Name
+	if policy.ColumnName.L != newCol.Name.L {
+		newExpr, err := rewriteMaskingPolicyExprColumnName(policy.Expression, policy.ColumnName, newCol.Name)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		newPolicy.Expression = newExpr
+	}
+	validationTbl := tblInfo.Clone()
+	for i, col := range validationTbl.Columns {
+		if col.ID == oldCol.ID || col.ID == newCol.ID {
+			validationCol := newCol.Clone()
+			validationCol.Offset = col.Offset
+			validationCol.State = model.StatePublic
+			validationTbl.Columns[i] = validationCol
+			break
+		}
+	}
+	if err := validateMaskingPolicyExpression(ctx, validationTbl, newCol, newPolicy.Expression); err != nil {
+		return nil, errors.Trace(err)
+	}
+	return newPolicy, nil
 }
 
 type renameMaskingExprVisitor struct {

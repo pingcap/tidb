@@ -284,6 +284,95 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 }
 
 func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
+	t.Run("policy_validation", func(t *testing.T) {
+		t.Run("transient_update_error", func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_retry(c varchar(64) character set utf8mb4 default '{}')")
+			tk.MustExec("insert into t_retry values ('secret')")
+			tk.MustExec("create masking policy p_retry on t_retry(c) as default(c)")
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*return(true)->off")
+			var retried atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionModifyColumn && job.TableName == "t_retry" && job.ErrorCount > 0 && !retried.Swap(true) {
+					require.Equal(t, model.JobStateRunning, job.State, "transient storage errors must remain retryable")
+				}
+			})
+			tk.MustExec("alter table t_retry modify column c varbinary(64) default '{}'")
+			require.True(t, retried.Load())
+			tk.MustQuery("select column_type from information_schema.columns where table_schema='test' and table_name='t_retry'").Check(testkit.Rows("varbinary(64)"))
+			tk.MustExec("alter table t_retry disable masking policy p_retry")
+			tk.MustQuery("select c from t_retry").Check(testkit.Rows("secret"))
+			tk.MustExec("admin check table t_retry")
+		})
+
+		for _, inProgress := range []bool{false, true} {
+			for _, indexed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("in_progress=%t/indexed=%t", inProgress, indexed), func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					oldLimit := tk.MustQuery("select @@global.tidb_ddl_error_count_limit").Rows()[0][0]
+					tk.MustExec("set global tidb_ddl_error_count_limit = 2")
+					defer tk.MustExec(fmt.Sprintf("set global tidb_ddl_error_count_limit = %v", oldLimit))
+					indexDef := ""
+					if indexed {
+						indexDef = ", key idx(c)"
+					}
+					tk.MustExec("create table t_validate(c varchar(64) character set utf8mb4 default '{}'" + indexDef + ")")
+					tk.MustExec("insert into t_validate values ('{}'), ('{\"a\":1}'), ('{\"b\":2}')")
+					policyExpr := "json_schema_valid('{}', default(c))"
+					initialExpr := policyExpr
+					if inProgress {
+						initialExpr = "default(c)"
+					}
+					tk.MustExec("create masking policy p_validate on t_validate(c) as " + initialExpr)
+					before := tk.MustQuery("show create table t_validate").Rows()
+					var enteredReorg atomic.Bool
+					var reorgFinishes, jobID atomic.Int64
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+						if job.Type != model.ActionModifyColumn || job.TableName != "t_validate" {
+							return
+						}
+						jobID.Store(job.ID)
+						if job.SchemaState == model.StateWriteReorganization && !enteredReorg.Swap(true) && inProgress {
+							// Simulate a job whose first steps ran before policy validation
+							// was added. The final check must still roll it back promptly.
+							check := testkit.NewTestKit(t, store)
+							check.MustExec("update mysql.tidb_masking_policy set expression='" + strings.ReplaceAll(policyExpr, "'", "''") + "' where policy_name='p_validate'")
+						}
+					})
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {
+						reorgFinishes.Add(1)
+					})
+					tk.MustGetErrCode("alter table t_validate modify column c varbinary(64) default '{}'", errno.ErrInvalidJSONCharset)
+					if inProgress {
+						require.True(t, enteredReorg.Load())
+						require.Equal(t, int64(1), reorgFinishes.Load(), "deterministic validation failures must not be retried")
+					} else {
+						require.False(t, enteredReorg.Load(), "reject invalid policies before backfill")
+						require.Zero(t, reorgFinishes.Load())
+					}
+					require.Positive(t, jobID.Load())
+					job, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+					require.NoError(t, err)
+					require.Equal(t, int64(1), job.ErrorCount)
+					if inProgress {
+						require.Equal(t, model.JobStateRollbackDone, job.State)
+					} else {
+						require.Equal(t, model.JobStateCancelled, job.State)
+					}
+					require.Equal(t, before, tk.MustQuery("show create table t_validate").Rows())
+					tk.MustQuery("select column_name from mysql.tidb_masking_policy where policy_name='p_validate'").Check(testkit.Rows("c"))
+					tk.MustExec("alter table t_validate disable masking policy p_validate")
+					tk.MustQuery("select c from t_validate order by c").Check(testkit.Rows("{\"a\":1}", "{\"b\":2}", "{}"))
+					tk.MustExec("admin check table t_validate")
+				})
+			}
+		}
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -411,6 +500,7 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			{"uuid", "uuid()"},
 			{"date_month", "date_format(now(), '%Y-%m')"},
 			{"date_day", "date_format(now(), '%Y-%m-%d')"},
+			{"str_to_date", "str_to_date('1980-01-01', '%Y-%m-%d')"},
 			{"datetime_dots", "date_format(now(), '%Y-%m-%d %H.%i.%s')"},
 			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')"},
 			{"ascii_convert", "replace(convert(upper(uuid()) using utf8mb4), '-', '')"},

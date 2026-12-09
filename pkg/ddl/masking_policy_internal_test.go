@@ -51,6 +51,7 @@ func TestMaskingPolicyOperationsRequireSysTable(t *testing.T) {
 			run: func() error {
 				return w.syncMaskingPolicyForModifiedColumn(
 					jobCtx,
+					&model.Job{},
 					&model.TableInfo{ID: 1},
 					&model.ColumnInfo{},
 					&model.ColumnInfo{},

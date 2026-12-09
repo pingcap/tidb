@@ -101,6 +101,23 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 - Precheck path: `pkg/ddl/modify_column.go:precheckForVarcharToChar`
 
+## Masking-policy validation
+
+At initial worker execution, `onModifyColumn` checks the current bound masking
+policy against a copy of the final column definition. This check precedes
+temporary column/index creation and row scans, and it does not persist rewritten
+policy metadata. Invalid expressions cancel a new job before backfill. Jobs that
+already have temporary objects or modify-column flags retain the publication-time
+check so their rollback can clean up those objects.
+
+`buildModifiedColumnMaskingPolicy` supplies the final column name and public state
+on copied metadata, rewrites policy references, and validates expression defaults
+without evaluating them. `syncMaskingPolicyForModifiedColumn` reuses that check
+before publishing a metadata-only or full-reorg change. A deterministic validation
+failure at publication moves the job directly to rollback; storage lookup/write
+errors keep the existing caller-specific handling. Persisted policy updates remain
+in the same transaction as the column publication.
+
 ## Partition-column compatibility gate
 
 `ALTER TABLE ... MODIFY/CHANGE COLUMN` on a partition column is still handled by

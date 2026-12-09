@@ -202,15 +202,24 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// submitted, so the submission-time check alone cannot protect its shape.
 	// Jobs on the same table run serially: checking once before the first step
 	// is enough.
-	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
-		isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, args.Column) {
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
 		if policy != nil {
-			job.State = model.JobStateCancelled
-			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+			if isMaskedColumnTypeLengthOrPrecisionChanged(oldCol, args.Column) {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision change is forbidden"))
+			}
+			// Reject invalid bindings before creating temporary columns/indexes
+			// or scanning rows. Jobs already in progress retain the final check.
+			if args.ChangingColumn == nil && !hasModifyFlag(oldCol) {
+				if _, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, args.Column, policy); err != nil {
+					job.State = model.JobStateCancelled
+					return ver, errors.Trace(err)
+				}
+			}
 		}
 	}
 
@@ -494,7 +503,7 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
 	}
-	if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, tblInfo, oldCol, newCol); err != nil {
+	if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, job, tblInfo, oldCol, newCol); err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
 	}
@@ -1407,7 +1416,7 @@ func (w *worker) doModifyColumnTypeWithData(
 			// because we will allocate new indexID for previous temp index.
 			reorderChangingIdx(oldIdxInfos, changingIdxInfos)
 
-			if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, tblInfo, oldCol, targetCol); err != nil {
+			if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, job, tblInfo, oldCol, targetCol); err != nil {
 				return ver, err
 			}
 			updateObjectState(oldCol, oldIdxInfos, model.StateWriteOnly)

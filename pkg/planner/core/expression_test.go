@@ -430,6 +430,18 @@ func TestIsTruth(t *testing.T) {
 }
 
 func TestBuildExpression(t *testing.T) {
+	t.Run("default_validation_disables_folding", func(t *testing.T) {
+		ctx := exprstatic.NewExprContext()
+		for _, sql := range []string{"1 + 2", "concat('a', 'b')"} {
+			folded, err := buildExpr(t, ctx, sql)
+			require.NoError(t, err)
+			validation, err := buildExpr(t, ctx, sql, expression.WithDefaultExprValidation())
+			require.NoError(t, err)
+			require.IsType(t, &expression.Constant{}, folded)
+			require.IsType(t, &expression.ScalarFunction{}, validation)
+		}
+	})
+
 	tbl := &model.TableInfo{
 		Columns: []*model.ColumnInfo{
 			{
@@ -653,6 +665,10 @@ func TestBuildExpression(t *testing.T) {
 			{"ascii_replace", "replace(upper(uuid()), '-', '')", expression.ASCII},
 			{"date_month", "date_format(now(), '%Y-%m')", expression.ASCII},
 			{"date_day", "date_format(now(), '%Y-%m-%d')", expression.ASCII},
+			{"str_to_date", "str_to_date('1980-01-01', '%Y-%m-%d')", expression.ASCII},
+			{"str_to_datetime", "str_to_date('1980-01-01 12:34:56', '%Y-%m-%d %H:%i:%s')", expression.ASCII},
+			{"str_to_time", "str_to_date('12:34:56', '%H:%i:%s')", expression.ASCII},
+			{"str_to_date_unicode_input", "str_to_date('1980年01月01日', '%Y年%m月%d日')", expression.ASCII},
 			{"datetime_dots", "date_format(now(), '%Y-%m-%d %H.%i.%s')", expression.ASCII},
 			{"datetime_colons", "date_format(now(), '%Y-%m-%d %H:%i:%s')", expression.ASCII},
 			{"ascii_convert", "replace(convert(upper(uuid()) using UTF8MB4), '-', '')", expression.ASCII},

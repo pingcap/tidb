@@ -3800,6 +3800,10 @@ func defaultExprHasASCIIRepertoire(expr ast.ExprNode) bool {
 		switch x.FnName.L {
 		case ast.UUID, ast.Rand, ast.NextVal:
 			return true
+		case ast.StrToDate:
+			// DATE, DATETIME and TIME stringify as ASCII, regardless of the
+			// characters in the input or format. Do not evaluate either argument.
+			return len(x.Args) == 2
 		case ast.DateFormat:
 			if len(x.Args) != 2 {
 				return false

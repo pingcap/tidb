@@ -101,6 +101,8 @@ func WithDisableConstantFolding() BuildOption {
 
 // WithDefaultExprValidation prevents DEFAULT(column) from evaluating expression
 // defaults, such as NEXTVAL, while checking column bindings and result types.
+// It disables constant folding for the entire expression, including subexpressions
+// without DEFAULT().
 // The resulting expression is only for validation and must not be evaluated.
 func WithDefaultExprValidation() BuildOption {
 	return func(options *BuildOptions) {
