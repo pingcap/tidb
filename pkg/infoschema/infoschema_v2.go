@@ -412,6 +412,23 @@ func gcCollectOldItems[T any](
 	version func(T) int64,
 	isTomb func(T) bool,
 ) []T {
+	var result []T
+	gcVisitOldItems(bt, cutVer, maxItems, sameGroup, version, isTomb, func(batch []T) bool {
+		result = batch
+		return false
+	})
+	return result
+}
+
+func gcVisitOldItems[T any](
+	bt *btree.BTreeG[T],
+	cutVer int64,
+	batchSize int,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+	onBatch func([]T) bool,
+) {
 	var (
 		dels         []T
 		prev         T
@@ -420,14 +437,21 @@ func gcCollectOldItems[T any](
 		hasTombPivot = false
 		stoppedEarly = false
 	)
-	flushTombPivot := func() bool {
-		if hasTombPivot {
-			dels = append(dels, tombPivot)
-			hasTombPivot = false
-			if len(dels) >= maxItems {
+	appendDel := func(item T) bool {
+		dels = append(dels, item)
+		if len(dels) >= batchSize {
+			if !onBatch(dels) {
 				stoppedEarly = true
 				return false
 			}
+			dels = dels[:0]
+		}
+		return true
+	}
+	flushTombPivot := func() bool {
+		if hasTombPivot {
+			hasTombPivot = false
+			return appendDel(tombPivot)
 		}
 		return true
 	}
@@ -453,9 +477,7 @@ func gcCollectOldItems[T any](
 		}
 		if version(item) < cutVer {
 			if inSameGroup && version(prev) < cutVer {
-				dels = append(dels, item)
-				if len(dels) >= maxItems {
-					stoppedEarly = true
+				if !appendDel(item) {
 					return false
 				}
 			} else if isTomb(item) {
@@ -468,28 +490,10 @@ func gcCollectOldItems[T any](
 		return true
 	})
 	if !stoppedEarly {
-		flushTombPivot()
+		if flushTombPivot() && len(dels) > 0 {
+			onBatch(dels)
+		}
 	}
-	return dels
-}
-
-// gcCollectTableItem returns up to maxItems old tableItem versions for GC.
-func gcCollectTableItem(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
-		func(a, b *tableItem) bool { return a.dbName.L == b.dbName.L && a.tableName.L == b.tableName.L },
-		func(item *tableItem) int64 { return item.schemaVersion },
-		func(item *tableItem) bool { return item.tomb },
-	)
-}
-
-func gcCollectTableItemByID(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
-		func(a, b *tableItem) bool { return a.tableID == b.tableID },
-		func(item *tableItem) int64 { return item.schemaVersion },
-		func(item *tableItem) bool { return item.tomb },
-	)
 }
 
 func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, maxItems int) []tableInfoItem {
@@ -522,94 +526,116 @@ func gcBTree[T comparable](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]],
 
 const gcBatchSize = 1024
 
-func gcCollectPartitionItem(bt *btree.BTreeG[partitionItem], cutVer int64, maxItems int) []partitionItem {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
-		func(a, b partitionItem) bool { return a.partitionID == b.partitionID },
-		func(item partitionItem) int64 { return item.schemaVersion },
-		func(item partitionItem) bool { return item.tomb },
-	)
+func gcDrainBTree[T comparable](
+	mu *sync.Mutex,
+	ptr *atomic.Pointer[btree.BTreeG[T]],
+	cutVer int64,
+	batchSize int,
+	drainAll bool,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+	afterBatch func([]T),
+) int {
+	deleted := 0
+	// Scan a single COW snapshot once outside writeMu, flushing each bounded batch under writeMu.
+	gcVisitOldItems(ptr.Load(), cutVer, batchSize, sameGroup, version, isTomb, func(batch []T) bool {
+		deleted += gcBTree(mu, ptr, batch)
+		if afterBatch != nil {
+			afterBatch(batch)
+		}
+		return drainAll
+	})
+	return deleted
 }
 
-func gcCollectSchemaItem(bt *btree.BTreeG[schemaItem], cutVer int64, maxItems int) []schemaItem {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
-		func(a, b schemaItem) bool { return a.Name() == b.Name() },
-		func(item schemaItem) int64 { return item.schemaVersion },
-		func(item schemaItem) bool { return item.tomb },
-	)
-}
-
-func gcCollectSchemaIDName(bt *btree.BTreeG[schemaIDName], cutVer int64, maxItems int) []schemaIDName {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
-		func(a, b schemaIDName) bool { return a.id == b.id },
-		func(item schemaIDName) int64 { return item.schemaVersion },
-		func(item schemaIDName) bool { return item.tomb },
-	)
-}
-
-// gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem versions for GC.
-func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], cutVer int64, maxItems int) []*referredForeignKeyItem {
-	return gcCollectOldItems(
-		bt, cutVer, maxItems,
+// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to gcBatchSize.
+func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
+	return gcDrainBTree(
+		&isd.writeMu, &isd.referredForeignKeys, schemaVersion, gcBatchSize, false,
 		func(a, b *referredForeignKeyItem) bool { return a.dbName == b.dbName && a.tableName == b.tableName },
 		func(item *referredForeignKeyItem) int64 { return item.schemaVersion },
 		func(item *referredForeignKeyItem) bool { return item.tomb },
+		nil,
 	)
 }
 
-// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
-func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
-	rfDels := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, gcBatchSize)
-	return gcBTree(&isd.writeMu, &isd.referredForeignKeys, rfDels)
-}
-
-// GCOldVersion compacts btree nodes by removing items older than schema version.
+// GCOldVersion compacts btree nodes by removing up to one batch of items older than schema version.
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
-	deleted, total, _ := isd.gcOldVersionBatch(schemaVersion)
-	return deleted, total
+	return isd.gcOldVersion(schemaVersion, false)
 }
 
-func (isd *Data) gcOldVersionBatch(schemaVersion int64) (int, int64, bool) {
+func (isd *Data) gcOldVersionAll(schemaVersion int64) (int, int64) {
+	return isd.gcOldVersion(schemaVersion, true)
+}
+
+func (isd *Data) gcOldVersion(schemaVersion int64, drainAll bool) (int, int64) {
 	deleted := 0
 
-	delsByName := gcCollectTableItem(isd.byName.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.byName, delsByName)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.byName, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *tableItem) bool { return a.dbName.L == b.dbName.L && a.tableName.L == b.tableName.L },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+		nil,
+	)
 
-	delsByID := gcCollectTableItemByID(isd.byID.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.byID, delsByID)
-	for _, ti := range delsByID {
-		if !ti.tomb {
-			isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
-		}
-	}
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.byID, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *tableItem) bool { return a.tableID == b.tableID },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+		func(batch []*tableItem) {
+			for _, ti := range batch {
+				if !ti.tomb {
+					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+				}
+			}
+		},
+	)
 
-	delsResident := gcCollectTableInfoResident(isd.tableInfoResident.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.tableInfoResident, delsResident)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.tableInfoResident, schemaVersion, gcBatchSize, drainAll,
+		func(a, b tableInfoItem) bool { return a.dbName.L == b.dbName.L && a.tableID == b.tableID },
+		func(item tableInfoItem) int64 { return item.schemaVersion },
+		func(item tableInfoItem) bool { return item.tomb },
+		nil,
+	)
 
-	delsPID := gcCollectPartitionItem(isd.pid2tid.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.pid2tid, delsPID)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.pid2tid, schemaVersion, gcBatchSize, drainAll,
+		func(a, b partitionItem) bool { return a.partitionID == b.partitionID },
+		func(item partitionItem) int64 { return item.schemaVersion },
+		func(item partitionItem) bool { return item.tomb },
+		nil,
+	)
 
-	delsSchema := gcCollectSchemaItem(isd.schemaMap.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.schemaMap, delsSchema)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.schemaMap, schemaVersion, gcBatchSize, drainAll,
+		func(a, b schemaItem) bool { return a.Name() == b.Name() },
+		func(item schemaItem) int64 { return item.schemaVersion },
+		func(item schemaItem) bool { return item.tomb },
+		nil,
+	)
 
-	delsSchemaID := gcCollectSchemaIDName(isd.schemaID2Name.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.schemaID2Name, delsSchemaID)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.schemaID2Name, schemaVersion, gcBatchSize, drainAll,
+		func(a, b schemaIDName) bool { return a.id == b.id },
+		func(item schemaIDName) int64 { return item.schemaVersion },
+		func(item schemaIDName) bool { return item.tomb },
+		nil,
+	)
 
-	delsFK := gcCollectReferredForeignKeyItem(isd.referredForeignKeys.Load(), schemaVersion, gcBatchSize)
-	deleted += gcBTree(&isd.writeMu, &isd.referredForeignKeys, delsFK)
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.referredForeignKeys, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *referredForeignKeyItem) bool { return a.dbName == b.dbName && a.tableName == b.tableName },
+		func(item *referredForeignKeyItem) int64 { return item.schemaVersion },
+		func(item *referredForeignKeyItem) bool { return item.tomb },
+		nil,
+	)
 
-	hasMore := len(delsByName) >= gcBatchSize ||
-		len(delsByID) >= gcBatchSize ||
-		len(delsResident) >= gcBatchSize ||
-		len(delsPID) >= gcBatchSize ||
-		len(delsSchema) >= gcBatchSize ||
-		len(delsSchemaID) >= gcBatchSize ||
-		len(delsFK) >= gcBatchSize
-
-	return deleted, int64(isd.byName.Load().Len()), hasMore
+	return deleted, int64(isd.byName.Load().Len())
 }
 
 // resetBeforeFullLoad is called before a full recreate operation within builder.InitWithDBInfos().

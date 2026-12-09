@@ -328,9 +328,9 @@ func (h *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
 		h.lastCheckVersion = version
 		h.lastCheckTime = time.Now()
 	} else if version > h.lastCheckVersion+gcCheckInterval && time.Since(h.lastCheckTime) > time.Minute {
-		h.lastCheckVersion = version
-		h.lastCheckTime = time.Now()
 		if h.gcRunning.CompareAndSwap(false, true) {
+			h.lastCheckVersion = version
+			h.lastCheckTime = time.Now()
 			go h.gcOldVersion(version)
 		}
 	}
@@ -421,16 +421,7 @@ func (h *InfoCache) gcOldVersion(currentVersion int64) {
 		return
 	}
 	start := time.Now()
-	var deleted int
-	var total int64
-	for {
-		batchDeleted, curTotal, hasMore := h.Data.gcOldVersionBatch(version)
-		deleted += batchDeleted
-		total = curTotal
-		if !hasMore || batchDeleted == 0 {
-			break
-		}
-	}
+	deleted, total := h.Data.gcOldVersionAll(version)
 	logutil.BgLogger().Info("GC compact old schema version",
 		zap.Int64("current version", currentVersion),
 		zap.Int64("oldest version", version),

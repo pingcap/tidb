@@ -1504,23 +1504,30 @@ func TestGCOldVersionTruncateAndResident(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, liveItem, kept)
 
-	// 8. gcOldVersionBatch keeps the per-batch cap and signals hasMore until the backlog is drained.
+	// 8. gcOldVersionAll drains >gcBatchSize obsolete entries in bounded batches within a single O(N) scan.
 	drainData := NewData()
 	const obsoletePartitions = gcBatchSize + 300
 	for i := int64(1); i <= obsoletePartitions; i++ {
 		btreeSet(&drainData.pid2tid, partitionItem{partitionID: i, schemaVersion: 1, tableID: 10, tomb: false})
 		btreeSet(&drainData.pid2tid, partitionItem{partitionID: i, schemaVersion: 2, tableID: 10, tomb: true})
 	}
-	firstDeleted, _, hasMore := drainData.gcOldVersionBatch(3)
-	require.Equal(t, gcBatchSize, firstDeleted)
-	require.True(t, hasMore)
-	totalDeleted := firstDeleted
-	for hasMore {
-		var batchDeleted int
-		batchDeleted, _, hasMore = drainData.gcOldVersionBatch(3)
-		require.Greater(t, batchDeleted, 0)
-		totalDeleted += batchDeleted
-	}
+	var batches int
+	var batchSizes []int
+	gcVisitOldItems(
+		drainData.pid2tid.Load(), 3, gcBatchSize,
+		func(a, b partitionItem) bool { return a.partitionID == b.partitionID },
+		func(item partitionItem) int64 { return item.schemaVersion },
+		func(item partitionItem) bool { return item.tomb },
+		func(batch []partitionItem) bool {
+			batches++
+			batchSizes = append(batchSizes, len(batch))
+			return true
+		},
+	)
+	require.Equal(t, 3, batches)
+	require.Equal(t, []int{gcBatchSize, gcBatchSize, obsoletePartitions*2 - 2*gcBatchSize}, batchSizes)
+
+	totalDeleted, _ := drainData.gcOldVersionAll(3)
 	require.Equal(t, obsoletePartitions*2, totalDeleted)
 	require.Equal(t, 0, drainData.pid2tid.Load().Len())
 }
