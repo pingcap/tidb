@@ -1668,7 +1668,8 @@ func matchRefineRule3Pattern(conEvalType types.EvalType, exprType *types.FieldTy
 }
 
 // handleDurationTypeComparisonForNullEq handles comparisons between a duration type column and a non-duration type constant.
-// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as `0 <=> 1`.
+// If the constant cannot be cast to a duration type and the comparison operator is `<=>`, the expression is rewritten as
+// `0 <=> 1` unless masking still needs its column dependency.
 // This is necessary to maintain compatibility with MySQL behavior under the following conditions:
 //  1. When a duration type column is compared with a non-duration type constant, MySQL casts the duration column to the non-duration type.
 //     This cast prevents the use of indexes on the duration column. In TiDB, we instead cast the non-duration type constant to the duration type.
@@ -1712,6 +1713,15 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 		return nil, err
 	}
 	if isNull {
+		if skipNotNullFolding(ctx) {
+			// Preserve the dependency until masking rebuilds the comparison.
+			// ISNULL(arg) <=> NULL stays false even when arg itself is NULL.
+			if arg0IsCon {
+				arg0 = arg1
+			}
+			arg0, err = NewFunction(ctx, ast.IsNull, types.NewFieldType(mysql.TypeTiny), arg0)
+			return []Expression{arg0, NewNull()}, err
+		}
 		return []Expression{NewZero(), NewOne()}, nil
 	}
 	return nil, nil
@@ -1792,6 +1802,11 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	arg1, arg1IsCon := args[1].(*Constant)
 	isExceptional, finalArg0, finalArg1 := false, args[0], args[1]
 	isPositiveInfinite, isNegativeInfinite := false, false
+	// A comparison that is always true or false for a NOT NULL argument is NULL
+	// once that argument is replaced by a nullable expression.
+	keepNotNull := !skipNotNullFolding(ctx)
+	arg0NotNull := keepNotNull && mysql.HasNotNullFlag(arg0Type.GetFlag())
+	arg1NotNull := keepNotNull && mysql.HasNotNullFlag(arg1Type.GetFlag())
 
 	if !allowCmpArgsRefining4PlanCache(ctx, args, c.op) {
 		return args, nil
@@ -1822,12 +1837,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 		// Why check not null flag
 		// eg: int_col > const_val(which is less than min_int32)
 		// If int_col got null, compare result cannot be true
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg0NotNull) {
 			finalArg1 = arg1
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg0Type.GetFlag())
+		isExceptional = isExceptional && arg0NotNull
 		if isExceptional && arg1.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			// Judge it is inf or -inf
 			// For int:
@@ -1846,12 +1861,12 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 	// non-int constant [cmp] int non-constant
 	if arg1IsInt && !arg1IsCon && !arg0IsInt && arg0IsCon {
 		arg0, isExceptional = RefineComparedConstant(ctx, *arg1Type, arg0, symmetricOp[c.op])
-		if !isExceptional || (isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())) {
+		if !isExceptional || (isExceptional && arg1NotNull) {
 			finalArg0 = arg0
 		}
 		// TODO if the plan doesn't care about whether the result of the function is null or false, we don't need
 		// to check the NotNullFlag, then more optimizations can be enabled.
-		isExceptional = isExceptional && mysql.HasNotNullFlag(arg1Type.GetFlag())
+		isExceptional = isExceptional && arg1NotNull
 		if isExceptional && arg0.GetType(ctx.GetEvalCtx()).EvalType() == types.ETInt {
 			if arg0.Value.GetInt64()&1 == 1 {
 				isNegativeInfinite = true
@@ -1942,25 +1957,29 @@ func (c *compareFunctionClass) refineArgsByUnsignedFlag(ctx BuildContext, args [
 			colArgs[i] = &x.Column
 		}
 	}
+	keepNotNull := !skipNotNullFolding(ctx)
 	for i := range 2 {
 		if con, col := constArgs[1-i], colArgs[i]; con != nil && col != nil {
 			v, isNull, err := con.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
 			if err != nil || isNull || v > 0 {
 				return args
 			}
+			colNotNull := keepNotNull && mysql.HasNotNullFlag(col.RetType.GetFlag())
 			if mysql.HasUnsignedFlag(con.RetType.GetFlag()) && !mysql.HasUnsignedFlag(col.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]
 				}
-				if (op == opcode.EQ && mysql.HasNotNullFlag(col.RetType.GetFlag())) || op == opcode.NullEQ {
+				// Masking may change signedness, so keep the column dependency
+				// until the policy is substituted, even for NULL-safe comparisons.
+				if (op == opcode.EQ && colNotNull) || (op == opcode.NullEQ && keepNotNull) {
 					if _, err := types.ConvertUintToInt(uint64(v), types.IntegerSignedUpperBound(col.RetType.GetType()), col.RetType.GetType()); err != nil {
 						args[i], args[1-i] = NewOne(), NewZero()
 						return args
 					}
 				}
 			}
-			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && mysql.HasNotNullFlag(col.RetType.GetFlag()) && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
+			if mysql.HasUnsignedFlag(col.RetType.GetFlag()) && colNotNull && !mysql.HasUnsignedFlag(con.RetType.GetFlag()) {
 				op := c.op
 				if i == 1 {
 					op = symmetricOp[c.op]

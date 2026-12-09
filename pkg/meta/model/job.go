@@ -135,6 +135,11 @@ const (
 	ActionMViewRefreshOutOfPlaceCutover         ActionType = 92
 	ActionCreateMaterializedViewShadow          ActionType = 93
 	ActionDropMaterializedViewShadow            ActionType = 94
+	// ActionAlterTableAffinityPolicy sets the balance policy of the affinity
+	// groups of a table in PD. It does not change the table metadata.
+	ActionAlterTableAffinityPolicy ActionType = 95
+	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
+	ActionRecalculateStorageClassInterval ActionType = 96
 
 	// range [200, 256) is reserved for a downstream fork
 )
@@ -230,6 +235,8 @@ var ActionMap = map[ActionType]string{
 	ActionMViewRefreshOutOfPlaceCutover:         "refresh materialized view complete out-of-place cutover",
 	ActionCreateMaterializedViewShadow:          "create materialized view shadow table",
 	ActionDropMaterializedViewShadow:            "drop materialized view shadow table",
+	ActionAlterTableAffinityPolicy:              "alter table affinity policy",
+	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.
 	// Just left a tombstone here for compatibility.

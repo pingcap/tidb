@@ -69,6 +69,7 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	dst.SetOutputNames(src.OutputNames())
 	dst.LockWaitTime = src.LockWaitTime
 	dst.Columns = src.Columns
+	dst.MaskingExprs = src.MaskingExprs
 
 	// remaining fields are unnecessary to clone:
 	// cost, planCostInit, planCost, planCostVer2, accessCols
@@ -299,6 +300,7 @@ func freshAccessPath(src *util.AccessPath) *util.AccessPath {
 		Forced:                src.Forced,
 		ForceKeepOrder:        src.ForceKeepOrder,
 		ForceNoKeepOrder:      src.ForceNoKeepOrder,
+		ForceSkipScan:         src.ForceSkipScan,
 		ForcePartialOrder:     src.ForcePartialOrder,
 		IsUkShardIndexPath:    src.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: src.IndexLookUpPushDownBy,

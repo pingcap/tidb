@@ -184,22 +184,19 @@ func TestKeyspaceActiveJobsDXFRuntime(t *testing.T) {
 		require.Contains(t, pollResponse.Body.String(), pollErr.Error())
 		w = post(secondHandler, targetKS)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Contains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS,
+			"polling must not close a runtime held by DXF")
 	})
 
-	t.Run("polling retains the idle runtime released by DXF", func(t *testing.T) {
-		taskRuntime, release, err := dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/before-poll")
+	t.Run("polling closes the idle runtime released by DXF", func(t *testing.T) {
+		_, release, err := dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/before-poll")
 		require.NoError(t, err)
 		t.Cleanup(release)
-		pool := taskRuntime.SysSessionPool()
 		release()
 		w := post(newHandler(), targetKS)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.JSONEq(t, `{"keyspaces":[{"keyspace":"dxf-new","ddl_jobs":0,"import_jobs":0}]}`, w.Body.String())
-		require.Contains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS,
-			"polling must retain the idle runtime for DXF reuse")
-		taskRuntime, release, err = dxfutil.AcquireTaskRuntime(taskMgr, targetKS, "DXF/test/after-poll")
-		require.NoError(t, err)
-		defer release()
-		require.Same(t, pool, taskRuntime.SysSessionPool())
+		require.NotContains(t, sysDom.GetCrossKSMgr().GetAllKeyspace(), targetKS,
+			"polling must close the idle runtime")
 	})
 }

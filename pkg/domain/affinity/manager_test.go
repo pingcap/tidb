@@ -17,15 +17,19 @@ package affinity
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/pingcap/tidb/pkg/errno"
-	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/servicediscovery"
 )
 
 type mockPDClient struct {
@@ -53,6 +57,14 @@ func (m *mockPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map
 	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
 }
 
+func (m *mockPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	args := m.Called(ctx, prefix)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
+}
+
 func (m *mockPDClient) BatchDeleteAffinityGroups(ctx context.Context, ids []string, force bool) error {
 	return m.Called(ctx, ids, force).Error(0)
 }
@@ -64,7 +76,10 @@ func TestDeleteAffinityGroups(t *testing.T) {
 		wantErr bool
 	}{
 		{"already absent", nil, false},
-		{"unsupported endpoint", pdStatusErr(http.StatusNotFound), false},
+		{"group not found", pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody), false},
+		{"unsupported 404", pdStatusErr(http.StatusNotFound), false},
+		{"unsupported 405", pdStatusErr(http.StatusMethodNotAllowed), false},
+		{"unsupported 501", pdStatusErr(http.StatusNotImplemented), false},
 		{"service unavailable", pdStatusErr(http.StatusServiceUnavailable), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,14 +97,21 @@ func TestDeleteAffinityGroups(t *testing.T) {
 			client.AssertExpectations(t)
 		})
 	}
-}
 
-func (m *mockPDClient) GetAllAffinityGroups(ctx context.Context) (map[string]*pdhttp.AffinityGroupState, error) {
-	args := m.Called(ctx)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(map[string]*pdhttp.AffinityGroupState), args.Error(1)
+	t.Run("batches over 100 groups and continues past group not found", func(t *testing.T) {
+		client := &mockPDClient{}
+		manager := NewPDManager(client)
+		ctx := context.Background()
+		ids := make([]string, 125)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("g%03d", i)
+		}
+		client.On("BatchDeleteAffinityGroups", ctx, ids[:100], true).
+			Return(pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)).Once()
+		client.On("BatchDeleteAffinityGroups", ctx, ids[100:], true).Return(nil).Once()
+		require.NoError(t, manager.DeleteAffinityGroups(ctx, ids))
+		client.AssertExpectations(t)
+	})
 }
 
 func TestCreateAffinityGroupsIfNotExistsUseSkipExistCheck(t *testing.T) {
@@ -107,152 +129,35 @@ func TestCreateAffinityGroupsIfNotExistsUseSkipExistCheck(t *testing.T) {
 	client.AssertNotCalled(t, "GetAffinityGroups", mock.Anything, mock.Anything)
 }
 
-func TestCreateAffinityGroupsIfNotExistsFallbackWhenSkipExistRejected(t *testing.T) {
-	t.Run("single group", testCreateGroupsIfNotExistsRechecksSingleGroupConflict)
-
-	ctx := context.Background()
+func TestCreateGroupsIfNotExistsReturnsConflictWithoutRetry(t *testing.T) {
+	ctx := t.Context()
 	client := &mockPDClient{}
-	manager := &pdManager{Client: client}
+	prevManager, prevClient := manager, pdClient
+	InitManager(client)
+	t.Cleanup(func() {
+		manager, pdClient = prevManager, prevClient
+	})
 
+	conflict := pdStatusErr(http.StatusConflict)
 	groups := map[string][]pdhttp.AffinityGroupKeyRange{
 		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
-		"g2": {{StartKey: []byte("c"), EndKey: []byte("d")}},
 	}
-	client.On("CreateAffinityGroups", mock.Anything, groups, 1).Return(nil, pdStatusErr(http.StatusConflict)).Once()
-	existing := client.On("GetAffinityGroups", mock.Anything, []string{"g1", "g2"}).Return(
-		map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}, nil,
-	).Once()
-	missing := client.On("CreateAffinityGroups", mock.Anything, map[string][]pdhttp.AffinityGroupKeyRange{
-		"g2": groups["g2"],
-	}, 0).Return(map[string]*pdhttp.AffinityGroupState{"g2": affinityGroupState("g2")}, nil).Once()
-	mock.InOrder(existing, missing)
+	// PD skips existing groups, so a conflict from this request is returned as-is.
+	client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once()
 
-	require.NoError(t, manager.CreateAffinityGroupsIfNotExists(ctx, groups))
+	require.ErrorIs(t, CreateGroupsIfNotExists(ctx, groups), conflict)
 	client.AssertExpectations(t)
+	client.AssertNotCalled(t, "GetAffinityGroups", mock.Anything, mock.Anything)
 }
 
-func testCreateGroupsIfNotExistsRechecksSingleGroupConflict(t *testing.T) {
-	ctx := context.Background()
-	conflict := pdStatusErr(http.StatusConflict)
-	groups := map[string][]pdhttp.AffinityGroupKeyRange{
-		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
-	}
-	for _, tc := range []struct {
-		name       string
-		rangeCount int
-		attempts   int
-	}{
-		{"positive range count", 1, 1},
-		{"zero range count", 0, maxRetryTimes + 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &mockPDClient{}
-			InitManager(client)
-			t.Cleanup(func() { InitManager(nil) })
-			state := affinityGroupState("g1")
-			state.RangeCount = tc.rangeCount
-			states := map[string]*pdhttp.AffinityGroupState{"g1": state}
-			ids := []string{"g1"}
-			var calls []*mock.Call
-			for range tc.attempts {
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(states, nil).Once(),
-				)
-				if tc.rangeCount > 0 {
-					continue
-				}
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 0).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(states, nil).Once(),
-				)
-			}
-			mock.InOrder(calls...)
-
-			err := CreateGroupsIfNotExists(ctx, groups)
-			if tc.rangeCount > 0 {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, conflict)
-			}
-			client.AssertExpectations(t)
-		})
-	}
-}
-
-func TestCreateGroupsIfNotExistsRechecksBatchConflict(t *testing.T) {
-	ctx := context.Background()
-	conflict := pdStatusErr(http.StatusConflict)
-	groups := map[string][]pdhttp.AffinityGroupKeyRange{
-		"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
-		"g2": {{StartKey: []byte("c"), EndKey: []byte("d")}},
-		"g3": {{StartKey: []byte("e"), EndKey: []byte("f")}},
-	}
-	ids := []string{"g1", "g2", "g3"}
-	first := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}
-	firstTwo := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1"), "g2": affinityGroupState("g2")}
-	all := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1"), "g2": affinityGroupState("g2"), "g3": affinityGroupState("g3")}
-	missing := map[string][]pdhttp.AffinityGroupKeyRange{"g2": groups["g2"], "g3": groups["g3"]}
-	remaining := map[string][]pdhttp.AffinityGroupKeyRange{"g3": groups["g3"]}
-
-	for _, tc := range []struct {
-		name      string
-		conflicts int
-		finalRead map[string]*pdhttp.AffinityGroupState
-		wantErr   bool
-	}{
-		{"all created concurrently", 1, all, false},
-		{"watcher catches up and one group still needs creation", 1, first, false},
-		{"final read sees all groups", maxRetryTimes + 1, all, false},
-		{"watcher still stale after final conflict", maxRetryTimes + 1, first, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &mockPDClient{}
-			InitManager(client)
-			t.Cleanup(func() { InitManager(nil) })
-			var calls []*mock.Call
-			for i := 0; i < tc.conflicts; i++ {
-				states := first
-				if i == tc.conflicts-1 {
-					states = tc.finalRead
-				}
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(first, nil).Once(),
-					client.On("CreateAffinityGroups", ctx, missing, 0).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(states, nil).Once(),
-				)
-			}
-			if tc.conflicts == 1 && len(tc.finalRead) != len(groups) {
-				calls = append(calls,
-					client.On("CreateAffinityGroups", ctx, groups, 1).Return(nil, conflict).Once(),
-					client.On("GetAffinityGroups", ctx, ids).Return(firstTwo, nil).Once(),
-					client.On("CreateAffinityGroups", ctx, remaining, 0).Return(
-						map[string]*pdhttp.AffinityGroupState{"g3": all["g3"]}, nil,
-					).Once(),
-				)
-			}
-			mock.InOrder(calls...)
-
-			err := CreateGroupsIfNotExists(ctx, groups)
-			if tc.wantErr {
-				require.ErrorIs(t, err, conflict)
-			} else {
-				require.NoError(t, err)
-			}
-			client.AssertExpectations(t)
-		})
-	}
-}
-
-func TestCreateAffinityGroupsIfNotExistsDoNotFallbackForNonCompatibilityError(t *testing.T) {
+func TestCreateAffinityGroupsIfNotExistsReturnsPDRequestErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
 		{"range conflict", pdStatusErr(http.StatusBadRequest)},
-		{"no HTTP status", pdHTTPServiceErr("mock service error")},
-		{"PD error text in service body", pdHTTPServiceErr(pdStatusErr(http.StatusConflict).Error())},
+		{"no HTTP status", errors.New("mock service error")},
+		{"group conflict", pdStatusErr(http.StatusConflict)},
 		{"internal server error", pdStatusErr(http.StatusInternalServerError)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -262,10 +167,6 @@ func TestCreateAffinityGroupsIfNotExistsDoNotFallbackForNonCompatibilityError(t 
 				"g1": {{StartKey: []byte("a"), EndKey: []byte("b")}},
 			}
 			client.On("CreateAffinityGroups", mock.Anything, groups, 1).Return(nil, tc.err).Once()
-			// A scheduling service can still see a group deleted by the PD leader.
-			client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(
-				map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}, nil,
-			).Maybe()
 
 			require.ErrorIs(t, manager.CreateAffinityGroupsIfNotExists(context.Background(), groups), tc.err)
 			client.AssertExpectations(t)
@@ -327,50 +228,6 @@ func TestGetAffinityGroupsFilterDirectResponse(t *testing.T) {
 	client.AssertExpectations(t)
 }
 
-func TestGetAffinityGroupsFallbackByEscapedQueryLen(t *testing.T) {
-	ctx := context.Background()
-	client := &mockPDClient{}
-	manager := &pdManager{Client: client}
-
-	id := strings.Repeat("/", 1365)
-	ids := []string{"short", id}
-	client.On("GetAllAffinityGroups", mock.Anything).Return(
-		map[string]*pdhttp.AffinityGroupState{
-			id:      affinityGroupState(id),
-			"other": affinityGroupState("other"),
-		}, nil,
-	).Once()
-
-	result, err := manager.GetAffinityGroups(ctx, ids)
-	require.NoError(t, err)
-	require.Len(t, result, 1)
-	require.Contains(t, result, id)
-	client.AssertExpectations(t)
-	client.AssertNotCalled(t, "GetAffinityGroups", mock.Anything, mock.Anything)
-}
-
-func TestGetAffinityGroupsFallbackWhenIDsQueryUnsupported(t *testing.T) {
-	ctx := context.Background()
-	client := &mockPDClient{}
-	manager := &pdManager{Client: client}
-
-	ids := []string{"g1"}
-	client.On("GetAffinityGroups", mock.Anything, ids).Return(nil, pdStatusErr(http.StatusBadRequest)).Once()
-	client.On("GetAllAffinityGroups", mock.Anything).Return(
-		map[string]*pdhttp.AffinityGroupState{
-			"g1": affinityGroupState("g1"),
-			"g2": affinityGroupState("g2"),
-		}, nil,
-	).Once()
-
-	result, err := manager.GetAffinityGroups(ctx, ids)
-	require.NoError(t, err)
-	require.Len(t, result, 1)
-	require.Contains(t, result, "g1")
-	require.NotContains(t, result, "g2")
-	client.AssertExpectations(t)
-}
-
 func TestGetAffinityGroupsBatches(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -395,7 +252,11 @@ func TestGetAffinityGroupsBatches(t *testing.T) {
 				batch := ids[start : start+size]
 				require.LessOrEqual(t, len(batch), maxAffinityGroupIDsCount)
 				require.LessOrEqual(t, affinityGroupIDsEscapedQueryLen(batch), maxAffinityGroupIDsQueryLen)
-				client.On("GetAffinityGroups", mock.Anything, batch).Return(filterAffinityGroups(expected, batch), nil).Once()
+				states := make(map[string]*pdhttp.AffinityGroupState, len(batch))
+				for _, id := range batch {
+					states[id] = expected[id]
+				}
+				client.On("GetAffinityGroups", mock.Anything, batch).Return(states, nil).Once()
 				start += size
 			}
 			ids = append(ids, ids[0], ids[len(ids)-1])
@@ -406,127 +267,22 @@ func TestGetAffinityGroupsBatches(t *testing.T) {
 			require.Equal(t, original, ids)
 			client.AssertExpectations(t)
 			client.AssertNumberOfCalls(t, "GetAffinityGroups", len(test.batchSizes))
-			client.AssertNotCalled(t, "GetAllAffinityGroups", mock.Anything)
 		})
 	}
-}
 
-func TestGetAffinityGroupsBatchesCompatibility(t *testing.T) {
-	const unrequestedID = "unrequested"
-	ids := make([]string, 250)
-	allGroups := make(map[string]*pdhttp.AffinityGroupState, len(ids)+1)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("g%03d", i)
-		allGroups[ids[i]] = affinityGroupState(ids[i])
-	}
-	allGroups[unrequestedID] = affinityGroupState(unrequestedID)
-	expected := filterAffinityGroups(allGroups, ids)
-	secondBatchID := ids[maxAffinityGroupIDsCount]
-
-	t.Run("unsupported query on a later batch", func(t *testing.T) {
+	t.Run("unsupported endpoint stops after first batch", func(t *testing.T) {
 		client := &mockPDClient{}
 		manager := &pdManager{Client: client}
-		client.On("GetAffinityGroups", mock.Anything, ids[:100]).Return(filterAffinityGroups(allGroups, ids[:100]), nil).Once()
-		client.On("GetAffinityGroups", mock.Anything, ids[100:200]).Return(nil, pdStatusErr(http.StatusBadRequest)).Once()
-		client.On("GetAllAffinityGroups", mock.Anything).Return(allGroups, nil).Once()
-		result, err := manager.GetAffinityGroups(context.Background(), ids)
+		manyIDs := make([]string, maxAffinityGroupIDsCount+1)
+		for i := range manyIDs {
+			manyIDs[i] = fmt.Sprintf("g%03d", i)
+		}
+		client.On("GetAffinityGroups", mock.Anything, manyIDs[:maxAffinityGroupIDsCount]).Return(nil, pdStatusErr(http.StatusNotFound)).Once()
+		got, err := manager.GetAffinityGroups(context.Background(), manyIDs)
 		require.NoError(t, err)
-		require.Equal(t, expected, result)
+		require.Empty(t, got)
 		client.AssertExpectations(t)
-		client.AssertNumberOfCalls(t, "GetAffinityGroups", 2)
-		client.AssertNumberOfCalls(t, "GetAllAffinityGroups", 1)
 	})
-
-	for name, response := range map[string]map[string]*pdhttp.AffinityGroupState{
-		"PD ignores query with unrequested groups": allGroups,
-		"PD ignores query with requested groups":   expected,
-	} {
-		t.Run(name, func(t *testing.T) {
-			client := &mockPDClient{}
-			manager := &pdManager{Client: client}
-			client.On("GetAffinityGroups", mock.Anything, ids[:100]).Return(response, nil).Once()
-			result, err := manager.GetAffinityGroups(context.Background(), ids)
-			require.NoError(t, err)
-			require.Equal(t, expected, result)
-			client.AssertExpectations(t)
-			client.AssertNumberOfCalls(t, "GetAffinityGroups", 1)
-			client.AssertNotCalled(t, "GetAllAffinityGroups", mock.Anything)
-		})
-	}
-
-	for _, tc := range []struct {
-		name      string
-		firstRead bool
-		scan      map[string]*pdhttp.AffinityGroupState
-		scanErr   error
-		expected  map[string]*pdhttp.AffinityGroupState
-	}{
-		{"first batch and full scan return 404", false, nil, pdStatusErr(http.StatusNotFound), map[string]*pdhttp.AffinityGroupState{}},
-		{"later batch and full scan return 404", true, nil, pdStatusErr(http.StatusNotFound), map[string]*pdhttp.AffinityGroupState{ids[0]: allGroups[ids[0]], ids[1]: allGroups[ids[1]]}},
-		{"full scan replaces partial results and drops deleted groups", true,
-			map[string]*pdhttp.AffinityGroupState{
-				ids[0]:        {ID: ids[0], RangeCount: 2},
-				secondBatchID: allGroups[secondBatchID],
-				unrequestedID: allGroups[unrequestedID],
-			}, nil,
-			map[string]*pdhttp.AffinityGroupState{
-				ids[0]:        {ID: ids[0], RangeCount: 2},
-				secondBatchID: allGroups[secondBatchID],
-			}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &mockPDClient{}
-			manager := NewPDManager(client)
-			start := 0
-			if tc.firstRead {
-				client.On("GetAffinityGroups", mock.Anything, ids[:100]).Return(
-					map[string]*pdhttp.AffinityGroupState{ids[0]: allGroups[ids[0]], ids[1]: allGroups[ids[1]]}, nil,
-				).Once()
-				start = 100
-			}
-			client.On("GetAffinityGroups", mock.Anything, ids[start:start+100]).Return(nil, pdStatusErr(http.StatusNotFound)).Once()
-			client.On("GetAllAffinityGroups", mock.Anything).Return(tc.scan, tc.scanErr).Once()
-			result, err := manager.GetAffinityGroups(context.Background(), ids)
-			require.NoError(t, err)
-			require.Equal(t, tc.expected, result)
-			client.AssertExpectations(t)
-		})
-	}
-
-	t.Run("non compatibility error on a later batch", func(t *testing.T) {
-		client := &mockPDClient{}
-		manager := &pdManager{Client: client}
-		client.On("GetAffinityGroups", mock.Anything, ids[:100]).Return(filterAffinityGroups(allGroups, ids[:100]), nil).Once()
-		client.On("GetAffinityGroups", mock.Anything, ids[100:200]).Return(nil, context.Canceled).Once()
-		result, err := manager.GetAffinityGroups(context.Background(), ids)
-		require.ErrorIs(t, err, context.Canceled)
-		require.Nil(t, result)
-		client.AssertExpectations(t)
-		client.AssertNumberOfCalls(t, "GetAffinityGroups", 2)
-		client.AssertNotCalled(t, "GetAllAffinityGroups", mock.Anything)
-	})
-}
-
-func TestGetAffinityGroupsFallbackForHTTPServiceError(t *testing.T) {
-	ctx := context.Background()
-	client := &mockPDClient{}
-	manager := &pdManager{Client: client}
-
-	ids := []string{"g1"}
-	client.On("GetAffinityGroups", mock.Anything, ids).Return(nil, pdHTTPServiceErr("mock service error")).Once()
-	client.On("GetAllAffinityGroups", mock.Anything).Return(
-		map[string]*pdhttp.AffinityGroupState{
-			"g1": affinityGroupState("g1"),
-			"g2": affinityGroupState("g2"),
-		}, nil,
-	).Once()
-
-	result, err := manager.GetAffinityGroups(ctx, ids)
-	require.NoError(t, err)
-	require.Len(t, result, 1)
-	require.Contains(t, result, "g1")
-	require.NotContains(t, result, "g2")
-	client.AssertExpectations(t)
 }
 
 func TestAffinityGroupIDsEscapedQueryLenBoundary(t *testing.T) {
@@ -551,7 +307,6 @@ func TestGetAffinityGroupsBatchQueryBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
 	client.AssertExpectations(t)
-	client.AssertNotCalled(t, "GetAllAffinityGroups", mock.Anything)
 }
 
 func TestIsPDHTTPStatusErrorMatchByCodeOnly(t *testing.T) {
@@ -566,10 +321,6 @@ func affinityGroupState(id string) *pdhttp.AffinityGroupState {
 
 func pdStatusErr(statusCode int) error {
 	return fmt.Errorf("request pd http api failed with status: '%d %s', body: 'test'", statusCode, http.StatusText(statusCode))
-}
-
-func pdHTTPServiceErr(msg string) error {
-	return terror.ClassDomain.Synthesize(terror.ErrCode(errno.ErrHTTPServiceError), fmt.Sprintf("HTTP request failed with status %s", msg))
 }
 
 func TestCreateGroupsIfNotExistsNilContextForwardsNonNil(t *testing.T) {
@@ -590,5 +341,349 @@ func TestCreateGroupsIfNotExistsNilContextForwardsNonNil(t *testing.T) {
 
 	//nolint:staticcheck // SA1012: intentionally test nil context normalization
 	require.NoError(t, CreateGroupsIfNotExists(nil, groups))
+	client.AssertExpectations(t)
+}
+
+// policyPDClient fakes the PD HTTP client for the balance policy requests. It
+// records the requests and returns the queued errors before it answers.
+type policyPDClient struct {
+	pdhttp.Client
+	batchErrs   []error
+	batchCalls  [][]string
+	singleCalls []string
+}
+
+func (c *policyPDClient) UpdateAffinityGroupPolicies(
+	_ context.Context, ids []string, _ string,
+) (map[string]*pdhttp.AffinityGroupState, error) {
+	c.batchCalls = append(c.batchCalls, append([]string(nil), ids...))
+	if len(c.batchErrs) > 0 {
+		err := c.batchErrs[0]
+		c.batchErrs = c.batchErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func (c *policyPDClient) UpdateAffinityGroupPolicy(
+	_ context.Context, id string, _ string,
+) (*pdhttp.AffinityGroupState, error) {
+	c.singleCalls = append(c.singleCalls, id)
+	return nil, errors.New("unexpected single-group policy request")
+}
+
+// pdGroupNotFoundBody is the body of the 404 response of PD for a missing group.
+const pdGroupNotFoundBody = `"[PD:affinity:ErrAffinityGroupNotFound]affinity group g2 not found"`
+
+func pdStatusErrWithBody(code int, body string) error {
+	return fmt.Errorf("request pd http api failed with status: '%d %s', body: '%s'", code, http.StatusText(code), body)
+}
+
+func TestUpdateAffinityGroupPolicies(t *testing.T) {
+	ctx := context.Background()
+	client := &policyPDClient{}
+	manager := &pdManager{Client: client}
+
+	require.NoError(t, manager.UpdateAffinityGroupPolicies(ctx, nil, "fixed"))
+	require.Empty(t, client.batchCalls)
+
+	// PD receives all the IDs, even above the old client batch limit.
+	ids := make([]string, 1025)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("_tidb_pt_1_p%d", i+2)
+	}
+	require.NoError(t, manager.UpdateAffinityGroupPolicies(ctx, ids, "fixed"))
+	require.Equal(t, [][]string{ids}, client.batchCalls)
+	require.Empty(t, client.singleCalls)
+
+	// A server failure is returned as-is and remains retryable.
+	serverErr := pdStatusErr(http.StatusInternalServerError)
+	client = &policyPDClient{batchErrs: []error{serverErr}}
+	manager = &pdManager{Client: client}
+	err := manager.UpdateAffinityGroupPolicies(ctx, ids, "fixed")
+	require.ErrorIs(t, err, serverErr)
+	require.True(t, IsRetryablePolicyError(err))
+
+	// A missing group is reported by its error code.
+	client = &policyPDClient{batchErrs: []error{pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)}}
+	manager = &pdManager{Client: client}
+	err = manager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "g2"}, "auto")
+	require.ErrorIs(t, err, ErrGroupNotFound)
+	require.ErrorContains(t, err, "affinity group g2 not found")
+	require.False(t, IsRetryablePolicyError(err))
+	require.Empty(t, client.singleCalls)
+}
+
+func TestUpdateAffinityGroupPoliciesWithoutBatchAPI(t *testing.T) {
+	ctx := context.Background()
+	routeNotFound := pdStatusErrWithBody(http.StatusNotFound, "404 page not found")
+
+	for _, err := range []error{routeNotFound, pdStatusErr(http.StatusMethodNotAllowed)} {
+		client := &policyPDClient{batchErrs: []error{err}}
+		manager := &pdManager{Client: client}
+		err = manager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "g2"}, "fixed")
+		require.ErrorIs(t, err, ErrPolicyNotSupported)
+		require.False(t, IsRetryablePolicyError(err))
+		require.Len(t, client.batchCalls, 1)
+		require.Empty(t, client.singleCalls)
+	}
+}
+
+func TestUpdateGroupPoliciesWithRetry(t *testing.T) {
+	ctx := context.Background()
+	client := &policyPDClient{}
+	manager = &pdManager{Client: client}
+	t.Cleanup(func() { InitManager(nil) })
+
+	// An error without an HTTP status or with a 5xx status is retried.
+	client.batchErrs = []error{errors.New("connection refused"), pdStatusErr(http.StatusServiceUnavailable), context.DeadlineExceeded}
+	require.NoError(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"))
+	require.Len(t, client.batchCalls, 4)
+
+	client.batchCalls = nil
+	client.batchErrs = []error{pdStatusErr(http.StatusBadRequest)}
+	require.Error(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"))
+	require.Len(t, client.batchCalls, 1)
+
+	client.batchCalls = nil
+	client.batchErrs = []error{pdStatusErr(http.StatusInternalServerError), pdStatusErr(http.StatusInternalServerError),
+		pdStatusErr(http.StatusInternalServerError), pdStatusErr(http.StatusInternalServerError)}
+	require.Error(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"))
+	require.Len(t, client.batchCalls, maxRetryTimes+1)
+
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	client.batchCalls = nil
+	client.batchErrs = []error{ctx.Err()}
+	require.ErrorIs(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"), context.Canceled)
+	require.Empty(t, client.batchCalls)
+	require.True(t, IsRetryablePolicyError(context.Canceled))
+	require.True(t, IsRetryablePolicyError(context.DeadlineExceeded))
+}
+
+func TestCreateReplacementAffinityGroupsWirePayload(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/pd/api/v2/affinity-groups", r.URL.Path)
+		assert.Equal(t, "true", r.URL.Query().Get("skip_exist_check"))
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.JSONEq(t, `{"affinity_groups":{
+			"g2":{"ranges":[{"start_key":"YQ==","end_key":"Yg=="}],"inherit_policy_from":"g1"},
+			"g3":{"ranges":[{"start_key":"Yg==","end_key":"Yw=="}],"inherit_policy_from":"g0"},
+			"g4":{"ranges":[{"start_key":"Yw==","end_key":"ZA=="}]}}}`, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, err = io.WriteString(w, `{"affinity_groups":{
+			"g2":{"id":"g2","range_count":1},"g3":{"id":"g3","range_count":1},"g4":{"id":"g4","range_count":1}}}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
+	require.NoError(t, discovery.Init())
+	client := pdhttp.NewClientWithServiceDiscovery(t.Name(), discovery)
+	t.Cleanup(client.Close)
+	groups := map[string][]pdhttp.AffinityGroupKeyRange{
+		"g2": {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"g3": {{StartKey: []byte("b"), EndKey: []byte("c")}},
+		"g4": {{StartKey: []byte("c"), EndKey: []byte("d")}},
+	}
+	require.NoError(t, NewPDManager(client).CreateReplacementAffinityGroupsIfNotExists(
+		t.Context(), groups, map[string]string{"g2": "g1", "g3": "g0"}))
+	require.Equal(t, int32(1), requests.Load())
+}
+
+func TestCreateReplacementAffinityGroups(t *testing.T) {
+	ctx := t.Context()
+	// The mock manager copies the policy of an existing source group.
+	mockManager := NewMockManager()
+	require.NoError(t, mockManager.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{"g1": nil}))
+	require.NoError(t, mockManager.UpdateAffinityGroupPolicies(ctx, []string{"g1"}, "fixed"))
+	require.NoError(t, mockManager.CreateReplacementAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g2": nil, "g3": nil,
+	}, map[string]string{"g2": "g1", "g3": "missing"}))
+	states, err := mockManager.GetAffinityGroups(ctx, []string{"g2", "g3"})
+	require.NoError(t, err)
+	require.Equal(t, "fixed", states["g2"].BalancePolicy)
+	require.Empty(t, states["g3"].BalancePolicy)
+	require.ErrorIs(t, mockManager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "missing"}, "auto"), ErrGroupNotFound)
+}
+
+func TestGetAffinityGroupsByPrefixPDManager(t *testing.T) {
+	ctx := context.Background()
+	client := &mockPDClient{}
+	mgr := &pdManager{Client: client}
+
+	expected := map[string]*pdhttp.AffinityGroupState{
+		"g1": affinityGroupState("g1"),
+		"g2": affinityGroupState("g2"),
+	}
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(expected, nil).Once()
+
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, pdStatusErr(code)).Once()
+		got, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+
+	transientErr := pdStatusErr(http.StatusServiceUnavailable)
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "_tidb_").Return(nil, transientErr).Once()
+	_, err = mgr.GetAffinityGroupsByPrefix(ctx, "_tidb_")
+	require.ErrorIs(t, err, transientErr)
+
+	client.AssertExpectations(t)
+}
+
+func TestGetAffinityGroupsByPrefixMockManager(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewMockManager()
+
+	require.NoError(t, mgr.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{
+		"g1":    {{StartKey: []byte("a"), EndKey: []byte("b")}},
+		"g2":    {{StartKey: []byte("c"), EndKey: []byte("d")}},
+		"other": {{StartKey: []byte("e"), EndKey: []byte("f")}},
+	}))
+
+	got, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, 1, got["g1"].RangeCount)
+
+	// Mutating the returned map or struct copy must not mutate internal mock state.
+	got["g1"].RangeCount = 99
+	delete(got, "g2")
+
+	gotAgain, err := mgr.GetAffinityGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Len(t, gotAgain, 2)
+	require.Equal(t, 1, gotAgain["g1"].RangeCount)
+	require.Contains(t, gotAgain, "g2")
+}
+
+func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {
+	ctx := context.Background()
+	prevManager, prevClient := manager, pdClient
+	t.Cleanup(func() {
+		manager, pdClient = prevManager, prevClient
+	})
+
+	// Uninitialized package state fails closed for strict reads without panicking.
+	manager, pdClient = nil, nil
+	got, err := GetGroups(ctx, []string{"g1"})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	got, err = GetExistingGroups(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, err = GetExistingGroups(ctx, []string{"g1"})
+	require.ErrorContains(t, err, "not initialized")
+	_, err = GetExistingGroupsByPrefix(ctx, "g")
+	require.ErrorContains(t, err, "not initialized")
+
+	// Strict reads route through manager even when pdClient is nil, fail fast on
+	// 404/405/501 without retrying, and distinguish PD group-not-found from an
+	// unsupported endpoint.
+	client := &mockPDClient{}
+	manager = NewPDManager(client)
+	pdClient = nil
+
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(code)).Twice()
+		got, err = GetGroups(ctx, []string{"g1"})
+		require.NoError(t, err)
+		require.Empty(t, got)
+		_, err = GetExistingGroups(ctx, []string{"g1"})
+		require.ErrorIs(t, err, ErrAPINotSupported)
+
+		client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(code)).Twice()
+		got, err = GetGroupsByPrefix(ctx, "g")
+		require.NoError(t, err)
+		require.Empty(t, got)
+		_, err = GetExistingGroupsByPrefix(ctx, "g")
+		require.ErrorIs(t, err, ErrAPINotSupported)
+	}
+
+	groupNotFoundErr := pdStatusErrWithBody(http.StatusNotFound, pdGroupNotFoundBody)
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, groupNotFoundErr).Once()
+	_, err = GetExistingGroups(ctx, []string{"g1"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrAPINotSupported)
+
+	// Transient 5xx / network errors retry and recover.
+	expected := map[string]*pdhttp.AffinityGroupState{"g1": affinityGroupState("g1")}
+	InitManager(client)
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Once()
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(nil, errors.New("connection reset")).Once()
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1"}).Return(expected, nil).Once()
+	got, err = GetExistingGroups(ctx, []string{"g1"})
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Once()
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(nil, errors.New("connection reset")).Once()
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(expected, nil).Once()
+	got, err = GetExistingGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	// Explicit nil state entries from PD are ignored rather than treated as present.
+	client.On("GetAffinityGroups", mock.Anything, []string{"g1", "g_nil"}).Return(map[string]*pdhttp.AffinityGroupState{
+		"g1":    affinityGroupState("g1"),
+		"g_nil": nil,
+	}, nil).Once()
+	got, err = GetExistingGroups(ctx, []string{"g1", "g_nil"})
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g").Return(map[string]*pdhttp.AffinityGroupState{
+		"g1":    affinityGroupState("g1"),
+		"g_nil": nil,
+	}, nil).Once()
+	got, err = GetExistingGroupsByPrefix(ctx, "g")
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	// Exhausting maxRetryTimes fails closed on persistent 503s.
+	client.On("GetAffinityGroups", mock.Anything, []string{"g_exhaust"}).Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Times(maxRetryTimes + 1)
+	_, err = GetExistingGroups(ctx, []string{"g_exhaust"})
+	require.ErrorContains(t, err, "503")
+
+	client.On("GetAffinityGroupsByPrefix", mock.Anything, "g_exhaust").Return(nil, pdStatusErr(http.StatusServiceUnavailable)).Times(maxRetryTimes + 1)
+	_, err = GetExistingGroupsByPrefix(ctx, "g_exhaust")
+	require.ErrorContains(t, err, "503")
+
+	// Cancelled contexts abort strict reads immediately without calling PD.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = GetExistingGroups(canceledCtx, []string{"g1"})
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = GetExistingGroupsByPrefix(canceledCtx, "g")
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Multi-batch (> maxAffinityGroupIDsCount) strict reads still fail fast with
+	// ErrAPINotSupported when a later batch hits an unsupported endpoint.
+	manyIDs := make([]string, maxAffinityGroupIDsCount+1)
+	for i := range manyIDs {
+		manyIDs[i] = fmt.Sprintf("g%03d", i)
+	}
+	client.On("GetAffinityGroups", mock.Anything, manyIDs[:maxAffinityGroupIDsCount]).Return(map[string]*pdhttp.AffinityGroupState{
+		manyIDs[0]: affinityGroupState(manyIDs[0]),
+	}, nil).Once()
+	client.On("GetAffinityGroups", mock.Anything, manyIDs[maxAffinityGroupIDsCount:]).Return(nil, pdStatusErr(http.StatusNotImplemented)).Once()
+	_, err = GetExistingGroups(ctx, manyIDs)
+	require.ErrorIs(t, err, ErrAPINotSupported)
+
 	client.AssertExpectations(t)
 }

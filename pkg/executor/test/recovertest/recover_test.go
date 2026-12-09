@@ -1003,13 +1003,14 @@ func TestFlashbackSchema(t *testing.T) {
 func TestFlashbackSchemaWithManyTables(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", `return(true)`)
 
+	store := testkit.CreateMockStore(t, mockstore.WithStoreType(mockstore.EmbedUnistore))
+
+	// Constrain the flashback workload without constraining system-table bootstrap.
 	backup := kv.TxnEntrySizeLimit.Load()
 	kv.TxnEntrySizeLimit.Store(50010)
 	t.Cleanup(func() {
 		kv.TxnEntrySizeLimit.Store(backup)
 	})
-
-	store := testkit.CreateMockStore(t, mockstore.WithStoreType(mockstore.EmbedUnistore))
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@global.tidb_ddl_error_count_limit = 2")
@@ -1324,7 +1325,7 @@ func TestFlashbackSchemaMaterializedViewAtomicity(t *testing.T) {
 			} else {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError", `1*return("injected recover schema maintenance error")`)
 				observer := testkit.NewTestKit(t, store)
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
 					if job.Type == model.ActionRecoverSchema {
 						injected = true
 						for _, sql := range stateQueries {
