@@ -1,0 +1,199 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package executor
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
+	"github.com/stretchr/testify/require"
+)
+
+func statementRUFormulaForTest(tidb, tikv, tiflash, total string) string {
+	return fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s", tidb, tikv, tiflash, total)
+}
+
+func TestFormulaCalculator(t *testing.T) {
+	t.Run("example", func(t *testing.T) {
+		formula := `tidbRU = cpuwork * 1.5
+tikvRU = scanbyte * 0.15
+tiflashRU = (cpuwork + scanbyte) * 10
+totalRU = tidbRU + tikvRU + tiflashRU`
+		calculator, err := CompileFormula(formula)
+		require.NoError(t, err)
+
+		units := StatementUnits{
+			TiDB:    ruv2.StmtUnits{CPUWork: 8, ScanBytes: 100},
+			TiKV:    ruv2.StmtUnits{CPUWork: 100, ScanBytes: 40},
+			TiFlash: ruv2.StmtUnits{CPUWork: 2, ScanBytes: 3},
+		}
+		tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+		require.NoError(t, err)
+		require.InDelta(t, 12, tidb, 1e-9)
+		require.InDelta(t, 6, tikv, 1e-9)
+		require.InDelta(t, 50, tiflash, 1e-9)
+		require.InDelta(t, 68, total, 1e-9)
+	})
+
+	t.Run("precedence and nonlinear formulas", func(t *testing.T) {
+		formula := statementRUFormulaForTest(
+			"cpuwork * (scanbyte + 1) - 2",
+			"-(-scanbyte) + 2 * cpuwork",
+			"cpuwork * scanbyte",
+			"tidbRU + 2 * tikvRU + tiflashRU",
+		)
+		calculator, err := CompileFormula(formula)
+		require.NoError(t, err)
+		units := StatementUnits{
+			TiDB:    ruv2.StmtUnits{CPUWork: 3, ScanBytes: 4},
+			TiKV:    ruv2.StmtUnits{CPUWork: 2, ScanBytes: 7},
+			TiFlash: ruv2.StmtUnits{CPUWork: 2, ScanBytes: 3},
+		}
+		tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+		require.NoError(t, err)
+		require.Equal(t, float64(13), tidb)
+		require.Equal(t, float64(11), tikv)
+		require.Equal(t, float64(6), tiflash)
+		require.Equal(t, float64(41), total)
+	})
+}
+
+func TestFormulaCalculatorUnitNames(t *testing.T) {
+	units := StatementUnits{TiDB: ruv2.StmtUnits{
+		CPUWork: 1, ScanBytes: 2, NetBytes: 4, CrossAZNetBytes: 3,
+		FrontendCompileBytes: 5, HashStateRows: 6, JoinOutputRows: 7,
+		WriteStatement: 8, OperatorNum: 9, WriteKeys: 10, WriteBytes: 11,
+	}}
+	for _, tc := range []struct {
+		name  string
+		alias string
+		want  float64
+	}{
+		{"cpu_work", "cpuwork", 1},
+		{"scan_bytes", "scanbyte", 2},
+		{"net_bytes", "netbyte", 4},
+		{"cross_az_net_bytes", "crossaznetbyte", 3},
+		{"frontend_compile_bytes", "frontendcompilebyte", 5},
+		{"hash_state_rows", "hashstaterow", 6},
+		{"join_output_rows", "joinoutputrow", 7},
+		{"write_statement", "writestatement", 8},
+		{"operator_num", "operatornum", 9},
+		{"write_keys", "writekey", 10},
+		{"write_bytes", "writebyte", 11},
+	} {
+		for _, name := range []string{tc.name, tc.alias} {
+			t.Run(name, func(t *testing.T) {
+				calculator, err := CompileFormula(statementRUFormulaForTest(name, "0", "0", "tidbRU"))
+				require.NoError(t, err)
+				tidb, _, _, total, err := calculator.Calculate(units)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, tidb)
+				require.Equal(t, tc.want, total)
+			})
+		}
+	}
+}
+
+func TestFormulaCompilerRejectsInvalidFormulas(t *testing.T) {
+	good := statementRUFormulaForTest("cpuwork", "scanbyte", "cpuwork", "tidbRU + tikvRU + tiflashRU")
+	for _, tc := range []struct {
+		name    string
+		formula string
+	}{
+		{"missing assignment", "tidbRU = 1\ntikvRU = 1\ntiflashRU = 1"},
+		{"duplicate assignment", good + "\ntidbRU = 1"},
+		{"unknown assignment", good + "\notherRU = 1"},
+		{"missing expression", statementRUFormulaForTest("", "1", "1", "1")},
+		{"invalid syntax", statementRUFormulaForTest("cpuwork *", "1", "1", "1")},
+		{"unknown variable", statementRUFormulaForTest("unknown", "1", "1", "1")},
+		{"engine result in engine formula", statementRUFormulaForTest("tikvRU", "1", "1", "1")},
+		{"raw unit in total formula", statementRUFormulaForTest("1", "1", "1", "cpuwork")},
+		{"function call", statementRUFormulaForTest("sqrt(cpuwork)", "1", "1", "1")},
+		{"division", statementRUFormulaForTest("cpuwork / 2", "1", "1", "1")},
+		{"string literal", statementRUFormulaForTest(`"1"`, "1", "1", "1")},
+		{"overflowing literal", statementRUFormulaForTest("1e999", "1", "1", "1")},
+		{"too deep", statementRUFormulaForTest(strings.Repeat("(", maxRUFormulaDepth)+"1"+strings.Repeat(")", maxRUFormulaDepth), "1", "1", "1")},
+		{"too long", strings.Repeat(" ", maxRUFormulaBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calculator, err := CompileFormula(tc.formula)
+			require.Error(t, err)
+			require.Nil(t, calculator)
+		})
+	}
+}
+
+func TestFormulaCalculatorRejectsInvalidResults(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tidb  string
+		total string
+		units StatementUnits
+	}{
+		{"negative input", "cpuwork", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: -1}}},
+		{"NaN input", "cpuwork", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: math.NaN()}}},
+		{"invalid cross-AZ input", "cpuwork", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{NetBytes: 1, CrossAZNetBytes: 2}}},
+		{"negative engine result", "cpuwork - 2", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: 1}}},
+		{"negative total result", "cpuwork", "tidbRU - 2", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: 1}}},
+		{"engine overflow", "cpuwork * 2", "tidbRU", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: math.MaxFloat64}}},
+		{"total overflow", "cpuwork", "tidbRU * 2", StatementUnits{TiDB: ruv2.StmtUnits{CPUWork: math.MaxFloat64}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calculator, err := CompileFormula(statementRUFormulaForTest(tc.tidb, "0", "0", tc.total))
+			require.NoError(t, err)
+			_, _, _, _, err = calculator.Calculate(tc.units)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestFormulaCalculatorConcurrentUse(t *testing.T) {
+	calculator, err := CompileFormula(statementRUFormulaForTest("cpuwork * 2", "scanbyte", "cpuwork * 10", "tidbRU + tikvRU + tiflashRU"))
+	require.NoError(t, err)
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			units := StatementUnits{
+				TiDB:    ruv2.StmtUnits{CPUWork: float64(i)},
+				TiKV:    ruv2.StmtUnits{ScanBytes: 3},
+				TiFlash: ruv2.StmtUnits{CPUWork: 1},
+			}
+			for range 25 {
+				tidb, tikv, tiflash, total, err := calculator.Calculate(units)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if tidb != float64(i)*2 || tikv != 3 || tiflash != 10 || total != float64(i)*2+13 {
+					errs <- fmt.Errorf("unexpected result for worker %d: %v, %v, %v, %v", i, tidb, tikv, tiflash, total)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+}
