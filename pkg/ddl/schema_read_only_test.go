@@ -31,6 +31,7 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -75,6 +76,36 @@ func waitSchemaReadOnlyJobs(t *testing.T, tk *testkit.TestKit, sql string, ready
 		case <-ctx.Done():
 			t.Fatal("DDL job was not observed before the deadline")
 		}
+	}
+}
+
+// waitSchemaReadOnlyWorkers also stops the DDL executor on failure: cancelling
+// a statement context alone does not cancel its outstanding background DDL job.
+func waitSchemaReadOnlyWorkers(t *testing.T, wg *sync.WaitGroup, store kv.Storage) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return
+	case <-time.After(time.Second):
+	}
+	dom, err := session.GetDomain(store)
+	require.NoError(t, err)
+	stopped := make(chan error, 1)
+	go func() { stopped <- dom.DDL().Stop() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Error("read-only test workers did not stop after DDL shutdown")
+	}
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Error("DDL shutdown exceeded the cleanup deadline")
 	}
 }
 
@@ -129,7 +160,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()
 					var wg sync.WaitGroup
-					defer func() { release(); conn.Close(); cancel(); wg.Wait() }()
+					defer func() { release(); cancel(); waitSchemaReadOnlyWorkers(t, &wg, store); conn.Close() }()
 					viewDone := make(chan error, 1)
 					alterDone := make(chan error, 1)
 					wg.Add(1)
@@ -237,7 +268,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 					}
 				})
 				var wg sync.WaitGroup
-				defer func() { release(); wg.Wait() }()
+				defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 				writeDone := make(chan error, 1)
 				alterDone := make(chan error, 1)
 				wg.Add(1)
@@ -329,7 +360,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 			_, err := querySchemaReadOnlyTest(ctx, writer, "select nextval(ro.s)")
 			done <- err
 		}()
-		defer func() { release(); wg.Wait() }()
+		defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
@@ -343,7 +374,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 			require.NoError(t, err)
 		case <-time.After(5 * time.Second):
 			release()
-			wg.Wait()
+			waitSchemaReadOnlyWorkers(t, &wg, store)
 			t.Fatal("ALTER waited for the paused writer")
 		}
 		release()
@@ -606,7 +637,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 			for _, txn := range txns {
 				txn.MustExec("rollback")
 			}
-			wg.Wait()
+			waitSchemaReadOnlyWorkers(t, &wg, store)
 		}()
 		done := make(chan error, 1)
 		wg.Add(1)
@@ -643,7 +674,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 			<-resume
 		})
 		var wg sync.WaitGroup
-		defer func() { release(); wg.Wait() }()
+		defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		done := make(chan error, 1)
 		wg.Add(1)
 		go func() { defer wg.Done(); done <- writer.ExecToErr("insert into ro.t values (1)") }()
@@ -666,7 +697,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 			require.NoError(t, err)
 		case <-time.After(5 * time.Second):
 			release()
-			wg.Wait()
+			waitSchemaReadOnlyWorkers(t, &wg, store)
 			t.Fatal("ALTER waited for the paused writer")
 		}
 		release()
@@ -697,7 +728,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 					}
 				})
 				var wg sync.WaitGroup
-				defer func() { release(); wg.Wait() }()
+				defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 				alterDone := make(chan error, 1)
 				createDone := make(chan error, 1)
 				wg.Add(1)
@@ -742,7 +773,7 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 		release := sync.OnceFunc(func() { close(resume) })
 		var txnID atomic.Uint64
 		var wg sync.WaitGroup
-		defer func() { release(); wg.Wait() }()
+		defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		ttlDone := make(chan error, 1)
 		wg.Add(1)
 		go func() {
@@ -772,26 +803,24 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 		require.Contains(t, sv.GetInternalSessionStartTSList(), txnID.Load())
 		require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 		admin.MustQuery(fmt.Sprintf("select id from information_schema.tidb_trx where id = %d", txnID.Load())).Check(testkit.Rows())
-		scanned := make(chan bool, 1)
-		var scanObserved atomic.Bool
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", func(_ sessionctx.Context, sql string, rows *[]chunk.Row) {
-			if !strings.HasPrefix(sql, "SELECT RELATED_TABLE_IDS") || !scanObserved.CompareAndSwap(false, true) {
-				return
+		observed := make(chan struct{})
+		var observeOnce sync.Once
+		var polls atomic.Int32
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", func(ids map[int64]struct{}) {
+			if _, ok := ids[int64(txnID.Load())]; ok && polls.Add(1) >= 2 {
+				// TTL must remain in the drain set across later polls until COMMIT.
+				observeOnce.Do(func() { close(observed) })
 			}
-			found := false
-			for _, row := range *rows {
-				found = found || uint64(row.GetInt64(1)) == txnID.Load()
-			}
-			scanned <- found
 		})
 		alterDone := make(chan error, 1)
 		wg.Add(1)
 		go func() { defer wg.Done(); alterDone <- alter.ExecToErr("alter database ro read only = 1") }()
 		select {
-		case found := <-scanned:
-			require.True(t, found, "read-only transition omitted the uncommitted internal TTL DELETE")
+		case <-observed:
+		case err := <-alterDone:
+			t.Fatalf("read-only transition finished before observing the internal TTL transaction: %v", err)
 		case <-time.After(5 * time.Second):
-			t.Fatal("read-only transaction scan did not run")
+			t.Fatal("filtered drain set did not include the internal TTL transaction")
 		}
 		select {
 		case err := <-alterDone:
@@ -799,8 +828,18 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 		default:
 		}
 		release()
-		require.NoError(t, <-ttlDone)
-		require.NoError(t, <-alterDone)
+		select {
+		case err := <-ttlDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("TTL COMMIT did not finish")
+		}
+		select {
+		case err := <-alterDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("read-only transition did not finish after TTL COMMIT")
+		}
 		admin.MustQuery("select * from ro.t").Check(testkit.Rows())
 	})
 }
@@ -821,7 +860,7 @@ func TestSchemaReadOnlyTransitions(t *testing.T) {
 		firstDone := make(chan error, 1)
 		secondDone := make(chan error, 1)
 		var wg sync.WaitGroup
-		defer func() { txn.MustExec("rollback"); wg.Wait() }()
+		defer func() { txn.MustExec("rollback"); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		wg.Add(1)
 		go func() { defer wg.Done(); firstDone <- first.ExecToErr("alter database ro read only = 1") }()
 		require.Eventually(t, observed.Load, 5*time.Second, 10*time.Millisecond)
@@ -880,7 +919,11 @@ func TestSchemaReadOnlyTransitions(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		var wg sync.WaitGroup
-		defer func() { txn.Session().RollbackTxn(context.Background()); cancel(); wg.Wait() }()
+		defer func() {
+			txn.Session().RollbackTxn(context.Background())
+			cancel()
+			waitSchemaReadOnlyWorkers(t, &wg, store)
+		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -962,7 +1005,7 @@ func TestSchemaReadOnlyTransitions(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() { defer wg.Done(); done <- writer.ExecToErr("insert into ro.t values (1)") }()
-		defer func() { release(); wg.Wait() }()
+		defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		select {
 		case <-planned:
 		case <-time.After(5 * time.Second):
@@ -976,7 +1019,7 @@ func TestSchemaReadOnlyTransitions(t *testing.T) {
 			require.NoError(t, err)
 		case <-time.After(5 * time.Second):
 			release()
-			wg.Wait()
+			waitSchemaReadOnlyWorkers(t, &wg, store)
 			t.Fatal("ALTER waited for the paused writer")
 		}
 		release()
@@ -1060,6 +1103,117 @@ func TestSchemaReadOnlyRollbackAfterPanic(t *testing.T) {
 	}
 }
 
+func TestSchemaReadOnlyRollbackRetries(t *testing.T) {
+	for _, panicOnRollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%t", panicOnRollback), func(t *testing.T) {
+			enableReadOnlyDDLFp(t)
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			alter := testkit.NewTestKit(t, store)
+			tk.MustExec("create database ro")
+			tk.MustExec("set global tidb_ddl_error_count_limit = 1")
+			defer tk.MustExec("set global tidb_ddl_error_count_limit = default")
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", "return(true)")
+			var attempts atomic.Int32
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+				if job.Type != model.ActionModifySchemaReadOnly || !job.IsCancelling() {
+					return
+				}
+				if attempts.Add(1) > 2 {
+					return
+				}
+				if panicOnRollback {
+					panic("transient read-only rollback panic")
+				}
+				*err = errors.New("transient read-only rollback error")
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			var wg sync.WaitGroup
+			defer func() { cancel(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
+			rollbackEntry := make(chan int64)
+			resume := make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+				job := jobW.Job
+				if job.Type != model.ActionModifySchemaReadOnly || !job.IsCancelling() {
+					return
+				}
+				// The previous step has finished persisting its job accounting.
+				// Pause before the next attempt so a fresh transaction can inspect it.
+				select {
+				case rollbackEntry <- job.SchemaID:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			})
+			alterDone := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := alter.ExecWithContext(ctx, "alter database ro read only = 1")
+				alterDone <- err
+			}()
+			var publishedVersion int64
+			var publishedDiff *model.SchemaDiff
+			for completedAttempts := int32(0); completedAttempts <= 2; completedAttempts++ {
+				var schemaID int64
+				select {
+				case schemaID = <-rollbackEntry:
+				case err := <-alterDone:
+					t.Fatalf("ALTER completed before rollback state could be checked: %v", err)
+				case <-ctx.Done():
+					t.Fatal("rollback attempt did not reach the observation barrier")
+				}
+				require.Equal(t, completedAttempts, attempts.Load())
+				var db *model.DBInfo
+				var version int64
+				var diff *model.SchemaDiff
+				err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+					reader := meta.NewReader(txn.GetSnapshot())
+					var err error
+					if db, err = reader.GetDatabase(schemaID); err != nil {
+						return err
+					}
+					if version, err = reader.GetSchemaVersion(); err != nil {
+						return err
+					}
+					diff, err = reader.GetSchemaDiff(version)
+					return err
+				})
+				require.NoError(t, err)
+				require.NotNil(t, db)
+				require.True(t, db.ReadOnly, "failed rollback must not publish a writable database")
+				require.NotNil(t, diff)
+				if completedAttempts == 0 {
+					require.Equal(t, model.ActionModifySchemaReadOnly, diff.Type)
+					require.Equal(t, schemaID, diff.SchemaID)
+					publishedVersion, publishedDiff = version, diff
+				} else {
+					require.Equal(t, publishedVersion, version, "failed rollback must not advance the schema version")
+					require.Equal(t, publishedDiff, diff, "failed rollback must retain the published schema diff")
+				}
+				select {
+				case resume <- struct{}{}:
+				case <-ctx.Done():
+					t.Fatal("rollback attempt could not resume")
+				}
+			}
+			select {
+			case err := <-alterDone:
+				require.Error(t, err)
+			case <-ctx.Done():
+				t.Fatal("ALTER did not finish after rollback retries")
+			}
+			require.EqualValues(t, 3, attempts.Load())
+			tk.MustQuery("show create database ro").Check(testkit.Rows("ro CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"))
+			tk.MustExec("create table ro.writable(a int)")
+		})
+	}
+}
+
 func TestSchemaReadOnlyReplicaWriterSequence(t *testing.T) {
 	enableReadOnlyDDLFp(t)
 	store := testkit.CreateMockStore(t)
@@ -1104,7 +1258,7 @@ func TestSchemaReadOnlyRecoveryAndCancellation(t *testing.T) {
 				<-releaseFirst
 			}
 		})
-		t.Cleanup(func() { release(); wg.Wait() })
+		t.Cleanup(func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) })
 		firstDone := make(chan error, 1)
 		secondDone := make(chan error, 1)
 		wg.Add(1)
@@ -1676,7 +1830,7 @@ func TestSchemaReadOnlyReviewFixes(t *testing.T) {
 			once.Do(func() { close(started); <-resume })
 		})
 		var wg sync.WaitGroup
-		defer func() { release(); wg.Wait() }()
+		defer func() { release(); waitSchemaReadOnlyWorkers(t, &wg, store) }()
 		refreshDone, alterDone := make(chan error, 1), make(chan error, 1)
 		wg.Add(1)
 		go func() { defer wg.Done(); refreshDone <- writer.ExecToErr("refresh materialized view ro.mv fast") }()

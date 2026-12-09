@@ -1445,6 +1445,40 @@ func TestMaskingPolicyMultiSchemaSubJobFailureIsAtomic(t *testing.T) {
 	tk.MustQuery("select aa from t_sub_atomic").Check(testkit.Rows("XXXXXX"))
 }
 
+func TestMaskingPolicySingleTableModifyColumnFailureIsAtomic(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_mod_atomic(a varchar(20))")
+	tk.MustExec("insert into t_mod_atomic values ('secret')")
+	tk.MustExec("create masking policy p_mod on t_mod_atomic(a) as mask_full(a)")
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(10 * time.Millisecond)
+	defer ddl.SetWaitTimeWhenErrorOccurred(originalWait)
+
+	var injected, rolledBack atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+		if job.Type == model.ActionModifyColumn && job.IsRunning() && injected.CompareAndSwap(false, true) {
+			*err = fmt.Errorf("mock modify column update version failure")
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+		if job.Type == model.ActionModifyColumn && job.IsRollingback() {
+			rolledBack.Store(true)
+		}
+	})
+
+	err := tk.ExecToErr("alter table t_mod_atomic change column a aa varchar(20)")
+	require.ErrorContains(t, err, "mock modify column update version failure")
+	require.True(t, injected.Load())
+	require.True(t, rolledBack.Load())
+	// The statement-committed masking policy rename must be discarded along with
+	// the failed MODIFY COLUMN step so policy and table column stay consistent.
+	tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_mod_atomic'").
+		Check(testkit.Rows("a MASK_FULL(`a`)"))
+	tk.MustQuery("select a from t_mod_atomic").Check(testkit.Rows("XXXXXX"))
+}
+
 // lastDDLJobQuery returns the history SQL of the most recent DDL job.
 func lastDDLJobQuery(tk *testkit.TestKit) string {
 	return tk.MustQuery("admin show ddl job queries limit 1").Rows()[0][1].(string)

@@ -50,7 +50,7 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 		"CollectPredicateColumnsPoint should not be called in restricted SQL mode unless it scans user tables")
 	syncWait := plan.SCtx().GetSessionVars().StatsLoadSyncWait.Load()
 	syncLoadEnabled := syncWait > 0
-	predicateColumns, visitedPhysTblIDs, tid2pids, opNum := CollectColumnStatsUsage(plan)
+	predicateColumns, visitedPhysTblIDs, tid2pids, opNum, baseOnlyColumns := CollectColumnStatsUsage(plan)
 	// opNum is collected via the common stats load rule, some operators may be cleaned like proj for later rule.
 	// so opNum is not that accurate, but it's enough for the memo hashmap's init capacity.
 	plan.SCtx().GetSessionVars().StmtCtx.OperatorNum = opNum
@@ -77,8 +77,13 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 
 	c.markAtLeastOneFullStatsLoadForEachTable(plan.SCtx(), visitedPhysTblIDs, tblID2TblInfo, predicateColumns, syncLoadEnabled)
 	histNeededColumns := make([]model.StatsLoadItem, 0, len(predicateColumns))
+	// The columns whose indexes and depending virtual columns may need statistics.
+	indexedColumns := make([]model.StatsLoadItem, 0, len(predicateColumns))
 	for item, fullLoad := range predicateColumns {
 		histNeededColumns = append(histNeededColumns, model.StatsLoadItem{TableItemID: item, FullLoad: fullLoad})
+		if _, ok := baseOnlyColumns[item]; !ok {
+			indexedColumns = append(indexedColumns, histNeededColumns[len(histNeededColumns)-1])
+		}
 	}
 
 	// Prune indexes before collecting sync indices to avoid loading stats for indexes that will be pruned.
@@ -89,9 +94,9 @@ func (c *CollectPredicateColumnsPoint) Optimize(_ context.Context, plan base.Log
 	// Note that we use the dependingVirtualCols only to collect needed index stats, but not to trigger stats loading on
 	// the virtual columns themselves. It's because virtual columns themselves don't have statistics, while expression
 	// indexes, which are indexes on virtual columns, have statistics. We don't waste the resource here now.
-	dependingVirtualCols := CollectDependingVirtualCols(tblID2TblInfo, histNeededColumns)
+	dependingVirtualCols := CollectDependingVirtualCols(tblID2TblInfo, indexedColumns)
 
-	histNeededIndices := collectSyncIndices(plan.SCtx(), append(histNeededColumns, dependingVirtualCols...), tblID2TblInfo, keptIndexIDs)
+	histNeededIndices := collectSyncIndices(plan.SCtx(), append(indexedColumns, dependingVirtualCols...), tblID2TblInfo, keptIndexIDs)
 	histNeededItems := collectHistNeededItems(histNeededColumns, histNeededIndices)
 	// TODO: this part should be removed once we don't support the static pruning mode.
 	histNeededItems = c.expandStatsNeededColumnsForStaticPruning(histNeededItems, tid2pids)
