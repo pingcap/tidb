@@ -27,7 +27,7 @@ import (
 // MULTIPOINT's points all in parentheses or none, numbers as strtod reads them; plus
 // PostGIS's Z, M and ZM.
 func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
-	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt))}
+	p := wktParser{s: wkt, out: make([]byte, 1+sridSize, 1+sridSize+len(wkt)), xyVisitor: xyVisitor{swapXY: swapXY, check: check}}
 	p.out[0] = Version1
 	d, err := p.geometry(1, wktDims{})
 	if err != nil {
@@ -40,7 +40,7 @@ func FromWKT(wkt string, srid uint32, swapXY bool, check func(x, y float64) erro
 	for _, word := range p.words {
 		binary.LittleEndian.PutUint32(p.out[word:], binary.LittleEndian.Uint32(p.out[word:])|d.flags())
 	}
-	return finishInput(p.out, srid, swapXY, check)
+	return finishInput(p.out, srid, p.checkErr)
 }
 
 // wktDims is what fixes a geometry's dimensions: a Z, M or ZM marker, else its first
@@ -56,6 +56,7 @@ type wktParser struct {
 	pos   int
 	out   []byte
 	words []int
+	xyVisitor
 	// broken is MySQL's structure rules failing, reported after any syntax error.
 	broken bool
 }
@@ -159,6 +160,7 @@ func (p *wktParser) position(cur *wktDims) error {
 	if 8*n != cur.d.size() {
 		return ErrInvalid
 	}
+	p.visit(p.out[len(p.out)-8*n:], 8*n)
 	return nil
 }
 

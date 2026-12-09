@@ -366,7 +366,7 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 
 // castColumnValue casts a value based on column type.
 func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
-	// CastGeometryValue must have run first.
+	// CastValueIfGeometry must have run first.
 	intest.AssertFunc(func() bool {
 		if ft.GetType() != mysql.TypeGeometry || val.IsNull() {
 			return true
@@ -534,8 +534,8 @@ func CheckOnce(cols []*Column) error {
 // CheckNotNull checks if nil value set to a column with NotNull flag is set.
 // When caller is LOAD DATA, `rowCntInLoadData` should be greater than 0 and it
 // will return a ErrWarnNullToNotnull when error.
-// Otherwise, it will return a ErrColumnCantNull when error, or for a geometry
-// column ErrColumnCantNullNotIgnored.
+// Otherwise, it will return a ErrColumnCantNull when error.
+// For geometry, ErrColumnCantNullNotIgnored.
 func (c *Column) CheckNotNull(data *types.Datum, rowCntInLoadData uint64) error {
 	if (mysql.HasNotNullFlag(c.GetFlag()) || mysql.HasPreventNullInsertFlag(c.GetFlag())) && data.IsNull() {
 		if c.FieldType.EvalType().IsVectorKind() {
@@ -565,7 +565,7 @@ func (c *Column) HandleBadNull(
 	d *types.Datum,
 	rowCntInLoadData uint64) error {
 	if err := c.CheckNotNull(d, rowCntInLoadData); err != nil {
-		// Geometry has no zero value, so this stays an error, as in MySQL.
+		// Geometry has no zero value: always an error.
 		if c.GetType() != mysql.TypeGeometry && ec.HandleError(err) == nil {
 			*d = GetZeroValue(c.ToInfo())
 			return nil
@@ -633,7 +633,7 @@ func EvalColDefaultExpr(ctx expression.BuildContext, col *model.ColumnInfo, defa
 	if err != nil {
 		return types.Datum{}, err
 	}
-	if d, err = CastGeometryValue(d, nil, col); err != nil {
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
 	// Check the evaluated data type by cast.
@@ -655,7 +655,7 @@ func getColDefaultExprValue(ctx expression.BuildContext, col *model.ColumnInfo, 
 	if err != nil {
 		return types.Datum{}, err
 	}
-	if d, err = CastGeometryValue(d, nil, col); err != nil {
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
 	// Check the evaluated data type by cast.
@@ -729,7 +729,7 @@ func getColDefaultValueFromNil(ctx expression.BuildContext, col *model.ColumnInf
 		return GetZeroValue(col), nil
 	}
 	if col.GetType() == mysql.TypeGeometry {
-		// Geometry has no zero value, so this stays an error, as in MySQL.
+		// Geometry has no zero value: always an error.
 		return types.Datum{}, ErrNoDefaultValue.GenWithStackByArgs(col.Name)
 	}
 	evalCtx := ctx.GetEvalCtx()

@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -63,6 +64,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
 	"go.uber.org/atomic"
@@ -189,7 +191,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?EXTERNAL-ID=abc'", schema), `(?i).*Feature 'IMPORT INTO .*external.*' is not supported when security enhanced mode is enabled`)
 				}
 			})
@@ -204,9 +206,10 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket'", schema), `(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
 				}
+				tk.MustMatchErrMsg("IMPORT INTO test.t FROM 'tos://bucket?role-arn=arn'", `(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
 			})
 		}
 	})
@@ -233,10 +236,17 @@ func TestNextGenS3ExternalID(t *testing.T) {
 					require.NoError(t, err)
 					require.Contains(t, u.Query(), s3like.S3ExternalID)
 					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
+					if u.Scheme == "tos" {
+						backend, err := objstore.ParseBackend(plan.Path, nil)
+						require.NoError(t, err)
+						s, err := objstore.New(context.Background(), backend, nil)
+						require.NoError(t, err)
+						s.Close()
+					}
 					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 				})
-				for _, schema := range []string{"s3", "oss"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=sk'", schema))
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
+					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?region=cn-beijing&access-key=ak&secret-access-key=sk'", schema))
 					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 				}
 			})
@@ -285,7 +295,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					for _, query := range []string{
 						"access-key=ak&secret-access-key=sk",
 						"EXTERNAL_ID=&access-key=ak&secret-access-key=sk",
@@ -299,6 +309,9 @@ func TestNextGenS3ExternalID(t *testing.T) {
 						fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?external-id=allowed'", schema),
 						`(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
 				}
+				tk.MustMatchErrMsg(
+					"IMPORT INTO test.t FROM 'tos://bucket?external-id=allowed&role-arn=arn'",
+					`(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
 				for _, tc := range []struct {
 					name  string
 					param string
@@ -314,7 +327,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 							require.Equal(t, []string{tc.value}, u.Query()[tc.param])
 							panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 						})
-						for _, schema := range []string{"s3", "oss"} {
+						for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 							err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?%s=%s&access-key=ak&secret-access-key=sk'", schema, tc.param, tc.value))
 							require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 						}
@@ -634,6 +647,13 @@ func TestImportQueryRouting(t *testing.T) {
 	vardef.CloudStorageURI.Store("s3://query-sort")
 	tk.MustExec("insert into query_route_dst values (1)")
 	require.ErrorContains(t, tk.ExecToErr(sql), "target table is not empty")
+	// Only the owner daemon creates the query snapshot's GC barrier.
+	gcStates := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
+	state, err := gcStates.GetGCState(context.Background(), pdgc.ExcludeGCBarriers(false))
+	require.NoError(t, err)
+	barriers, err := state.GetGCBarriers()
+	require.NoError(t, err)
+	require.Empty(t, barriers)
 }
 
 type importPlanKeyspaceStore struct {

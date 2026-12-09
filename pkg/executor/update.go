@@ -543,7 +543,7 @@ func (e *UpdateExec) fastComposeNewRow(rowIdx int, oldRow []types.Datum, cols []
 		// info of `_tidb_rowid` column is nil.
 		// No need to cast `_tidb_rowid` column value.
 		if cols[assign.Col.Index] != nil {
-			if val, err = table.CastGeometryExprValue(e.Ctx().GetExprCtx().GetEvalCtx(), val, con, colInfo); err != nil {
+			if val, err = table.CastExprValueIfGeometry(e.Ctx().GetExprCtx().GetEvalCtx(), val, con, colInfo); err != nil {
 				return nil, err
 			}
 			val, err = table.CastValue(e.Ctx(), val, cols[assign.Col.Index].ColumnInfo, false, false)
@@ -574,7 +574,7 @@ func (e *UpdateExec) composeNewRow(rowIdx int, oldRow []types.Datum, cols []*tab
 		// No need to cast `_tidb_rowid` column value.
 		if cols[assign.Col.Index] != nil {
 			colInfo := cols[assign.Col.Index].ColumnInfo
-			if val, err = table.CastGeometryExprValue(e.Ctx().GetExprCtx().GetEvalCtx(), val, assign.Expr, colInfo); err != nil {
+			if val, err = table.CastExprValueIfGeometry(e.Ctx().GetExprCtx().GetEvalCtx(), val, assign.Expr, colInfo); err != nil {
 				return nil, err
 			}
 			val, err = table.CastValue(e.Ctx(), val, colInfo, false, false)

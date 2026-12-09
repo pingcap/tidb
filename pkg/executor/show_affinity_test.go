@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -234,7 +235,7 @@ func TestShowAffinityColumns(t *testing.T) {
 
 	// Step 5: Execute query and verify results
 	result := tk.MustQuery("show affinity")
-	require.Equal(t, 8, len(result.Rows()[0])) // Should have 8 columns
+	require.Len(t, result.Rows()[0], 9)
 
 	rows := result.Rows()
 	require.Equal(t, 1, len(rows))
@@ -256,6 +257,8 @@ func TestShowAffinityColumns(t *testing.T) {
 	require.Equal(t, "10", row[6])
 	// Affinity_region_count
 	require.Equal(t, "9", row[7])
+	// An omitted BalancePolicy uses the PD default.
+	require.Equal(t, "auto", row[8])
 
 	tk.MustExec(`create table t2 (id int) affinity='partition'
 		partition by range (id) (
@@ -272,17 +275,17 @@ func TestShowAffinityColumns(t *testing.T) {
 	}
 	mockCli.On("GetAffinityGroups", mock.Anything, partitionIDs).Return(map[string]*pdhttp.AffinityGroupState{
 		partitionIDs[0]: {
-			AffinityGroup: pdhttp.AffinityGroup{ID: partitionIDs[0], LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
+			AffinityGroup: pdhttp.AffinityGroup{ID: partitionIDs[0], LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}, BalancePolicy: "auto"},
 			Phase:         "stable", RegionCount: 10, AffinityRegionCount: 9,
 		},
 		partitionIDs[1]: {
-			AffinityGroup: pdhttp.AffinityGroup{ID: partitionIDs[1], LeaderStoreID: 4, VoterStoreIDs: []uint64{4, 5, 6}},
+			AffinityGroup: pdhttp.AffinityGroup{ID: partitionIDs[1], LeaderStoreID: 4, VoterStoreIDs: []uint64{4, 5, 6}, BalancePolicy: "fixed"},
 			Phase:         "preparing", RegionCount: 20, AffinityRegionCount: 7,
 		},
 	}, nil).Once()
 	tk.MustQuery("show affinity like 't2'").Sort().Check(testkit.Rows(
-		"test t2 p0 1 1,2,3 Stable 10 9",
-		"test t2 p1 4 4,5,6 Preparing 20 7",
+		"test t2 p0 1 1,2,3 Stable 10 9 auto",
+		"test t2 p1 4 4,5,6 Preparing 20 7 fixed",
 	))
 	// No matching tables must not issue a PD request (including a full scan).
 	require.Empty(t, tk.MustQuery("show affinity like 'missing'").Rows())
@@ -334,7 +337,7 @@ func TestShowAffinityNullStatus(t *testing.T) {
 	).Once()
 
 	// Step 4: Test that all PD-related fields show as native NULL when group not found in PD
-	result := tk.MustQuery("show affinity")
+	result := tk.MustQuery("show affinity where Balance_policy is null")
 	rows := result.Rows()
 	require.Equal(t, 1, len(rows))
 	require.Equal(t, "test", rows[0][0])  // Db_name
@@ -345,6 +348,7 @@ func TestShowAffinityNullStatus(t *testing.T) {
 	require.Equal(t, "<nil>", rows[0][5]) // Status should be NULL (native NULL, not string "NULL")
 	require.Equal(t, "<nil>", rows[0][6]) // Region_count should be NULL
 	require.Equal(t, "<nil>", rows[0][7]) // Affinity_region_count should be NULL
+	require.Equal(t, "<nil>", rows[0][8]) // Balance_policy should be NULL
 	mockCli.AssertExpectations(t)
 }
 
@@ -395,8 +399,8 @@ func TestShowAffinityPrivilege(t *testing.T) {
 		defer restore()
 		for _, sql := range []string{"show affinity", "show affinity like 'part%'", "show affinity where Table_name = 'part_t'"} {
 			user.MustQuery(sql).Sort().Check(testkit.Rows(
-				"pub_db part_t p0 <nil> <nil> <nil> <nil> <nil>",
-				"pub_db part_t p1 <nil> <nil> <nil> <nil> <nil>",
+				"pub_db part_t p0 <nil> <nil> <nil> <nil> <nil> <nil>",
+				"pub_db part_t p1 <nil> <nil> <nil> <nil> <nil> <nil>",
 			))
 		}
 		mockCli.AssertExpectations(t)
@@ -411,4 +415,25 @@ func TestShowAffinityPrivilege(t *testing.T) {
 	tk.MustExec("grant affinity_reader to nopriv")
 	user.MustExec("set role affinity_reader")
 	t.Run("active role", checkVisible)
+}
+
+func TestShowAffinityCrossDatabaseRename(t *testing.T) {
+	cacheSize := vardef.SchemaCacheSize.Load()
+	vardef.SchemaCacheSize.Store(64 << 20)
+	t.Cleanup(func() { vardef.SchemaCacheSize.Store(cacheSize) })
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database z_db")
+	tk.MustExec("create database a_db")
+	tk.MustExec("create table z_db.t1(a int) affinity='table'")
+	tk.MustExec("insert into z_db.t1 values(1),(2)")
+	before := tk.MustQuery("show affinity where Db_name='z_db'").Rows()
+	require.Len(t, before, 1)
+	tk.MustExec("rename table z_db.t1 to a_db.t1")
+	after := tk.MustQuery("show affinity where Db_name='a_db'").Rows()
+	require.Len(t, after, 1)
+	require.Equal(t, "a_db", after[0][0])
+	require.Equal(t, before[0][1:], after[0][1:])
+	tk.MustQuery("show affinity where Db_name='z_db'").Check(testkit.Rows())
+	tk.MustQuery("select * from a_db.t1 order by a").Check(testkit.Rows("1", "2"))
 }

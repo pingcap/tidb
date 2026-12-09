@@ -659,11 +659,15 @@ var functionSetForReturnTypeNotNullOnNotNull = set.StringSet{
 // any set there.
 var funcs = map[string]functionClass{
 	// common functions
-	ast.Coalesce: &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
-	ast.IsNull:   &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
-	ast.Greatest: &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
-	ast.Least:    &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
-	ast.Interval: &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
+	ast.Coalesce:    &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
+	ast.IsNull:      &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
+	ast.Greatest:    &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
+	ast.Least:       &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
+	ast.Interval:    &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
+	ast.MaskFull:    &maskFullFunctionClass{baseFunctionClass{ast.MaskFull, 1, 1}},
+	ast.MaskPartial: &maskPartialFunctionClass{baseFunctionClass{ast.MaskPartial, 4, 4}},
+	ast.MaskNull:    &maskNullFunctionClass{baseFunctionClass{ast.MaskNull, 1, 1}},
+	ast.MaskDate:    &maskDateFunctionClass{baseFunctionClass{ast.MaskDate, 2, 2}},
 
 	// math functions
 	ast.Abs:      &absFunctionClass{baseFunctionClass{ast.Abs, 1, 1}},
@@ -1005,9 +1009,8 @@ var funcs = map[string]functionClass{
 	ast.SetVal:  &setValFunctionClass{baseFunctionClass{ast.SetVal, 2, 2}},
 }
 
-// geometryFuncs exist only while types.GeometryEnabled is set (ERROR 1305 otherwise, as for
-// an unknown function) and take their GEOMETRY arguments in the stored format. Each is also
-// in IllegalFunctions4GeneratedColumns.
+// geometryFuncs exist only while types.GeometryEnabled is set, and take GEOMETRY arguments in
+// the stored format. Each must also be in IllegalFunctions4GeneratedColumns.
 var geometryFuncs = map[string]functionClass{
 	ast.StGeomFromText:     &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeomFromText, 1, 3}},
 	ast.StGeometryFromText: &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeometryFromText, 1, 3}},
@@ -1019,6 +1022,8 @@ var geometryFuncs = map[string]functionClass{
 	ast.StAsEWKB:           &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
 }
 
+// TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
+// again, and keep only the names of geometryFuncs, for WrapGeometryArgs.
 func lookupFunctionClass(name string) (functionClass, bool) {
 	fc, ok := funcs[name]
 	if !ok && types.GeometryEnabled {

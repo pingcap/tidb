@@ -24,11 +24,19 @@ import (
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 )
 
-// CastGeometryValue converts val for col ahead of CastValue: into the stored format for a
-// geometry column, checked against its subtype and 4326's range (1416) and SRID (3643);
-// into the bare value for another column. srcType is val's type, nil for a field read
-// from a file; a value not typed GEOMETRY is a bare value from a client.
-func CastGeometryValue(val types.Datum, srcType *types.FieldType, col *model.ColumnInfo) (types.Datum, error) {
+// CastValueIfGeometry must run before CastValue whenever val goes into col:
+//   - into a geometry column: a val whose srcType is GEOMETRY is in the stored format and is
+//     only checked; any other val, nil srcType included, is bare, and is parsed, checked and
+//     given the version byte.
+//   - into another column: a GEOMETRY val loses the version byte.
+//
+// Only the caller knows srcType: a geometry datum is plain bytes, and the bytes cannot tell
+// stored from bare (a bare value with SRID 1 or 257 also starts with 0x01). A geometry datum
+// kind, as JSON and VECTOR have, would let CastValue decide alone, but every switch over datum
+// kinds would need a case, and code that rebuilds a datum from its bytes would silently drop
+// the kind. In test builds castColumnValue asserts the stored format for a geometry column, so
+// a write path that skips this call fails its first test that writes a geometry.
+func CastValueIfGeometry(val types.Datum, srcType *types.FieldType, col *model.ColumnInfo) (types.Datum, error) {
 	fromGeometry := srcType != nil && srcType.GetType() == mysql.TypeGeometry
 	if val.IsNull() || col.GetType() != mysql.TypeGeometry && !fromGeometry {
 		return val, nil
@@ -73,25 +81,15 @@ func CastGeometryValue(val types.Datum, srcType *types.FieldType, col *model.Col
 	return types.NewBytesDatum(geocodec.BareToStored(bare)), nil
 }
 
-// CastGeometryExprValue is CastGeometryValue for the value of expr. It skips expr's type
-// where it cannot matter, since a parameter's type is built anew on every call.
-func CastGeometryExprValue(ctx expression.EvalContext, val types.Datum, expr expression.Expression, col *model.ColumnInfo) (types.Datum, error) {
-	if col.GetType() != mysql.TypeGeometry && !isGeometryExpr(ctx, expr) {
+// CastExprValueIfGeometry is CastValueIfGeometry for the value of expr.
+func CastExprValueIfGeometry(ctx expression.EvalContext, val types.Datum, expr expression.Expression, col *model.ColumnInfo) (types.Datum, error) {
+	if col.GetType() != mysql.TypeGeometry && !expression.IsGeometry(ctx, expr) {
 		return val, nil
 	}
-	return CastGeometryValue(val, expr.GetType(ctx), col)
+	return CastValueIfGeometry(val, expr.GetType(ctx), col)
 }
 
-// isGeometryExpr is false for a parameter, which is never typed GEOMETRY.
-func isGeometryExpr(ctx expression.EvalContext, expr expression.Expression) bool {
-	if c, ok := expr.(*expression.Constant); ok && c.ParamMarker != nil {
-		return false
-	}
-	return expr.GetType(ctx).GetType() == mysql.TypeGeometry
-}
-
-// IsGeometryValueError reports whether err is CastGeometryValue's 1416 or 3643, which the
-// SQL mode and IGNORE leave errors, as in MySQL.
+// IsGeometryValueError reports whether err is 1416 or 3643; neither is ever a warning.
 func IsGeometryValueError(err error) bool {
 	return types.ErrCantCreateGeometryObject.Equal(err) || types.ErrWrongSRIDForColumn.Equal(err)
 }

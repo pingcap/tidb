@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache"
 	"github.com/pingcap/tidb/pkg/statistics/handle/ddl"
@@ -32,7 +33,6 @@ import (
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/syncload"
-	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -76,27 +76,13 @@ type Handle struct {
 	statsUsage    *usage.Tracker
 	readWriter    *storage.ReadWriter
 	cache         *cache.Cache
-	analyzeHandle *AnalyzeHandle
+	analyzeHandle *analyze.Handle
 
 	// tableStats gets the stats of tables. The getters of Handle wrap it, because a nil Handle
 	// must still give pseudo stats.
 	tableStats *tableStatsGetter
 
 	InitStatsDone chan struct{}
-}
-
-// AnalyzeHandle is the part of the stats handle that an ANALYZE statement uses. It is a set of
-// stats components, so a session can use another set, for example one without a stats cache.
-type AnalyzeHandle struct {
-	util.GoroutinePool
-	types.PhysicalTableStatsGetter
-	types.StatsCacheLoader
-	types.StatsMetaReader
-	types.AnalyzeResultSaver
-	types.LockedTablesGetter
-	types.PredicateColumnsGetter
-	types.AnalyzeJobRecorder
-	types.GlobalStatsMerger
 }
 
 // Pool returns the pools whose sessions and goroutines the stats components use.
@@ -165,7 +151,7 @@ func (h *Handle) Usage() *usage.Tracker {
 }
 
 // AnalyzeHandle returns the stats components that ANALYZE uses.
-func (h *Handle) AnalyzeHandle() *AnalyzeHandle {
+func (h *Handle) AnalyzeHandle() *analyze.Handle {
 	return h.analyzeHandle
 }
 
@@ -223,9 +209,10 @@ func NewHandle(
 		syncLoad:      syncload.NewLoader(statsPool, leaseHolder, tables, statsCache),
 		autoAnalyze:   autoAnalyze,
 		ddlHandler:    ddl.NewHandler(),
-		analyzeHandle: &AnalyzeHandle{
+		analyzeHandle: &analyze.Handle{
 			GoroutinePool:            statsPool,
 			PhysicalTableStatsGetter: tableStats,
+			AnalyzeVersionChecker:    analyze.NewTableStatsVersionChecker(tableStats),
 			StatsCacheLoader:         statsCache,
 			StatsMetaReader:          readWriter,
 			AnalyzeResultSaver:       readWriter,
