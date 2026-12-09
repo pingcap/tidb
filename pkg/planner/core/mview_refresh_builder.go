@@ -52,12 +52,12 @@ func (b *PlanBuilder) buildRefreshMaterializedView(_ context.Context, stmt *ast.
 		schemaCIStr := ast.NewCIStr(dbName)
 		if b.is != nil {
 			if tblInfo, err := b.is.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
-				b.viewTables = append(b.viewTables, tblInfo)
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
 			}
 		}
 		if latestIS := b.ctx.GetLatestISWithoutSessExt(); latestIS != nil && latestIS.SchemaMetaVersion() > 0 {
 			if tblInfo, err := latestIS.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
-				b.viewTables = append(b.viewTables, tblInfo)
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
 			}
 		}
 	}

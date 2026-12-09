@@ -5180,7 +5180,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
 	}
 	if len(b.buildingViewStack) > 0 && !b.isCreateView {
-		b.viewTables = append(b.viewTables, tableInfo)
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
 	}
 
 	var authErr error

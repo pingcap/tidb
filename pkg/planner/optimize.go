@@ -544,7 +544,7 @@ func buildAndOptimizeLogicalPlanRound(
 			return nil, nil, false, err
 		}
 
-		if err := core.CheckTableMode(node, builder.GetViewTables()...); err != nil {
+		if err := core.CheckTableMode(node, builder.GetTableModeCheckTables()...); err != nil {
 			return nil, nil, false, err
 		}
 		*checked = true

@@ -1982,14 +1982,57 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 		testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
 		tkCache.MustExec("set @id = 998, @pid = 1")
 		tkCache.MustGetErrCode("execute stmt_fk_ins using @id, @pid", errno.ErrProtectedTableMode)
-		tkCache.MustExec("rollback")
+		_, hasLeakedParentMDL := tkCache.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+		require.False(t, hasLeakedParentMDL)
+		// Verify the failed prepared child INSERT does not hold MDL on parent_1,
+		// so parent_1 can return to Normal before tkCache rolls back.
 		parent1Info = getTableInfo(t, domain, "test", "parent_1")
 		testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+		tkCache.MustExec("rollback")
 	}
 	if !kerneltype.IsNextGen() {
 		tk.MustExec("set global tidb_enable_metadata_lock = ON")
 	}
 	tkCache.MustExec("deallocate prepare stmt_fk_ins")
+
+	// Verify a concurrent RENAME TABLE on an FK child table does not cause a
+	// pessimistic RR transaction to skip the FK check and leave orphan rows.
+	tk.MustExec("create table p_rename(id int primary key)")
+	tk.MustExec("create table c_rename(id int primary key, pid int, constraint fk_rename foreign key (pid) references p_rename(id))")
+	tk.MustExec("insert into p_rename values(1)")
+	tk.MustExec("insert into c_rename values(10, 1)")
+	tkRename := testkit.NewTestKit(t, store)
+	tkRename.MustExec("use test")
+	tkRename.MustExec("begin pessimistic")
+	tkRename.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tk.MustExec("rename table c_rename to c_rename_2")
+	tkRename.MustGetErrCode("delete from p_rename where id = 1", errno.ErrRowIsReferenced2)
+	tkRename.MustExec("rollback")
+	tk.MustQuery("select * from p_rename").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from c_rename_2").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_rename_2, p_rename")
+
+	// Verify a prepared parent DELETE remains executable after dropping its FK
+	// child table, both with prepared plan cache enabled and disabled.
+	for _, cacheEnabled := range []string{"ON", "OFF"} {
+		tk.MustExec("create table p_drop_child(id int primary key)")
+		tk.MustExec("create table c_drop_child(id int primary key, pid int, foreign key (pid) references p_drop_child(id))")
+		tk.MustExec("insert into p_drop_child values(1), (2)")
+		tk.MustExec("insert into c_drop_child values(10, 1)")
+		tkDrop := testkit.NewTestKit(t, store)
+		tkDrop.MustExec("use test")
+		tkDrop.MustExec("set @@tidb_enable_prepared_plan_cache = " + cacheEnabled)
+		tkDrop.MustExec("prepare stmt_del_p from 'delete from p_drop_child where id = ?'")
+		tkDrop.MustExec("set @id = 2")
+		tkDrop.MustExec("execute stmt_del_p using @id")
+		tk.MustExec("drop table c_drop_child")
+		tkDrop.MustExec("set @id = 1")
+		tkDrop.MustExec("execute stmt_del_p using @id")
+		tkDrop.MustExec("deallocate prepare stmt_del_p")
+		tk.MustQuery("select * from p_drop_child").Check(testkit.Rows())
+		tk.MustExec("drop table p_drop_child")
+	}
+
 	tk.MustExec("drop table t_fk_unrelated")
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeImport)
 

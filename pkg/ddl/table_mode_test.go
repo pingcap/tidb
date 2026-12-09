@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -165,6 +166,27 @@ func TestTableModeBasic(t *testing.T) {
 	err = de.CreateMaterializedViewShadowTable(tk.Session(), dbInfo.ID, dbInfo.Name, shadowBlocked)
 	require.ErrorContains(t, err, "is in mode Import")
 
+	// Also submit the shadow-table job directly to exercise the DDL worker guard.
+	shadowWorkerName := ast.NewCIStr("__mv_shadow_worker_blocked")
+	shadowWorkerTbl, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowWorkerName}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowWorkerTbl.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	shadowWorkerJob := &model.Job{
+		Version:    model.GetJobVerInUse(),
+		SchemaID:   dbInfo.ID,
+		SchemaName: dbInfo.Name.L,
+		TableName:  shadowWorkerName.L,
+		Type:       model.ActionCreateMaterializedViewShadow,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW test.mv_mode_protected COMPLETE OUT OF PLACE")
+	err = de.(ddl.ExecutorForTest).DoDDLJobWrapper(
+		tk.Session(),
+		ddl.NewJobWrapperWithArgs(shadowWorkerJob, &model.CreateTableArgs{TableInfo: shadowWorkerTbl}, false),
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	require.False(t, domain.InfoSchema().TableExists(dbInfo.Name, shadowWorkerName))
+
 	// Also verify cutover is rejected if the MV transitions out of Normal after the shadow table exists.
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeNormal)
 	mvTblInfo = getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
@@ -182,6 +204,32 @@ func TestTableModeBasic(t *testing.T) {
 		1, nil, &mvRev, 0, true, nil, false,
 	)
 	require.ErrorContains(t, err, "is in mode Import")
+	// Also submit the cutover job directly to exercise the DDL worker guard.
+	cutoverWorkerJob := &model.Job{
+		Version:    model.GetJobVerInUse(),
+		SchemaID:   dbInfo.ID,
+		TableID:    mvImportInfo.ID,
+		SchemaName: dbInfo.Name.L,
+		TableName:  mvImportInfo.Name.L,
+		Type:       model.ActionMViewRefreshOutOfPlaceCutover,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	cutoverWorkerArgs := &model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+		OldMViewID:                     mvImportInfo.ID,
+		ShadowTableID:                  shadowCreatedInfo.ID,
+		BuildReadTSO:                   1,
+		ExpectedOldMViewRevision:       &mvRev,
+		ExpectedLastSuccessReadTSONull: true,
+	}
+	tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW test.mv_mode_protected COMPLETE OUT OF PLACE")
+	err = de.(ddl.ExecutorForTest).DoDDLJobWrapper(
+		tk.Session(),
+		ddl.NewJobWrapperWithArgs(cutoverWorkerJob, cutoverWorkerArgs, false),
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	mvAfterCutoverAttempt := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	require.Equal(t, mvImportInfo.ID, mvAfterCutoverAttempt.ID)
+	require.True(t, domain.InfoSchema().TableExists(dbInfo.Name, shadowForCutoverName))
 	testutil.CheckTableMode(t, store, dbInfo, mvImportInfo, model.TableModeImport)
 	require.NoError(t, de.DropMaterializedViewShadowTable(tk.Session(), dbInfo.Name, shadowForCutoverName))
 	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvImportInfo, model.TableModeNormal)

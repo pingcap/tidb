@@ -440,10 +440,7 @@ func buildOnDeleteOrUpdateFKTrigger(
 	if !fkMatchesReferredParent(candidateFK, parentSchema, parentTable, updateCols, tp) {
 		return nil, nil, nil
 	}
-	origChildID := childTable.Meta().ID
-	mdlMap := ctx.GetSessionVars().GetRelatedTableForMDL()
-	mdlSnap := captureMDLForID(mdlMap, origChildID)
-	childTable, err = PinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
+	childTable, undoMDL, err := pinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
 	if err != nil {
 		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
 			return nil, nil, nil
@@ -452,11 +449,14 @@ func buildOnDeleteOrUpdateFKTrigger(
 	}
 	fk = model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
 	if !fkMatchesReferredParent(fk, parentSchema, parentTable, updateCols, tp) {
-		restoreMDLForIDs(mdlMap, mdlSnap, origChildID, childTable.Meta().ID)
+		undoMDL.restore(ctx.GetSessionVars().GetRelatedTableForMDL())
 		return nil, nil, nil
 	}
 	refreshedReferredFK := *referredFK
 	refreshedReferredFK.Cols = fk.RefCols
+	if db, ok := schemaByTableOrLatest(ctx, is, childTable.Meta()); ok && db != nil {
+		refreshedReferredFK.ChildSchema = db.Name
+	}
 	refreshedReferredFK.ChildTable = childTable.Meta().Name
 	refreshedReferredFK.ChildFKName = fk.Name
 	referredFK = &refreshedReferredFK
@@ -477,7 +477,7 @@ func buildOnDeleteOrUpdateFKTrigger(
 		if err != nil {
 			return nil, nil, err
 		}
-		db, ok := infoschema.SchemaByTable(is, childTable.Meta())
+		db, ok := schemaByTableOrLatest(ctx, is, childTable.Meta())
 		if ok && db.ReadOnly && !privilege.CanWriteReadOnlySchema(ctx, db.Name.L) {
 			return nil, nil, errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O))
 		}
@@ -503,7 +503,7 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 	if err != nil {
 		return nil, nil
 	}
-	referTable, err = PinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
+	referTable, _, err = pinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
 	if err != nil {
 		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
 			return nil, nil
@@ -532,95 +532,195 @@ func fkMatchesReferredParent(fk *model.FKInfo, parentSchema, parentTable string,
 	return true
 }
 
-type mdlSnapshot struct {
-	fastID  int64
-	fastVal any
-	hasFast bool
-	entries map[int64]any
+type mdlEntryState struct {
+	id      int64
+	prev    any
+	existed bool
 }
 
-func captureMDLForID(mdlMap *sync.Map, origID int64) mdlSnapshot {
-	if prev, ok := mdlMap.Load(origID); ok {
-		return mdlSnapshot{fastID: origID, fastVal: prev, hasFast: true}
-	}
-	entries := make(map[int64]any, 4)
-	mdlMap.Range(func(k, v any) bool {
-		if id, ok := k.(int64); ok {
-			entries[id] = v
-		}
-		return true
-	})
-	return mdlSnapshot{entries: entries}
+type mdlUndo struct {
+	orig  mdlEntryState
+	extra mdlEntryState
 }
 
-func restoreMDLForIDs(mdlMap *sync.Map, snap mdlSnapshot, ids ...int64) {
-	if snap.hasFast {
-		for _, id := range ids {
-			if id == 0 {
-				continue
-			}
-			if id == snap.fastID {
-				mdlMap.Store(id, snap.fastVal)
-			} else {
-				mdlMap.Delete(id)
-			}
-		}
-		return
-	}
-	for _, id := range ids {
-		if id == 0 {
-			continue
-		}
-		if prev, ok := snap.entries[id]; ok {
-			mdlMap.Store(id, prev)
+func (u mdlUndo) restore(mdlMap *sync.Map) {
+	if u.orig.id != 0 {
+		if u.orig.existed {
+			mdlMap.Store(u.orig.id, u.orig.prev)
 		} else {
-			mdlMap.Delete(id)
+			mdlMap.Delete(u.orig.id)
+		}
+	}
+	if u.extra.id != 0 && u.extra.id != u.orig.id {
+		if u.extra.existed {
+			mdlMap.Store(u.extra.id, u.extra.prev)
+		} else {
+			mdlMap.Delete(u.extra.id)
 		}
 	}
 }
 
-// PinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
+type renamedLookupTable struct {
+	table.Table
+	meta *model.TableInfo
+}
+
+func (t renamedLookupTable) Meta() *model.TableInfo {
+	return t.meta
+}
+
+func schemaByTableOrLatest(ctx base.PlanContext, is infoschema.InfoSchema, tblInfo *model.TableInfo) (*model.DBInfo, bool) {
+	if dbInfo, ok := infoschema.SchemaByTable(is, tblInfo); ok && dbInfo != nil {
+		return dbInfo, true
+	}
+	if latestIS := ctx.GetLatestISWithoutSessExt(); latestIS != nil {
+		if dbInfo, ok := latestIS.SchemaByID(tblInfo.DBID); ok && dbInfo != nil {
+			return dbInfo, true
+		}
+	}
+	return nil, false
+}
+
+// resolveCurrentFKTableLookup maps an FK table from the statement's snapshot
+// InfoSchema to its current schema and name in latestIS when its table ID still
+// exists (for example after a concurrent RENAME TABLE), while preserving the
+// snapshot TableInfo fields needed for schema-diff checks.
+func resolveCurrentFKTableLookup(
+	sctx base.PlanContext,
+	schemaName ast.CIStr,
+	tbl table.Table,
+) (ast.CIStr, table.Table, bool) {
+	latestIS := sctx.GetLatestISWithoutSessExt()
+	if latestIS == nil {
+		return schemaName, tbl, false
+	}
+	origInfo := tbl.Meta()
+	latestInfo, ok := latestIS.TableInfoByID(origInfo.ID)
+	if !ok || latestInfo == nil {
+		return schemaName, tbl, false
+	}
+	lookupSchema := schemaName
+	if latestInfo.DBID != origInfo.DBID {
+		if dbInfo, ok := latestIS.SchemaByID(latestInfo.DBID); ok && dbInfo != nil {
+			lookupSchema = dbInfo.Name
+		}
+	}
+	if latestInfo.Name.L == origInfo.Name.L && lookupSchema.L == schemaName.L {
+		return schemaName, tbl, false
+	}
+	metaCopy := *origInfo
+	metaCopy.Name = latestInfo.Name
+	metaCopy.DBID = latestInfo.DBID
+	return lookupSchema, renamedLookupTable{Table: tbl, meta: &metaCopy}, true
+}
+
+// pinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
 // dependency when executing a statement, and verifies TableModeNormal.
-func PinAndCheckFKTable(
+// It does not record unnamed FK tables in StmtCtx.RelatedTableIDs so prepared
+// statements do not freeze FK table names in PlanCacheStmt or acquire FK MDL
+// before TableMode validation.
+func pinAndCheckFKTable(
 	ctx context.Context,
 	sctx base.PlanContext,
 	schemaName ast.CIStr,
 	tbl table.Table,
 	is infoschema.InfoSchema,
-) (table.Table, error) {
+) (table.Table, mdlUndo, error) {
 	vars := sctx.GetSessionVars()
 	if vars.StmtCtx.StmtType == "Prepare" {
-		if vars.StmtCtx.RelatedTableIDs == nil {
-			vars.StmtCtx.RelatedTableIDs = make(map[int64]struct{})
-		}
-		vars.StmtCtx.RelatedTableIDs[tbl.Meta().ID] = struct{}{}
-		return tbl, nil
+		return tbl, mdlUndo{}, nil
 	}
 	origTblInfo := tbl.Meta()
 	if err := checkLatestFKTableModeIsNormal(sctx, schemaName, origTblInfo); err != nil {
-		return nil, err
+		return nil, mdlUndo{}, err
 	}
 	mdlMap := vars.GetRelatedTableForMDL()
-	mdlSnap := captureMDLForID(mdlMap, origTblInfo.ID)
+	var undo mdlUndo
 	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
 	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
-		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, schemaName, tbl, is)
-		if err != nil {
-			return nil, err
+		const maxRenameRetries = 2
+		for attempt := 0; ; attempt++ {
+			lookupSchema, lookupTbl, wrapped := resolveCurrentFKTableLookup(sctx, schemaName, tbl)
+			lookupName := lookupTbl.Meta().Name
+			origPrev, origExisted := mdlMap.Load(origTblInfo.ID)
+			undo = mdlUndo{
+				orig: mdlEntryState{
+					id:      origTblInfo.ID,
+					prev:    origPrev,
+					existed: origExisted,
+				},
+			}
+			var candID int64
+			if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+				if latestByName, err := latestIS.TableInfoByName(lookupSchema, lookupName); err == nil && latestByName != nil && latestByName.ID != origTblInfo.ID {
+					candID = latestByName.ID
+					candPrev, candExisted := mdlMap.Load(candID)
+					undo.extra = mdlEntryState{
+						id:      candID,
+						prev:    candPrev,
+						existed: candExisted,
+					}
+				}
+			}
+			_, hadOrigRelated := vars.StmtCtx.RelatedTableIDs[origTblInfo.ID]
+			_, hadCandRelated := vars.StmtCtx.RelatedTableIDs[candID]
+			refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, lookupSchema, lookupTbl, is)
+			if err != nil {
+				if attempt < maxRenameRetries && (infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err)) {
+					if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+						if latestInfo, ok := latestIS.TableInfoByID(origTblInfo.ID); ok && latestInfo != nil {
+							nextSchema := lookupSchema
+							if dbInfo, ok := latestIS.SchemaByID(latestInfo.DBID); ok && dbInfo != nil {
+								nextSchema = dbInfo.Name
+							}
+							if latestInfo.Name.L != lookupName.L || nextSchema.L != lookupSchema.L {
+								continue
+							}
+						}
+					}
+				}
+				return nil, mdlUndo{}, err
+			}
+			refreshedID := refreshedTbl.Meta().ID
+			if vars.StmtCtx.RelatedTableIDs != nil {
+				if refreshedID == origTblInfo.ID {
+					if !hadOrigRelated {
+						delete(vars.StmtCtx.RelatedTableIDs, refreshedID)
+					}
+				} else if refreshedID != candID || !hadCandRelated {
+					delete(vars.StmtCtx.RelatedTableIDs, refreshedID)
+				}
+			}
+			if refreshedID != origTblInfo.ID && refreshedID != undo.extra.id {
+				undo.extra = mdlEntryState{id: refreshedID, existed: false}
+			}
+			if wrapped {
+				if r, ok := refreshedTbl.(renamedLookupTable); ok {
+					refreshedTbl = r.Table
+				}
+			}
+			schemaName = lookupSchema
+			tbl = refreshedTbl
+			break
 		}
-		tbl = refreshedTbl
 	}
 	if err := checkFKTableModeIsNormal(sctx, schemaName, tbl.Meta()); err != nil {
-		restoreMDLForIDs(mdlMap, mdlSnap, origTblInfo.ID, tbl.Meta().ID)
-		return nil, err
+		undo.restore(mdlMap)
+		return nil, mdlUndo{}, err
 	}
-	return tbl, nil
+	return tbl, undo, nil
 }
 
-// CheckCachedPlanFKTables refreshes and validates unnamed FK parent/child tables
-// before reusing a cached DML plan. It returns (false, nil) when an FK table's
-// schema changed in Normal mode so the caller rebuilds the plan.
-func CheckCachedPlanFKTables(ctx context.Context, sctx base.PlanContext, is infoschema.InfoSchema, plan base.Plan) (bool, error) {
+// PinAndCheckCachedPlanFKTables pins MDL entries, refreshes unnamed FK parent
+// and child tables into the session InfoSchema when needed, and verifies
+// TableModeNormal before reusing a cached DML plan.
+//
+// On a TableMode error, any MDL entry newly added by this check is reverted so
+// the failed statement does not block DDL on the protected table. When it
+// returns (false, nil) to trigger a plan rebuild because an FK table's schema
+// changed in Normal mode, acquired MDL entries and session InfoSchema updates
+// remain in effect for the rest of the transaction.
+func PinAndCheckCachedPlanFKTables(ctx context.Context, sctx base.PlanContext, is infoschema.InfoSchema, plan base.Plan) (bool, error) {
 	if !sctx.GetSessionVars().ForeignKeyChecks {
 		return true, nil
 	}
@@ -633,14 +733,10 @@ func CheckCachedPlanFKTables(ctx context.Context, sctx base.PlanContext, is info
 			return false, nil
 		}
 		var schemaName ast.CIStr
-		if dbInfo, ok := infoschema.SchemaByTable(is, curTbl.Meta()); ok && dbInfo != nil {
+		if dbInfo, ok := schemaByTableOrLatest(sctx, is, curTbl.Meta()); ok && dbInfo != nil {
 			schemaName = dbInfo.Name
-		} else if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
-			if dbInfo, ok := latestIS.SchemaByID(curTbl.Meta().DBID); ok && dbInfo != nil {
-				schemaName = dbInfo.Name
-			}
 		}
-		refreshed, err := PinAndCheckFKTable(ctx, sctx, schemaName, curTbl, is)
+		refreshed, _, err := pinAndCheckFKTable(ctx, sctx, schemaName, curTbl, is)
 		if err != nil {
 			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
 				return false, nil
@@ -716,14 +812,10 @@ func checkFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInf
 func checkLatestFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, tblInfo *model.TableInfo) error {
 	if latestIS := ctx.GetLatestISWithoutSessExt(); latestIS != nil {
 		if latestTbl, ok := latestIS.TableInfoByID(tblInfo.ID); ok && latestTbl != nil {
-			if err := dbutil.CheckTableModeIsNormal(latestTbl.Name, latestTbl.Mode); err != nil {
-				return err
-			}
+			return dbutil.CheckTableModeIsNormal(latestTbl.Name, latestTbl.Mode)
 		}
 		if latestByName, err := latestIS.TableInfoByName(schemaName, tblInfo.Name); err == nil && latestByName != nil && latestByName.ID != tblInfo.ID {
-			if err := dbutil.CheckTableModeIsNormal(latestByName.Name, latestByName.Mode); err != nil {
-				return err
-			}
+			return dbutil.CheckTableModeIsNormal(latestByName.Name, latestByName.Mode)
 		}
 	}
 	return nil

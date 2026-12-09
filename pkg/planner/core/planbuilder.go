@@ -337,9 +337,10 @@ type PlanBuilder struct {
 	// Retain raw result dependencies for RESTRICT ON checks after masking has
 	// replaced an output expression with a constant.
 	maskingSourcePlans map[int]base.LogicalPlan
-	// viewTables records tables resolved outside ResolveContext (such as expanded
-	// views and out-of-place MV refresh targets) so CheckTableMode can validate them.
-	viewTables []*model.TableInfo
+	// tableModeCheckTables records tables resolved outside ResolveContext (such as
+	// expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE targets)
+	// that still need a table-mode check.
+	tableModeCheckTables []*model.TableInfo
 	// Check whether the current building query is a CTE
 	isCTE bool
 	// CTE table name in lower case, it can be nil
@@ -480,9 +481,11 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
-// GetViewTables gets the tables resolved while expanding views.
-func (b *PlanBuilder) GetViewTables() []*model.TableInfo {
-	return b.viewTables
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
 }
 
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
@@ -602,7 +605,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 	b.ctx = sctx
 	b.is = is
 	b.maskingPolicyTables = nil
-	b.viewTables = nil
+	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()

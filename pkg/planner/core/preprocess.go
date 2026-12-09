@@ -2804,8 +2804,8 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			return nil, err
 		}
 		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
-		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
-			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+		if dbInfo == nil || dbInfoLatest == nil || dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbName.L)
 		}
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)

@@ -433,7 +433,7 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 			return nil, false, err
 		}
 	}
-	reusable, err := physicalop.CheckCachedPlanFKTables(ctx, sctx.GetPlanCtx(), is, plan)
+	reusable, err := physicalop.PinAndCheckCachedPlanFKTables(ctx, sctx.GetPlanCtx(), is, plan)
 	if err != nil {
 		return nil, false, err
 	}
