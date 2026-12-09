@@ -126,7 +126,42 @@ func discardRevertibleSubJobFailure(
 	return 0, err
 }
 
+// multiSchemaConvertsColumns recognizes persisted CONVERT sub-jobs rather than
+// SQL clauses: omitted conversions have no sub-job, and table-default changes
+// do not overwrite columns. Completed conversions still determine the parent
+// statement's validation boundary when later sub-jobs publish or resume.
+func multiSchemaConvertsColumns(parent *model.Job) (bool, error) {
+	if parent == nil || parent.MultiSchemaInfo == nil {
+		return false, nil
+	}
+	for i, sub := range parent.MultiSchemaInfo.SubJobs {
+		if sub.Type != model.ActionModifyTableCharsetAndCollate || !sub.IsNormal() {
+			continue
+		}
+		proxy := sub.ToProxyJob(parent, i)
+		args, err := model.GetModifyTableCharsetAndCollateArgs(&proxy)
+		if err != nil {
+			return false, errors.Trace(err)
+		}
+		if args.NeedsOverwriteCols {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	previousDeferral := jobCtx.deferMaskingPolicyExprValidation
+	jobCtx.deferMaskingPolicyExprValidation = false
+	defer func() { jobCtx.deferMaskingPolicyExprValidation = previousDeferral }()
+	if !job.IsRollingback() {
+		// Fix the boundary before running any sub-job in this batch. A CONVERT
+		// becoming done must not change later MODIFY publication checks.
+		jobCtx.deferMaskingPolicyExprValidation, err = multiSchemaConvertsColumns(job)
+		if err != nil {
+			return 0, err
+		}
+	}
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false
 	jobCtx.pendingStorageClassTransitions = nil

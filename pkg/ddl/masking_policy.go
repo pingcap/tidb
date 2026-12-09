@@ -870,7 +870,7 @@ func (w *worker) syncMaskingPolicyForModifiedColumn(
 			continue
 		}
 
-		newPolicy, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, newCol, policy)
+		newPolicy, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, newCol, policy, jobCtx.deferMaskingPolicyExprValidation)
 		if err != nil {
 			// A deterministic validation error cannot succeed on retry. Keep
 			// storage errors on their existing path, but roll back invalid jobs
@@ -887,13 +887,16 @@ func (w *worker) syncMaskingPolicyForModifiedColumn(
 	return nil
 }
 
-// buildModifiedColumnMaskingPolicy validates the final binding without changing
+// buildModifiedColumnMaskingPolicy constructs the final binding without changing
 // the in-progress table or persisting the policy before column publication.
+// A combined column CONVERT defers expression validation of intermediate column
+// definitions, while preserving type checks and ordinary/DEFAULT name rewrites.
 func buildModifiedColumnMaskingPolicy(
 	ctx sessionctx.Context,
 	tblInfo *model.TableInfo,
 	oldCol, newCol *model.ColumnInfo,
 	policy *model.MaskingPolicyInfo,
+	deferExprValidation bool,
 ) (*model.MaskingPolicyInfo, error) {
 	if err := checkMaskingPolicyColumn(newCol); err != nil {
 		return nil, err
@@ -908,6 +911,11 @@ func buildModifiedColumnMaskingPolicy(
 			return nil, errors.Trace(err)
 		}
 		newPolicy.Expression = newExpr
+	}
+	if deferExprValidation {
+		// Preserve the existing combined-ALTER publication behavior here. Its
+		// final policy validation belongs at the parent publication boundary.
+		return newPolicy, nil
 	}
 	validationTbl := tblInfo.Clone()
 	for i, col := range validationTbl.Columns {

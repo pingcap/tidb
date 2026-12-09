@@ -115,6 +115,9 @@ type jobContext struct {
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
+	// A submitted column CONVERT can replace a MODIFY's intermediate charset.
+	// Keep binding updates, but defer expression validation for this parent step.
+	deferMaskingPolicyExprValidation bool
 	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
 	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
 	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.

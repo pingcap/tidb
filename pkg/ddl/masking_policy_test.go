@@ -284,6 +284,79 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 }
 
 func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
+	t.Run("multi_schema_convert", func(t *testing.T) {
+		for _, status := range []string{"enable", "disable"} {
+			for _, operation := range []string{"modify", "change", "rename"} {
+				t.Run(status+"/"+operation, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					defaultValue := "default 'tail'"
+					if operation == "rename" {
+						tk.MustExec("create sequence s start with 11 maxvalue 20 nocycle nocache")
+						defaultValue = "default (json_quote(cast(nextval(test.s) as char)))"
+					}
+					tk.MustExec("create table t_convert(c varchar(20) character set utf8mb4 collate utf8mb4_bin " + defaultValue + ", d varchar(20), index idx(c)) character set utf8 collate utf8_bin")
+					tk.MustExec("insert into t_convert values ('secret', 'hidden')")
+					tk.MustExec("create masking policy p_convert on t_convert(c) as (mask_full(concat(c, default(c))) collate utf8mb4_bin) " + status)
+					columnName := "c"
+					alter := "modify column c varchar(20) character set utf8 collate utf8_bin " + defaultValue
+					if operation == "change" {
+						columnName = "c_new"
+						alter = "change column c c_new varchar(20) character set utf8 collate utf8_bin " + defaultValue
+					} else if operation == "rename" {
+						columnName = "c_new"
+						alter = "rename column c to c_new"
+					}
+					tk.MustExec("alter table t_convert " + alter + ", convert to character set utf8mb4 collate utf8mb4_bin")
+					tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_convert' and column_name='" + columnName + "'").Check(testkit.Rows("utf8mb4 utf8mb4_bin"))
+					tbl, err := tk.Session().GetInfoSchema().TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("t_convert"))
+					require.NoError(t, err)
+					tk.MustQuery("select column_id, column_name from mysql.tidb_masking_policy where policy_name='p_convert'").Check(testkit.Rows(fmt.Sprintf("%d %s", tbl.Columns[0].ID, columnName)))
+					expr := tk.MustQuery("select expression from mysql.tidb_masking_policy where policy_name='p_convert'").Rows()[0][0].(string)
+					require.Contains(t, expr, "CONCAT(`"+columnName+"`, DEFAULT(`"+columnName+"`))")
+					if operation == "rename" {
+						tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("11"))
+					}
+					if status == "enable" {
+						tk.MustQuery("select " + columnName + " from t_convert").Check(testkit.Rows("XXXXXXXXXX"))
+					} else {
+						tk.MustQuery("select " + columnName + " from t_convert").Check(testkit.Rows("secret"))
+					}
+					tk.MustExec("admin check table t_convert")
+				})
+			}
+		}
+	})
+
+	t.Run("multi_schema_without_convert", func(t *testing.T) {
+		for _, status := range []string{"enable", "disable"} {
+			for _, operation := range []string{"single", "default_only", "convert_omitted"} {
+				t.Run(status+"/"+operation, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tableCharset := "utf8"
+					if operation == "convert_omitted" {
+						tableCharset = "utf8mb4"
+					}
+					tk.MustExec("create table t_no_convert(c varchar(20) character set utf8mb4 collate utf8mb4_bin, d varchar(20)) character set " + tableCharset)
+					tk.MustExec("insert into t_no_convert values ('secret', 'hidden')")
+					tk.MustExec("create masking policy p_no_convert on t_no_convert(c) as (mask_full(c) collate utf8mb4_bin) " + status)
+					before := tk.MustQuery("show create table t_no_convert").Rows()
+					alter := "modify column c varchar(20) character set utf8 collate utf8_bin"
+					if operation == "default_only" {
+						alter += ", default character set utf8mb4 collate utf8mb4_bin"
+					} else if operation == "convert_omitted" {
+						alter += ", convert to character set utf8mb4 collate utf8mb4_bin"
+					}
+					tk.MustGetErrCode("alter table t_no_convert "+alter, errno.ErrCollationCharsetMismatch)
+					require.Equal(t, before, tk.MustQuery("show create table t_no_convert").Rows())
+				})
+			}
+		}
+	})
+
 	t.Run("policy_validation", func(t *testing.T) {
 		t.Run("transient_update_error", func(t *testing.T) {
 			store := testkit.CreateMockStore(t)

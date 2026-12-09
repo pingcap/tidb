@@ -215,7 +215,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			// Reject invalid bindings before creating temporary columns/indexes
 			// or scanning rows. Jobs already in progress retain the final check.
 			if args.ChangingColumn == nil && !hasModifyFlag(oldCol) {
-				if _, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, args.Column, policy); err != nil {
+				if _, err := buildModifiedColumnMaskingPolicy(w.sess.Context, tblInfo, oldCol, args.Column, policy, jobCtx.deferMaskingPolicyExprValidation); err != nil {
 					job.State = model.JobStateCancelled
 					return ver, errors.Trace(err)
 				}
