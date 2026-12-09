@@ -16,4 +16,5 @@
 - RealTiKV tests (cleanup-safe): `./tools/check/realtikv-go-test.sh tests/realtikvtest/<dir> -run <TestName>`.
 - PR metadata check: `./tools/check/check-pr-metadata.sh --title "<title>" --body-file <file>`.
 - Agent docs & arch invariant check: `./tools/check/check-agent-docs.sh` and `go test ./tools/check/archtest`.
-- Before delivery on code changes: run targeted tests + `make lint` (skip RealTiKV for fmt/docs-only changes).
+- Formatting & import order (changed Go files): `gofmt -s -w -r 'interface{} -> any' <files>` (or `make fmt`) and `go run github.com/daixiang0/gci write --skip-generated <files>`.
+- Before delivery on code changes: format changed Go files (`gofmt` + `gci`), run targeted tests + `make lint` (skip RealTiKV for fmt/docs-only changes).
