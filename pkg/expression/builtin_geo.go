@@ -25,9 +25,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/set"
 )
 
-// geometryOrderingOperators and geometryOrderingFuncs refuse a geometry with ERROR 1210, as
-// MySQL 9.7.2 does: they order their operands or compute on them as numbers. The message names
-// an operator by its symbol and a function as called.
+// geometryOrderingOperators and geometryOrderingFuncs refuse a geometry (1210): they order
+// their operands or compute on them as numbers. An operator is named by its symbol.
 var geometryOrderingOperators = map[string]string{
 	ast.LT: "<", ast.LE: "<=", ast.GT: ">", ast.GE: ">=",
 	ast.Plus: "+", ast.Minus: "-", ast.UnaryMinus: "-", ast.Mul: "*", ast.Div: "/", ast.IntDiv: "DIV",
@@ -51,10 +50,8 @@ func geometryOrderingName(fn string) (string, bool) {
 	return fn, geometryOrderingFuncs.Exist(fn)
 }
 
-// checkGeometryOrderingBeforeRewrite checks BETWEEN and quantified comparisons, which the
-// planner rewrites without reporting errors. BETWEEN's operands may already be cast to the
-// type they compare as, so such a cast, and the geometry_to_bare under it, count as their
-// argument.
+// checkGeometryOrderingBeforeRewrite checks BETWEEN and quantified comparisons, named in SQL,
+// before the planner rewrites them. Under BETWEEN it looks through a CAST and geometry_to_bare.
 func checkGeometryOrderingBeforeRewrite(ctx EvalContext, funcName string, args []Expression) error {
 	switch funcName {
 	case "<", "<=", ">", ">=":
@@ -93,7 +90,7 @@ func refuseGeometry(ctx EvalContext, name string, args []Expression) error {
 	return nil
 }
 
-// checkGeometryOrderingCall reports a wrong argument count first, as MySQL does.
+// checkGeometryOrderingCall reports a wrong argument count before 1210.
 func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
 	if _, ok := geometryOrderingName(fn); !ok {
 		return nil
@@ -111,8 +108,7 @@ func setGeometryResultType(bf baseBuiltinFunc) {
 	bf.tp.SetDecimal(0)
 }
 
-// setLongStringResultType types the result LONGTEXT, or LONGBLOB if binary, as MySQL types
-// a geometry's WKT and WKB.
+// setLongStringResultType types a WKT (LONGTEXT) or WKB (LONGBLOB) result, as MySQL does.
 func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	bf.tp.SetType(mysql.TypeLongBlob)
 	bf.tp.SetFlen(mysql.MaxLongBlobWidth)
@@ -121,8 +117,7 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
-// errGeometryBytes is MySQL's error for bytes given as a geometry: 3055 for a bare value of
-// 13 bytes or more whose root is not little-endian, else 3037.
+// errGeometryBytes is 3055 for a bare value of 13+ bytes with a root not little-endian, else 3037.
 func errGeometryBytes(fn string, b []byte, stored bool) error {
 	if !stored && len(b) >= 13 && b[4] != 1 {
 		return ErrGISDataWrongEndianess.GenWithStackByArgs()
@@ -134,8 +129,7 @@ func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
 }
 
-// errCoordinateRange converts a *geosrs.RangeError into ERROR 3616 or 3617, which print a
-// geographic SRS's range as (-180, 180] and [-90, 90] on every path.
+// errCoordinateRange turns a *geosrs.RangeError into 3616 or 3617; other errors pass through.
 func errCoordinateRange(fn string, err error) error {
 	var re *geosrs.RangeError
 	if !errors.As(err, &re) {

@@ -1017,7 +1017,7 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 		geometryRows(tk, "SELECT g, COUNT(*) FROM g2 GROUP BY g ORDER BY g"))
 	require.Equal(t, []string{"<nil>", storedPoint0, storedLine0, storedPoint4326},
 		geometryRows(tk, "SELECT DISTINCT g FROM g2 ORDER BY g"))
-	// MIN and MAX order their arguments, so a geometry is refused with 1210, as in MySQL.
+	// MIN and MAX refuse a geometry.
 	tk.MustGetErrCode("SELECT MIN(g) FROM g2", errno.ErrWrongArguments)
 	tk.MustGetErrCode("SELECT MAX(g) FROM g2", errno.ErrWrongArguments)
 	for _, hint := range []string{"HASH_JOIN(a, b)", "MERGE_JOIN(a, b)"} {

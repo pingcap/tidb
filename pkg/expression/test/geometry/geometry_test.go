@@ -31,8 +31,7 @@ import (
 // Unless a comment says otherwise, every expected value and error below is what MySQL
 // 9.7.2 returns for the same statement.
 
-// queryErr runs sql to completion and returns its error, which may be raised when the
-// statement is built or when its rows are read.
+// queryErr returns the error of sql, raised when it is built or when its rows are read.
 func queryErr(tk *testkit.TestKit, sql string) error {
 	rs, err := tk.Exec(sql)
 	if err != nil || rs == nil {
@@ -66,15 +65,14 @@ func requireSQLError(t *testing.T, tk *testkit.TestKit, sql string, want sqlErro
 	}
 }
 
-// geometryFunctions calls each function the I/O functions add, with valid arguments.
+// geometryFunctions calls each geometry function with valid arguments.
 var geometryFunctions = map[string]string{
 	"st_geomfromewkb": "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
 	"st_asewkb":       "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
 }
 
-// TestGeometryFunctionGate checks that the geometry functions exist only while
-// types.GeometryEnabled is set, as in test builds; otherwise a call is ERROR 1305 and SHOW
-// BUILTINS leaves them out, as before they were added.
+// TestGeometryFunctionGate: without types.GeometryEnabled a geometry function is 1305, and
+// SHOW BUILTINS leaves it out.
 func TestGeometryFunctionGate(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -109,8 +107,7 @@ func TestGeometryFunctionGate(t *testing.T) {
 	require.Equal(t, enabled, builtins())
 }
 
-// TestGeometryGeneratedColumns checks that no geometry function is allowed in a generated
-// column or an expression index, which the basic design keeps out of v1.
+// TestGeometryGeneratedColumns refuses geometry functions in generated columns and indexes.
 func TestGeometryGeneratedColumns(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -133,8 +130,7 @@ func TestGeometryEWKB(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	// The EWKB pair is TiDB's, with no MySQL counterpart. ST_AsEWKB returns canonical input
-	// byte for byte, Z and M coordinates and any SRID included.
+	// TiDB-only functions, not in MySQL: canonical EWKB round-trips byte for byte.
 	for _, ewkb := range []string{
 		"0101000020E61000000000000000000040000000000000F03F",                                 // POINT(1 2) at 4326
 		"01010000A0110F0000000000000000F03F00000000000000400000000000000840",                 // POINT Z at 3857
@@ -149,7 +145,7 @@ func TestGeometryEWKB(t *testing.T) {
 	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_GeomFromEWKB(0x00A000000100000F113FF000000000000040000000000000004008000000000000))),
 		HEX(ST_AsEWKB(ST_GeomFromEWKB(0x0101000000000000000000F03F0000000000000040)))`).Check(testkit.Rows(
 		"01010000A0110F0000000000000000F03F00000000000000400000000000000840 010100002000000000000000000000F03F0000000000000040"))
-	// ST_AsEWKB also takes MySQL's binary format, and the coordinates are in stored order.
+	// ST_AsEWKB also takes a bare value.
 	tk.MustQuery("SELECT HEX(ST_AsEWKB(0xE610000001010000000000000000000040000000000000F03F))").Check(
 		testkit.Rows("0101000020E61000000000000000000040000000000000F03F"))
 
@@ -176,9 +172,8 @@ func TestGeometryEWKB(t *testing.T) {
 		"Latitude 100.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."})
 }
 
-// TestGeometryOrdering checks that an operation that orders its operands or computes on
-// them as numbers refuses a geometry with ERROR 1210, as MySQL 9.7.2 does, while every
-// other operation uses a geometry as its bare value, as MySQL uses its bytes.
+// TestGeometryOrdering checks that ordering and numeric operations refuse a geometry (1210),
+// and the rest use its bare value.
 func TestGeometryOrdering(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -193,8 +188,7 @@ func TestGeometryOrdering(t *testing.T) {
 			requireSQLError(t, tk, "SELECT "+e+" FROM t", sqlError{code: errno.ErrWrongArguments, state: "HY000"})
 		}
 	}
-	// The message names an operator by its symbol and a function as called, where MySQL 9.7.2
-	// gives its own internal names, such as ceiling for CEIL.
+	// TiDB names an operator by its symbol and a function as called; MySQL, its internal name.
 	for sql, name := range map[string]string{"g < h": "<", "CEIL(g)": "ceil", "g BETWEEN h AND h": "BETWEEN"} {
 		requireSQLError(t, tk, "SELECT "+sql+" FROM t", sqlError{errno.ErrWrongArguments, "HY000", "Incorrect arguments to " + name})
 	}
@@ -221,8 +215,6 @@ func TestGeometryOrdering(t *testing.T) {
 	refused("g >> 1")
 	refused("MIN(g)", "MIN(g) OVER ()")
 	refused("MAX(g)", "MAX(g) OVER (ORDER BY id)")
-	// The math functions, CONV, FORMAT, interval arithmetic and the numeric aggregates
-	// compute on every argument as a number.
 	refused("ABS(g)", "ABS(COALESCE(g, h))", "ABS((SELECT g FROM t WHERE id = 1))", "ABS(ST_GeomFromEWKB(NULL))")
 	refused("ACOS(g)")
 	refused("ASIN(g)")
@@ -258,7 +250,6 @@ func TestGeometryOrdering(t *testing.T) {
 	refused("VAR_SAMP(g)")
 	refused("JSON_ARRAYAGG(g)", "JSON_ARRAYAGG(g) OVER ()")
 	refused("JSON_OBJECTAGG(id, g)", "JSON_OBJECTAGG(g, 1)")
-	// A quantified comparison too.
 	refused("1 < ANY (SELECT g FROM t)", "g < ANY (SELECT h FROM t)", "g < ANY (SELECT b FROM t)")
 	refused("g > ALL (SELECT h FROM t)", "b > ANY (SELECT g FROM t)")
 	refused("g <= SOME (SELECT h FROM t)")
@@ -267,7 +258,7 @@ func TestGeometryOrdering(t *testing.T) {
 	// The argument count is checked first.
 	requireSQLError(t, tk, "SELECT GREATEST(g) FROM t", sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"})
 
-	// The rest compares the bytes or does not order them, as in MySQL.
+	// Everything else uses the bare value.
 	tk.MustQuery("SELECT id, g = h, g <> h, g != h, g <=> h, g IN (h, g), g NOT IN (h), STRCMP(g, g), NULLIF(g, h) IS NULL, FIELD(g, h, g), " +
 		"INTERVAL(g, 1, 2), g REGEXP 'a', g IS TRUE, NOT g, g AND 1 FROM t ORDER BY id").Check(testkit.Rows(
 		"1 0 1 1 0 1 1 0 0 2 0 0 0 1 0",
@@ -287,24 +278,20 @@ func TestGeometryOrdering(t *testing.T) {
 	tk.MustQuery("SELECT ST_AsEWKB(g) < ST_AsEWKB(h) FROM t WHERE id = 1").Check(testkit.Rows("0"))
 	tk.MustQuery("SELECT CRC32(g) > 0, BIT_COUNT(g), LEFT('abc', g), FROM_UNIXTIME(g) IS NULL, CAST(g AS DECIMAL), CAST(g AS DOUBLE), COUNT(g) " +
 		"FROM t WHERE id = 1").Check(testkit.Rows("1 0  0 0 0 1"))
-	// A user variable holds a geometry's bare value, a binary string, as in MySQL 9.7.2.
+	// A user variable holds the bare value, a binary string.
 	tk.MustExec("SET @g = " + point11)
 	tk.MustQuery("SELECT @g < @g, @g + 1, GREATEST(@g, @g) = @g, (@a := g) + 1 FROM t WHERE id = 1").Check(testkit.Rows("0 1 1 1"))
 	refused("@g < h", "(@a := g) < h")
 
-	// A row holds a geometry as its bare value, so a row comparison answers, as in MySQL 9.7.2.
+	// A row comparison uses the bare value.
 	tk.MustQuery("SELECT (g, id) < (h, 3) FROM t WHERE id = 1").Check(testkit.Rows("0"))
-	// TiDB rewrites these into the operations above, so it refuses them where MySQL 9.7.2
-	// answers: <> ANY and = ALL over a geometry, which TiDB builds from MAX, and a CAST of a
-	// geometry to a number compared by BETWEEN.
+	// TiDB only: refused, as TiDB rewrites them to MAX and BETWEEN; MySQL answers.
 	refused("g <> ANY (SELECT h FROM t)", "g = ALL (SELECT h FROM t)")
 	refused("CAST(g AS DOUBLE) BETWEEN 1 AND 2")
-	// And the planner builds a CAST in SQL without the check, so a CAST of a geometry to an
-	// integer answers, where MySQL 9.7.2 refuses it with cast_as_signed, cast_as_unsigned and
-	// cast_as_year.
+	// TiDB only: answered, as the planner builds CAST without the check; MySQL refuses (1210).
 	tk.MustQuery("SELECT CAST(g AS SIGNED), CAST(g AS UNSIGNED), CAST(g AS YEAR) FROM t WHERE id = 1").Check(testkit.Rows("0 0 0"))
 
-	// ORDER BY sorts the bare value, SRID first, as MySQL 9.7.2 sorts its bytes.
+	// ORDER BY sorts the bare value, SRID first.
 	tk.MustExec("CREATE TABLE o (id INT PRIMARY KEY, g GEOMETRY)")
 	// POINT(-1 0), (0.5 0), (1 0), (2 0), (3 0) and (256 0).
 	tk.MustExec("INSERT INTO o VALUES (1, 0x000000000101000000000000000000F0BF0000000000000000), " +

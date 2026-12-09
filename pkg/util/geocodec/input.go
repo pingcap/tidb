@@ -63,8 +63,7 @@ func (c *inputConverter) uint32(big bool) (uint32, error) {
 	return binary.LittleEndian.Uint32(b), nil
 }
 
-// count copies an element count whose elements, minSize bytes or more each, must fit in
-// the rest of the input.
+// count copies a count of elements of minSize bytes or more, which must fit in the input.
 func (c *inputConverter) count(big bool, minSize int) (int, error) {
 	n, err := c.uint32(big)
 	if err != nil {
@@ -118,8 +117,7 @@ func (c *inputConverter) geometry(depth int) error {
 		return err
 	}
 	typ, d, hasSRID, ok := splitInputType(word)
-	// WKB refuses an EWKB SRID: EWKB on 4326 is longitude first, which ST_GeomFromWKB,
-	// following the SRS axis order, would read swapped. ST_GeomFromEWKB takes it.
+	// Only EWKB takes an SRID: WKB on 4326 is read in SRS axis order, EWKB longitude first.
 	if !ok || hasSRID && (depth > 1 || !c.ewkb) {
 		return ErrInvalid
 	}

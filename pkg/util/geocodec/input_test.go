@@ -87,8 +87,8 @@ func TestConvertInput(t *testing.T) {
 	require.Equal(t, BareToStored(bareOf(0, nestedCollections(MaxDepth))), got)
 }
 
-// TestConvertGenerated converts generated values with big-endian members: each that has no
-// polygon, whose generated rings are not closed, gives the generator's canonical form.
+// TestConvertGenerated converts generated values to the generator's canonical form. Polygons
+// fail: the generator leaves rings unclosed.
 func TestConvertGenerated(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(20261127, 3))
 	accepted := 0

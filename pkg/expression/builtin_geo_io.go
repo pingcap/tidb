@@ -59,8 +59,7 @@ func (b *builtinStAsEWKBSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_AsEWKB(g), TiDB's: little-endian EWKB with the SRID, longitude
-// first, Z and M included. Bytes that are not typed GEOMETRY are checked as a bare value.
+// evalString writes little-endian EWKB; bytes not typed GEOMETRY are read as a bare value.
 func (b *builtinStAsEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StAsEWKB
 	val, isNull, err := b.args[0].EvalString(ctx, row)
@@ -110,9 +109,7 @@ func (b *builtinStGeomFromEWKBSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString implements ST_GeomFromEWKB(ewkb), TiDB's: EWKB in either byte order, Z, M and
-// any SRID included, longitude first; on 4326 in range. A geometry argument is ERROR 3037
-// unless NULL, as for ST_GeomFromWKB.
+// evalString refuses a GEOMETRY argument with 3037, as ST_GeomFromWKB does.
 func (b *builtinStGeomFromEWKBSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StGeomFromEWKB
 	val, isNull, err := b.args[0].EvalString(ctx, row)

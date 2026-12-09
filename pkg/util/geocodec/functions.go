@@ -18,8 +18,8 @@ import (
 	"encoding/binary"
 )
 
-// FromEWKB converts EWKB, as ST_GeomFromEWKB takes it, into the stored format, with
-// convertInput's rules and ParseColumnValue's: empty geometries are allowed, as in PostGIS.
+// FromEWKB converts EWKB into the stored format by convertInput's and ParseColumnValue's
+// rules; empty geometries are allowed.
 func FromEWKB(ewkb []byte) (stored []byte, srid uint32, env Envelope, err error) {
 	if stored, err = convertInput(ewkb, true); err != nil {
 		return nil, 0, Envelope{}, err

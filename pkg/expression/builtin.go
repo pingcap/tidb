@@ -1009,9 +1009,8 @@ var funcs = map[string]functionClass{
 	ast.SetVal:  &setValFunctionClass{baseFunctionClass{ast.SetVal, 2, 2}},
 }
 
-// geometryFuncs exist only while types.GeometryEnabled is set (ERROR 1305 otherwise, as for
-// an unknown function) and take their GEOMETRY arguments in the stored format. Each is also
-// in IllegalFunctions4GeneratedColumns.
+// geometryFuncs exist only while types.GeometryEnabled is set, and take GEOMETRY arguments in
+// the stored format. Each must also be in IllegalFunctions4GeneratedColumns.
 var geometryFuncs = map[string]functionClass{
 	ast.StGeomFromEWKB: &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
 	ast.StAsEWKB:       &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
