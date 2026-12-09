@@ -3453,8 +3453,11 @@ pub struct PointGetPlan {
 pub struct PointGetPartition {
     /// Explicit PARTITION restrictions, independent of the current key.
     pub names: Vec<String>,
-    /// Current readable partition; `None` means the bound key has no match.
-    pub physical_table_id: Option<i64>,
+    /// Go `PartitionIdx`, set by `PrunePartitions` at execution: the
+    /// readable partition's definition ordinal, `-1` when the bound key has
+    /// no match, unset when pruning picks none (a global index, or a named
+    /// partition the running DDL hides).
+    pub partition_idx: Option<isize>,
 }
 
 /// Go `physicalop.BatchPointGetPlan`: a fixed-shape set of point keys.

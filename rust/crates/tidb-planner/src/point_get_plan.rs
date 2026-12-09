@@ -662,7 +662,7 @@ fn build_fast_point_physical_plan(
                 || (routed_int_handle && table.partition().is_some()))
             .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                 names: table_ref.partitions.clone(),
-                physical_table_id: None,
+                partition_idx: None,
             }),
             index_id: point.index_id,
             access_cols: None,

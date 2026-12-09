@@ -1006,15 +1006,19 @@ fn physical_access(
             Some(&scan.index_name),
         ))),
         PhysicalPlan::PointGet(point) => {
-            let id = point.partition.as_ref().and_then(|p| p.physical_table_id);
-            let mut access = point_access(
-                catalog,
-                hypo_indexes,
-                id.unwrap_or(point.table_id),
-                point.index_id,
-            );
-            if point.partition.is_some() && id.is_none() {
-                access.partitions = vec!["dual".to_owned()];
+            let mut access = point_access(catalog, hypo_indexes, point.table_id, point.index_id);
+            // Go `PointGetPlan.AccessObject`: the partition `PartitionIdx`
+            // names, `dual` for -1, none when unset.
+            if let Some(idx) = point.partition.as_ref().and_then(|p| p.partition_idx) {
+                access.partitions = match usize::try_from(idx) {
+                    Err(_) => vec!["dual".to_owned()],
+                    Ok(idx) => catalog
+                        .physical_kv_table_by_id(point.table_id)
+                        .and_then(|table| table.meta().read().get_partition_info())
+                        .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original().to_owned()))
+                        .into_iter()
+                        .collect(),
+                };
             }
             Some(AccessObject::Scan(access))
         }

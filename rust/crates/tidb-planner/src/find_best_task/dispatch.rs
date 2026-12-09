@@ -4355,21 +4355,21 @@ fn find_best_task_4_logical_data_source_paths(
                         ranges.first().map_or(0, |range| range.low_val.len()),
                         ranges.len(),
                     );
+                    // Go `PointGetPlan.PrunePartitions` picks the partition
+                    // at execution, including `_tidb_rowid` + one named
+                    // partition (which a running DDL may hide).
+                    let routed_partition = !ds.partition_definition_ids().is_empty()
+                        && ds.physical_table_id == ds.table_id()
+                        && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
-                            table_id: if ds.pk_is_handle() || common_handle.is_some() {
-                                ds.physical_table_id
-                            } else {
-                                explicit_physical_id.unwrap_or(ds.physical_table_id)
-                            },
-                            partition: (!ds.partition_definition_ids().is_empty()
-                                && ds.physical_table_id == ds.table_id()
-                                && (ds.pk_is_handle() || common_handle.is_some()))
+                            table_id: ds.physical_table_id,
+                            partition: routed_partition
                             .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                                 names: ds.partition_names.clone(),
-                                physical_table_id: None,
+                                partition_idx: None,
                             }),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
@@ -5267,7 +5267,7 @@ fn find_best_task_4_logical_data_source_paths(
                                     && ds.physical_table_id == ds.table_id()))
                                 .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                                     names: ds.partition_names.clone(),
-                                    physical_table_id: None,
+                                    partition_idx: None,
                                 }),
                             index_id: Some(source_index.read().id),
                             access_cols: Some(if single_scan {

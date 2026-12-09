@@ -4292,13 +4292,41 @@ fn unique_index_point_values(
         .collect())
 }
 
+/// The physical table a point get reads, or `None` when Go's
+/// `PrunePartitions` turns it into a TableDual.
 fn point_partition_id(
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Option<i64>, DriverError> {
-    let Some(routing) = &point.partition else {
+    let (is_table_dual, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
+    if is_table_dual {
+        return Ok(None);
+    }
+    // Go `GetPhysID(tblInfo, PartitionIdx)`.
+    let Some(idx) = partition_idx.and_then(|idx| usize::try_from(idx).ok()) else {
         return Ok(Some(point.table_id));
+    };
+    let table = catalog
+        .physical_kv_table_by_id(point.table_id)
+        .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))?;
+    let pi = table
+        .meta()
+        .read()
+        .get_partition_info()
+        .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    let id = pi.read().definitions.snapshot().get(idx).map(|definition| definition.id);
+    id.map(Some).ok_or_else(|| DriverError::unsupported("point partition ordinal is out of range"))
+}
+
+/// Go `PointGetPlan.PrunePartitions`: `(isTableDual, PartitionIdx)`.
+fn point_prune_partitions(
+    point: &PointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(bool, Option<isize>), DriverError> {
+    let Some(routing) = &point.partition else {
+        return Ok((false, None));
     };
     let table = catalog
         .physical_kv_table_by_id(point.table_id)
@@ -4306,6 +4334,25 @@ fn point_partition_id(
     table
         .partition()
         .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    // Go: `_tidb_rowid` + one named partition reads that partition, or
+    // nothing while the running DDL hides it (`IDsInDDLToIgnore`).
+    if point.index_id.is_none() && !table.meta().read().has_clustered_index() && routing.names.len() == 1 {
+        let pi = table
+            .meta()
+            .read()
+            .get_partition_info()
+            .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+        let pi = pi.read();
+        for (idx, definition) in pi.definitions.snapshot().iter().enumerate() {
+            if definition.name.original().go_lower_eq(&routing.names[0]) {
+                if pi.ids_in_ddl_to_ignore().snapshot().contains(&definition.id) {
+                    return Ok((true, None));
+                }
+                return Ok((false, isize::try_from(idx).ok()));
+            }
+        }
+        return Ok((false, None));
+    }
     // A GLOBAL index entry names its row's partition, which the source checks
     // against the PARTITION clause; a LOCAL unique index is routed by its key
     // values, as Go's `PointGetPlan.PrunePartitions` does.
@@ -4316,7 +4363,7 @@ fn point_partition_id(
                 .find(|index| index.read().id == index_id)
                 .ok_or_else(|| DriverError::unsupported("point partition index is absent"))?;
             if index.read().global {
-                return Ok(Some(point.table_id));
+                return Ok((false, None));
             }
             Some(index.column_offsets.clone())
         }
@@ -4409,7 +4456,9 @@ fn point_partition_id(
         }
         table.row_partition_route(&row, ctx)
     };
-    Ok(route.and_then(|(ordinal, id)| {
+    // Go: no partition, or one outside the PARTITION clause, is a
+    // TableDual with `PartitionIdx` -1.
+    Ok(match route.and_then(|(ordinal, _)| {
         (routing.names.is_empty()
             || routing
                 .names
@@ -4424,8 +4473,11 @@ fn point_partition_id(
                             .go_lower_eq(name)
                     })
                 }))
-        .then_some(id)
-    }))
+        .then_some(ordinal)
+    }) {
+        Some(ordinal) => (false, isize::try_from(ordinal).ok()),
+        None => (true, Some(-1)),
+    })
 }
 
 /// Go `matchPartitionNames`' id set: the physical ids the PARTITION clause
@@ -5737,9 +5789,9 @@ fn prepare_execution_plan_node(
         request_memory_table_rows(plan, catalog, ctx);
     }
     if let PhysicalPlan::PointGet(point) = plan {
-        let physical_id = point_partition_id(point, catalog, ctx)?;
+        let (_, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
         if let Some(partition) = &mut point.partition {
-            partition.physical_table_id = physical_id;
+            partition.partition_idx = partition_idx;
         }
     }
     if let PhysicalPlan::Apply(apply) = plan {
