@@ -65,8 +65,8 @@ fn a_min_per_prefix_scans_one_row_per_prefix() {
             "    └─IndexFullScan_23|5.00|cop[tikv]|keep order:true, skip scan:true, prefix column count:1",
         ]
     );
-    // Storage scans every row until tipb carries the request; the answer
-    // is the aggregate's.
+    // The request carries SkipScan; unistore scans every row anyway, and
+    // the answer is the aggregate's.
     assert_eq!(
         tk.must_query("select a, min(b) from t group by a").rows(),
         [["1", "1"], ["2", "1"], ["3", "3"], ["4", "4"], ["5", "5"]]

@@ -1473,8 +1473,8 @@ pub struct PhysicalTableScan {
     pub keep_order: bool,
     /// Go `Desc`: the scan runs backward.
     pub desc: bool,
-    /// Go `SkipScan` (5d9691285f3): storage-side skipping of duplicate
-    /// key prefixes; copied into the scan request once tipb carries it.
+    /// Go `SkipScan`: asks TiKV to skip repeated leading common-handle
+    /// prefixes.
     pub skip_scan: bool,
     /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
     /// skip-scan prefix.
@@ -2973,8 +2973,7 @@ pub struct PhysicalIndexScan {
     pub keep_order: bool,
     /// Go `Desc`.
     pub desc: bool,
-    /// Go `SkipScan` (5d9691285f3): storage-side skipping of duplicate
-    /// key prefixes; copied into the scan request once tipb carries it.
+    /// Go `SkipScan`: asks TiKV to skip repeated leading index-key prefixes.
     pub skip_scan: bool,
     /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
     /// skip-scan prefix.

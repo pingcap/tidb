@@ -420,6 +420,11 @@ impl PhysicalTableScan {
             self.store_type == StoreType::TiFlash,
         );
         ts_exec.desc = Some(self.desc);
+        if store_type == StoreType::TiKv && self.skip_scan {
+            ts_exec.skip_scan = Some(tipb::SkipScan {
+                prefix_column_count: Some(self.skip_scan_prefix_column_count as u32),
+            });
+        }
         ts_exec.keep_order = Some(self.keep_order);
         ts_exec.is_fast_scan = Some(ctx.tiflash_fast_scan);
 
@@ -478,7 +483,7 @@ impl crate::PhysicalIndexScan {
         } else {
             Vec::new()
         };
-        let idx_exec = tipb::IndexScan {
+        let mut idx_exec = tipb::IndexScan {
             table_id: Some(if self.is_partition { self.physical_table_id } else { table.id }),
             index_id: Some(index.id),
             columns: tidb_util::misc::columns_to_proto(&columns, table.pk_is_handle, true, false),
@@ -487,6 +492,10 @@ impl crate::PhysicalIndexScan {
             unique: Some(check_cover_index(&index, &self.ranges)),
             ..tipb::IndexScan::default()
         };
+        if self.skip_scan {
+            idx_exec.skip_scan =
+                Some(tipb::SkipScan { prefix_column_count: Some(self.skip_scan_prefix_column_count as u32) });
+        }
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeIndexScan as i32),
             idx_scan: Some(idx_exec),

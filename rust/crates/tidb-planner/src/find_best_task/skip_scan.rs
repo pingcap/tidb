@@ -16,7 +16,7 @@
 //! (5d9691285f3): a stream aggregate whose aggregates need one row per
 //! grouping prefix asks for an ordered, predicate-free TiKV scan that skips
 //! duplicate prefixes. The planner marks the scan and prices it at the
-//! prefix NDV; storage scans normally until tipb carries the request.
+//! prefix NDV; the scan's `ToPB` sends the request to TiKV (0c55bd87c60).
 
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_physicalop::task::CopTask;
