@@ -230,6 +230,19 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 	opcode.Minus: {},
 }
 
+// sideEffectFunctions stores functions that mutate session or external state
+// or intentionally consume execution time.
+var sideEffectFunctions = map[string]struct{}{
+	ast.SetVar:          {},
+	ast.Sleep:           {},
+	ast.NextVal:         {},
+	ast.SetVal:          {},
+	ast.GetLock:         {},
+	ast.ReleaseLock:     {},
+	ast.ReleaseAllLocks: {},
+	ast.Benchmark:       {},
+}
+
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
 	ast.IsNull: {},

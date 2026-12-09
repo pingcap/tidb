@@ -27,6 +27,7 @@ import (
 func TestEliminateProjectionSuite(t *testing.T) {
 	t.Run("TestWithApply", testWithApply)
 	t.Run("TestElinimateProjectionWithExpressionIndex", testElinimateProjectionWithExpressionIndex)
+	t.Run("TestEliminateProjectionSideEffectsAndVolatile", testEliminateProjectionSideEffectsAndVolatile)
 }
 
 func testWithApply(t *testing.T) {
@@ -106,4 +107,46 @@ func testElinimateProjectionWithExpressionIndex(t *testing.T) {
 		USING (namespace_id,run_id)
 		ORDER BY  coalesce(close_time, CAST('9999-12-31 23:59:59' AS DATETIME));`).Check(testkit.Rows())
 	}
+}
+
+func testEliminateProjectionSideEffectsAndVolatile(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t1")
+		tk.MustExec("create table t1(id int primary key)")
+		tk.MustExec("insert into t1 values (1), (2)")
+		tk.MustExec("drop sequence if exists seq")
+		tk.MustExec("create sequence seq")
+
+		// Side-effecting functions must not be duplicated by projection elimination.
+		tk.MustQuery("SELECT x, x AS x2 FROM (SELECT nextval(seq) AS x FROM t1) d").
+			Check(testkit.Rows("1 1", "2 2"))
+		// Side-effecting functions must not be pruned by PruneColumns.
+		tk.MustQuery("SELECT 1 FROM (SELECT nextval(seq) AS x FROM t1) d").
+			Check(testkit.Rows("1", "1"))
+		tk.MustQuery("SELECT lastval(seq)").Check(testkit.Rows("4"))
+		tk.MustQuery("SELECT 1 FROM (SELECT setval(seq, 100) AS x FROM t1 WHERE id = 1) d").
+			Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT nextval(seq)").Check(testkit.Rows("101"))
+
+		// Advisory lock side-effect functions must not be pruned.
+		tk.MustQuery("SELECT 1 FROM (SELECT get_lock('proj_prune_lock', 0) AS x FROM t1 WHERE id = 1) d").
+			Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT is_free_lock('proj_prune_lock')").Check(testkit.Rows("0"))
+		tk.MustQuery("SELECT 1 FROM (SELECT release_lock('proj_prune_lock') AS x FROM t1 WHERE id = 1) d").
+			Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT is_free_lock('proj_prune_lock')").Check(testkit.Rows("1"))
+
+		// Volatile/non-deterministic functions referenced multiple times must not be duplicated.
+		tk.MustQuery("SELECT x = x2 FROM (SELECT x, x AS x2 FROM (SELECT uuid() AS x FROM t1) d) d2").
+			Check(testkit.Rows("1", "1"))
+		tk.MustQuery("SELECT x = x2 FROM (SELECT x, x AS x2 FROM (SELECT rand() AS x FROM t1) d) d2").
+			Check(testkit.Rows("1", "1"))
+
+		// Aggregation over projection must not duplicate side-effecting or multi-referenced volatile expressions.
+		tk.MustQuery("SELECT count(distinct x), sum(x) FROM (SELECT nextval(seq) AS x FROM t1) d").
+			Check(testkit.Rows("2 205"))
+		tk.MustQuery("SELECT min(x) <= max(x) FROM (SELECT uuid() AS x FROM t1) d").
+			Check(testkit.Rows("1"))
+	})
 }

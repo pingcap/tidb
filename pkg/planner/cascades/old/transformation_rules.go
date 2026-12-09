@@ -549,13 +549,17 @@ func (*PushSelDownProjection) OnTransform(old *memo.ExprIter) (newExprs []*memo.
 	proj := old.Children[0].GetExpr().ExprNode.(*logicalop.LogicalProjection)
 	projSchema := old.Children[0].Prop.Schema
 	childGroup := old.Children[0].GetExpr().Children[0]
-	if slices.ContainsFunc(proj.Exprs, expression.HasAssignSetVarFunc) {
+	if slices.ContainsFunc(proj.Exprs, expression.HasAssignSetVarFunc) || expression.ExprsHasSideEffects(proj.Exprs) {
 		return nil, false, false, nil
 	}
 	canBePushed := make([]expression.Expression, 0, len(sel.Conditions))
 	canNotBePushed := make([]expression.Expression, 0, len(sel.Conditions))
 	ctx := sel.SCtx()
 	for _, cond := range sel.Conditions {
+		if ruleutil.HasMutableSubstitutedExpr(cond, projSchema, proj.Exprs) {
+			canNotBePushed = append(canNotBePushed, cond)
+			continue
+		}
 		substituted, hasFailed, newFilter := expression.ColumnSubstituteImpl(ctx.GetExprCtx(), cond, projSchema, proj.Exprs, true)
 		if substituted && !hasFailed && !expression.HasGetSetVarFunc(newFilter) {
 			canBePushed = append(canBePushed, newFilter)
@@ -1164,7 +1168,7 @@ func (*MergeAdjacentProjection) OnTransform(old *memo.ExprIter) (newExprs []*mem
 	proj := old.GetExpr().ExprNode.(*logicalop.LogicalProjection)
 	childGroup := old.Children[0].Group
 	child := old.Children[0].GetExpr().ExprNode.(*logicalop.LogicalProjection)
-	if expression.ExprsHasSideEffects(child.Exprs) {
+	if !ruleutil.CanInlineProjectionExprs(proj.Exprs, childGroup.Prop.Schema, child.Exprs) {
 		return nil, false, false, nil
 	}
 
@@ -1510,8 +1514,10 @@ func NewRuleMergeAggregationProjection() Transformation {
 
 // Match implements Transformation interface.
 func (*MergeAggregationProjection) Match(old *memo.ExprIter) bool {
+	oldAgg := old.GetExpr().ExprNode.(*logicalop.LogicalAggregation)
 	proj := old.Children[0].GetExpr().ExprNode.(*logicalop.LogicalProjection)
-	return !expression.ExprsHasSideEffects(proj.Exprs)
+	projSchema := old.Children[0].GetExpr().Schema()
+	return ruleutil.CanInlineAggProjectionExprs(oldAgg.GroupByItems, oldAgg.AggFuncs, projSchema, proj.Exprs)
 }
 
 // OnTransform implements Transformation interface.
