@@ -16,6 +16,14 @@ LOAD DATA LOCAL INFILE 'outfile_vector_no_escape.csv' INTO TABLE vector_dst
 SELECT id, emb FROM vector_dst WHERE id = 3;
 --remove_file outfile_vector_no_escape.csv
 
+DELETE FROM vector_dst WHERE id = 3;
+SELECT * FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_digit_enclosure.csv'
+  FIELDS OPTIONALLY ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_digit_enclosure.csv' INTO TABLE vector_dst
+  FIELDS OPTIONALLY ENCLOSED BY '0';
+SELECT id, emb FROM vector_dst WHERE id = 3;
+--remove_file outfile_vector_digit_enclosure.csv
+
 CREATE TABLE vector_line_src (emb VECTOR(3));
 INSERT INTO vector_line_src VALUES ('[10,2,3]');
 CREATE TABLE vector_line_dst LIKE vector_line_src;
@@ -43,6 +51,14 @@ LOAD DATA LOCAL INFILE 'outfile_bit_line_terminator.txt' INTO TABLE bit_dst
   FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
 SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6) ORDER BY id;
 --remove_file outfile_bit_line_terminator.txt
+
+DELETE FROM bit_dst WHERE id IN (5, 6);
+SELECT * FROM bit_src WHERE id IN (5, 6) ORDER BY id INTO OUTFILE 'outfile_bit_digit_enclosure.txt'
+  FIELDS OPTIONALLY ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_digit_enclosure.txt' INTO TABLE bit_dst
+  FIELDS OPTIONALLY ENCLOSED BY '0';
+SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst WHERE id IN (5, 6) ORDER BY id;
+--remove_file outfile_bit_digit_enclosure.txt
 
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src;
 

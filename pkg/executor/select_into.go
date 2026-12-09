@@ -92,7 +92,7 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator bool) []byte {
+func (s *SelectIntoExec) escapeField(f []byte, quotedVectorOrBit bool) []byte {
 	if len(s.FieldsEscapedBy) == 0 {
 		return f
 	}
@@ -104,12 +104,16 @@ func (s *SelectIntoExec) escapeField(f []byte, escapeLineTerminator bool) []byte
 			// we always escape 0
 			escape = true
 			b = '0'
+		case quotedVectorOrBit && b == s.FieldsEnclosedBy[0]:
+			// Doubling preserves enclosure bytes such as '0', which would
+			// become control bytes if prefixed by the escape character.
+			s.escapeBuf = append(s.escapeBuf, b)
 		case b == s.FieldsEscapedBy[0] || (len(s.FieldsEnclosedBy) > 0 && b == s.FieldsEnclosedBy[0]):
 			escape = true
 		case !s.enclosed && len(s.FieldsTerminatedBy) > 0 && b == s.FieldsTerminatedBy[0]:
 			// Field terminators only separate unquoted fields.
 			escape = true
-		case escapeLineTerminator && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
+		case !quotedVectorOrBit && len(s.LinesTerminatedBy) > 0 && b == s.LinesTerminatedBy[0]:
 			escape = true
 		}
 		if escape {
@@ -197,7 +201,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			}
 
 			isVectorOrBit := et == types.ETVectorFloat32 || typeInfo.GetType() == mysql.TypeBit
-			if isVectorOrBit && s.enclosed && len(s.FieldsEscapedBy) == 0 {
+			quotedVectorOrBit := isVectorOrBit && s.enclosed
+			if quotedVectorOrBit && len(s.FieldsEscapedBy) == 0 {
 				// LOAD DATA decodes doubled enclosure bytes inside quoted fields.
 				for _, b := range s.fieldBuf {
 					if b == encloseByte {
@@ -206,10 +211,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					s.lineBuf = append(s.lineBuf, b)
 				}
 			} else if et == types.ETString || et == types.ETJson || isVectorOrBit {
-				// The quoted reader treats line terminators inside VECTOR and BIT fields as data.
-				// Escaping a literal '0' would turn it into NUL on LOAD DATA.
-				escapeLineTerminator := !s.enclosed || !isVectorOrBit
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, escapeLineTerminator)...)
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, quotedVectorOrBit)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
