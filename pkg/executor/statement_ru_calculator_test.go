@@ -21,9 +21,42 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/stretchr/testify/require"
 )
+
+// Tests stand in for the startup initialization of the formula calculator.
+func init() {
+	StatementRUFormulaCalculator = statementRUWeightsCalculatorForTest{}
+}
+
+const statementRUTiFlashMultiplier = 10
+
+type statementRUWeightsCalculatorForTest struct{}
+
+func currentStatementRUWeights() ruv2.StmtWeights {
+	return config.GetGlobalConfig().RUV2.StmtWeights
+}
+
+func (statementRUWeightsCalculatorForTest) Calculate(units StatementUnits) (float64, float64, float64, float64, error) {
+	weights := currentStatementRUWeights()
+	tidb, ok := ruv2.Calculate(units.TiDB, weights)
+	if !ok {
+		return 0, 0, 0, 0, fmt.Errorf("invalid TiDB units")
+	}
+	tikv, ok := ruv2.Calculate(units.TiKV, weights)
+	if !ok {
+		return 0, 0, 0, 0, fmt.Errorf("invalid TiKV units")
+	}
+	tiflash, ok := ruv2.Calculate(units.TiFlash, weights)
+	if !ok {
+		return 0, 0, 0, 0, fmt.Errorf("invalid TiFlash units")
+	}
+	tiflashRU := tiflash.TotalRU * statementRUTiFlashMultiplier
+	return tidb.TotalRU, tikv.TotalRU, tiflashRU, tidb.TotalRU + tikv.TotalRU + tiflashRU, nil
+}
 
 func statementRUFormulaForTest(tidb, tikv, tiflash, total string) string {
 	return fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s", tidb, tikv, tiflash, total)
@@ -196,4 +229,50 @@ func TestFormulaCalculatorConcurrentUse(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
+}
+
+func TestStatementRUUsesInitializedFormula(t *testing.T) {
+	formula := statementRUFormulaForTest(
+		"cpuwork * 2", "scanbyte * 3", "(cpuwork + scanbyte) * 10", "tidbRU + tikvRU + tiflashRU",
+	)
+	compiled, err := CompileFormula(formula)
+	require.NoError(t, err)
+	previous := StatementRUFormulaCalculator
+	StatementRUFormulaCalculator = compiled
+	t.Cleanup(func() { StatementRUFormulaCalculator = previous })
+
+	calculator := statementRUCalculator{
+		units: ruv2.StmtUnits{CPUWork: 5, ScanBytes: 9},
+		compute: [statementRUEngineCount]statementRUComputeUnits{
+			statementRUTiDB:    {cpuWork: 2},
+			statementRUTiFlash: {cpuWork: 3, scanBytes: 5},
+		},
+	}
+	finalized, ok := calculator.finalize()
+	require.True(t, ok)
+	require.Equal(t, statementRUEngineResult{TiDB: 4, TiKV: 12, TiFlash: 80}, finalized.engineRU)
+	require.Equal(t, float64(96), finalized.result.TotalRU)
+
+	compiled, err = CompileFormula(statementRUFormulaForTest(
+		"operatornum * 2", "operatornum * 3", "operatornum * 7", "tidbRU + tikvRU + tiflashRU",
+	))
+	require.NoError(t, err)
+	StatementRUFormulaCalculator = compiled
+	fixture := newStatementRUSimpleSelectFixture(t)
+	flat := plannercore.FlattenPhysicalPlan(fixture.stmt.Plan, false)
+	vars := fixture.stmt.Ctx.GetSessionVars()
+	result, operators, ok := calculateStatementRUWithOperators(
+		flat, vars.StmtCtx.RuntimeStatsColl, vars.RUV2Metrics, statementRUWriteSnapshot{},
+		fixture.owner.calculationSetup, true,
+	)
+	require.True(t, ok)
+	require.Equal(t, statementRUEngineResult{TiDB: 2, TiKV: 3}, result.engineRU)
+	require.Equal(t, float64(5), result.result.TotalRU)
+	require.NotEmpty(t, operators.Main)
+	require.Equal(t, float64(2), operators.Main[0].SelfRU)
+	require.Equal(t, float64(5), operators.Main[0].CumRU)
+
+	StatementRUFormulaCalculator = nil
+	_, ok = calculator.finalize()
+	require.False(t, ok)
 }

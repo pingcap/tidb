@@ -41,6 +41,10 @@ type FormulaCalculator interface {
 	Calculate(units StatementUnits) (tidbRU, tikvRU, tiflashRU, totalRU float64, err error)
 }
 
+// StatementRUFormulaCalculator must be initialized during startup, before
+// statement execution begins. It must not be replaced while statements execute.
+var StatementRUFormulaCalculator FormulaCalculator
+
 const (
 	maxRUFormulaBytes = 16 * 1024
 	maxRUFormulaDepth = 128
