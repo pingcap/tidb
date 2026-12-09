@@ -187,6 +187,20 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 	return nil, nil
 }
 
+// sameEnumSetElems checks that two ENUM/SET columns can stand in for each other in a predicate.
+// `a = b` compares ENUM/SET by label, but `a > 1` or `a + 0` compares by element index, so
+// moving such a predicate from a to b is only valid when both have the same element list.
+// It always returns true if neither side is ENUM or SET.
+func sameEnumSetElems(a, b *types.FieldType) bool {
+	isEnumSet := func(ft *types.FieldType) bool {
+		return ft.GetType() == mysql.TypeEnum || ft.GetType() == mysql.TypeSet
+	}
+	if !isEnumSet(a) && !isEnumSet(b) {
+		return true
+	}
+	return a.GetType() == b.GetType() && slices.Equal(a.GetElems(), b.GetElems())
+}
+
 // replaceEqCondtionWithTrue replaces eq condition in 'cond' by true if both 'src' and 'tgt' appear in 'eq cond'.
 func replaceEqCondtionWithTrue(ctx BuildContext, src *Column, tgt *Column, cond Expression) (Expression, bool) {
 	if src.RetType.GetType() != tgt.RetType.GetType() {
@@ -264,7 +278,7 @@ func replaceEqCondtionWithTrue(ctx BuildContext, src *Column, tgt *Column, cond 
 //	for 'a, b, sin(a) + cos(a) = 5', it returns 'true, false, returns sin(b) + cos(b) = 5'
 //	for 'a, b, cast(a) < rand()', it returns 'false, true, cast(a) < rand()'
 func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expression, nullAware bool) (bool, bool, Expression) {
-	if src.RetType.GetType() != tgt.RetType.GetType() {
+	if src.RetType.GetType() != tgt.RetType.GetType() || !sameEnumSetElems(src.RetType, tgt.RetType) {
 		return false, false, cond
 	}
 	sf, ok := cond.(*ScalarFunction)
@@ -874,7 +888,8 @@ func (s *propOuterJoinConstSolver) validColEqualCond(cond Expression) (*Column, 
 	if fun, ok := cond.(*ScalarFunction); ok && fun.FuncName.L == ast.EQ {
 		lCol, lOk := fun.GetArgs()[0].(*Column)
 		rCol, rOk := fun.GetArgs()[1].(*Column)
-		if lOk && rOk && lCol.GetType(s.ctx.GetEvalCtx()).GetCollate() == rCol.GetType(s.ctx.GetEvalCtx()).GetCollate() {
+		if lOk && rOk && lCol.GetType(s.ctx.GetEvalCtx()).GetCollate() == rCol.GetType(s.ctx.GetEvalCtx()).GetCollate() &&
+			sameEnumSetElems(lCol.GetType(s.ctx.GetEvalCtx()), rCol.GetType(s.ctx.GetEvalCtx())) {
 			return s.colsFromOuterAndInner(lCol, rCol)
 		}
 	}
