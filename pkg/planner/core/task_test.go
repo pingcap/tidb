@@ -403,6 +403,33 @@ func TestMPPProjectionPreservesHashKeys(t *testing.T) {
 	}
 }
 
+func TestMPPExpandPreservesHashKeys(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeLong)
+	a := &expression.Column{UniqueID: 1, RetType: tp}
+	b := &expression.Column{UniqueID: 2, RetType: tp}
+	scan := (physicalop.PhysicalTableScan{}).Init(ctx, 0)
+	scan.SetSchema(expression.NewSchema(a, b))
+	keys := []*property.MPPPartitionColumn{{Col: a}, {Col: b}}
+	child := physicalop.NewMppTask(scan, property.HashType, keys, nil)
+
+	expandWith := func(secondLevelB expression.Expression) *physicalop.MppTask {
+		expand := (physicalop.PhysicalExpand{
+			LevelExprs: [][]expression.Expression{{a, b}, {a, secondLevelB}},
+		}).Init(ctx, nil, 0)
+		expand.SetSchema(scan.Schema().Clone())
+		return expand.Attach2Task(child).(*physicalop.MppTask)
+	}
+
+	preserved := expandWith(b)
+	require.Equal(t, property.HashType, preserved.GetPartitionType())
+	require.Equal(t, keys, preserved.GetHashCols())
+
+	nulled := expandWith(expression.NewNullWithFieldType(tp))
+	require.Equal(t, property.AnyType, nulled.GetPartitionType())
+	require.Empty(t, nulled.GetHashCols())
+}
+
 func TestPhysicalUnionScanAttach2Task(t *testing.T) {
 	ctx := mock.NewContext()
 	col, cst := &expression.Column{RetType: types.NewFieldType(mysql.TypeString)}, &expression.Constant{RetType: types.NewFieldType(mysql.TypeLonglong)}

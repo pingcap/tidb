@@ -23,6 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
@@ -919,10 +922,28 @@ func TestMPPProjectionWithCompositeShuffleJoin(t *testing.T) {
 		 group by l.a,l.b order by count(*)) x join
 		(select r.c,r.d,r.c+100 z from rk join r on r.d=rk.k
 		 group by r.c,r.d order by count(*)) y on x.a=y.c and x.b=y.d`
-	plan := tk.MustQuery("explain format='plan_tree' " + query).String()
-	// Check the full hash keys on each input of the upper join.
-	require.Regexp(t, `(?m)Hash Cols: \[name: test\.l\.a, collate: binary\], \[name: test\.l\.b, collate: binary\] *$`, plan)
-	require.Regexp(t, `(?m)Hash Cols: \[name: test\.r\.c, collate: binary\], \[name: test\.r\.d, collate: binary\] *$`, plan)
+	tk.MustQuery("explain " + query)
+	explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+	for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+		join, ok := op.Origin.(*physicalop.PhysicalHashJoin)
+		// Only the upper join has two equalities. The other joins each have one.
+		if !ok || len(join.EqualConditions) != 2 {
+			continue
+		}
+		require.True(t, join.MppShuffleJoin)
+		for i, want := range []string{
+			"[name: test.l.a, collate: binary], [name: test.l.b, collate: binary]",
+			"[name: test.r.c, collate: binary], [name: test.r.d, collate: binary]",
+		} {
+			child := join.Children()[i]
+			require.IsType(t, &physicalop.PhysicalExchangeReceiver{}, child)
+			sender := child.(*physicalop.PhysicalExchangeReceiver).GetExchangeSender()
+			require.Equal(t, property.HashType.ToExchangeType(), sender.ExchangeType)
+			require.Equal(t, want, string(property.ExplainColumnList(tk.Session().GetExprCtx().GetEvalCtx(), sender.HashCols)))
+		}
+		return
+	}
+	t.Fatal("missing upper shuffle join on both equalities")
 }
 
 func TestMPPJoinWithRemoveUselessExchange(t *testing.T) {
