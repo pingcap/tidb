@@ -108,10 +108,6 @@ type jobContext struct {
 	stepCtxCancel        context.CancelCauseFunc
 	reorgTimeoutOccurred bool
 	inInnerRunOneJobStep bool // Only used for multi-schema change DDL job.
-	// mustRollbackTxnOnError requires an errored or cancelled step to discard its
-	// entire transaction before persisting the updated job. Internal SQL can flush
-	// statement buffers, and multi-schema batches can update multiple tables.
-	mustRollbackTxnOnError bool
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
@@ -221,9 +217,6 @@ type worker struct {
 	sess            *sess.Session // sess is used and only used in running DDL job.
 	delRangeManager delRangeManager
 	seqAllocator    *atomic.Uint64
-	// Policy SQL can flush earlier metadata writes into the transaction.
-	// A failed step must roll back the transaction rather than only its last statement.
-	maskingPolicyTxn bool
 
 	*ddlCtx
 }
@@ -705,56 +698,6 @@ func (w *worker) accountJobRU(job *model.Job) error {
 	return nil
 }
 
-// snapshotJobStepState saves metadata progress that must match the transaction.
-// restoreKV leaves sub-job cancellation decisions intact. restoreAll also
-// restores completion and sub-job progress so the step can be retried.
-func snapshotJobStepState(job *model.Job) (restoreAll func(error), restoreKV func()) {
-	state := job.State
-	schemaState := job.SchemaState
-	binlogInfo := job.BinlogInfo
-	if binlogInfo != nil {
-		saved := *binlogInfo
-		binlogInfo = &saved
-	}
-	resumeReason := job.ResumeReason
-	var subJobs []*model.SubJob
-	if job.MultiSchemaInfo != nil {
-		subJobs = make([]*model.SubJob, len(job.MultiSchemaInfo.SubJobs))
-		for i, sub := range job.MultiSchemaInfo.SubJobs {
-			subJobs[i] = sub.Clone()
-		}
-	}
-	restoreKV = func() {
-		// ALTER SCHEMA READ ONLY records the attempted change in its schema
-		// state so cancellation can run the rollback even after a failed step.
-		if job.Type != model.ActionModifySchemaReadOnly {
-			job.SchemaState = schemaState
-		}
-		job.BinlogInfo = binlogInfo
-		job.ResumeReason = resumeReason
-		job.LastSchemaVersion = 0
-	}
-	restoreAll = func(runJobErr error) {
-		restoreKV()
-		if state == model.JobStateRunning && job.IsDone() {
-			job.State = state
-		}
-		if job.MultiSchemaInfo != nil {
-			if meta.ErrDDLReorgElementNotExist.Equal(runJobErr) {
-				// Keep the recovery reset from getReorgInfo so the next step
-				// recreates the missing handle.
-				for i, sub := range job.MultiSchemaInfo.SubJobs {
-					if subJobs[i].SnapshotVer != 0 && sub.SnapshotVer == 0 {
-						subJobs[i].SnapshotVer = 0
-					}
-				}
-			}
-			job.MultiSchemaInfo.SubJobs = subJobs
-		}
-	}
-	return restoreAll, restoreKV
-}
-
 // transitOneJobStep runs one step of the DDL job and persist the new job
 // information.
 //
@@ -764,12 +707,6 @@ func (w *worker) transitOneJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
 ) (int64, error) {
-	jobCtx.mustRollbackTxnOnError = false
-	w.maskingPolicyTxn = false
-	jobCtx.stepOutcome = nil
-	defer func() {
-		jobCtx.stepOutcome = nil
-	}()
 	failpoint.InjectCall("beforeTransitOneJobStep", jobW)
 	r := tracing.StartRegion(jobCtx.ctx, "ddlWorker.transitOneJobStep")
 	defer r.End()
@@ -839,76 +776,12 @@ func (w *worker) transitOneJobStep(
 	defer func() {
 		jobCtx.pendingReorgRU = 0
 	}()
-	restoreAll, restoreKV := snapshotJobStepState(job)
-	wasRollingback := job.IsRollingback()
 	res := w.runOneJobStep(jobCtx, job)
-	schemaVer, updateRawArgs, runJobErr := res.ver, res.updateRawArgs, res.err
 
 	failpoint.InjectCall("afterRunOneJobStep", job)
 
-	if outcome, ok := resolveStepOutcome(job, jobCtx, res); ok {
-		return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
-	}
-
-	if err = w.checkBeforeCommit(); err != nil {
-		return 0, err
-	}
-
-	policyStepFailed := w.maskingPolicyTxn && (runJobErr != nil || job.IsCancelled() || job.IsCancelling() || job.IsRollingback() && !wasRollingback)
-	if policyStepFailed {
-		jobCtx.mustRollbackTxnOnError = true
-	}
-	// countForError consumes errors for cancelled jobs, so cancellation must
-	// also trigger a full rollback when internal SQL has flushed step writes.
-	if runJobErr != nil || job.IsCancelled() || policyStepFailed {
-		if jobCtx.mustRollbackTxnOnError {
-			// Discard all mutations from this job step, including related-table
-			// updates and ones made while the job is already rolling back.
-			w.sess.Rollback()
-			schemaVer = 0
-			if job.IsCancelled() || job.IsRollingback() || job.IsRollbackDone() {
-				// Preserve the sub-job states selected for cancellation or rollback.
-				restoreKV()
-			} else {
-				restoreAll(runJobErr)
-				updateRawArgs = false
-			}
-			failpoint.InjectCall("afterRollbackTxnForMustRollbackTxnOnError", job)
-			txn, txnErr := w.prepareTxn(job)
-			if txnErr != nil {
-				return 0, txnErr
-			}
-			// Rollback ends the transaction checked above. Recheck in the new
-			// transaction so it does not overwrite a concurrent job update.
-			if txnErr = w.checkJobMetaUnchanged(jobCtx, jobW); txnErr != nil {
-				w.sess.Rollback()
-				return 0, txnErr
-			}
-			jobCtx.metaMut = meta.NewMutator(txn)
-		} else if !job.IsRollingback() && !job.IsRollbackDone() {
-			// If the running job meets an error and the job state is rolling back,
-			// the rollback path may have intentionally updated table info and the
-			// schema version. Keep those mutations unless the error explicitly
-			// requires the whole transaction to be rolled back.
-			w.sess.Reset()
-			if !job.IsCancelled() {
-				restoreAll(runJobErr)
-				updateRawArgs = false
-			}
-			// If error happens after updateSchemaVersion(), then the schemaVer is updated.
-			// Result in the retry duration is up to 2 * lease.
-			schemaVer = 0
-		}
-	}
-
-	if job.IsCancelled() {
-		// Delete PD groups before the cancellation commits. If the commit fails,
-		// the job runs again and repeats this idempotent cleanup.
-		deleteAffinityGroupsOfCancelledJob(jobCtx, job)
-		return 0, w.handleJobDone(jobCtx, job, true)
-	}
-
-	return w.commitActiveJobStep(jobCtx, jobW, schemaVer, updateRawArgs, runJobErr)
+	outcome := resolveStepOutcome(job, res)
+	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
 }
 
 func (w *worker) commitActiveJobStep(
@@ -1022,7 +895,7 @@ func chooseLeaseTime(t, maxv time.Duration) time.Duration {
 // countForPanic records the error count for DDL job.
 func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback {
+	if job.State == model.JobStateRollingback && !needsSchemaReadOnlyRollback(job) {
 		job.State = model.JobStateCancelled
 	} else {
 		job.State = model.JobStateCancelling
@@ -1036,7 +909,7 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job) {
 	}
 	errorCount := vardef.GetDDLErrorCountLimit()
 
-	if job.ErrorCount > errorCount {
+	if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCount)
 		logger.Warn(msg)
 		job.Error = toTError(errors.New(msg))
@@ -1114,6 +987,12 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	prevStepOutcome := jobCtx.stepOutcome
+	jobCtx.stepOutcome = nil
+	defer func() {
+		res.outcome = jobCtx.stepOutcome
+		jobCtx.stepOutcome = prevStepOutcome
+	}()
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runOneJobStep", w),
 		func() {
 			res.panicked = true
@@ -1250,11 +1129,10 @@ func (w *worker) runOneJobStep(
 	if traceevent.IsEnabled(tracing.DDLJob) {
 		traceevent.TraceEvent(jobCtx.ctx, tracing.DDLJob, "runDDLJob callback", zap.String("ActionType", job.Type.String()))
 	}
-	// For every type, `schema/table` modification and `job` modification are conducted
-	// in the one kv transaction. The `schema/table` modification can be always discarded
-	// by kv reset when meets an unhandled error, but the `job` modification can't.
-	// So make sure job state and args change is after all other checks or make sure these
-	// change has no effect when retrying it.
+	// For every type, `schema/table` modification and `job` modification run in the
+	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
+	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
+	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
 	switch job.Type {
 	case model.ActionCreateSchema:
 		ver, err = onCreateSchema(jobCtx, job)
@@ -1405,7 +1283,7 @@ func (w *worker) runOneJobStep(
 		ver, err = onDropCheckConstraint(jobCtx, job)
 	case model.ActionAlterCheckConstraint:
 		ver, err = w.onAlterCheckConstraint(jobCtx, job)
-	case model.ActionModifyEngineAttribute:
+	case model.ActionModifyEngineAttribute, model.ActionRecalculateStorageClassInterval:
 		ver, err = w.onModifyTableEngineAttribute(jobCtx, job)
 	case model.ActionRefreshMeta:
 		ver, err = onRefreshMeta(jobCtx, job)

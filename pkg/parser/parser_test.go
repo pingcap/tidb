@@ -1788,6 +1788,7 @@ func TestDBAStmt(t *testing.T) {
 		{"set char set default", true, "SET CHARSET DEFAULT"},
 
 		{"set role `role1`", true, "SET ROLE `role1`@`%`"},
+		{"set role standard", true, "SET ROLE `standard`@`%`"},
 		{"set role auto", false, ""},
 		{"set role `auto`", true, "SET ROLE `auto`@`%`"},
 		{"SET ROLE DEFAULT", true, "SET ROLE DEFAULT"},
@@ -1851,6 +1852,12 @@ func TestDBAStmt(t *testing.T) {
 		{"call test", true, "CALL `test`()"},
 		{"call test()", true, "CALL `test`()"},
 		{"call test(1, 'test', true)", true, "CALL `test`(1, _UTF8MB4'test', TRUE)"},
+		{"call standard()", true, "CALL `standard`()"},
+		{"call multilingual()", true, "CALL `multilingual`()"},
+		{"call exact()", true, "CALL `exact`()"},
+		{"call ngram(1)", true, "CALL `ngram`(1)"},
+		{"call path_hierarchy()", true, "CALL `path_hierarchy`()"},
+		{"call delimiter()", true, "CALL `delimiter`()"},
 		{"call x.y;", true, "CALL `x`.`y`()"},
 		{"call x.y();", true, "CALL `x`.`y`()"},
 		{"call x.y('p', 'q', 'r');", true, "CALL `x`.`y`(_UTF8MB4'p', _UTF8MB4'q', _UTF8MB4'r')"},
@@ -1992,6 +1999,8 @@ func TestBuiltin(t *testing.T) {
 		{"SELECT POW(1, 0.5)", true, "SELECT POW(1, 0.5)"},
 		{"SELECT POW(1, -1)", true, "SELECT POW(1, -1)"},
 		{"SELECT POW(-1, 1)", true, "SELECT POW(-1, 1)"},
+		{"SELECT standard(1)", true, "SELECT STANDARD(1)"},
+		{"SELECT ngram(1)", true, "SELECT NGRAM(1)"},
 		{"SELECT RAND();", true, "SELECT RAND()"},
 		{"SELECT RAND(1);", true, "SELECT RAND(1)"},
 		{"SELECT MOD(10, 2);", true, "SELECT 10%2"},
@@ -3649,9 +3658,9 @@ func TestDDL(t *testing.T) {
 		{"ALTER TABLE t ADD COLUMN a SMALLINT UNSIGNED, LOCK=DEFAULT", true, "ALTER TABLE `t` ADD COLUMN `a` SMALLINT UNSIGNED, LOCK = DEFAULT"},
 		{"ALTER TABLE t ADD COLUMN a SMALLINT UNSIGNED, LOCK=SHARED", true, "ALTER TABLE `t` ADD COLUMN `a` SMALLINT UNSIGNED, LOCK = SHARED"},
 		{"ALTER TABLE t ADD COLUMN a SMALLINT UNSIGNED, LOCK=EXCLUSIVE", true, "ALTER TABLE `t` ADD COLUMN `a` SMALLINT UNSIGNED, LOCK = EXCLUSIVE"},
-		{"ALTER TABLE t ADD FULLTEXT KEY `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
-		{"ALTER TABLE t ADD FULLTEXT `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
-		{"ALTER TABLE t ADD FULLTEXT INDEX `FullText` (`name` ASC)", true, "ALTER TABLE `t` ADD FULLTEXT `FullText`(`name`)"},
+		{"ALTER TABLE t ADD FULLTEXT KEY `FullText` (`name` ASC)", false, ""},
+		{"ALTER TABLE t ADD FULLTEXT `FullText` (`name` ASC)", false, ""},
+		{"ALTER TABLE t ADD FULLTEXT INDEX `FullText` (`name` ASC)", false, ""},
 		{"ALTER TABLE t ADD INDEX (a) USING BTREE COMMENT 'a'", true, "ALTER TABLE `t` ADD INDEX(`a`) USING BTREE COMMENT 'a'"},
 		{"ALTER TABLE t ADD INDEX IF NOT EXISTS (a) USING BTREE COMMENT 'a'", true, "ALTER TABLE `t` ADD INDEX IF NOT EXISTS(`a`) USING BTREE COMMENT 'a'"},
 		{"ALTER TABLE t ADD INDEX (a) USING RTREE COMMENT 'a'", true, "ALTER TABLE `t` ADD INDEX(`a`) USING RTREE COMMENT 'a'"},
@@ -3869,9 +3878,39 @@ func TestDDL(t *testing.T) {
 		{"CREATE FULLTEXT INDEX idx ON t (a)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX IF NOT EXISTS idx ON t (a)", true, "CREATE FULLTEXT INDEX IF NOT EXISTS `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ident", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident`"},
-		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ident comment 'string'", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident` COMMENT 'string'"},
-		{"CREATE FULLTEXT INDEX idx ON t (a) comment 'string' with parser ident", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident` COMMENT 'string'"},
-		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ident comment 'string' lock default", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident` COMMENT 'string'"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER `ngram`", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 2, MAX_GRAM = 3)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER `ngram` (MIN_GRAM = 2, MAX_GRAM = 3)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MAX_GRAM = 3, MIN_GRAM = 2)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 3, MAX_GRAM = 3, GRANULARITY = 'word')", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, GRANULARITY = 'word')"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = false)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = FALSE)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = 1)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = TRUE)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER exact", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER EXACT"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER path_hierarchy(delimiter = '/')", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER PATH_HIERARCHY(DELIMITER = '/')"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER exact(MIN_GRAM = 3)", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER path_hierarchy(MAX_GRAM = 3)", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER multilingual(DELIMITER = '/')", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a, b, c) WITH PARSER ngram(MIN_GRAM = 2, MAX_GRAM = 4)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`, `b`, `c`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (standard), b WITH (exact), c WITH (path_hierarchy))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD), `b` WITH (EXACT), `c` WITH (PATH_HIERARCHY))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (`standard`, `ngram`(MIN_GRAM = 2)))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD, NGRAM(MIN_GRAM = 2)))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (standard, multilingual, ngram(MIN_GRAM = 2, MAX_GRAM = 4), exact, path_hierarchy(DELIMITER = '/')))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD, MULTILINGUAL, NGRAM(MIN_GRAM = 2, MAX_GRAM = 4), EXACT, PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (standard, multilingual), b WITH (ngram(MIN_GRAM = 3), exact), c WITH (path_hierarchy(DELIMITER = '/')))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD, MULTILINGUAL), `b` WITH (NGRAM(MIN_GRAM = 3), EXACT), `c` WITH (PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (multilingual, ngram(MIN_GRAM = 3)), b WITH (exact, path_hierarchy(DELIMITER = '/')))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (MULTILINGUAL, NGRAM(MIN_GRAM = 3)), `b` WITH (EXACT, PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (multilingual, ngram(MAX_GRAM = 4)), b WITH (path_hierarchy)) WITH PARSER standard", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (MULTILINGUAL, NGRAM(MAX_GRAM = 4)), `b` WITH (PATH_HIERARCHY)) WITH PARSER STANDARD"},
+		{"ALTER TABLE t ADD FULLTEXT INDEX idx (a WITH (multilingual, ngram(MAX_GRAM = 4)), b, c WITH (path_hierarchy))", true, "ALTER TABLE `t` ADD FULLTEXT `idx`(`a` WITH (MULTILINGUAL, NGRAM(MAX_GRAM = 4)), `b`, `c` WITH (PATH_HIERARCHY))"},
+		{"ALTER TABLE t ADD FULLTEXT INDEX (a WITH (standard, multilingual), b WITH (ngram(MIN_GRAM = 3), exact), c WITH (path_hierarchy(DELIMITER = '/')))", true, "ALTER TABLE `t` ADD FULLTEXT(`a` WITH (STANDARD, MULTILINGUAL), `b` WITH (NGRAM(MIN_GRAM = 3), EXACT), `c` WITH (PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(MIN_GRAM = 2, MIN_GRAM = 3)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (exact(MIN_GRAM = 3)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (path_hierarchy(MAX_GRAM = 3)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(DELIMITER = '/')))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (`MIN_GRAM` = 2)", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (a = 'test')", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MAX_GRAM = false)", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(LOWER_CASE = 9223372036854775808)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER standard comment 'string'", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER STANDARD COMMENT 'string'"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) comment 'string' with parser standard", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER STANDARD COMMENT 'string'"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER standard comment 'string' lock default", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER STANDARD COMMENT 'string'"},
 		{"CREATE INDEX idx ON t (a) USING HASH", true, "CREATE INDEX `idx` ON `t` (`a`) USING HASH"},
 		{"CREATE INDEX idx ON t (a) COMMENT 'foo'", true, "CREATE INDEX `idx` ON `t` (`a`) COMMENT 'foo'"},
 		{"CREATE INDEX idx ON t (a) USING HASH COMMENT 'foo'", true, "CREATE INDEX `idx` ON `t` (`a`) USING HASH COMMENT 'foo'"},
@@ -5836,6 +5875,8 @@ func TestPrivilege(t *testing.T) {
 		{"CREATE ROLE `test-role`, `role1`@'localhost'", true, "CREATE ROLE `test-role`@`%`, `role1`@`localhost`"},
 		{"CREATE ROLE `test-role`", true, "CREATE ROLE `test-role`@`%`"},
 		{"CREATE ROLE role1", true, "CREATE ROLE `role1`@`%`"},
+		{"CREATE ROLE standard", true, "CREATE ROLE `standard`@`%`"},
+		{"CREATE ROLE ngram, multilingual", true, "CREATE ROLE `ngram`@`%`, `multilingual`@`%`"},
 		{"CREATE ROLE auto", false, ""},
 		{"CREATE ROLE `auto`", true, "CREATE ROLE `auto`@`%`"},
 		{"CREATE ROLE `role1`@'localhost'", true, "CREATE ROLE `role1`@`localhost`"},
@@ -5905,6 +5946,7 @@ func TestPrivilege(t *testing.T) {
 		{`RENAME USER u1 to u2, u3 to u4`, true, "RENAME USER `u1`@`%` TO `u2`@`%`, `u3`@`%` TO `u4`@`%`"},
 		{`DROP ROLE 'role'@'localhost', 'role1'@'localhost'`, true, "DROP ROLE `role`@`localhost`, `role1`@`localhost`"},
 		{`DROP ROLE 'administrator', 'developer';`, true, "DROP ROLE `administrator`@`%`, `developer`@`%`"},
+		{"DROP ROLE standard", true, "DROP ROLE `standard`@`%`"},
 		{`DROP ROLE IF EXISTS 'role'@'localhost'`, true, "DROP ROLE IF EXISTS `role`@`localhost`"},
 
 		// for grant statement
@@ -5933,6 +5975,8 @@ func TestPrivilege(t *testing.T) {
 		{"GRANT 'u1' TO 'u1';", true, "GRANT `u1`@`%` TO `u1`@`%`"},
 		{"GRANT 'app_read'@'%','app_write'@'%' TO 'rw_user1'@'localhost'", true, "GRANT `app_read`@`%`, `app_write`@`%` TO `rw_user1`@`localhost`"},
 		{"GRANT 'app_developer' TO 'dev1'@'localhost';", true, "GRANT `app_developer`@`%` TO `dev1`@`localhost`"},
+		{"GRANT standard TO u;", true, "GRANT `standard`@`%` TO `u`@`%`"},
+		{"REVOKE ngram FROM u;", true, "REVOKE `ngram`@`%` FROM `u`@`%`"},
 		{"GRANT SHUTDOWN ON *.* TO 'dev1'@'localhost';", true, "GRANT SHUTDOWN ON *.* TO `dev1`@`localhost`"},
 		{"GRANT CONFIG ON *.* TO 'dev1'@'localhost';", true, "GRANT CONFIG ON *.* TO `dev1`@`localhost`"},
 		{"GRANT CREATE ON *.* TO 'dev1'@'localhost';", true, "GRANT CREATE ON *.* TO `dev1`@`localhost`"},
@@ -7734,6 +7778,64 @@ func TestUnderscoreCharset(t *testing.T) {
 
 func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
+	for _, sql := range []string{
+		"CREATE TABLE fts_match_word(a INT)",
+		"CREATE PROCEDURE fts_match_word() SELECT 1",
+		"CALL fts_match_word()",
+		"CREATE ROLE fts_match_word",
+		"SET ROLE fts_match_word",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := p.ParseOneStmt(sql, "", "")
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("function name followed by whitespace", func(t *testing.T) {
+		p := parser.New()
+		_, err := p.ParseOneStmt("SELECT fts_match_word ('hello', col) FROM t", "", "")
+		require.NoError(t, err)
+
+		const annotated = "SELECT fts_match_word ('hello', col WITH PARSER NGRAM) FROM t"
+		_, err = p.ParseOneStmt(annotated, "", "")
+		require.Error(t, err)
+
+		p.SetSQLMode(mysql.ModeIgnoreSpace)
+		stmt, err := p.ParseOneStmt(annotated, "", "")
+		require.NoError(t, err)
+		args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+		require.Equal(t, "NGRAM", args[1].(*ast.FTSQueryFieldExpr).ParserName)
+	})
+
+	RunTest(t, []testCase{
+		{
+			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER nGram) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1`, `col2` WITH PARSER STANDARD, `t`.`col3` WITH PARSER NGRAM) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('hello', col1 WITH PARSER EXACT, col2 WITH PARSER PATH_HIERARCHY, col3 WITH PARSER MULTILINGUAL) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1` WITH PARSER EXACT, `col2` WITH PARSER PATH_HIERARCHY, `col3` WITH PARSER MULTILINGUAL) FROM `t`",
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1@'STANDARD_V1') FROM t",
+			ok:  false,
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1 WITH PARSER custom) FROM t",
+			ok:  false,
+		},
+	}, false, false)
+
+	stmt, err := p.ParseOneStmt("SELECT fts_match_word('hello', col1, (col2), t.col3 WITH PARSER NGRAM) FROM t", "", "")
+	require.NoError(t, err)
+	args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+	require.IsType(t, &ast.ColumnNameExpr{}, args[1])
+	require.IsType(t, &ast.ParenthesesExpr{}, args[2])
+	field := args[3].(*ast.FTSQueryFieldExpr)
+	require.Equal(t, "NGRAM", field.ParserName)
+	require.Equal(t, "t.col3", field.Expr.(*ast.ColumnNameExpr).Name.String())
 
 	st, err := p.ParseOneStmt("SELECT * FROM fulltext_test WHERE MATCH(content) AGAINST('search')", "", "")
 	require.NoError(t, err)
@@ -8778,6 +8880,8 @@ func TestCompatMariaDB(t *testing.T) {
 		{`CREATE TABLE uuid (uuid int)`, true, "CREATE TABLE `uuid` (`uuid` INT)"},
 		{`CREATE TABLE t1 (a TEXT DEFAULT UUID())`, true, "CREATE TABLE `t1` (`a` TEXT DEFAULT (UUID()))"},
 		{`CREATE TABLE t1 (pk varchar(36) DEFAULT uuid())`, true, "CREATE TABLE `t1` (`pk` VARCHAR(36) DEFAULT (UUID()))"},
+		{`CREATE TABLE t1 (a INT DEFAULT standard())`, true, "CREATE TABLE `t1` (`a` INT DEFAULT (STANDARD()))"},
+		{`CREATE TABLE t1 (a INT DEFAULT ngram(1))`, true, "CREATE TABLE `t1` (`a` INT DEFAULT (NGRAM(1)))"},
 		{`CREATE TABLE t1 AS SELECT uuid(), length(uuid())`, true, "CREATE TABLE `t1` AS SELECT UUID(),LENGTH(UUID())"},
 		{`CREATE TABLE t4 (a INT(11) DEFAULT NULL, b BIGINT(20) DEFAULT uuid_short()) SELECT * FROM t3`, true, "CREATE TABLE `t4` (`a` INT(11) DEFAULT NULL,`b` BIGINT(20) DEFAULT (UUID_SHORT())) AS SELECT * FROM `t3`"},
 		{`CREATE TABLE t (id int PRIMARY KEY) PAGE_CHECKSUM=1`, true, "CREATE TABLE `t` (`id` INT PRIMARY KEY) PAGE_CHECKSUM = 1"},

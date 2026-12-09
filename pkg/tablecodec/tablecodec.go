@@ -1399,11 +1399,14 @@ type TempIndexValueElem struct {
 const (
 	// TempIndexKeyTypeNone means the key is not a temporary index key.
 	TempIndexKeyTypeNone byte = 0
-	// TempIndexKeyTypeDelete indicates this value is written in the delete-only stage.
+	// TempIndexKeyTypeDelete indicates this value is written before reorg (delete-only or write-only).
+	// It shadows earlier entries on the same handle and is dropped on merge (already covered by the backfill snapshot).
 	TempIndexKeyTypeDelete byte = 'd'
-	// TempIndexKeyTypeBackfill indicates this value is written in the backfill stage.
+	// TempIndexKeyTypeBackfill indicates this value is written in write-reorganization with BackfillStateRunning.
+	// It is replayed onto the origin index on merge.
 	TempIndexKeyTypeBackfill byte = 'b'
-	// TempIndexKeyTypeMerge indicates this value is written in the merge stage.
+	// TempIndexKeyTypeMerge indicates this value is double-written in BackfillStateReadyToMerge or BackfillStateMerging.
+	// It shadows earlier 'b' entries on the same handle and is dropped on merge (origin index is updated directly).
 	TempIndexKeyTypeMerge byte = 'm'
 	// TempIndexKeyTypePartitionIDFlag indicates the following value is partition id.
 	TempIndexKeyTypePartitionIDFlag byte = 'p'
