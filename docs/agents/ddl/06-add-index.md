@@ -62,6 +62,17 @@ The job records the corresponding “schema state” on `job.SchemaState` (e.g. 
 
 At each boundary, the worker updates table metadata and schema version so all nodes observe the same compatibility window before the next step.
 
+## Replacing a primary key in one statement
+
+`ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)` (in either order) is checked up front by `pkg/ddl/executor.go:checkReplacePrimaryKeyInOneStatement`:
+
+- Clustered primary key (`PKIsHandle` or `IsCommonHandle`): rejected with `ErrUnsupportedModifyPrimaryKey`. The key is the row handle, so replacing it rewrites every row and index key; no online table-rebuild path exists.
+- Partitioned table: rejected; run the two clauses as separate statements.
+- Nonclustered primary key: a multi-schema change with an `ActionDropPrimaryKey` sub-job and an `ActionAddPrimaryKey` sub-job. Sub-jobs find their index by name, so the new key is built as `replacingPrimaryKeyName` while the old `PRIMARY` index still exists, and both indexes have `Primary` set until the old one is removed.
+  - When the new key becomes public, `moveReplacingPrimaryKeyFirst` moves it ahead of the old key so `GetPrimaryKey`/`FindPrimaryIndex` return the public key.
+  - When the drop sub-job removes the old key, `finishReplacingPrimaryKey` renames the new key to `PRIMARY`. Until then, the public key appears under the temporary name, for example in `SHOW INDEX`.
+  - A duplicate entry found by backfill is reported for `PRIMARY` (`renameReplacingPrimaryKeyInDupErr`). If the add sub-job fails or is cancelled before it becomes public, the multi-schema rollback keeps the old key.
+
 ## Reorg stage = backfill + optional ANALYZE
 
 `StateWriteReorganization` is not “just backfill”. In `pkg/ddl/index.go:onCreateIndex`, the worker:

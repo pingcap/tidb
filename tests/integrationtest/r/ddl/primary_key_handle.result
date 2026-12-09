@@ -14,7 +14,7 @@ Error 1091 (42000): Can't DROP 'PRIMARY'; check that column/key exists
 drop table if exists t;
 create table t (a int, b varchar(10), primary key(a) clustered);
 alter table t drop primary key;
-Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
 alter table t add primary key(a) clustered;
 Error 8200 (HY000): Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead
 alter table t add primary key(a) nonclustered;
@@ -45,7 +45,7 @@ alter table t drop primary key;
 drop table if exists t;
 create table t (a int, b varchar(10), primary key(b) clustered);
 alter table t drop primary key;
-Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
 alter table t add primary key(a) clustered;
 Error 8200 (HY000): Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead
 alter table t add primary key(a) nonclustered;
@@ -67,6 +67,117 @@ drop table if exists t;
 create table t(c1 int not null, primary key(c1) invisible);
 Error 3522 (HY000): A primary key index cannot be invisible
 create table t (a int, b int not null, primary key(a), unique(b) invisible);
+drop table t;
+create table t (a bigint unsigned, b bigint unsigned, c bigint unsigned, primary key (a, b) clustered, key k_c(c));
+insert into t values (1, 1, 10), (1, 2, 11);
+alter table t drop primary key, add primary key (a, b, c);
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+alter table t add primary key (a, b, c), drop primary key;
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+alter table t drop index `primary`, add primary key (a, b, c);
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+alter table t drop primary key, add d bigint unsigned not null primary key auto_increment;
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+drop table t;
+create table t (a bigint unsigned not null, b bigint unsigned not null, primary key (a) clustered, key k_b(b));
+alter table t drop primary key, add primary key (a, b);
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+drop table t;
+create table t (a bigint unsigned, b bigint unsigned, c bigint unsigned, primary key (a, b) nonclustered, key k_c(c));
+insert into t values (1, 1, 10), (1, 2, 11);
+alter table t drop primary key, add primary key (a, b, c);
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` bigint unsigned NOT NULL,
+  `b` bigint unsigned NOT NULL,
+  `c` bigint unsigned NOT NULL,
+  PRIMARY KEY (`a`,`b`,`c`) /*T![clustered_index] NONCLUSTERED */,
+  KEY `k_c` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show index from t;
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression	Clustered	Global
+t	0	PRIMARY	1	a	A	0	NULL	NULL		BTREE			YES	NULL	NO	NO
+t	0	PRIMARY	2	b	A	0	NULL	NULL		BTREE			YES	NULL	NO	NO
+t	0	PRIMARY	3	c	A	0	NULL	NULL		BTREE			YES	NULL	NO	NO
+t	1	k_c	1	c	A	0	NULL	NULL		BTREE			YES	NULL	NO	NO
+admin check table t;
+alter table t add primary key (c, b), drop index `primary`;
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` bigint unsigned NOT NULL,
+  `b` bigint unsigned NOT NULL,
+  `c` bigint unsigned NOT NULL,
+  PRIMARY KEY (`c`,`b`) /*T![clustered_index] NONCLUSTERED */,
+  KEY `k_c` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show columns from t;
+Field	Type	Null	Key	Default	Extra
+a	bigint unsigned	NO		NULL	
+b	bigint unsigned	NO	PRI	NULL	
+c	bigint unsigned	NO	PRI	NULL	
+admin check table t;
+select * from t use index(primary) order by c;
+a	b	c
+1	1	10
+1	2	11
+insert into t values (2, 1, 10);
+Error 1062 (23000): Duplicate entry '10-1' for key 't.PRIMARY'
+alter table t drop primary key, add primary key (a);
+Error 1062 (23000): Duplicate entry '1' for key 't.PRIMARY'
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` bigint unsigned NOT NULL,
+  `b` bigint unsigned NOT NULL,
+  `c` bigint unsigned NOT NULL,
+  PRIMARY KEY (`c`,`b`) /*T![clustered_index] NONCLUSTERED */,
+  KEY `k_c` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show columns from t;
+Field	Type	Null	Key	Default	Extra
+a	bigint unsigned	NO		NULL	
+b	bigint unsigned	NO	PRI	NULL	
+c	bigint unsigned	NO	PRI	NULL	
+admin check table t;
+drop table t;
+create table t (a int not null, b int not null, c int, primary key (a, b) nonclustered);
+insert into t values (1, 1, 1), (1, 2, 2);
+alter table t drop primary key, add primary key (a, b);
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` int NOT NULL,
+  `b` int NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`a`,`b`) /*T![clustered_index] NONCLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+admin check table t;
+select * from t use index(primary) order by a, b;
+a	b	c
+1	1	1
+1	2	2
+insert into t values (1, 1, 3);
+Error 1062 (23000): Duplicate entry '1-1' for key 't.PRIMARY'
+alter table t drop primary key, add primary key (a, c), add primary key (b, c);
+Error 1068 (42000): Multiple primary key defined
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` int NOT NULL,
+  `b` int NOT NULL,
+  `c` int DEFAULT NULL,
+  PRIMARY KEY (`a`,`b`) /*T![clustered_index] NONCLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t;
+create table t (a int, b int);
+alter table t drop primary key, add primary key (a);
+Error 1091 (42000): Can't DROP 'PRIMARY'; check that column/key exists
+drop table t;
+create table t (a int, b int, primary key (a) nonclustered) partition by hash (a) partitions 2;
+alter table t drop primary key, add primary key (a, b);
+Error 8200 (HY000): Unsupported drop primary key and add primary key in one statement on this table. Run ALTER TABLE ... DROP PRIMARY KEY and ALTER TABLE ... ADD PRIMARY KEY as separate statements
 drop table t;
 set tidb_enable_clustered_index = default;
 set @@tidb_allow_remove_auto_inc = 1;

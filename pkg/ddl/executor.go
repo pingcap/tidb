@@ -2250,6 +2250,10 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	if err := CheckStorageClassConflictInAlterTableSpecs(validSpecs); err != nil {
 		return err
 	}
+	replacingPK, err := checkReplacePrimaryKeyInOneStatement(tb.Meta(), validSpecs)
+	if err != nil {
+		return err
+	}
 	if isMultiSchemaChanges(validSpecs) && (sctx.GetSessionVars().EnableRowLevelChecksum || vardef.EnableRowLevelChecksum.Load()) {
 		return dbterror.ErrRunMultiSchemaChanges.GenWithStack("Unsupported multi schema change when row level checksum is enabled")
 	}
@@ -2340,7 +2344,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 				// so we just also ignore the `if not exists` check.
 				err = e.CreateForeignKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, spec.Constraint.Refer)
 			case ast.ConstraintPrimaryKey:
-				err = e.CreatePrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
+				err = e.createPrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, replacingPK)
 			case ast.ConstraintCheck:
 				if !vardef.EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
@@ -5690,6 +5694,15 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 
 func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
+	return e.createPrimaryKey(ctx, ti, indexName, indexPartSpecifications, indexOption, false)
+}
+
+// createPrimaryKey submits an ADD PRIMARY KEY job. When replacing is true, the same
+// ALTER TABLE statement also drops the existing nonclustered primary key (see
+// checkReplacePrimaryKeyInOneStatement), so the new key is built under
+// replacingPrimaryKeyName and renamed to PRIMARY when the old key is removed.
+func (e *executor) createPrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
+	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, replacing bool) error {
 	if indexOption != nil && indexOption.Condition != nil {
 		return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("create an primary key with partial index is not supported")
 	}
@@ -5710,7 +5723,12 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 	}
 
 	indexName = ast.NewCIStr(mysql.PrimaryKeyName)
-	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil ||
+	if replacing {
+		if t.Meta().FindIndexByName(strings.ToLower(replacingPrimaryKeyName)) != nil {
+			return dbterror.ErrDupKeyName.GenWithStackByArgs(replacingPrimaryKeyName)
+		}
+		indexName = ast.NewCIStr(replacingPrimaryKeyName)
+	} else if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil ||
 		// If the table's PKIsHandle is true, it also means that this table has a primary key.
 		t.Meta().PKIsHandle {
 		return infoschema.ErrMultiplePriKey
@@ -6592,11 +6610,81 @@ func CheckIsDropPrimaryKey(indexName ast.CIStr, indexInfo *model.IndexInfo, t ta
 			return isPK, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs("PRIMARY")
 		}
 		if t.Meta().IsCommonHandle || t.Meta().PKIsHandle {
-			return isPK, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Unsupported drop primary key when the table is using clustered index")
+			return isPK, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack(errMsgDropClusteredPrimaryKey)
 		}
 	}
 
 	return isPK, nil
+}
+
+// errMsgDropClusteredPrimaryKey explains why a clustered primary key cannot be
+// dropped or replaced. The clustered key encodes every row key and is embedded
+// in every secondary index entry, so changing it needs a full table rebuild
+// that TiDB cannot perform online. The message keeps its original prefix so
+// existing clients that match on it keep working, and names the manual rebuild.
+const errMsgDropClusteredPrimaryKey = "Unsupported drop primary key when the table is using clustered index. " +
+	"Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, " +
+	"copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE"
+
+// replacingPrimaryKeyName is the temporary name of a primary key that replaces the
+// existing nonclustered primary key in one `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)`.
+// Both keys exist while the new one is built, and DDL sub-jobs look indexes up by name,
+// so the new key keeps this name until the drop sub-job removes the old key and renames
+// it to PRIMARY (see finishReplacingPrimaryKey). It must not use the modify-column
+// temporary index prefixes.
+const replacingPrimaryKeyName = "_ReplacingPK$_PRIMARY"
+
+// checkReplacePrimaryKeyInOneStatement checks `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)`
+// (in any order) on a table that has a primary key, before any sub-job is built.
+// It returns true when the statement replaces a nonclustered primary key, which the
+// multi-schema change runs as a drop sub-job plus an add sub-job that uses
+// replacingPrimaryKeyName.
+//
+// A clustered primary key is the row handle: replacing it rewrites every row key and
+// every index entry, which TiDB cannot do online, so the statement is rejected with
+// the rebuild workaround. Partitioned tables are rejected as well to keep the
+// replacement path narrow.
+func checkReplacePrimaryKeyInOneStatement(tblInfo *model.TableInfo, specs []*ast.AlterTableSpec) (bool, error) {
+	if len(specs) < 2 {
+		return false, nil
+	}
+	pkIdx := tblInfo.FindIndexByName(strings.ToLower(mysql.PrimaryKeyName))
+	if !tblInfo.PKIsHandle && (pkIdx == nil || !pkIdx.Primary) {
+		// No primary key to replace; let the DROP report its usual error.
+		return false, nil
+	}
+	var dropsPK bool
+	var addPKCount int
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableDropPrimaryKey:
+			dropsPK = true
+		case ast.AlterTableDropIndex:
+			// An index named `primary` is the primary key unless it is a legacy
+			// non-primary index with that name; see CheckIsDropPrimaryKey.
+			if strings.EqualFold(spec.Name, mysql.PrimaryKeyName) && (pkIdx == nil || pkIdx.Primary) {
+				dropsPK = true
+			}
+		case ast.AlterTableAddConstraint:
+			if spec.Constraint != nil && spec.Constraint.Tp == ast.ConstraintPrimaryKey {
+				addPKCount++
+			}
+		}
+	}
+	if !dropsPK || addPKCount == 0 {
+		return false, nil
+	}
+	if addPKCount > 1 {
+		return false, infoschema.ErrMultiplePriKey
+	}
+	if tblInfo.HasClusteredIndex() {
+		return false, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack(errMsgDropClusteredPrimaryKey)
+	}
+	if tblInfo.GetPartitionInfo() != nil || pkIdx.State != model.StatePublic {
+		return false, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Unsupported drop primary key and add primary key " +
+			"in one statement on this table. Run ALTER TABLE ... DROP PRIMARY KEY and ALTER TABLE ... ADD PRIMARY KEY as separate statements")
+	}
+	return true, nil
 }
 
 // validateCommentLength checks comment length of table, column, or index

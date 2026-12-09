@@ -858,6 +858,13 @@ func DropIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
 		for _, col := range indexInfo.Columns {
 			tblInfo.Columns[col.Offset].DelFlag(mysql.PriKeyFlag)
 		}
+		// While a statement replaces the primary key, the old and the new key
+		// coexist; dropping either one must keep the flags of the other.
+		for _, index := range tblInfo.Indices {
+			if index.Primary && index.ID != indexInfo.ID {
+				AddIndexColumnFlag(tblInfo, index)
+			}
+		}
 	} else if indexInfo.Unique && len(indexInfo.Columns) == 1 {
 		tblInfo.Columns[indexInfo.Columns[0].Offset].DelFlag(mysql.UniqueKeyFlag)
 	} else {
@@ -1558,6 +1565,9 @@ SwitchIndexState:
 					}
 				}
 				indexInfo.State = model.StatePublic
+			}
+			if isPK {
+				moveReplacingPrimaryKeyFirst(tblInfo, allIndexInfos[0])
 			}
 
 			// Inject the failpoint to prevent the progress of index creation.
@@ -2468,6 +2478,9 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 			removeIndexInfo(tblInfo, indexInfo)
 			indexIDs = append(indexIDs, indexInfo.ID)
 		}
+		if job.Type == model.ActionDropPrimaryKey && !job.IsRollingback() {
+			finishReplacingPrimaryKey(tblInfo)
+		}
 
 		failpoint.Inject("mockExceedErrorLimit", func(val failpoint.Value) {
 			//nolint:forcetypeassert
@@ -2570,6 +2583,59 @@ func isColumnUsedByOtherIndex(tblInfo *model.TableInfo, indexID int64, offset in
 		}
 	}
 	return false
+}
+
+// moveReplacingPrimaryKeyFirst runs when a primary key built under
+// replacingPrimaryKeyName becomes public. The old primary key keeps its name and
+// Primary flag until its drop sub-job removes it, so move the new key in front of
+// it: model.TableInfo.GetPrimaryKey and tables.FindPrimaryIndex return the first
+// primary index and must return the public one.
+func moveReplacingPrimaryKeyFirst(tblInfo *model.TableInfo, newPK *model.IndexInfo) {
+	if !newPK.Primary || newPK.Name.L != strings.ToLower(replacingPrimaryKeyName) {
+		return
+	}
+	for _, idx := range tblInfo.Indices {
+		if idx.ID == newPK.ID {
+			// Already in front of any other primary index.
+			return
+		}
+		if idx.Primary {
+			swapIndexInfoByID(tblInfo, idx.ID, newPK.ID)
+			return
+		}
+	}
+}
+
+// renameReplacingPrimaryKeyInDupErr reports a duplicate entry found while building
+// a replacement primary key under the PRIMARY name the user asked for, instead of
+// the temporary replacingPrimaryKeyName.
+func renameReplacingPrimaryKeyInDupErr(err error, idxInfo *model.IndexInfo) error {
+	if idxInfo == nil || idxInfo.Name.L != strings.ToLower(replacingPrimaryKeyName) || !kv.ErrKeyExists.Equal(err) {
+		return err
+	}
+	tErr, ok := errors.Cause(err).(*errors.Error)
+	if !ok || len(tErr.Args()) != 2 {
+		return err
+	}
+	keyName, ok := tErr.Args()[1].(string)
+	if !ok {
+		return err
+	}
+	return kv.ErrKeyExists.FastGenByArgs(tErr.Args()[0],
+		strings.Replace(keyName, replacingPrimaryKeyName, mysql.PrimaryKeyName, 1))
+}
+
+// finishReplacingPrimaryKey runs after a DROP PRIMARY KEY sub-job removes the old
+// primary key. If the same statement added a primary key under
+// replacingPrimaryKeyName, that key is public by now (it becomes public in the
+// same schema version in which the old key stops being public), so give it the
+// PRIMARY name. DropIndexColumnFlag has already kept the column flags of the new key.
+func finishReplacingPrimaryKey(tblInfo *model.TableInfo) {
+	newPK := tblInfo.FindIndexByName(strings.ToLower(replacingPrimaryKeyName))
+	if newPK == nil || !newPK.Primary || newPK.State != model.StatePublic {
+		return
+	}
+	newPK.Name = ast.NewCIStr(mysql.PrimaryKeyName)
 }
 
 func removeIndexInfo(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {

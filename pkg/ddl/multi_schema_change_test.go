@@ -991,6 +991,107 @@ func TestMultiSchemaChangeDropIndexesParallel(t *testing.T) {
 	})
 }
 
+func TestMultiSchemaChangeReplacePrimaryKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	createTable := func() {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (a int, b int, c int, primary key (a, b) nonclustered, key k_c(c))")
+		tk.MustExec("insert into t values (1, 1, 10), (1, 2, 11)")
+	}
+	checkOldPK := func() {
+		tk.MustQuery("select index_name, column_name from information_schema.statistics " +
+			"where table_schema = 'test' and table_name = 't' order by index_name, seq_in_index").Check(testkit.Rows(
+			"PRIMARY a", "PRIMARY b", "k_c c"))
+		tk.MustQuery("select column_name, column_key from information_schema.columns " +
+			"where table_schema = 'test' and table_name = 't' order by ordinal_position").Check(testkit.Rows(
+			"a PRI", "b PRI", "c MUL"))
+		tk.MustQuery("select * from t use index(primary) order by a, b").Check(testkit.Rows("1 1 10", "1 2 11"))
+		tk.MustExec("admin check table t")
+	}
+
+	// DML in every schema state of the job keeps the data and both keys consistent.
+	createTable()
+	var dmlErr error
+	step := 100
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if dmlErr != nil || job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		step++
+		for _, sql := range []string{
+			"insert into t values (" + strconv.Itoa(step) + ", 1, 1)",
+			"update t set c = c + 1 where a = " + strconv.Itoa(step-1),
+			"delete from t where a = " + strconv.Itoa(step-2),
+		} {
+			if _, dmlErr = tk2.Exec(sql); dmlErr != nil {
+				return
+			}
+		}
+	})
+	tk.MustExec("alter table t drop primary key, add primary key (c, a, b)")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+	require.NoError(t, dmlErr)
+	require.Greater(t, step, 105)
+	tk.MustQuery("select index_name, column_name from information_schema.statistics " +
+		"where table_schema = 'test' and table_name = 't' order by index_name, seq_in_index").Check(testkit.Rows(
+		"PRIMARY c", "PRIMARY a", "PRIMARY b", "k_c c"))
+	tk.MustQuery("select column_name, column_key from information_schema.columns " +
+		"where table_schema = 'test' and table_name = 't' order by ordinal_position").Check(testkit.Rows(
+		"a PRI", "b PRI", "c PRI"))
+	tk.MustQuery("select count(*) from t use index(primary)").Check(testkit.Rows("4"))
+	tk.MustExec("admin check table t")
+	tk.MustGetErrCode("insert into t select a, b, c from t limit 1", errno.ErrDupEntry)
+
+	// The same column set is accepted, and only one new primary key is allowed.
+	createTable()
+	tk.MustExec("alter table t drop primary key, add primary key (a, b)")
+	checkOldPK()
+	tk.MustGetErrCode("alter table t drop primary key, add primary key (a, c), add primary key (b, c)", errno.ErrMultiplePriKey)
+	checkOldPK()
+
+	// The statement is atomic: if the new key fails, the old key is kept.
+	createTable()
+	tk.MustContainErrMsg("alter table t add primary key (a), drop primary key", "for key 't.PRIMARY'")
+	checkOldPK()
+
+	// Cancelling before the old key is dropped rolls the whole statement back.
+	createTable()
+	cancelHook := newCancelJobHook(t, store, func(job *model.Job) bool {
+		return job.Type == model.ActionMultiSchemaChange &&
+			job.MultiSchemaInfo.SubJobs[1].SchemaState == model.StateWriteReorganization
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", cancelHook.OnJobUpdated)
+	tk.MustGetErrCode("alter table t drop primary key, add primary key (a, b, c)", errno.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+	cancelHook.MustCancelDone(t)
+	checkOldPK()
+
+	// Once the new key is public, the job can no longer be cancelled and finishes.
+	createTable()
+	cancelHook = newCancelJobHook(t, store, func(job *model.Job) bool {
+		return job.Type == model.ActionMultiSchemaChange &&
+			job.MultiSchemaInfo.SubJobs[0].SchemaState == model.StatePublic
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", cancelHook.OnJobUpdated)
+	tk.MustExec("alter table t add primary key (a, b, c), drop index `primary`")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+	cancelHook.MustCancelFailed(t)
+	tk.MustQuery("select index_name, column_name from information_schema.statistics " +
+		"where table_schema = 'test' and table_name = 't' order by index_name, seq_in_index").Check(testkit.Rows(
+		"PRIMARY a", "PRIMARY b", "PRIMARY c", "k_c c"))
+	tk.MustExec("admin check table t")
+
+	// A clustered primary key is the row handle and cannot be replaced online.
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (a int, b int, c int, primary key (a, b) clustered)")
+	tk.MustGetErrCode("alter table t drop primary key, add primary key (a, b, c)", errno.ErrUnsupportedDDLOperation)
+	tk.MustContainErrMsg("alter table t add primary key (a, b, c), drop primary key", "requires rebuilding the table")
+}
+
 func TestMultiSchemaChangeRenameIndexes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
