@@ -6602,6 +6602,12 @@ func validAddMonth(month1 float64, year, month int) bool {
 	return tmp >= minDatetimeMonths && tmp <= maxDatetimeMonths
 }
 
+// wallClockInUTC keeps the calendar fields of t. Month arithmetic in a zone
+// with DST can otherwise land in a gap and shift the day.
+func wallClockInUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+
 func addUnitToTime(unit string, t time.Time, v float64) (time.Time, bool, error) {
 	s := math.Trunc(v * 1000000)
 	// round to the nearest int
@@ -6645,7 +6651,7 @@ func addUnitToTime(unit string, t time.Time, v float64) (time.Time, bool, error)
 		}
 
 		var err error
-		tb, err = types.AddDate(0, int64(v), 0, t)
+		tb, err = types.AddDate(0, int64(v), 0, wallClockInUTC(t))
 		if err != nil {
 			return tb, false, err
 		}
@@ -6654,7 +6660,7 @@ func addUnitToTime(unit string, t time.Time, v float64) (time.Time, bool, error)
 			return tb, true, nil
 		}
 		var err error
-		tb, err = types.AddDate(0, 3*int64(v), 0, t)
+		tb, err = types.AddDate(0, 3*int64(v), 0, wallClockInUTC(t))
 		if err != nil {
 			return tb, false, err
 		}
@@ -6663,7 +6669,7 @@ func addUnitToTime(unit string, t time.Time, v float64) (time.Time, bool, error)
 			return tb, true, nil
 		}
 		var err error
-		tb, err = types.AddDate(int64(v), 0, 0, t)
+		tb, err = types.AddDate(int64(v), 0, 0, wallClockInUTC(t))
 		if err != nil {
 			return tb, false, err
 		}

@@ -3040,6 +3040,27 @@ func TestTimestampAdd(t *testing.T) {
 	}
 }
 
+func TestAddUnitToTimeDSTGap(t *testing.T) {
+	loc, err := time.LoadLocation("America/Sao_Paulo")
+	require.NoError(t, err)
+	tests := []struct {
+		unit     string
+		interval float64
+		date     time.Time
+		expect   string
+	}{
+		{"MONTH", 3, time.Date(2018, 8, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+		{"QUARTER", 1, time.Date(2018, 8, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+		{"YEAR", 1, time.Date(2017, 11, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+	}
+	for _, test := range tests {
+		tb, overflow, err := addUnitToTime(test.unit, test.date, test.interval)
+		require.NoError(t, err)
+		require.False(t, overflow)
+		require.Equal(t, test.expect, tb.Format(time.DateTime))
+	}
+}
+
 func TestPeriodAdd(t *testing.T) {
 	ctx := createContext(t)
 	tests := []struct {
