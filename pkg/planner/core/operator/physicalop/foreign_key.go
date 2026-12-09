@@ -589,15 +589,15 @@ func resolveCurrentFKTableLookup(
 	sctx base.PlanContext,
 	schemaName ast.CIStr,
 	tbl table.Table,
-) (ast.CIStr, table.Table, bool) {
+) (ast.CIStr, table.Table) {
 	latestIS := sctx.GetLatestISWithoutSessExt()
 	if latestIS == nil {
-		return schemaName, tbl, false
+		return schemaName, tbl
 	}
 	origInfo := tbl.Meta()
 	latestInfo, ok := latestIS.TableInfoByID(origInfo.ID)
 	if !ok || latestInfo == nil {
-		return schemaName, tbl, false
+		return schemaName, tbl
 	}
 	lookupSchema := schemaName
 	if latestInfo.DBID != origInfo.DBID {
@@ -606,12 +606,12 @@ func resolveCurrentFKTableLookup(
 		}
 	}
 	if latestInfo.Name.L == origInfo.Name.L && lookupSchema.L == schemaName.L {
-		return schemaName, tbl, false
+		return schemaName, tbl
 	}
 	metaCopy := *origInfo
 	metaCopy.Name = latestInfo.Name
 	metaCopy.DBID = latestInfo.DBID
-	return lookupSchema, renamedLookupTable{Table: tbl, meta: &metaCopy}, true
+	return lookupSchema, renamedLookupTable{Table: tbl, meta: &metaCopy}
 }
 
 // pinAndCheckFKTable refreshes unnamed FK table metadata, registers its MDL
@@ -638,71 +638,56 @@ func pinAndCheckFKTable(
 	var undo mdlUndo
 	_, isSessExt := is.(*infoschema.SessionExtendedInfoSchema)
 	if isSessExt && !vars.StmtCtx.InExplainStmt && TryLockMDLAndUpdateSchemaIfNecessary != nil {
-		const maxRenameRetries = 2
-		for attempt := 0; ; attempt++ {
-			lookupSchema, lookupTbl, wrapped := resolveCurrentFKTableLookup(sctx, schemaName, tbl)
-			lookupName := lookupTbl.Meta().Name
-			origPrev, origExisted := mdlMap.Load(origTblInfo.ID)
-			undo = mdlUndo{
-				orig: mdlEntryState{
-					id:      origTblInfo.ID,
-					prev:    origPrev,
-					existed: origExisted,
-				},
-			}
-			var candID int64
-			if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
-				if latestByName, err := latestIS.TableInfoByName(lookupSchema, lookupName); err == nil && latestByName != nil && latestByName.ID != origTblInfo.ID {
-					candID = latestByName.ID
-					candPrev, candExisted := mdlMap.Load(candID)
-					undo.extra = mdlEntryState{
-						id:      candID,
-						prev:    candPrev,
-						existed: candExisted,
-					}
-				}
-			}
-			_, hadOrigRelated := vars.StmtCtx.RelatedTableIDs[origTblInfo.ID]
-			_, hadCandRelated := vars.StmtCtx.RelatedTableIDs[candID]
-			refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, lookupSchema, lookupTbl, is)
-			if err != nil {
-				if attempt < maxRenameRetries && (infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err)) {
-					if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
-						if latestInfo, ok := latestIS.TableInfoByID(origTblInfo.ID); ok && latestInfo != nil {
-							nextSchema := lookupSchema
-							if dbInfo, ok := latestIS.SchemaByID(latestInfo.DBID); ok && dbInfo != nil {
-								nextSchema = dbInfo.Name
-							}
-							if latestInfo.Name.L != lookupName.L || nextSchema.L != lookupSchema.L {
-								continue
-							}
-						}
-					}
-				}
-				return nil, mdlUndo{}, err
-			}
-			refreshedID := refreshedTbl.Meta().ID
-			if vars.StmtCtx.RelatedTableIDs != nil {
-				if refreshedID == origTblInfo.ID {
-					if !hadOrigRelated {
-						delete(vars.StmtCtx.RelatedTableIDs, refreshedID)
-					}
-				} else if refreshedID != candID || !hadCandRelated {
-					delete(vars.StmtCtx.RelatedTableIDs, refreshedID)
-				}
-			}
-			if refreshedID != origTblInfo.ID && refreshedID != undo.extra.id {
-				undo.extra = mdlEntryState{id: refreshedID, existed: false}
-			}
-			if wrapped {
-				if r, ok := refreshedTbl.(renamedLookupTable); ok {
-					refreshedTbl = r.Table
-				}
-			}
-			schemaName = lookupSchema
-			tbl = refreshedTbl
-			break
+		lookupSchema, lookupTbl := resolveCurrentFKTableLookup(sctx, schemaName, tbl)
+		lookupName := lookupTbl.Meta().Name
+		origPrev, origExisted := mdlMap.Load(origTblInfo.ID)
+		undo = mdlUndo{
+			orig: mdlEntryState{
+				id:      origTblInfo.ID,
+				prev:    origPrev,
+				existed: origExisted,
+			},
 		}
+		var candID int64
+		if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+			if latestByName, err := latestIS.TableInfoByName(lookupSchema, lookupName); err == nil && latestByName != nil && latestByName.ID != origTblInfo.ID {
+				candID = latestByName.ID
+				candPrev, candExisted := mdlMap.Load(candID)
+				undo.extra = mdlEntryState{
+					id:      candID,
+					prev:    candPrev,
+					existed: candExisted,
+				}
+			}
+		}
+		_, hadOrigRelated := vars.StmtCtx.RelatedTableIDs[origTblInfo.ID]
+		_, hadCandRelated := vars.StmtCtx.RelatedTableIDs[candID]
+		refreshedTbl, err := TryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, lookupSchema, lookupTbl, is)
+		if err != nil {
+			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+				if latestIS := sctx.GetLatestISWithoutSessExt(); latestIS != nil {
+					if latestInfo, ok := latestIS.TableInfoByID(origTblInfo.ID); ok && latestInfo != nil {
+						return nil, mdlUndo{}, plannererrors.ErrSchemaChanged.GenWithStack("foreign key table %s.%s changed during planning: %s", lookupSchema.L, lookupName.L, err.Error())
+					}
+				}
+			}
+			return nil, mdlUndo{}, err
+		}
+		refreshedID := refreshedTbl.Meta().ID
+		if vars.StmtCtx.RelatedTableIDs != nil {
+			if (refreshedID == origTblInfo.ID && !hadOrigRelated) ||
+				(refreshedID != origTblInfo.ID && (refreshedID != candID || !hadCandRelated)) {
+				delete(vars.StmtCtx.RelatedTableIDs, refreshedID)
+			}
+		}
+		if refreshedID != origTblInfo.ID && refreshedID != undo.extra.id {
+			undo.extra = mdlEntryState{id: refreshedID, existed: false}
+		}
+		if r, ok := refreshedTbl.(renamedLookupTable); ok {
+			refreshedTbl = r.Table
+		}
+		schemaName = lookupSchema
+		tbl = refreshedTbl
 	}
 	if err := checkFKTableModeIsNormal(sctx, schemaName, tbl.Meta()); err != nil {
 		undo.restore(mdlMap)

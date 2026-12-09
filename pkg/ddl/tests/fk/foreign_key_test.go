@@ -31,7 +31,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -2011,6 +2014,45 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustQuery("select * from p_rename").Check(testkit.Rows("1"))
 	tk.MustQuery("select * from c_rename_2").Check(testkit.Rows("10 1"))
 	tk.MustExec("drop table c_rename_2, p_rename")
+
+	// Verify a concurrent RENAME TABLE racing with MDL lookup returns a schema
+	// change error instead of skipping the FK check.
+	tk.MustExec("create table p_rename_race(id int primary key)")
+	tk.MustExec("create table c_rename_race(id int primary key, pid int, constraint fk_rename_race foreign key (pid) references p_rename_race(id))")
+	tk.MustExec("insert into p_rename_race values(1)")
+	tk.MustExec("insert into c_rename_race values(10, 1)")
+	cRenameRaceInfo := getTableInfo(t, domain, "test", "c_rename_race")
+	tkRenameRace := testkit.NewTestKit(t, store)
+	tkRenameRace.MustExec("use test")
+	tkRenameRace.MustExec("begin pessimistic")
+	tkRenameRace.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	origTryLockMDL := physicalop.TryLockMDLAndUpdateSchemaIfNecessary
+	defer func() {
+		physicalop.TryLockMDLAndUpdateSchemaIfNecessary = origTryLockMDL
+	}()
+	renameTriggered := false
+	physicalop.TryLockMDLAndUpdateSchemaIfNecessary = func(
+		hookCtx context.Context,
+		sctx base.PlanContext,
+		dbName ast.CIStr,
+		tbl table.Table,
+		is infoschema.InfoSchema,
+	) (table.Table, error) {
+		if tbl.Meta().ID == cRenameRaceInfo.ID && !renameTriggered {
+			renameTriggered = true
+			tk.MustExec("rename table c_rename_race to c_rename_race_2")
+		}
+		return origTryLockMDL(hookCtx, sctx, dbName, tbl, is)
+	}
+	renameErr := tkRenameRace.ExecToErr("delete from p_rename_race where id > 0")
+	physicalop.TryLockMDLAndUpdateSchemaIfNecessary = origTryLockMDL
+	require.True(t, renameTriggered)
+	require.Error(t, renameErr)
+	require.True(t, plannererrors.ErrSchemaChanged.Equal(renameErr), "unexpected error: %v", renameErr)
+	tkRenameRace.MustExec("rollback")
+	tk.MustQuery("select * from p_rename_race").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from c_rename_race_2").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_rename_race_2, p_rename_race")
 
 	// Verify a prepared parent DELETE remains executable after dropping its FK
 	// child table, both with prepared plan cache enabled and disabled.
