@@ -1727,8 +1727,38 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 		TblID2Handle:       b.handleHelper.tailMap(),
 		TblID2PhysTblIDCol: tblID2PhysTblIDCol,
 	}.Init(b.ctx)
+	if kv.EnableExpectedRowVersion {
+		selectLock.RowVersionCols = make(map[int64]logicalop.LockRowSource)
+		collectLockRowSources(src, selectLock.RowVersionCols)
+	}
 	selectLock.SetChildren(src)
 	return selectLock, nil
+}
+
+// Use the handle column's unique ID so a self join keeps the partition and
+// version of each alias paired with its own physical record key.
+func collectLockRowSources(p base.LogicalPlan, sources map[int64]logicalop.LockRowSource) {
+	if ds, ok := p.(*logicalop.DataSource); ok {
+		if ds.HandleCols == nil || ds.TableInfo.TempTableType != model.TempTableNone {
+			return
+		}
+		var source logicalop.LockRowSource
+		for _, col := range ds.Schema().Columns {
+			switch col.ID {
+			case model.ExtraCommitTSID:
+				source.Version = col
+			case model.ExtraPhysTblID:
+				source.Partition = col
+			}
+		}
+		if source.Version != nil {
+			sources[ds.HandleCols.GetCol(0).UniqueID] = source
+		}
+		return
+	}
+	for _, child := range p.Children() {
+		collectLockRowSources(child, sources)
+	}
 }
 
 func setExtraPhysTblIDColsOnDataSource(p base.LogicalPlan, tblID2PhysTblIDCol map[int64]*expression.Column) {

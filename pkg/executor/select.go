@@ -187,6 +187,8 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 	return memory.DefPanicPriority
 }
 
+type lockRowColumns struct{ version, partition int }
+
 // SelectLockExec represents a select lock executor.
 // It is built from the "SELECT .. FOR UPDATE" or the "SELECT .. LOCK IN SHARE MODE" statement.
 // For "SELECT .. FOR UPDATE" statement, it locks every row key from source Executor.
@@ -194,6 +196,7 @@ func (*globalPanicOnExceed) GetPriority() int64 {
 // when doing commit. If there is any key already locked by another transaction,
 // the transaction will rollback and retry.
 type SelectLockExec struct {
+	versionIndices map[int64]lockRowColumns
 	exec.BaseExecutor
 
 	Lock *ast.SelectLockInfo
@@ -265,7 +268,12 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 						return err
 					}
 					physTblID := tblID
-					if physTblColIdx, ok := e.tblID2PhysTblIDColIdx[tblID]; ok {
+					physTblColIdx, partitioned := e.tblID2PhysTblIDColIdx[tblID]
+					source, hasVersion := e.versionIndices[col.GetCol(0).UniqueID]
+					if hasVersion && source.partition >= 0 {
+						physTblColIdx, partitioned = source.partition, true
+					}
+					if partitioned {
 						physTblID = row.GetInt64(physTblColIdx)
 						if physTblID == 0 {
 							// select * from t1 left join t2 on t1.c = t2.c for update
@@ -277,7 +285,15 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 							continue
 						}
 					}
-					e.keys = append(e.keys, tablecodec.EncodeRowKeyWithHandle(physTblID, handle))
+					key := tablecodec.EncodeRowKeyWithHandle(physTblID, handle)
+					if idx := source.version; hasVersion && !row.IsNull(idx) {
+						if ts := row.GetUint64(idx); ts != 0 {
+							if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, ts); err != nil {
+								return err
+							}
+						}
+					}
+					e.keys = append(e.keys, key)
 				}
 			}
 		}

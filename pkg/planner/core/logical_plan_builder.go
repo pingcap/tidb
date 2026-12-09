@@ -6100,6 +6100,21 @@ func buildColumns2HandleWithWrtiableColumns(
 	return cols2Handles, nil
 }
 
+// rowVersionColumn locates the table-row version for this occurrence of the
+// table. Self joins can have several versions and handles in the same chunk.
+func rowVersionColumn(names types.NameSlice, handle int) int {
+	if handle < 0 || handle >= len(names) {
+		return -1
+	}
+	table := names[handle]
+	for i, name := range names {
+		if name.DBName.L == table.DBName.L && name.TblName.L == table.TblName.L && name.ColName.L == model.ExtraCommitTSName.L {
+			return i
+		}
+	}
+	return -1
+}
+
 // buildUpdateTblColPosInfos resolves the handle columns against the current UPDATE input schema and
 // rebuilds the alias/range-scoped writable-column layout for that schema.
 func buildUpdateTblColPosInfos(
@@ -6432,7 +6447,7 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	for i, col := range p.Schema().Columns {
 		// The commit timestamp is outside the writable row, but assignments may read it.
 		_, updated := updatedAliases[p.OutputNames()[i].TblName.L]
-		if colRef.Has(int(col.UniqueID)) || (updated && col.ID != model.ExtraCommitTSID) {
+		if colRef.Has(int(col.UniqueID)) || (updated && (kv.EnableExpectedRowVersion || col.ID != model.ExtraCommitTSID)) {
 			used.Set(uint(i))
 		}
 	}
@@ -6485,6 +6500,12 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	updt.TblColPosInfos, err = buildUpdateTblColPosInfos(updt.SelectPlan.Schema(), updt.OutputNames(), finalTblID2Handle, tblID2table)
 	if err != nil {
 		return nil, err
+	}
+	if kv.EnableExpectedRowVersion {
+		for i := range updt.TblColPosInfos {
+			info := &updt.TblColPosInfos[i]
+			info.RowVersionOrdinal = rowVersionColumn(updt.OutputNames(), info.HandleCols.GetCol(0).Index) + 1
+		}
 	}
 	updt.PartitionedTable = b.partitionedTable
 	updt.TblID2Table = tblID2table
@@ -6956,6 +6977,18 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		finalProjCols = make([]*expression.Column, oldLen)
 		copy(finalProjCols, p.Schema().Columns[:oldLen])
 		finalProjNames = preProjNames.Shallow()
+	}
+	if kv.EnableExpectedRowVersion {
+		// Append metadata after pruning so writable columns, handles and index
+		// layouts keep their existing offsets.
+		for i := range del.TblColPosInfos {
+			info := &del.TblColPosInfos[i]
+			if pos := rowVersionColumn(preProjNames, p.Schema().ColumnIndex(info.HandleCols.GetCol(0))); pos >= 0 {
+				finalProjCols = append(finalProjCols, p.Schema().Columns[pos])
+				finalProjNames = append(finalProjNames, preProjNames[pos])
+				info.RowVersionOrdinal = len(finalProjCols)
+			}
+		}
 	}
 	proj := logicalop.LogicalProjection{Exprs: expression.Column2Exprs(finalProjCols)}.Init(b.ctx, b.getSelectOffset())
 	proj.SetChildren(p)

@@ -104,6 +104,7 @@ import (
 // executorBuilder builds an Executor from a Plan.
 // The InfoSchema must not change during execution.
 type executorBuilder struct {
+	dmlInput base.PhysicalPlan
 	// ctx is the statement-scoped context.Context for executor build steps that
 	// can block before Executor.Open/Next receives the execution context.
 	ctx     context.Context
@@ -847,6 +848,27 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
 
+	if len(v.RowVersionCols) > 0 {
+		e.versionIndices = make(map[int64]lockRowColumns, len(v.RowVersionCols))
+		for _, handles := range v.TblID2Handle {
+			for _, h := range handles {
+				id := h.GetCol(0).UniqueID
+				source, ok := v.RowVersionCols[id]
+				if !ok {
+					continue
+				}
+				indices := lockRowColumns{src.Schema().ColumnIndex(source.Version), -1}
+				if source.Partition != nil {
+					indices.partition = src.Schema().ColumnIndex(source.Partition)
+				}
+				if indices.version < 0 || (source.Partition != nil && indices.partition < 0) {
+					b.err = errors.New("lock input lost table row metadata")
+					return nil
+				}
+				e.versionIndices[id] = indices
+			}
+		}
+	}
 	// filter out temporary tables because they do not store any record in tikv and should not write any lock
 	is := e.Ctx().GetInfoSchema().(infoschema.InfoSchema)
 	for tblID := range e.tblID2Handle {
@@ -1968,6 +1990,9 @@ type bypassDataSourceExecutor interface {
 func (us *UnionScanExec) handleCachedTable(b *executorBuilder, x bypassDataSourceExecutor, vars *variable.SessionVars, startTS uint64) {
 	tbl := x.Table()
 	if tbl.Meta().TableCacheStatusType == model.TableCacheStatusEnable {
+		if kv.EnableExpectedRowVersion && (b.inUpdateStmt || b.inDeleteStmt || b.inSelectLockStmt) {
+			return
+		}
 		if err := validateCachedTableSchema(us.Schema()); err != nil {
 			b.err = err
 			return
@@ -3380,7 +3405,9 @@ func (b *executorBuilder) buildUpdate(v *physicalop.Update) exec.Executor {
 		return nil
 	}
 
+	b.dmlInput = v.SelectPlan
 	selExec := b.build(v.SelectPlan)
+	b.dmlInput = nil
 	if b.err != nil {
 		return nil
 	}
@@ -3459,7 +3486,9 @@ func (b *executorBuilder) buildDelete(v *physicalop.Delete) exec.Executor {
 		return nil
 	}
 
+	b.dmlInput = v.SelectPlan
 	selExec := b.build(v.SelectPlan)
+	b.dmlInput = nil
 	if b.err != nil {
 		return nil
 	}
@@ -6342,7 +6371,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		b.err = err
 		return nil
 	}
-	if plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	e.trackRowVersion = kv.EnableExpectedRowVersion && plan.TblInfo.TempTableType == model.TempTableNone && (plan.Lock || b.dmlInput == plan)
+	if !e.trackRowVersion && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
 			b.err = err
 			return nil

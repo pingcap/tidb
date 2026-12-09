@@ -227,6 +227,8 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 		txn.assertCommitterNotWorking()
 	}
 	switch opt {
+	case kv.ExpectedRowVersions:
+		txn.SetRowVersions(val.(*transaction.RowVersions))
 	case kv.SchemaChecker:
 		txn.SetSchemaLeaseChecker(val.(tikv.SchemaLeaseChecker))
 	case kv.IsolationLevel:

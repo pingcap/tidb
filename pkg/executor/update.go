@@ -318,6 +318,11 @@ func (e *UpdateExec) exec(
 		handle := e.handles[i]
 
 		oldData := row[content.Start:content.End]
+		if content.RowVersionOrdinal > 0 && !row[content.RowVersionOrdinal-1].IsNull() {
+			if err := observeDMLRow(e.Ctx(), tbl, handle, oldData, row[content.RowVersionOrdinal-1].GetUint64()); err != nil {
+				return err
+			}
+		}
 		newTableData := newData[content.Start:content.End]
 		flags := bAssignFlag[content.Start:content.End]
 

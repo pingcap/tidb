@@ -48,6 +48,7 @@ import (
 
 // BatchPointGetExec executes a bunch of point select queries.
 type BatchPointGetExec struct {
+	trackRowVersion bool
 	exec.BaseExecutor
 	indexUsageReporter *exec.IndexUsageReporter
 
@@ -115,7 +116,7 @@ func (e *BatchPointGetExec) Open(context.Context) error {
 		lock := e.tblInfo.Lock
 		if e.lock {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), &PessimisticLockCacheGetter{txnCtx: txnCtx}, e.snapshot)
-		} else if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
+		} else if !e.trackRowVersion && lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) && e.Ctx().GetSessionVars().EnablePointGetCache {
 			batchGetter = newCacheBatchGetter(e.Ctx(), e.tblInfo.ID, e.snapshot)
 		} else {
 			batchGetter = driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot)
@@ -461,7 +462,11 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		}
 	}
 	// Fetch all values.
-	values, err = batchGetter.BatchGet(ctx, keys)
+	var options []kv.BatchGetOption
+	if e.trackRowVersion {
+		options = append(options, kv.WithReturnCommitTS())
+	}
+	values, err = batchGetter.BatchGet(ctx, keys, options...)
 	if err != nil {
 		return err
 	}
@@ -474,6 +479,17 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 	for i, key := range keys {
 		val := values[string(key)]
 		if val.IsValueEmpty() {
+			// RR also prewrites locks on missing keys. A tombstone from our own
+			// transaction retains its original input version.
+			if e.trackRowVersion && e.lock && !rc {
+				if _, localErr := e.txn.GetMemBuffer().GetLocal(ctx, key); kv.IsErrNotFound(localErr) {
+					if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, 0); err != nil {
+						return err
+					}
+				} else if localErr != nil {
+					return localErr
+				}
+			}
 			if e.idxInfo != nil && (!e.tblInfo.IsCommonHandle || !e.idxInfo.Primary) &&
 				!e.Ctx().GetSessionVars().StmtCtx.WeakConsistency {
 				return (&consistency.Reporter{
@@ -495,6 +511,11 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 				)
 			}
 			continue
+		}
+		if e.trackRowVersion && val.CommitTS != 0 {
+			if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, val.CommitTS); err != nil {
+				return err
+			}
 		}
 		e.values = append(e.values, val.Value)
 		handles = append(handles, e.handles[i])
@@ -543,8 +564,8 @@ func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, 
 		// When doLockKeys returns without error, no other goroutines access the map,
 		// it's safe to read it without mutex.
 		for _, key := range keys {
-			if v, ok := lctx.GetValueNotLocked(key); ok {
-				txnCtx.SetPessimisticLockCache(key, v)
+			if v, ok := lctx.Values[string(key)]; ok && !v.AlreadyLocked {
+				txnCtx.SetPessimisticLockEntry(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
 			}
 		}
 	}
@@ -559,17 +580,8 @@ type PessimisticLockCacheGetter struct {
 
 // Get implements the kv.Getter interface.
 func (getter *PessimisticLockCacheGetter) Get(_ context.Context, key kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
-	if len(options) > 0 {
-		var opt tikv.GetOptions
-		opt.Apply(options)
-		if opt.ReturnCommitTS() {
-			return kv.ValueEntry{}, errors.New("WithReturnCommitTS option is not supported for pessimistic lock cacheBatchGetter.Get")
-		}
-	}
-
-	val, ok := getter.txnCtx.GetKeyInPessimisticLockCache(key)
-	if ok {
-		return kv.NewValueEntry(val, 0), nil
+	if val, ok := getter.txnCtx.PessimisticLockEntry(key); ok {
+		return val, nil
 	}
 	return kv.ValueEntry{}, kv.ErrNotExist
 }

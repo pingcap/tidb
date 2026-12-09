@@ -1501,7 +1501,7 @@ func (e *InsertValues) batchCheckAndInsert(
 			continue
 		}
 		if r.handleKey != nil {
-			_, err := txn.Get(ctx, r.handleKey.newKey)
+			_, err := getInputRow(ctx, e.Ctx(), txn, r.t, r.handleKey.newKey)
 			if err == nil {
 				if !replace {
 					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(r.handleKey.dupErr)

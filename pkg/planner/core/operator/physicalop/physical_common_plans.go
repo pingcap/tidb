@@ -290,7 +290,9 @@ func (*Delete) matchingDeletingTable(names []*resolve.TableNameW, name *types.Fi
 
 // TblColPosInfo represents an mapper from column index to handle index.
 type TblColPosInfo struct {
-	TblID int64
+	// RowVersionOrdinal is the one-based offset of the input row commit timestamp.
+	RowVersionOrdinal int
+	TblID             int64
 	// Start and End represent the ordinal range [Start, End) of the consecutive columns.
 	Start, End int
 	// HandleOrdinal represents the ordinal of the handle column.
@@ -307,7 +309,7 @@ func (t *TblColPosInfo) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = size.SizeOfInt64 + size.SizeOfInt*2
+	sum = size.SizeOfInt64 + size.SizeOfInt*3
 	if t.HandleCols != nil {
 		sum += t.HandleCols.MemoryUsage()
 	}

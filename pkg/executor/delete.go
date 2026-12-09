@@ -68,13 +68,16 @@ func (e *DeleteExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return e.deleteSingleTableByChunk(ctx)
 }
 
-func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPosInfo, isExtraHandle bool, row []types.Datum) error {
+func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPosInfo, isExtraHandle bool, row []types.Datum, commitTS uint64) error {
 	end := len(row)
 	if isExtraHandle {
 		end--
 	}
 	handle, err := colInfo.HandleCols.BuildHandleByDatums(e.Ctx().GetSessionVars().StmtCtx, row)
 	if err != nil {
+		return err
+	}
+	if err := observeDMLRow(e.Ctx(), tbl, handle, row[:end], commitTS); err != nil {
 		return err
 	}
 	err = e.removeRow(e.Ctx(), tbl, handle, row[:end], colInfo)
@@ -129,7 +132,7 @@ func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
 				rowCount = 0
 			}
 			for i, field := range fields {
-				if columns[i].ID == model.ExtraPhysTblID {
+				if columns[i].ID == model.ExtraPhysTblID || columns[i].ID == model.ExtraCommitTSID {
 					continue
 				}
 
@@ -149,7 +152,11 @@ func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
 					continue
 				}
 			}
-			err = e.deleteOneRow(tbl, colPosInfo, isExtraHandle, datumRow)
+			var ts uint64
+			if n := colPosInfo.RowVersionOrdinal; n > 0 && !chunkRow.IsNull(n-1) {
+				ts = chunkRow.GetUint64(n - 1)
+			}
+			err = e.deleteOneRow(tbl, colPosInfo, isExtraHandle, datumRow, ts)
 			if err != nil {
 				return err
 			}
@@ -197,6 +204,11 @@ func (e *DeleteExec) composeTblRowMap(tblRowMap tableRowMapType, colPosInfos []p
 		handle, err := info.HandleCols.BuildHandleByDatums(e.Ctx().GetSessionVars().StmtCtx, joinedRow)
 		if err != nil {
 			return err
+		}
+		if info.RowVersionOrdinal > 0 && !joinedRow[info.RowVersionOrdinal-1].IsNull() {
+			if err := observeDMLRow(e.Ctx(), e.tblID2Table[info.TblID], handle, joinedRow[info.Start:info.End], joinedRow[info.RowVersionOrdinal-1].GetUint64()); err != nil {
+				return err
+			}
 		}
 		// After EXCHANGE PARTITION, _tidb_rowid is only unique within a partition.
 		if pt, ok := e.tblID2Table[info.TblID].(table.PartitionedTable); ok && !pt.Meta().HasClusteredIndex() {
