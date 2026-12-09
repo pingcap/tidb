@@ -22,29 +22,33 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
+	"github.com/pingcap/tidb/pkg/util/set"
 )
 
-// geometryOrderingNames maps each operation MySQL 9.7.2 refuses a geometry in, with ERROR
-// 1210, to the name its message gives: those that order their operands or compute on them
-// as numbers. The keys are TiDB's function names and the SQL spellings of
-// checkGeometryOrderingSpelling.
-var geometryOrderingNames = map[string]string{
+// geometryOrderingOperators and geometryOrderingFuncs refuse a geometry with ERROR 1210, as
+// MySQL 9.7.2 does: they order their operands or compute on them as numbers. The message names
+// an operator by its symbol and a function as called.
+var geometryOrderingOperators = map[string]string{
 	ast.LT: "<", ast.LE: "<=", ast.GT: ">", ast.GE: ">=",
-	ast.Greatest: "greatest", ast.Least: "least", ast.Like: "like",
-	ast.Plus: "+", ast.Minus: "-", ast.UnaryMinus: "-", ast.Mul: "*", ast.Div: "/", ast.IntDiv: "DIV", ast.Mod: "%",
+	ast.Plus: "+", ast.Minus: "-", ast.UnaryMinus: "-", ast.Mul: "*", ast.Div: "/", ast.IntDiv: "DIV",
 	ast.Or: "|", ast.And: "&", ast.Xor: "^", ast.BitNeg: "~", ast.LeftShift: "<<", ast.RightShift: ">>",
-	ast.Abs: "abs", ast.Acos: "acos", ast.Asin: "asin", ast.Atan: "atan", ast.Atan2: "atan",
-	ast.Ceil: "ceiling", ast.Ceiling: "ceiling", ast.Cos: "cos", ast.Cot: "cot", ast.Degrees: "degrees",
-	ast.Exp: "exp", ast.Floor: "floor", ast.Ln: "ln", ast.Log: "log", ast.Log2: "log2", ast.Log10: "log10",
-	ast.Pow: "pow", ast.Power: "pow", ast.Radians: "radians", ast.Rand: "rand", ast.Round: "round",
-	ast.Sign: "sign", ast.Sin: "sin", ast.Sqrt: "sqrt", ast.Tan: "tan", ast.Truncate: "truncate",
-	ast.Conv: "conv", ast.Bin: "conv", ast.Oct: "conv", ast.Format: "format",
-	ast.DateAdd: "date_add_interval", ast.DateSub: "date_add_interval", ast.AddDate: "date_add_interval",
-	ast.SubDate: "date_add_interval", ast.TimestampAdd: "date_add_interval",
-	ast.AggFuncMin: "min", ast.AggFuncMax: "max", ast.AggFuncSum: "sum", ast.AggFuncAvg: "avg",
-	ast.AggFuncStddevPop: "std", ast.AggFuncStddevSamp: "stddev_samp", ast.AggFuncVarPop: "variance", ast.AggFuncVarSamp: "var_samp",
-	ast.AggFuncJsonArrayagg: "json_arrayagg", ast.AggFuncJsonObjectAgg: "json_objectagg",
-	"<": "<", "<=": "<=", ">": ">", ">=": ">=", "BETWEEN": "between",
+}
+
+var geometryOrderingFuncs = set.NewStringSet(
+	ast.Greatest, ast.Least, ast.Like, ast.Mod,
+	ast.Abs, ast.Acos, ast.Asin, ast.Atan, ast.Atan2, ast.Ceil, ast.Ceiling, ast.Cos, ast.Cot, ast.Degrees,
+	ast.Exp, ast.Floor, ast.Ln, ast.Log, ast.Log2, ast.Log10, ast.Pow, ast.Power, ast.Radians, ast.Rand,
+	ast.Round, ast.Sign, ast.Sin, ast.Sqrt, ast.Tan, ast.Truncate, ast.Conv, ast.Bin, ast.Oct, ast.Format,
+	ast.DateAdd, ast.DateSub, ast.AddDate, ast.SubDate, ast.TimestampAdd,
+	ast.AggFuncMin, ast.AggFuncMax, ast.AggFuncSum, ast.AggFuncAvg, ast.AggFuncStddevPop, ast.AggFuncStddevSamp,
+	ast.AggFuncVarPop, ast.AggFuncVarSamp, ast.AggFuncJsonArrayagg, ast.AggFuncJsonObjectAgg,
+)
+
+func geometryOrderingName(fn string) (string, bool) {
+	if symbol, ok := geometryOrderingOperators[fn]; ok {
+		return symbol, true
+	}
+	return fn, geometryOrderingFuncs.Exist(fn)
 }
 
 // checkGeometryOrderingSpelling checks BETWEEN and quantified comparisons, which the
@@ -68,16 +72,19 @@ func checkGeometryOrderingSpelling(ctx EvalContext, funcName string, args []Expr
 	default:
 		return nil
 	}
-	return CheckGeometryOrdering(ctx, funcName, args)
+	return refuseGeometry(ctx, funcName, args)
 }
 
-// CheckGeometryOrdering returns ERROR 1210 if fn is in geometryOrderingNames and an
-// argument is a geometry.
+// CheckGeometryOrdering returns ERROR 1210 if fn refuses a geometry and an argument is one.
 func CheckGeometryOrdering(ctx EvalContext, fn string, args []Expression) error {
-	name, ok := geometryOrderingNames[fn]
+	name, ok := geometryOrderingName(fn)
 	if !ok {
 		return nil
 	}
+	return refuseGeometry(ctx, name, args)
+}
+
+func refuseGeometry(ctx EvalContext, name string, args []Expression) error {
 	for _, arg := range args {
 		if IsGeometry(ctx, arg) {
 			return errIncorrectArgs.GenWithStackByArgs(name)
@@ -88,7 +95,7 @@ func CheckGeometryOrdering(ctx EvalContext, fn string, args []Expression) error 
 
 // checkGeometryOrderingCall reports a wrong argument count first, as MySQL does.
 func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
-	if _, ok := geometryOrderingNames[fn]; !ok {
+	if _, ok := geometryOrderingName(fn); !ok {
 		return nil
 	}
 	if err := fc.verifyArgsByCount(len(args)); err != nil {
