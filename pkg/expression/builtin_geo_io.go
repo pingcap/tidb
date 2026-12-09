@@ -37,7 +37,6 @@ var (
 
 var (
 	_ builtinFunc = &builtinStGeomFromTextSig{}
-	_ builtinFunc = &builtinStGeometryFromTextSig{}
 	_ builtinFunc = &builtinStGeomFromWKBSig{}
 	_ builtinFunc = &builtinStGeomFromEWKBSig{}
 	_ builtinFunc = &builtinStAsBinarySig{}
@@ -217,25 +216,7 @@ func (c *stGeomFromTextFunctionClass) getFunction(ctx BuildContext, args []Expre
 		return nil, err
 	}
 	setGeometryResultType(bf)
-	if c.funcName == ast.StGeometryFromText {
-		return &builtinStGeometryFromTextSig{bf}, nil
-	}
 	return &builtinStGeomFromTextSig{bf}, nil
-}
-
-// evalGeomFromText checks only the structure, as MySQL: a self-intersecting polygon is
-// accepted.
-func evalGeomFromText(ctx EvalContext, fn string, args []Expression, row chunk.Row) (string, bool, error) {
-	wkt, isNull, err := args[0].EvalString(ctx, row)
-	if isNull || err != nil {
-		return "", isNull, err
-	}
-	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, args, row)
-	if isNull || err != nil {
-		return "", isNull, err
-	}
-	stored, err := geocodec.FromWKT(wkt, srid, swapXY(srid, order), rangeCheck(srid))
-	return storedResult(fn, stored, err)
 }
 
 type builtinStGeomFromTextSig struct {
@@ -248,22 +229,20 @@ func (b *builtinStGeomFromTextSig) Clone() builtinFunc {
 	return newSig
 }
 
+// evalString names both spellings st_geomfromtext in errors. It checks only the structure, as
+// MySQL does: a self-intersecting polygon is accepted.
 func (b *builtinStGeomFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromText(ctx, ast.StGeomFromText, b.args, row)
-}
-
-type builtinStGeometryFromTextSig struct {
-	baseBuiltinFunc
-}
-
-func (b *builtinStGeometryFromTextSig) Clone() builtinFunc {
-	newSig := &builtinStGeometryFromTextSig{}
-	newSig.cloneFrom(&b.baseBuiltinFunc)
-	return newSig
-}
-
-func (b *builtinStGeometryFromTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	return evalGeomFromText(ctx, ast.StGeometryFromText, b.args, row)
+	const fn = ast.StGeomFromText
+	wkt, isNull, err := b.args[0].EvalString(ctx, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	srid, order, isNull, err := evalGeomFromArgs(ctx, fn, b.args, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	stored, err := geocodec.FromWKT(wkt, srid, swapXY(srid, order), rangeCheck(srid))
+	return storedResult(fn, stored, err)
 }
 
 func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) (bare []byte, swap, isNull bool, err error) {

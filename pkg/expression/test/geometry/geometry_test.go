@@ -135,10 +135,6 @@ func TestGeometryGeneratedColumns(t *testing.T) {
 		sqlError{errno.ErrGeneratedColumnFunctionIsNotAllowed, "HY000", "Expression of generated column 'g' contains a disallowed function."})
 }
 
-// TestGeometryFromWKT checks what ST_GeomFromText reads, shown as WKB: MySQL's grammar, in
-// which case and white space are free, a sign may lead a number, a MULTIPOINT's points may
-// go without parentheses and only a GEOMETRYCOLLECTION may be empty, written EMPTY or ();
-// and TiDB's Z and M, read as PostGIS 3.6.1 reads them.
 func TestGeometryFromWKT(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -181,7 +177,21 @@ func TestGeometryFromWKT(t *testing.T) {
 			sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromtext."})
 	}
 	requireSQLError(t, tk, "SELECT ST_GeometryFromText('x')",
-		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geometryfromtext."})
+		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromtext."})
+
+	lon200 := sqlError{errno.ErrLongitudeOutOfRange, "22S02",
+		"Longitude 200.000000 is out of range in function st_geomfromtext. It must be within (-180.000000, 180.000000]."}
+	invalid := sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromtext."}
+	for wkt, want := range map[string]sqlError{
+		// The first position out of range, longitude before latitude.
+		"MULTIPOINT((10 200),(10 300))": lon200,
+		"POINT(95 200)":                 lon200,
+		// Malformed after a position out of range.
+		"GEOMETRYCOLLECTION(POINT(10 200),LINESTRING(0 0))": invalid,
+		"MULTIPOINT((10 200),(1 x))":                        invalid,
+	} {
+		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromText('%s', 4326)", wkt), want)
+	}
 }
 
 func TestGeometryWKB(t *testing.T) {
@@ -382,9 +392,10 @@ func TestGeometryOptions(t *testing.T) {
 	} {
 		requireSQLError(t, tk, fmt.Sprintf("SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, '%s')", opts), want)
 	}
-	// Both spellings of a function share one name; MySQL names ST_GeometryFromWKB itself.
+	// Both spellings of a function share one name; MySQL names ST_GeometryFromText and
+	// ST_GeometryFromWKB themselves.
 	for sql, fn := range map[string]string{
-		"SELECT ST_GeometryFromText('POINT(1 2)', 4326, 'axis-order=bad')":                                   "st_geometryfromtext",
+		"SELECT ST_GeometryFromText('POINT(1 2)', 4326, 'axis-order=bad')":                                   "st_geomfromtext",
 		"SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":        "st_geomfromwkb",
 		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geomfromwkb",
 		"SELECT ST_AsBinary(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')": "st_aswkb",
