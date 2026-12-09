@@ -501,6 +501,7 @@ func (w *wktWriter) geometry() error {
 	}
 	n := w.count()
 	if typ == TypeGeometryCollection && n == 0 {
+		// The Z and M markers end in a space.
 		if d == dimsXY {
 			w.buf = append(w.buf, ' ')
 		}
