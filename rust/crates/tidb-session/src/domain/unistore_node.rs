@@ -373,6 +373,13 @@ impl BootstrapImage {
         // The bootstrap's resource group write lands in the mock resource
         // manager, as the stack's own boot initializes it.
         tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
+        // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
+        // the legacy ECDSA session-token gate first, as a stack's own
+        // bootstrap does.
+        crate::bootstrap::init_legacy_ecdsa_session_token(
+            &crate::bootstrap::TxnUpgradeStore::new(&stack.opener, IN_PROCESS_TIMEOUT),
+            true,
+        )?;
         let published = crate::bootstrap_publish::publish_bootstrap_with_effects(
             &stack.opener,
             IN_PROCESS_TIMEOUT,

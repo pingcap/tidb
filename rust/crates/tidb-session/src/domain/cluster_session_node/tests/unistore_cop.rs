@@ -172,8 +172,20 @@ pub(super) fn cop_backed_stack_with_config(
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
     );
-    let stack =
-        unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
+    // Go testkit's `CreateMockStore` over the bootstrapped image
+    // (`tryMakeImage`), as every mock store here starts: the bootstrap's
+    // dozens of DDL jobs run once per test binary, not once per test.
+    let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
+        .expect("bootstrap image");
+    let stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
+        &config,
+        &users,
+        None,
+        None,
+        image.as_deref(),
+        0,
+    )
+    .expect("unistore stack");
     (stack, users)
 }
 

@@ -41,6 +41,12 @@ pub fn override_layout_on_this_thread(layout: Option<BootstrapLayout>) {
     LAYOUT_OVERRIDE.with(|cell| cell.set(layout));
 }
 
+/// Whether this thread bootstraps an overridden layout, which no shared
+/// bootstrapped image holds.
+pub(crate) fn layout_overridden_on_this_thread() -> bool {
+    LAYOUT_OVERRIDE.with(std::cell::Cell::get).is_some()
+}
+
 /// The layout this build's kernel bootstraps.
 fn layout() -> BootstrapLayout {
     LAYOUT_OVERRIDE

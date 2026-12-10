@@ -160,7 +160,7 @@ impl MockStoreDomain {
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
         let stack =
-            unistore_cluster_session_stack_from(&config, &users, None, None, Some(&image), mock_tiflash)
+            unistore_cluster_session_stack_from(&config, &users, None, None, image.as_deref(), mock_tiflash)
             .map_err(|error| format!("unistore stack: {error:?}"))?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
@@ -238,12 +238,18 @@ pub fn set_stats_lease_for_test(lease: Option<std::time::Duration>) {
 /// using it disabled ("we figure out why the test image does not accelerate
 /// out unit tests", `mockstore.go`); here the bootstrap is the larger part
 /// of a store's boot, so the image is used.
-fn bootstrap_image(
+///
+/// `None` on a thread that overrides the bootstrap layout: its stores
+/// bootstrap that layout themselves.
+pub(crate) fn bootstrap_image(
     security: &tidb_pd_client::ClusterSecurity,
-) -> Result<Arc<BootstrapImage>, String> {
+) -> Result<Option<Arc<BootstrapImage>>, String> {
     static IMAGE: OnceLock<Arc<BootstrapImage>> = OnceLock::new();
+    if crate::bootstrap_publish::layout_overridden_on_this_thread() {
+        return Ok(None);
+    }
     if let Some(image) = IMAGE.get() {
-        return Ok(Arc::clone(image));
+        return Ok(Some(Arc::clone(image)));
     }
     let path = bootstrap_image_path();
     let image = match path
@@ -265,7 +271,7 @@ fn bootstrap_image(
             image
         }
     };
-    Ok(Arc::clone(IMAGE.get_or_init(|| Arc::new(image))))
+    Ok(Some(Arc::clone(IMAGE.get_or_init(|| Arc::new(image)))))
 }
 
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary
