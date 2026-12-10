@@ -323,7 +323,7 @@ func (gen structureGen) position() []float64 {
 // line is a linestring's or ring's count and positions; a closed one ends on its first X
 // and Y.
 func (gen structureGen) line(n int, closed bool) []byte {
-	var fs []float64
+	fs := make([]float64, 0, n*gen.d.size()/8)
 	for i := range n {
 		p := gen.position()
 		if closed && i == n-1 {
