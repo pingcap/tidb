@@ -36,35 +36,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
-	const user = "tls_test"
-	newRecord := func(host string, sslType SSLType) globalPrivRecord {
-		chars, types := stringutil.CompilePatternBinary(host, '\\')
-		return globalPrivRecord{
-			baseRecord: baseRecord{User: user, Host: host, patChars: chars, patTypes: types},
-			Priv:       GlobalPrivValue{SSLType: sslType},
-		}
-	}
-
-	wildcard := newRecord("%", SslTypeAny)
-	pattern := newRecord("other.%", SslTypeX509)
-	exact := newRecord("client.example", SslTypeX509)
-	p := NewMySQLPrivilege()
-	for _, records := range [][]globalPrivRecord{{wildcard, exact}, {exact, wildcard}} {
-		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: records})
-		require.Equal(t, &exact, p.matchGlobalPriv(user, exact.Host))
-		require.Equal(t, &wildcard, p.matchGlobalPriv(user, wildcard.Host))
-		require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
-	}
-
-	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{wildcard, pattern}})
-	require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
-	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{pattern, wildcard}})
-	require.Equal(t, &pattern, p.matchGlobalPriv(user, "other.example"))
-	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{exact}})
-	require.Nil(t, p.matchGlobalPriv(user, "other.example"))
-}
-
 var (
 	privateKeyStrings = []string{`-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAq8G5n9XBidxmBMVJKLOBsmdOHrCqGf17y9+VUXingwDUZxRp
@@ -448,6 +419,35 @@ func TestJWKSImpl(t *testing.T) {
 	require.NoError(t, jwksImpl.LoadJWKS4AuthToken(nil, nil, path[2], time.Hour), path[2])
 	_, err = jwksImpl.checkSigWithRetry(signedTokenString, 0)
 	require.Error(t, err)
+}
+
+func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
+	const user = "tls_test"
+	newRecord := func(host string, sslType SSLType) globalPrivRecord {
+		chars, types := stringutil.CompilePatternBinary(host, '\\')
+		return globalPrivRecord{
+			baseRecord: baseRecord{User: user, Host: host, patChars: chars, patTypes: types},
+			Priv:       GlobalPrivValue{SSLType: sslType},
+		}
+	}
+
+	wildcard := newRecord("%", SslTypeAny)
+	pattern := newRecord("other.%", SslTypeX509)
+	exact := newRecord("client.example", SslTypeX509)
+	p := NewMySQLPrivilege()
+	for _, records := range [][]globalPrivRecord{{wildcard, exact}, {exact, wildcard}} {
+		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: records})
+		require.Equal(t, &exact, p.matchGlobalPriv(user, exact.Host))
+		require.Equal(t, &wildcard, p.matchGlobalPriv(user, wildcard.Host))
+		require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
+	}
+
+	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{wildcard, pattern}})
+	require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
+	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{pattern, wildcard}})
+	require.Equal(t, &pattern, p.matchGlobalPriv(user, "other.example"))
+	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{exact}})
+	require.Nil(t, p.matchGlobalPriv(user, "other.example"))
 }
 
 func (p *MySQLPrivilege) User() []UserRecord {
