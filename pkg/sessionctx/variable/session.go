@@ -74,6 +74,7 @@ import (
 	tikvstore "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/twmb/murmur3"
 	atomic2 "go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -185,6 +186,7 @@ type TransactionContext struct {
 
 // TxnCtxNeedToRestore stores transaction variables which need to be restored when rolling back to a savepoint.
 type TxnCtxNeedToRestore struct {
+	savedRowVersions map[string]uint64
 	// TableDeltaMap is used in the schema validator for DDL changes in one table not to block others.
 	// It's also used in the statistics updating.
 	// Note: for the partitioned table, it stores all the partition IDs.
@@ -192,7 +194,7 @@ type TxnCtxNeedToRestore struct {
 
 	// pessimisticLockCache is the cache for pessimistic locked keys,
 	// The value never changes during the transaction.
-	pessimisticLockCache map[string][]byte
+	pessimisticLockCache map[string]kv.ValueEntry
 
 	// CachedTables is not nil if the transaction write on cached table.
 	CachedTables map[int64]any
@@ -203,6 +205,7 @@ type TxnCtxNeedToRestore struct {
 
 // TxnCtxNoNeedToRestore stores transaction variables which do not need to restored when rolling back to a savepoint.
 type TxnCtxNoNeedToRestore struct {
+	RowVersions transaction.RowVersions
 	forUpdateTS uint64
 	Binlog      any
 	InfoSchema  any
@@ -277,7 +280,7 @@ type TxnCtxNoNeedToRestore struct {
 	// It is merged into `pessimisticLockCache` after a statement finishes.
 	// Read results cannot be directly written into pessimisticLockCache because failed statement need to rollback
 	// its pessimistic locks.
-	CurrentStmtPessimisticLockCache map[string][]byte
+	CurrentStmtPessimisticLockCache map[string]kv.ValueEntry
 }
 
 // SavepointRecord indicates a transaction's savepoint record.
@@ -404,8 +407,14 @@ func (tc *TransactionContext) UpdateDeltaForTable(
 
 // GetKeyInPessimisticLockCache gets a key in pessimistic lock cache.
 func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []byte, ok bool) {
+	entry, ok := tc.PessimisticLockEntry(key)
+	return entry.Value, ok
+}
+
+// PessimisticLockEntry returns the cached lock value and its commit timestamp, checking the current statement first.
+func (tc *TransactionContext) PessimisticLockEntry(key kv.Key) (val kv.ValueEntry, ok bool) {
 	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
-		return nil, false
+		return val, false
 	}
 	if tc.CurrentStmtPessimisticLockCache != nil {
 		val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
@@ -426,8 +435,13 @@ func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []by
 // SetPessimisticLockCache sets a key value pair in pessimistic lock cache.
 // The value is buffered in the statement cache until the current statement finishes.
 func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val []byte) {
+	tc.SetPessimisticLockEntry(key, kv.NewValueEntry(val, 0))
+}
+
+// SetPessimisticLockEntry buffers a lock value and its commit timestamp in the current statement.
+func (tc *TransactionContext) SetPessimisticLockEntry(key kv.Key, val kv.ValueEntry) {
 	if tc.CurrentStmtPessimisticLockCache == nil {
-		tc.CurrentStmtPessimisticLockCache = make(map[string][]byte)
+		tc.CurrentStmtPessimisticLockCache = make(map[string]kv.ValueEntry)
 	}
 	tc.CurrentStmtPessimisticLockCache[string(key)] = val
 }
@@ -490,6 +504,7 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 		tableDeltaMap[k] = v.Clone()
 	}
 	return TxnCtxNeedToRestore{
+		savedRowVersions:     tc.RowVersions.Savepoint(),
 		TableDeltaMap:        tableDeltaMap,
 		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
 		CachedTables:         maps.Clone(tc.CachedTables),
@@ -499,8 +514,9 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 
 // RestoreBySavepoint restores TransactionContext to the specify savepoint.
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
+	tc.RowVersions.Restore(savepoint.savedRowVersions)
 	tc.TableDeltaMap = savepoint.TableDeltaMap
-	tc.pessimisticLockCache = savepoint.pessimisticLockCache
+	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	tc.CachedTables = savepoint.CachedTables
 	tc.InsertTTLRowsCount = savepoint.InsertTTLRowsCount
 }
@@ -562,7 +578,7 @@ func (tc *TransactionContext) FlushStmtPessimisticLockCache() {
 		return
 	}
 	if tc.pessimisticLockCache == nil {
-		tc.pessimisticLockCache = make(map[string][]byte)
+		tc.pessimisticLockCache = make(map[string]kv.ValueEntry)
 	}
 	maps.Copy(tc.pessimisticLockCache, tc.CurrentStmtPessimisticLockCache)
 	tc.CurrentStmtPessimisticLockCache = nil

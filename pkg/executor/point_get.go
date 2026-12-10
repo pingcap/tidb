@@ -95,13 +95,14 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 	e.SetInitCap(1)
 	e.SetMaxChunkSize(1)
 	e.Init(p)
+	e.trackRowVersion = kv.EnableExpectedRowVersion && p.TblInfo.TempTableType == model.TempTableNone && (p.Lock || b.dmlInput == p)
 
 	snapshotTS, err := b.getSnapshotTS()
 	if err != nil {
 		b.err = err
 		return nil
 	}
-	if p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
+	if !e.trackRowVersion && p.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(p.Schema()); err != nil {
 			b.err = err
 			return nil
@@ -120,6 +121,7 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 
 // PointGetExecutor executes point select query.
 type PointGetExecutor struct {
+	trackRowVersion bool
 	exec.BaseExecutor
 	indexUsageReporter *exec.IndexUsageReporter
 
@@ -197,6 +199,7 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 
 	e.Init(p)
+	e.trackRowVersion = kv.EnableExpectedRowVersion && e.lock
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
 }
 
@@ -701,9 +704,11 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
-			seVars.TxnCtx.SetPessimisticLockCache(k, v)
-		})
+		for k, v := range lockCtx.Values {
+			if !v.AlreadyLocked {
+				seVars.TxnCtx.SetPessimisticLockEntry([]byte(k), kv.NewValueEntry(v.Value, v.ValueCommitTS))
+			}
+		}
 		if len(e.handleVal) > 0 {
 			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}
@@ -719,6 +724,11 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	lockCtx *kv.LockCtx,
 	key []byte) ([]byte, error) {
 	if val, ok := lockCtx.Values[string(key)]; ok {
+		if !val.AlreadyLocked && val.Exists && e.trackRowVersion && tablecodec.IsRecordKey(key) {
+			if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, val.ValueCommitTS); err != nil {
+				return nil, err
+			}
+		}
 		if val.Exists {
 			return val.Value, nil
 		} else if val.AlreadyLocked {
@@ -743,6 +753,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		return nil, kv.ErrNotExist
 	}
 
+	track := e.trackRowVersion && tablecodec.IsRecordKey(key)
 	var (
 		val []byte
 		err error
@@ -760,10 +771,14 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		}
 		// key does not exist in mem buffer, check the lock cache
 		if e.lock {
-			var ok bool
-			val, ok = e.Ctx().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(key)
+			entry, ok := e.Ctx().GetSessionVars().TxnCtx.PessimisticLockEntry(key)
 			if ok {
-				return val, nil
+				if track {
+					if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); err != nil {
+						return nil, err
+					}
+				}
+				return entry.Value, nil
 			}
 		}
 		// fallthrough to snapshot get.
@@ -771,7 +786,7 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
-		if e.Ctx().GetSessionVars().EnablePointGetCache {
+		if !track && e.Ctx().GetSessionVars().EnablePointGetCache {
 			cacheDB := e.Ctx().GetStore().GetMemCache()
 			val, err = cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
 			if err != nil {
@@ -786,7 +801,16 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// if the query has max execution time set, we need to set the context deadline for the get request
 		ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
 		defer cancel()
-		return kv.GetValue(ctxWithTimeout, e.snapshot, key)
+		ctx = ctxWithTimeout
+	}
+	if track {
+		entry, err := e.snapshot.Get(ctx, key, kv.WithReturnCommitTS())
+		if err == nil || (e.lock && kv.IsErrNotFound(err)) {
+			if observeErr := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, entry.CommitTS); observeErr != nil {
+				return nil, observeErr
+			}
+		}
+		return entry.Value, err
 	}
 	return kv.GetValue(ctx, e.snapshot, key)
 }

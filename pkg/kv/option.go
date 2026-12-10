@@ -16,10 +16,15 @@ package kv
 
 import (
 	"context"
+	"os"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/tikv/client-go/v2/util"
 )
+
+// EnableExpectedRowVersion opts a homogeneous classic cluster into this local prototype.
+var EnableExpectedRowVersion = kerneltype.IsClassic() && os.Getenv("TIDB_EXPECTED_ROW_VERSION") == "1"
 
 // Transaction options
 const (
@@ -118,6 +123,7 @@ const (
 	BackgroundGoroutineLifecycleHooks
 	// PrewriteEncounterLockPolicy is the policy to handle lock conflict during prewrite
 	PrewriteEncounterLockPolicy
+	ExpectedRowVersions
 )
 
 // TxnSizeLimits is the argument type for `SizeLimits` option

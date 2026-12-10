@@ -152,7 +152,16 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 			batchKeys = append(batchKeys, k.newKey)
 		}
 	}
-	return txn.BatchGet(ctx, batchKeys)
+	return prefetchRowInputs(ctx, txn, batchKeys)
+}
+
+// Populate the snapshot cache with versions so getOldRow can consume the
+// same row without fetching it again.
+func prefetchRowInputs(ctx context.Context, txn kv.Transaction, keys []kv.Key) (map[string]kv.ValueEntry, error) {
+	if kv.EnableExpectedRowVersion {
+		return txn.BatchGet(ctx, keys, kv.WithReturnCommitTS())
+	}
+	return txn.BatchGet(ctx, keys)
 }
 
 func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []toBeCheckedRow, values map[string]kv.ValueEntry) error {
@@ -177,7 +186,7 @@ func prefetchConflictedOldRows(ctx context.Context, txn kv.Transaction, rows []t
 			}
 		}
 	}
-	_, err := txn.BatchGet(ctx, batchKeys)
+	_, err := prefetchRowInputs(ctx, txn, batchKeys)
 	return err
 }
 

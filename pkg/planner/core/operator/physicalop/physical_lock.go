@@ -38,6 +38,8 @@ type PhysicalLock struct {
 
 	TblID2Handle       map[int64][]util.HandleCols
 	TblID2PhysTblIDCol map[int64]*expression.Column
+	// Immutable mapping from a handle to its version column.
+	RowVersionCols map[int64]logicalop.LockRowSource
 }
 
 // ExhaustPhysicalPlans4LogicalLock exhausts PhysicalLock plans from LogicalLock.
@@ -53,6 +55,7 @@ func ExhaustPhysicalPlans4LogicalLock(lp base.LogicalPlan, prop *property.Physic
 		Lock:               p.Lock,
 		TblID2Handle:       p.TblID2Handle,
 		TblID2PhysTblIDCol: p.TblID2PhysTblIDCol,
+		RowVersionCols:     p.RowVersionCols,
 	}.Init(p.SCtx(), p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), childProp)
 	return []base.PhysicalPlan{lock}, true, nil
 }

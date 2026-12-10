@@ -22,6 +22,9 @@ import (
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
 
+// LockRowSource identifies metadata from the same table occurrence as a handle.
+type LockRowSource struct{ Version, Partition *expression.Column }
+
 // LogicalLock represents a select lock plan.
 type LogicalLock struct {
 	BaseLogicalPlan `hash64-equals:"true"`
@@ -35,6 +38,7 @@ type LogicalLock struct {
 	// the child executor need to return an extra column containing
 	// the Physical Table ID (i.e. from which partition the row came from)
 	TblID2PhysTblIDCol map[int64]*expression.Column
+	RowVersionCols     map[int64]LockRowSource
 }
 
 // Init initializes LogicalLock.
@@ -66,6 +70,12 @@ func (p *LogicalLock) PruneColumns(parentUsedCols []*expression.Column) (base.Lo
 
 	for tblID, cols := range p.TblID2Handle {
 		for _, col := range cols {
+			if src, ok := p.RowVersionCols[col.GetCol(0).UniqueID]; ok {
+				parentUsedCols = append(parentUsedCols, src.Version)
+				if src.Partition != nil {
+					parentUsedCols = append(parentUsedCols, src.Partition)
+				}
+			}
 			for c := range col.IterColumns() {
 				parentUsedCols = append(parentUsedCols, c)
 			}

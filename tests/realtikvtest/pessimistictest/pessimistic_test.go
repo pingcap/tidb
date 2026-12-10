@@ -600,7 +600,7 @@ func TestSelectForUpdateNoWait(t *testing.T) {
 
 	// point get with no autocommit
 	tk.MustExec("begin pessimistic")
-	tk.MustExec("select * from tk where c1 = 2 for update") // lock succ
+	tk.MustQuery("select * from tk where c1 = 2 for update").Check(testkit.Rows("2 2"))
 
 	tk2.MustExec("begin pessimistic")
 	_, err := tk2.Exec("select * from tk where c1 = 2 for update nowait")
