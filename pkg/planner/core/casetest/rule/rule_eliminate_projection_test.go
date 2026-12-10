@@ -148,5 +148,7 @@ func testEliminateProjectionSideEffectsAndVolatile(t *testing.T) {
 			Check(testkit.Rows("2 205"))
 		tk.MustQuery("SELECT min(x) <= max(x) FROM (SELECT uuid() AS x FROM t1) d").
 			Check(testkit.Rows("1"))
+		uuidAggPlan := fmt.Sprintf("%v", tk.MustQuery("EXPLAIN format='plan_tree' SELECT min(x), max(x) FROM (SELECT uuid() AS x FROM t1) d").Rows())
+		require.Equal(t, 1, strings.Count(uuidAggPlan, "uuid()"), uuidAggPlan)
 	})
 }
