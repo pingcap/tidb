@@ -93,6 +93,16 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   bare message where a terror's is Go's `Error()` (`[kv:8025]...`), so every
   site that made a SQL message from a kv error now uses `MysqlError::from_terror`
   (Go `ToSQLError`); one arm that gave a kv error code 1105 keeps Go's code.
+- [ ] B4 (found 2026-12-11) The ingestor scans regions through its own
+  `localhelper::SplitClient` and a per-key `ImportClient::get_region`, retried
+  a fixed second at a time up to 20 times (`region_job.rs`
+  `generate_region_jobs`). Go `generateJobForRange` (ingestctrl/local.go)
+  calls br's `split.PaginateScanRegionWithCodecAware` over `split.SplitClient`
+  (10 ms -> 2 s backoff, 1800 attempts), both already ported in
+  `tidb-br::restore::split`. Port: the ingestor holds `tidb_br`'s
+  `SplitClient`, `generateJobForRange` + `newRegionJobs` as Go writes them,
+  and the local trait goes. Visible cost today: `region_job::tests::
+  test_do_import` waits 40 s on the fixed retries.
 ### C. Commit error path (R2 continued, after B)
 
 - [x] R2b-4 steps 1-2 (2026-11-30): `TikvTxn::go_commit` (Go
