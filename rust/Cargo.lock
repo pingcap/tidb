@@ -14069,6 +14069,7 @@ dependencies = [
  "tidb-domain-core",
  "tidb-domain-infosync",
  "tidb-domain-serverinfo",
+ "tidb-domain-sqlsvrapi",
  "tidb-domainutil",
  "tidb-driver-error",
  "tidb-dxf",
@@ -14222,6 +14223,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tonic",
+ "uuid",
  "x509-parser",
 ]
 

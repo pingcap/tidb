@@ -197,6 +197,8 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-resourcemanager = { path = "../tidb-resourcemanager" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 serde_json = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-config = { path = "../tidb-config" }
 tidb-naming = { path = "../tidb-naming" }
 toml.workspace = true

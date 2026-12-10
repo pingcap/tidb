@@ -1087,6 +1087,10 @@ fn route_response_with_context(
             .body(axum::body::Body::from(body))
             .expect("status response headers");
     }
+    // Go 30455d447d6: `/keyspaces/jobs/active`, registered beside the DXF routes.
+    if let Some(response) = crate::keyspace_jobs::serve(path, request, routes.keyspace_domain.as_deref(), context) {
+        return response;
+    }
     if let Some(response) = crate::dxf_handler::serve_with_context(path, request, routes.keyspace_domain.as_deref(),context) {
         return response;
     }
