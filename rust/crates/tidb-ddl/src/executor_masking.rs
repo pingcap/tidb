@@ -99,6 +99,54 @@ fn masking_policy_exists(name: &str) -> MysqlError {
 /// Go `validateMaskingPolicyExpression`: the expression builds against the
 /// table (without constant folding, so a folded-away argument still counts)
 /// and names no column but its target.
+/// Go `maskingPolicyColumnVisitor` (Go master f4afcbefd2): the column names
+/// a policy expression's stored syntax references.
+struct MaskingPolicyColumnVisitor {
+    names: Vec<Vec<String>>,
+}
+
+impl tidb_ast::Visitor for MaskingPolicyColumnVisitor {
+    fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        match node.downcast_ref::<Expr>() {
+            // Simple-expression binding falls back to the source table
+            // without checking the database qualifier. Match that lookup
+            // without changing the AST.
+            Some(Expr::Column(path)) => self.names.push(path.iter().rev().take(2).rev().cloned().collect()),
+            // DefaultExpr does not visit its name and uses strict field-name
+            // lookup.
+            Some(Expr::Default(Some(path))) => self.names.push(path.clone()),
+            _ => {}
+        }
+        false
+    }
+
+    fn leave(&mut self, _: &mut dyn std::any::Any) -> bool {
+        true
+    }
+}
+
+/// Go `expression.FindFieldName` over `ColumnInfos2ColumnsAndNames(ctx,
+/// ast.CIStr{}, tblInfo.Name, tblInfo.Cols(), tblInfo)`'s names: no database,
+/// the table's name, its columns. The matched column's id, if any.
+fn masking_policy_field_column_id(table: &TableInfo, name: &[String]) -> Option<i64> {
+    let (database, table_name, column) = match name {
+        [column] => (None, None, column),
+        [table_name, column] => (None, Some(table_name), column),
+        [database, table_name, column] => (Some(database), Some(table_name), column),
+        _ => return None,
+    };
+    if database.is_some_and(|database| !database.is_empty()) {
+        return None;
+    }
+    if table_name.is_some_and(|table_name| table_name.go_to_lower() != table.name.lowercase()) {
+        return None;
+    }
+    table.columns.iter_deref().find_map(|candidate| {
+        let candidate = candidate.read();
+        (candidate.name.lowercase() == column.go_to_lower()).then_some(candidate.id)
+    })
+}
+
 pub(crate) fn validate_masking_policy_expression(
     table: &TableInfo,
     target: &ColumnInfo,
@@ -106,6 +154,22 @@ pub(crate) fn validate_masking_policy_expression(
     zone: tidb_datatype::SessionTimeZone,
     current_db: &str,
 ) -> Result<(), MysqlError> {
+    let invalid_column = || {
+        MysqlError::from_terror(
+            &tidb_meta::meta_errors::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN
+                .fast_gen_by_args(&[target.name.original().into()]),
+        )
+    };
+    // Go master f4afcbefd2: function construction can remove dependencies
+    // even with folding disabled. Check the stored syntax before those
+    // rewrites hide a reference to another column.
+    let mut visitor = MaskingPolicyColumnVisitor { names: Vec::new() };
+    tidb_ast::Visitable::accept(&mut expr.clone(), &mut visitor);
+    for name in &visitor.names {
+        if masking_policy_field_column_id(table, name).is_some_and(|id| id != target.id) {
+            return Err(invalid_column());
+        }
+    }
     let (names, types): (Vec<String>, Vec<tidb_datatype::FieldType>) = table
         .columns
         .iter_deref()
@@ -124,10 +188,7 @@ pub(crate) fn validate_masking_policy_expression(
         .iter()
         .any(|name| name.go_to_lower() != target.name.lowercase())
     {
-        return Err(MysqlError::from_terror(
-            &tidb_meta::meta_errors::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN
-                .fast_gen_by_args(&[target.name.original().into()]),
-        ));
+        return Err(invalid_column());
     }
     Ok(())
 }
