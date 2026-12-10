@@ -102,6 +102,9 @@ func CompileFormula(formula string) (*CompiledFormula, error) {
 		if !ok {
 			return nil, fmt.Errorf("missing %s formula", item.name)
 		}
+		if strings.Contains(expression, "//") || strings.Contains(expression, "/*") {
+			return nil, fmt.Errorf("invalid %s expression: comments are not supported", item.name)
+		}
 		parsed, err := parser.ParseExpr(expression)
 		if err != nil {
 			return nil, fmt.Errorf("invalid %s expression", item.name)

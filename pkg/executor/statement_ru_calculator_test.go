@@ -177,6 +177,8 @@ func TestFormulaCompilerRejectsInvalidFormulas(t *testing.T) {
 		{"unknown variable in total formula", statementRUFormulaForTest("1", "1", "1", "unknown")},
 		{"function call", statementRUFormulaForTest("sqrt(cpuwork)", "1", "1", "1")},
 		{"division", statementRUFormulaForTest("cpuwork / 2", "1", "1", "1")},
+		{"line comment", statementRUFormulaForTest("cpuwork // 1000", "1", "1", "1")},
+		{"block comment", statementRUFormulaForTest("cpuwork /* comment */ * 2", "1", "1", "1")},
 		{"string literal", statementRUFormulaForTest(`"1"`, "1", "1", "1")},
 		{"overflowing literal", statementRUFormulaForTest("1e999", "1", "1", "1")},
 		{"too deep", statementRUFormulaForTest(strings.Repeat("(", maxRUFormulaDepth)+"1"+strings.Repeat(")", maxRUFormulaDepth), "1", "1", "1")},
