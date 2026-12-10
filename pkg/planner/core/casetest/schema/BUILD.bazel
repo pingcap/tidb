@@ -6,6 +6,7 @@ go_test(
     srcs = [
         "cannot_find_column_test.go",
         "main_test.go",
+        "using_subquery_correlation_test.go",
     ],
     data = glob(["testdata/**"]),
     flaky = True,
@@ -14,6 +15,7 @@ go_test(
         "//pkg/testkit/testdata",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
+        "@com_github_stretchr_testify//require",
         "@org_uber_go_goleak//:goleak",
     ],
 )
