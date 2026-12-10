@@ -277,11 +277,12 @@ func TestStatementRUUsesInitializedFormula(t *testing.T) {
 	require.Equal(t, float64(96), finalized.result.TotalRU)
 
 	compiled, err = CompileFormula(statementRUFormulaForTest(
-		"operatornum * 2", "operatornum * 3", "operatornum * 7", "tidbRU + tikvRU + tiflashRU",
+		"frontendcompilebyte", "operatornum * 3", "operatornum * 7", "tidbRU + tikvRU + tiflashRU",
 	))
 	require.NoError(t, err)
 	StatementRUFormulaCalculator = compiled
 	fixture := newStatementRUSimpleSelectFixture(t)
+	fixture.owner.calculationSetup.frontendCompileBytes = 2
 	flat := plannercore.FlattenPhysicalPlan(fixture.stmt.Plan, false)
 	vars := fixture.stmt.Ctx.GetSessionVars()
 	result, operators, ok := calculateStatementRUWithOperators(
