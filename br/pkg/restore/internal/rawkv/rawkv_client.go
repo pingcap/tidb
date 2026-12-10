@@ -8,6 +8,11 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/restore/utils"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/br/pkg/utils/consts"
+	"github.com/pingcap/tidb/pkg/metrics"
+>>>>>>> 77d801c00b0 (br: preserve default CF versions during PiTR metadata restore (#74332))
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/rawkv"
@@ -41,11 +46,8 @@ type KVPair struct {
 // RawKVBatchClient is used to put raw kv-entry into tikv.
 // Note: it is not thread safe.
 type RawKVBatchClient struct {
-	cf   string
-	cap  int
-	size int
-	// use map to remove duplicate entry, cause duplicate entry will make tikv panic when resolved_ts enabled.
-	// see https://github.com/tikv/tikv/blob/a401f78bc86f7e6ea6a55ad9f453ae31be835b55/components/resolved_ts/src/cmd.rs#L204
+	cf          string
+	cap         int
 	kvs         map[hack.MutableString]KVPair
 	rawkvClient RawkvClient
 }
@@ -72,18 +74,16 @@ func (c *RawKVBatchClient) SetColumnFamily(columnFamily string) {
 	c.cf = columnFamily
 }
 
-// Put puts (key, value) into buffer justly, wait for batch write if the buffer is full.
+// Put buffers an entry and flushes the batch when it reaches capacity.
 func (c *RawKVBatchClient) Put(ctx context.Context, key, value []byte, originTs uint64) error {
-	k := utils.TruncateTS(key)
-	sk := hack.String(k)
-	if v, ok := c.kvs[sk]; ok {
-		if v.ts < originTs {
-			c.kvs[sk] = KVPair{originTs, key, value}
-		}
-	} else {
-		c.kvs[sk] = KVPair{originTs, key, value}
-		c.size++
+	// A write can reference any default CF start TS. In write CF, TiKV's
+	// resolved-ts observer panics on a second write for the same logical key in a batch.
+	// See https://github.com/tikv/tikv/blob/a401f78bc86f7e6ea6a55ad9f453ae31be835b55/components/resolved_ts/src/cmd.rs#L204
+	batchKey := key
+	if c.cf != consts.DefaultCF {
+		batchKey = utils.TruncateTS(key)
 	}
+<<<<<<< HEAD
 
 	if c.size >= c.cap {
 		keys := make([][]byte, 0, len(c.kvs))
@@ -98,13 +98,21 @@ func (c *RawKVBatchClient) Put(ctx context.Context, key, value []byte, originTs 
 		}
 
 		c.reset()
+=======
+	sk := hack.String(batchKey)
+	if previous, ok := c.kvs[sk]; !ok || previous.ts < originTs {
+		c.kvs[sk] = KVPair{originTs, key, value}
+	}
+	if len(c.kvs) >= c.cap {
+		return c.PutRest(ctx)
+>>>>>>> 77d801c00b0 (br: preserve default CF versions during PiTR metadata restore (#74332))
 	}
 	return nil
 }
 
 // PutRest writes the rest pairs (key, values) into tikv.
 func (c *RawKVBatchClient) PutRest(ctx context.Context) error {
-	if c.size > 0 {
+	if len(c.kvs) > 0 {
 		keys := make([][]byte, 0, len(c.kvs))
 		values := make([][]byte, 0, len(c.kvs))
 		for _, kv := range c.kvs {
@@ -123,5 +131,4 @@ func (c *RawKVBatchClient) PutRest(ctx context.Context) error {
 
 func (c *RawKVBatchClient) reset() {
 	c.kvs = make(map[hack.MutableString]KVPair)
-	c.size = 0
 }
