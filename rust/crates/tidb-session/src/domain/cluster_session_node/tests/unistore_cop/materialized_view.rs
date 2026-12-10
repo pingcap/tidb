@@ -3215,6 +3215,7 @@ fn new_mview_refresh_source_fixture() -> (UnistoreClusterStack, Session, i64) {
 /// the persisted job's replacement log ID.
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_output_m_log_rollback_and_retry() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicI64, Ordering};
     for point in [
         "mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError",
@@ -3908,6 +3909,7 @@ fn test_materialized_view_output_log_modify_column() {
 /// restored sub-jobs.
 #[test]
 fn test_materialized_view_output_log_modify_column_batch_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
@@ -4182,6 +4184,7 @@ fn single_value(session: &mut Session, sql: &str) -> String {
 /// last read, keeping the delta the child has not consumed.
 #[test]
 fn test_purge_materialized_view_log_preserves_nested_child_delta() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -4229,6 +4232,7 @@ fn test_purge_materialized_view_log_preserves_nested_child_delta() {
 /// (`nested_purge_test.go`).
 #[test]
 fn test_purge_materialized_view_log_uses_slowest_nested_child_checkpoint() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -4308,6 +4312,7 @@ fn test_purge_materialized_view_log_uses_slowest_nested_child_checkpoint() {
 /// Go master `TestNestedMaterializedViewFastRefresh` (`nested_refresh_test.go`).
 #[test]
 fn test_nested_materialized_view_fast_refresh() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for parent_refresh_method in ["fast", "complete delta apply"] {
         let (_stack, _users, mut tk) = go_master_mview_stack();
         must_exec_all(&mut tk, &[
@@ -4432,6 +4437,7 @@ fn test_materialized_view_refresh_dry_run_uses_internal_txn_info_schema() {
 /// (`nested_refresh_source_test.go`).
 #[test]
 fn test_nested_m_view_refresh_source_info_lifecycle() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -4679,6 +4685,7 @@ fn materialized_view_infoschema_privileges_as_go_master() {
 /// see the cutover and succeeds.
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, Ordering};
     let (stack, mut tk, old_mv) = new_mview_refresh_source_fixture();
     must_exec_all(&mut tk, &[
@@ -4814,6 +4821,7 @@ fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
 /// resumed job waits for a running refresh without counting failures.
 #[test]
 fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refresh() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use tidb_model::SchemaState as S;
     let cases = [
@@ -5027,6 +5035,7 @@ impl Latch {
 /// fast on the advisory lock, and the cutover's total wait is bounded.
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_purge_concurrency() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     for stage in ["running", "starting", "resolved", "timeout"] {
         let (stack, mut tk, old_mv) = new_mview_refresh_source_fixture();
@@ -5229,6 +5238,7 @@ fn table_prefix_hex(id: i64) -> String {
 /// old progress.
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_cutover_keeps_tiflash_progress_until_commit() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicI64, Ordering};
     use tidb_domain_infosync::tiflash_manager as tiflash;
     let _store_count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");

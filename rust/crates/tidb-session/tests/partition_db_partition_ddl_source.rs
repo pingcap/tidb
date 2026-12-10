@@ -396,6 +396,7 @@ fn create_table_with_range_column_partition_value_count_rows_report_1653() {
 /// `dbterror.ErrWrongTypeColumnValue` (1654).
 #[test]
 fn create_table_with_range_column_partition_datetime_int_bounds_are_1654() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let error = tk.must_exec_to_err("create table t (col datetime not null default '2000-01-01') \
          partition by range columns (col) \
@@ -410,6 +411,7 @@ fn create_table_with_range_column_partition_datetime_int_bounds_are_1654() {
 /// `ErrPartitionMaxvalue` (1481) before the later 1659 type check.
 #[test]
 fn create_table_with_range_column_partition_check_order_row_is_maxvalue_1481() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let error = tk.must_exec_to_err("create table t (c1 float) partition by range(c1) \
          (partition p1 values less than maxvalue, \
@@ -591,6 +593,7 @@ fn create_table_with_list_partition_valid_shapes() {
 /// type check.
 #[test]
 fn create_table_with_list_partition_values_not_int_rows_report_1697() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let cases = [
         "create table t (id timestamp) partition by list (id) (partition p0 values in ('2019-01-09 11:23:34'))",
@@ -616,6 +619,7 @@ fn create_table_with_list_partition_values_not_int_rows_report_1697() {
 /// `dbterror.ErrPartitionFunctionIsNotAllowed` (1564).
 #[test]
 fn create_table_with_range_column_partition_collate_bound_is_1564() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let error = tk.must_exec_to_err("create table t (b char(10)) partition by range columns (b) \
          (partition p1 values less than ('G' collate utf8mb4_unicode_ci))");
@@ -794,6 +798,7 @@ fn create_table_with_list_columns_partition_valid_shapes() {
 /// against two partition columns.
 #[test]
 fn create_table_with_list_columns_partition_column_list_rows_report_1653() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     for sql in [
         "create table t (a int, b int) partition by list columns (a, b) (partition p0 values in (1))",
