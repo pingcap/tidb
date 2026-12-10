@@ -1842,20 +1842,22 @@ func checkMVRefreshOutOfPlaceMLogSchema(
 		return errors.Trace(err)
 	}
 	m := domain.GetDomain(sctx).GetSnapshotMeta(ver.Ver)
-	currentMV, err := m.GetTable(mviewInfo.DBID, mviewInfo.ID)
+	tables, err := m.GetTables(ctx, mviewInfo.DBID, []int64{mviewInfo.ID})
 	if err != nil {
 		return errors.Trace(err)
 	}
+	currentMV := tables[0]
 	if currentMV == nil {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, mviewInfo.Name)
 	}
 	if currentMV.MaterializedViewBase == nil || currentMV.MaterializedViewBase.MLogID == 0 {
 		return nil
 	}
-	mlog, err := m.GetTable(mviewInfo.DBID, currentMV.MaterializedViewBase.MLogID)
+	tables, err = m.GetTables(ctx, mviewInfo.DBID, []int64{currentMV.MaterializedViewBase.MLogID})
 	if err != nil {
 		return errors.Trace(err)
 	}
+	mlog := tables[0]
 	if mlog == nil {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, model.MaterializedViewLogTableName(mviewInfo.Name))
 	}
