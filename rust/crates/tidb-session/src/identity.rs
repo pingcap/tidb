@@ -1141,7 +1141,7 @@ impl Session {
     /// Go `core.CheckTableMode(node)` (`pkg/planner/core/optimizer.go:304`)
     /// as far as its answer: the first table `stmt`'s resolve context names
     /// that is not in `TableModeNormal`, with that mode.
-    fn protected_table_mode(
+    pub(crate) fn protected_table_mode(
         &self,
         stmt: &Stmt,
     ) -> Result<Option<(String, tidb_model::TableMode)>, DriverError> {

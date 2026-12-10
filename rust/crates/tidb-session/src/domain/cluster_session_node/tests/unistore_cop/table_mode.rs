@@ -614,3 +614,35 @@ fn a_shadow_of_a_protected_materialized_view_is_refused_like_go() {
         .unwrap_err();
     assert!(error.to_string().contains("is in mode Import"), "{error}");
 }
+
+/// Go `TryFastPlan` (ff28966df4) refuses a point plan over a table not in
+/// `TableModeNormal`, the multi-statement prefetch's (`prefetchPointPlanKeys`)
+/// included: each statement then plans itself and is refused.
+#[test]
+fn a_prefetched_point_plan_of_a_protected_table_is_refused_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2115)).unwrap();
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS test",
+        "USE test",
+        "create table t_pk_protected(id int primary key, v int)",
+        "insert into t_pk_protected values (1, 1)",
+    ] {
+        rows(&mut session, sql);
+    }
+    set_table_mode(&stack, "t_pk_protected", TableMode::IMPORT);
+    rows(&mut session, "begin pessimistic");
+    let query = "select v from t_pk_protected where id = 1; update t_pk_protected set v = 2 where id = 1";
+    let statements = session.split_statements(query, true).unwrap();
+    session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
+    for (index, statement) in statements.iter().enumerate() {
+        session.set_point_plan_value(Some(index));
+        assert_eq!(
+            refusal(&mut session, statement).as_deref(),
+            Some("8258|Table t_pk_protected is in mode Import"),
+            "{statement}"
+        );
+    }
+    session.set_point_plan_value(None);
+    rows(&mut session, "rollback");
+}

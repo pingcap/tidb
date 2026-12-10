@@ -62,7 +62,12 @@ impl ClusterServerSession<'_> {
             {
                 return Ok(());
             }
-            let ctx = self.session.statement_context_for_stmt(&stmt, true);
+            // Go `TryFastPlan` (ff28966df4) refuses a table not in
+            // `TableModeNormal`; its guard reads this mode.
+            let Ok(protected) = self.session.protected_table_mode(&stmt) else {
+                return Ok(());
+            };
+            let ctx = self.session.statement_context_for_stmt(&stmt, true).with_protected_table_mode(protected);
             let current_db = self.session.vars.current_db.clone();
             let (point_plan, keys) = self
                 .session
