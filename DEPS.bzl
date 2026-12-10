@@ -4064,8 +4064,8 @@ def go_deps():
         name = "com_github_pingcap_kvproto",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/kvproto",
-        sum = "h1:Z1gFEBIzhT7Cuc0IBAsKgUxMapL2kwqe3QQq7g9XiJw=",
-        version = "v0.0.0-20260820070758-623e58e60fa9",
+        sum = "h1:KS3ekak/ljCj5xvkGqbwVLi2eL7B8GFSYzU9TOUUPPo=",
+        version = "v0.0.0-20260903062353-65b4e27a438d",
     )
     go_repository(
         name = "com_github_pingcap_log",
@@ -4842,16 +4842,16 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:45LlS0aGyOU6zhAitSnWonGjBFIl7jJZGdo80hoRQbQ=",
-        version = "v2.0.8-0.20261102084423-938a9cdfe7f3",
+        sum = "h1:nfP71PtdGY3GflHtkgISJ1HiNiE2jQwDz981a4cELZI=",
+        version = "v2.0.8-0.20261125074725-f5248ea5d251",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:q5NgKsvuOdEHspG/pZEpKhWlPLrIfmO8P/lDFjTEdok=",
-        version = "v0.0.0-20260805103528-afa43111d149",
+        sum = "h1:MMK0ieGo2sjRnr+iQnBeieB8Q1HU8AsHGQwe4j6bWmM=",
+        version = "v0.0.0-20261203155748-209b9643634f",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
@@ -6912,6 +6912,10 @@ def go_deps():
         name = "org_golang_x_tools",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/tools",
+        patch_args = ["-p1"],
+        patches = [
+            "//build/patches:org_golang_x_tools.patch",
+        ],
         sum = "h1:3+hClM1aLL5mjMKm5ovokw9epgRXPuu2tILgismM6RE=",
         version = "v0.48.0",
     )

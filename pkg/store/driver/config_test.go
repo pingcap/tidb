@@ -52,14 +52,19 @@ func TestSetDefaultAndOptions(t *testing.T) {
 	require.Equal(t, globalConfig.TxnLocalLatches, d.txnLocalLatches)
 	require.Equal(t, globalConfig.PDClient, d.pdConfig)
 	require.Equal(t, origSecurity, config.GetGlobalConfig().Security)
-}
 
-func TestOpenWithOptionsPDClientDefaults(t *testing.T) {
 	metricscommon.SetConstLabels("keyspace_id", "42", "keyspace_name", "ks")
 	t.Cleanup(func() {
 		metricscommon.SetConstLabels()
 	})
+	pdOpt := opt.NewOption()
+	for _, apply := range d.pdClientOptions() {
+		apply(pdOpt)
+	}
+	require.Equal(t, metricscommon.GetConstLabels(), pdOpt.MetricsLabels)
+}
 
+func TestOpenWithOptionsPDClientDefaults(t *testing.T) {
 	pdOpt := opt.NewOption()
 	stopAfterOptions := errors.New("stop after inspecting PD client options")
 	newPDClient := func(_ context.Context, _ pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, opts ...opt.ClientOption) (pd.Client, error) {
@@ -74,7 +79,6 @@ func TestOpenWithOptionsPDClientDefaults(t *testing.T) {
 
 	require.Equal(t, vardef.DefPDEnableFollowerHandleRegion, pdOpt.GetEnableFollowerHandle())
 	require.Equal(t, vardef.DefTiDBEnableBatchQueryRegion, pdOpt.GetEnableRouterClient())
-	require.Equal(t, metricscommon.GetConstLabels(), pdOpt.MetricsLabels)
 	require.Equal(t, time.Duration(float64(time.Millisecond)*vardef.DefTiDBTSOClientBatchMaxWaitTime), pdOpt.GetMaxTSOBatchWaitInterval())
 	require.Equal(t, vardef.DefTiDBEnableTSOFollowerProxy, pdOpt.GetEnableTSOFollowerProxy())
 	expectedConcurrency := vardef.TSOClientRPCModeToConcurrency(vardef.DefTiDBTSOClientRPCMode)

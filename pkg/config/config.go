@@ -262,6 +262,8 @@ type Config struct {
 	// TreatOldVersionUTF8AsUTF8MB4 is use to treat old version table/column UTF8 charset as UTF8MB4. This is for compatibility.
 	// Currently not support dynamic modify, because this need to reload all old version schema.
 	TreatOldVersionUTF8AsUTF8MB4 bool `toml:"treat-old-version-utf8-as-utf8mb4" json:"treat-old-version-utf8-as-utf8mb4"`
+	// DisableGC is a startup-only override of tidb_gc_enable that prevents GC safepoint advancement.
+	DisableGC bool `toml:"disable-gc" json:"disable-gc"`
 	// EnableStorageClass permits storage-class DDL and exposes transition status queries.
 	// It defaults to false. Existing data and transition policies are unaffected when disabled.
 	EnableStorageClass bool `toml:"enable-storage-class" json:"enable-storage-class"`
@@ -336,6 +338,9 @@ type Config struct {
 	InitializeSQLFile string `toml:"initialize-sql-file" json:"initialize-sql-file"`
 	// KeyspaceActivateMode indicates whether TiDB should exit after activating the keyspace.
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
+	// MaintenanceMode rejects new user DDL jobs and IMPORT INTO submissions in NextGen.
+	// Internal SQL and local temporary-table DDL remain allowed.
+	MaintenanceMode bool `toml:"maintenance-mode" json:"maintenance-mode"`
 	// Standby is the config for standby mode.
 	Standby Standby `toml:"standby" json:"standby"`
 	// StarterParams contains Starter-only extension parameters.
@@ -1137,6 +1142,7 @@ var defaultConf = Config{
 	Store:                        StoreTypeUniStore,
 	Path:                         "/tmp/tidb",
 	RunDDL:                       true,
+	DisableGC:                    false,
 	SplitTable:                   true,
 	Lease:                        DefSchemaLease.String(),
 	TokenLimit:                   1000,
@@ -1598,6 +1604,9 @@ func (c *Config) Load(confFile string) error {
 	if !kerneltype.IsNextGen() && metaData.IsDefined("deploy-mode") {
 		return fmt.Errorf("deploy-mode can only be configured for nextgen TiDB")
 	}
+	if !kerneltype.IsNextGen() && metaData.IsDefined("maintenance-mode") {
+		return fmt.Errorf("maintenance-mode can only be configured for nextgen TiDB")
+	}
 	dxfResourceLimitDefined := metaData.IsDefined("dxf-resource-limit")
 	if !dxfResourceLimitDefined && c.DXFResourceLimit == 0 {
 		c.DXFResourceLimit = DefDXFResourceLimit
@@ -1759,6 +1768,9 @@ func (c *Config) Valid() error {
 	}
 	if !kerneltype.IsNextGen() && c.DeployMode != deploymode.Premium {
 		return fmt.Errorf("deploy-mode can only be configured for nextgen TiDB")
+	}
+	if c.MaintenanceMode && !kerneltype.IsNextGen() {
+		return fmt.Errorf("maintenance-mode can only be configured for nextgen TiDB")
 	}
 	if c.Standby.StandByMode && c.KeyspaceActivateMode {
 		return fmt.Errorf("can't set standby and keyspace-activate mode at the same time")
