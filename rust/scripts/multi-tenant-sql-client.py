@@ -317,7 +317,9 @@ class TenantSQLTests(unittest.TestCase):
     def test_slow_query_entries_are_tenant_local(self):
         markers = ["slow_" + uuid.uuid4().hex[:12] for _ in self.clients]
         for cursor, marker in zip(self.clients, markers):
-            cursor.execute(f"SELECT SLEEP(0.4), '{marker}'")
+            # The marker is an alias, not a literal: tidb_redact_log defaults
+            # ON (Go 47dc1214658) and the slow log then shows literals as `?`.
+            cursor.execute(f"SELECT SLEEP(0.4) AS {marker}")
             cursor.fetchall()
         for cursor, own, other in zip(self.clients, markers, reversed(markers)):
             for table in ("slow_query", "cluster_slow_query"):
