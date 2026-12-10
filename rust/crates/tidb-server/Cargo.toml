@@ -149,7 +149,7 @@ ctrlc.workspace = true
 signal-hook.workspace = true
 openssl = "0.10.81"
 rcgen.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["event", "net"] }
 nix = { workspace = true, features = ["socket", "user"] }
 rustls.workspace = true
 rustls-pemfile.workspace = true

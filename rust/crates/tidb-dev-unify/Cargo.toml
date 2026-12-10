@@ -291,7 +291,7 @@ rsa = { version = "=0.9.10", features = ["pem", "pkcs5", "sha2", "std", "u64_dig
 rust-ini = { version = "=0.21.3" }
 rustc-demangle = { version = "=0.1.28", default-features = false }
 rusticata-macros = { version = "=4.1.0", default-features = false }
-rustix = { version = "=1.1.4", features = ["alloc", "fs", "net", "pipe", "process", "std", "stdio", "system", "thread"] }
+rustix = { version = "=1.1.4", features = ["alloc", "event", "fs", "net", "pipe", "process", "std", "stdio", "system", "thread"] }
 rustls = { version = "=0.23.42", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "log", "logging", "prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-native-certs = { version = "=0.8.4", default-features = false }
 rustls-pemfile-1_0_4 = { version = "=1.0.4", default-features = false, package = "rustls-pemfile" }

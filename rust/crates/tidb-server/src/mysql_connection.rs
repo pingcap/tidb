@@ -16,8 +16,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use crate::client_socket::ClientSocket;
+use crate::packet_read_loop::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1803,7 +1804,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // (`handleCommonConnectionReset`), on failure the old one stays.
     let change_user_stream = stream_for_watch.try_clone().map_err(MysqlConnectionError::Io)?;
     let change_user = |engine: &mut F::Session,
-                       reader: &mut PacketIoReader<BufReader<ClientStream>>,
+                       reader: &mut PacketIo,
                        output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
                        data: &[u8],
                        events: &mut ConnectionExtensions|
@@ -1943,10 +1944,11 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // has been flushed does Go activate the negotiated command codec. Keep
     // that one transition here, where both read and write directions are
     // still owned together.
-    // Go BufferedReadConn.DefaultReaderSize. Buffer the established command
-    // stream below compression, after TLS upgrade can no longer consume raw bytes.
-    let input = BufReader::with_capacity(16 * 1024, reader.into_inner());
-    let mut reader = PacketIoReader::new(input, compression)?;
+    // Go `onConn`: the handshake is complete, so the connection's reader
+    // starts (`pkt.StartReadLoop`) before the connection is published: it
+    // owns the buffered command stream (below compression, after TLS can no
+    // longer consume raw bytes) and observes the client's end throughout.
+    let mut reader = PacketIo::start(reader.into_inner(), compression).map_err(MysqlConnectionError::Io)?;
     reader.set_max_allowed_packet(runtime.max_allowed_packet);
     let mut output = PacketIoWriter::new(output, compression)?;
     output.set_zstd_level(zstd_level);
@@ -1976,7 +1978,6 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         capabilities,
         framing,
         cancellation,
-        stream_for_watch,
         events,
         reset_session: &reset_session,
         change_user: &change_user,
@@ -1988,18 +1989,16 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     })
 }
 
-/// Go `BufferedReadConn.IsAlive` over the connection's raw socket (TLS
-/// unwrapped, Go `unwrapSyscallConn`): `probeConnAlive`'s non-consuming
-/// peek, which runs from SQLKiller checkpoints on any thread concurrently
-/// with the read loop. Go's `isAlive` kills only on a known-gone peer
-/// (`IsAlive() != 0` is alive).
+/// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
+/// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
+/// on a known-gone peer (`IsAlive() != 0` is alive).
 struct ConnectionAliveProbe {
-    socket: ClientSocket,
+    state: Arc<crate::buffered_read_conn::ReadConnState>,
 }
 
 impl ConnectionAliveProbe {
     fn is_alive(&self) -> bool {
-        self.socket.probe_conn_alive() != 0
+        self.state.is_alive() != 0
     }
 }
 
@@ -2057,7 +2056,7 @@ fn set_sql_killer_connection_alive<S: QuerySession>(
 struct CommandConnection<S: QuerySession> {
     prepared: PreparedStatementRegistry,
     engine: S,
-    reader: PacketIoReader<BufReader<ClientStream>>,
+    reader: PacketIo,
     output: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
     close: ConnectionClose,
     /// Go `s.clients[cc.connectionID]`, deleted by `clientConn.Close`.
@@ -2068,7 +2067,7 @@ struct CommandConnection<S: QuerySession> {
 /// user's name on success (its error packet or OK already written).
 type ChangeUser<'a, S> = dyn Fn(
         &mut S,
-        &mut PacketIoReader<BufReader<ClientStream>>,
+        &mut PacketIo,
         &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
         &[u8],
         &mut ConnectionExtensions,
@@ -2085,7 +2084,6 @@ struct CommandContext<'a, S: QuerySession> {
     capabilities: u32,
     framing: WireFraming,
     cancellation: ConnectionCancellation,
-    stream_for_watch: ClientSocket,
     conn_info: ConnInfo,
 }
 
@@ -2374,7 +2372,6 @@ fn run_connection_commands<S: QuerySession>(
         mut capabilities,
         framing,
         cancellation,
-        stream_for_watch,
         mut conn_info,
         events,
         reset_session,
@@ -2382,7 +2379,7 @@ fn run_connection_commands<S: QuerySession>(
     } = context;
     let protocol_41 = framing.protocol_41;
     let connection_alive = Arc::new(ConnectionAliveProbe {
-        socket: stream_for_watch,
+        state: Arc::clone(reader.state()),
     });
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";
@@ -2413,11 +2410,7 @@ fn run_connection_commands<S: QuerySession>(
         let wait_timeout = engine.wait_timeout();
         let read_timeout = (!wait_timeout.is_zero()).then_some(wait_timeout);
         if applied_read_timeout != Some(read_timeout) {
-            reader
-                .get_ref()
-                .get_ref()
-                .set_read_timeout(read_timeout)
-                .map_err(MysqlConnectionError::Io)?;
+            reader.set_read_timeout(read_timeout);
             applied_read_timeout = Some(read_timeout);
         }
         reader.set_sequence(0);
@@ -4184,121 +4177,6 @@ mod dispatch_failure_log_tests {
 }
 
 #[cfg(test)]
-mod connection_alive_tests {
-    use super::ConnectionAliveProbe;
-    use std::net::{TcpListener, TcpStream};
-
-    /// Go `BufferedReadConn.IsAlive`: a quiet client is alive, and only the
-    /// client's end of stream makes the probe answer dead.
-    #[test]
-    fn the_probe_answers_dead_only_after_the_client_closes() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive(), "a quiet client is alive");
-        drop(client);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while probe.is_alive() {
-            assert!(std::time::Instant::now() < deadline, "EOF never observed");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // The probe leaves the socket blocking, so the command loop's next
-        // read blocks again.
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 0);
-    }
-
-    /// The same probe over a Unix-domain socket connection.
-    #[cfg(unix)]
-    #[test]
-    fn the_probe_sees_a_unix_socket_client_close() {
-        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        std::io::Write::write_all(&mut &client, b"x").unwrap();
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive(), "a client byte is no end of stream");
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 1);
-        drop(client);
-        assert!(!probe.is_alive(), "the closed peer is an end of stream");
-    }
-
-    /// Go `TestBufferedReadConnConcurrentReadAndIsAlive`: the SQLKiller
-    /// probe runs concurrently with the connection read loop, which must
-    /// never see the probe (a socket switched to non-blocking would fail its
-    /// blocking read with `WouldBlock`).
-    #[test]
-    fn test_buffered_read_conn_concurrent_read_and_is_alive() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let reader_socket = server.try_clone().unwrap();
-        let probe = ConnectionAliveProbe { socket: server.into() };
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Keep the server socket busy so the connection read loop is active,
-        // with pauses that leave its blocking read waiting.
-        let writer = {
-            let stop = std::sync::Arc::clone(&stop);
-            let mut client = client.try_clone().unwrap();
-            std::thread::spawn(move || {
-                let payload = [b'x'; 4096];
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if std::io::Write::write_all(&mut client, &payload).is_err() {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                }
-            })
-        };
-        // The connection read loop.
-        let reader = std::thread::spawn(move || {
-            let mut buf = [0_u8; 1024];
-            let mut reader_socket = reader_socket;
-            loop {
-                match std::io::Read::read(&mut reader_socket, &mut buf) {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        let mut probes = 0;
-        while std::time::Instant::now() < deadline {
-            probe.is_alive();
-            probes += 1;
-        }
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        writer.join().unwrap();
-        drop(client);
-        reader.join().unwrap().expect("the read loop never sees the probe");
-        assert!(probes > 0);
-    }
-
-    /// The probe peeks rather than reads: a client byte stays for the
-    /// command loop.
-    #[test]
-    fn the_probe_leaves_client_bytes_unread() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        std::io::Write::write_all(&mut client, b"x").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive());
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 1);
-        assert_eq!(&byte, b"x");
-    }
-}
-
-#[cfg(test)]
 mod check_auth_plugin_tests {
     use tidb_session::domain::peer_address::PeerAddress;
     use tidb_privilege::{
@@ -4619,6 +4497,24 @@ impl<R: std::io::Read> AuthPacketReader for PacketReader<R> {
     }
     fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
         PacketReader::read_packet(self)
+    }
+}
+
+impl AuthPacketReader for PacketIo {
+    fn sequence(&self) -> u8 {
+        PacketIo::sequence(self)
+    }
+    fn set_sequence(&mut self, sequence: u8) {
+        PacketIo::set_sequence(self, sequence);
+    }
+    fn compressed_sequence(&self) -> Option<u8> {
+        PacketIo::compressed_sequence(self)
+    }
+    fn set_compressed_sequence(&mut self, sequence: u8) {
+        PacketIo::set_compressed_sequence(self, sequence);
+    }
+    fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
+        PacketIo::read_packet(self)
     }
 }
 

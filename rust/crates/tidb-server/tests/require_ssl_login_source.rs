@@ -52,9 +52,18 @@ const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const CLIENT_SSL: u32 = 1 << 11;
 const NATIVE: &str = "mysql_native_password";
 
-struct Session;
+/// A fixture session; `SELECT SLEEP(n)` stands for a statement that polls
+/// its SQL killer, as an executor does, for `n` seconds.
+struct Session {
+    killer: Arc<tidb_sqlkiller::SqlKiller>,
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl QuerySession for Session {
+    fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {
+        Some(Arc::clone(&self.killer))
+    }
+
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
         // A fixture session takes any command text; one that is not SQL
         // stands as a plain statement.
@@ -64,20 +73,40 @@ impl QuerySession for Session {
 
     fn execute_stmt<'a>(
         &'a mut self,
-        _sql: &str,
+        sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        unreachable!("no statement is issued by these tests")
+        let seconds: u64 = sql
+            .to_ascii_uppercase()
+            .strip_prefix("SELECT SLEEP(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or_else(|| panic!("{sql}"));
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(seconds) {
+            if let Some(error) = self.killer.handle_signal() {
+                self.interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(tidb_terror::MysqlError::from_terror(&error).into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(None)
     }
 }
 
-struct Factory;
+#[derive(Default)]
+struct Factory {
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl QuerySessionFactory for Factory {
     type Session = Session;
 
     fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
-        Ok(Session)
+        Ok(Session {
+            killer: Arc::default(),
+            interrupted: Arc::clone(&self.interrupted),
+        })
     }
 }
 
@@ -173,6 +202,7 @@ struct Server {
     directory: PathBuf,
     worker: std::thread::JoinHandle<tidb_server::ConnectionReport>,
     cert_path: PathBuf,
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn serve(label: &str, users: ConfiguredUserStore) -> Server {
@@ -181,13 +211,15 @@ fn serve(label: &str, users: ConfiguredUserStore) -> Server {
     let tls = MysqlServerTls::from_pem_files(&cert_path, &key_path).expect("load material");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let factory = Factory::default();
+    let interrupted = Arc::clone(&factory.interrupted);
     let worker = std::thread::spawn(move || {
         let (stream, peer_addr) = listener.accept().unwrap();
         serve_mysql_connection_with_tls(
             stream,
             peer_addr,
             ConnectionCancellation::default(),
-            &Factory,
+            &factory,
             &users,
             &Arc::new(ConnectionTracker::default()),
             DEFAULT_MAX_ALLOWED_PACKET,
@@ -200,6 +232,7 @@ fn serve(label: &str, users: ConfiguredUserStore) -> Server {
         directory,
         worker,
         cert_path,
+        interrupted,
     }
 }
 
@@ -225,6 +258,28 @@ fn login_plaintext(address: SocketAddr, user: &str, password: &[u8]) -> Vec<u8> 
 /// Runs the real TLS upgrade and then the login over the encrypted stream,
 /// returning the server's reply packet.
 fn login_over_tls(address: SocketAddr, cert_path: &Path, user: &str, password: &[u8]) -> Vec<u8> {
+    let (mut connection, mut socket, payload) = open_tls_session(address, cert_path, user, password);
+    if payload[0] == 0 {
+        // A successful login: close politely so the server reports Quit.
+        let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+        let mut framed = Vec::new();
+        let mut writer = PacketWriter::with_sequence(&mut framed, 0);
+        writer.write_packet(&[COM_QUIT]).unwrap();
+        writer.flush().unwrap();
+        let _ = stream.write_all(&framed);
+        let _ = stream.flush();
+    }
+    payload
+}
+
+/// The TLS login of [`login_over_tls`], leaving the session open: the
+/// client's TLS state, its socket and the server's reply packet.
+fn open_tls_session(
+    address: SocketAddr,
+    cert_path: &Path,
+    user: &str,
+    password: &[u8],
+) -> (rustls::ClientConnection, TcpStream, Vec<u8>) {
     let mut socket = TcpStream::connect(address).unwrap();
     let mut plain_reader = PacketReader::new(socket.try_clone().unwrap());
     plain_reader.set_sequence(0);
@@ -258,16 +313,82 @@ fn login_over_tls(address: SocketAddr, cert_path: &Path, user: &str, password: &
     let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
     let mut payload = vec![0_u8; length];
     stream.read_exact(&mut payload).unwrap();
-    if payload[0] == 0 {
-        // A successful login: close politely so the server reports Quit.
+    (connection, socket, payload)
+}
+
+/// Go `TestPacketIOReadLoopTLSCommands`: over TLS, statements are answered
+/// while the connection's reader waits on the client -- a waiting reader
+/// must not hold the TLS session the response is written through.
+#[test]
+fn statements_over_tls_are_answered_while_the_reader_waits() {
+    let server = serve("tls-statements", store(GlobalSysvars::default()));
+    let (mut connection, mut socket, ok) = open_tls_session(server.address, &server.cert_path, "open", b"pw");
+    assert_eq!(ok[0], 0, "{ok:?}");
+    let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+    for _ in 0..8 {
         let mut framed = Vec::new();
         let mut writer = PacketWriter::with_sequence(&mut framed, 0);
-        writer.write_packet(&[COM_QUIT]).unwrap();
+        let mut query = vec![tidb_server::command::COM_QUERY];
+        query.extend_from_slice(b"SELECT SLEEP(0)");
+        writer.write_packet(&query).unwrap();
         writer.flush().unwrap();
-        let _ = stream.write_all(&framed);
-        let _ = stream.flush();
+        stream.write_all(&framed).unwrap();
+        stream.flush().unwrap();
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).unwrap();
+        assert_eq!(payload[0], 0, "an OK packet: {payload:?}");
     }
-    payload
+    let mut framed = Vec::new();
+    let mut writer = PacketWriter::with_sequence(&mut framed, 0);
+    writer.write_packet(&[COM_QUIT]).unwrap();
+    writer.flush().unwrap();
+    stream.write_all(&framed).unwrap();
+    stream.flush().unwrap();
+    assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::Quit);
+    std::fs::remove_dir_all(&server.directory).ok();
+}
+
+/// Go f611a281c40 (the packet reader's prefetch,
+/// `TestPacketIOReadLoopTLSCloseAfterReadDeadline`): a TLS client that sends
+/// `close_notify` and closes its write side while its statement runs is
+/// gone, and the statement's SQL killer interrupts it. A raw-socket peek
+/// cannot tell: the alert record sits unread in front of the FIN.
+#[test]
+fn a_tls_client_that_closes_mid_statement_interrupts_it() {
+    let server = serve("tls-close-mid-statement", store(GlobalSysvars::default()));
+    let (mut connection, mut socket, ok) = open_tls_session(server.address, &server.cert_path, "open", b"pw");
+    assert_eq!(ok[0], 0, "{ok:?}");
+    let mut framed = Vec::new();
+    {
+        let mut writer = PacketWriter::with_sequence(&mut framed, 0);
+        let mut query = vec![tidb_server::command::COM_QUERY];
+        query.extend_from_slice(b"SELECT SLEEP(5)");
+        writer.write_packet(&query).unwrap();
+        writer.flush().unwrap();
+    }
+    {
+        let mut stream = rustls::Stream::new(&mut connection, &mut socket);
+        stream.write_all(&framed).unwrap();
+        stream.flush().unwrap();
+    }
+    // Let the statement start before the client goes away.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let closed_at = std::time::Instant::now();
+    connection.send_close_notify();
+    while connection.wants_write() {
+        connection.write_tls(&mut socket).unwrap();
+    }
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    server.worker.join().unwrap();
+    assert!(
+        server.interrupted.load(std::sync::atomic::Ordering::SeqCst),
+        "the statement ran out its five seconds after the client left",
+    );
+    assert!(closed_at.elapsed() < std::time::Duration::from_secs(4), "{:?}", closed_at.elapsed());
+    std::fs::remove_dir_all(&server.directory).ok();
 }
 
 /// An account with `REQUIRE SSL` is refused over plaintext and admitted over
