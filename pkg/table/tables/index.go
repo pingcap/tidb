@@ -860,6 +860,8 @@ func setTempIndexValue(
 			}
 		}
 	}
+	// FilterOverwritten will leave tomestones for different handle here due to the
+	// design of temp index. Currently, it's acceptable for us. We can enhance it later.
 	tempVal = tempVal.FilterOverwritten()
 	var buf []byte
 	for _, e := range tempVal {
