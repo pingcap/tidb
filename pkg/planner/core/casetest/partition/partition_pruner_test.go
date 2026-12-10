@@ -31,6 +31,78 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPartitionPruneValuePreservingCast(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, _, _ string) {
+		tk.MustExec("use test")
+		definitions := []struct {
+			name, clause, equalityPartition string
+		}{
+			{"range", "range(k) (partition p0 values less than (0), partition p1 values less than (10), partition p2 values less than maxvalue)", "p1"},
+			{"range_columns", "range columns(k) (partition p0 values less than (0), partition p1 values less than (10), partition p2 values less than maxvalue)", "p1"},
+			{"list", "list(k) (partition p0 values in (null,-1,0), partition p1 values in (1,2), partition p2 values in (10,11))", "p1"},
+			{"list_columns", "list columns(k) (partition p0 values in (null,-1,0), partition p1 values in (1,2), partition p2 values in (10,11))", "p1"},
+			{"hash", "hash(k) partitions 4", "p1"},
+			{"key", "key(k) partitions 4", "p3"},
+		}
+		predicates := []struct {
+			sql  string
+			rows []string
+		}{
+			{"k=1", []string{"1 3"}},
+			{"1=k", []string{"1 3"}},
+			{"k>=1 and k<=2", []string{"1 3", "2 4"}},
+			{"k=1 or k=2", []string{"1 3", "2 4"}},
+			{"k in (1,2,null)", []string{"1 3", "2 4"}},
+			{"k<=>1", []string{"1 3"}},
+			{"k<=>null", []string{"<nil> 0"}},
+		}
+		partitionInfo := func(query string) string {
+			var partitions []string
+			for _, row := range tk.MustQuery("explain " + query).Rows() {
+				if _, partition, found := strings.Cut(fmt.Sprint(row[3]), "partition:"); found {
+					partitions = append(partitions, strings.TrimRight(strings.Fields(partition)[0], ","))
+				}
+			}
+			sort.Strings(partitions)
+			return strings.Join(partitions, ";")
+		}
+		for _, mode := range []string{"static", "dynamic"} {
+			tk.MustExec("set tidb_partition_prune_mode='" + mode + "'")
+			for _, definition := range definitions {
+				t.Run(mode+"_"+definition.name, func(t *testing.T) {
+					tk.MustExec("drop table if exists t")
+					tk.MustExec("create table t(k tinyint, v int) partition by " + definition.clause)
+					tk.MustExec("insert into t values (null,0),(-1,1),(0,2),(1,3),(2,4),(10,5),(11,6)")
+					for _, predicate := range predicates {
+						plain := "select * from t where " + predicate.sql
+						cast := "select * from t where " + strings.ReplaceAll(predicate.sql, "k", "cast(k as signed)")
+						if predicate.sql == "k=1" {
+							require.Equal(t, definition.equalityPartition, partitionInfo(plain))
+						}
+						require.Equal(t, partitionInfo(plain), partitionInfo(cast), cast)
+						tk.MustQuery(cast).Sort().Check(testkit.Rows(predicate.rows...))
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestPartitionPruneUnsafeCast(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table unsigned_cast(k bigint unsigned) partition by range(k) (partition p0 values less than (9223372036854775808), partition p1 values less than maxvalue)")
+	tk.MustExec("insert into unsigned_cast values (0),(18446744073709551615)")
+	tk.MustExec("create table narrow_cast(k varchar(8) collate utf8mb4_bin) partition by range columns(k) (partition p0 values less than ('am'), partition p1 values less than ('b'), partition p2 values less than maxvalue)")
+	tk.MustExec("insert into narrow_cast values ('ab'),('az'),('b')")
+	for _, mode := range []string{"static", "dynamic"} {
+		tk.MustExec("set tidb_partition_prune_mode='" + mode + "'")
+		tk.MustQuery("select k from unsigned_cast where cast(k as signed)=-1").Check(testkit.Rows("18446744073709551615"))
+		tk.MustQuery("select k from narrow_cast where cast(k as char(1))='a' order by k").Check(testkit.Rows("ab", "az"))
+	}
+}
+
 func TestHashPartitionPruner(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune", `return(true)`)
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
