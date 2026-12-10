@@ -43,6 +43,7 @@ import (
 )
 
 var (
+	errorEngineClosed  = errors.New("engine is closed")
 	engineMetaKey      = []byte{0, 'm', 'e', 't', 'a'}
 	normalIterStartKey = []byte{1}
 )
@@ -52,9 +53,9 @@ type importMutexState uint32
 const (
 	importMutexStateImport importMutexState = 1 << iota
 	importMutexStateClose
-	// importMutexStateReadLock is a special state because in this state we lock engine with read lock
-	// and add isImportingAtomic with this value. In other state, we directly store with the state value.
-	// so this must always the last value of this enum.
+	// importMutexStateReadLock counts shared lock holders in units of this value.
+	// Readers add it to isImportingAtomic on lock and subtract it on unlock;
+	// exclusive lock holders store their state directly.
 	importMutexStateReadLock
 	// we need to lock the engine when it's open as we do when it's close, otherwise GetEngienSize may race with OpenEngine
 	importMutexStateOpen
@@ -311,7 +312,7 @@ func (e *Engine) ImportedStatistics() (importedSize int64, importedKVCount int64
 	return e.importedKVSize.Load(), e.importedKVCount.Load()
 }
 
-// ConflictInfo implements common.Engine.
+// ConflictInfo implements engineapi.Engine.
 func (*Engine) ConflictInfo() engineapi.ConflictInfo {
 	return engineapi.ConflictInfo{}
 }
@@ -321,7 +322,7 @@ func (e *Engine) ID() string {
 	return e.UUID.String()
 }
 
-// GetKeyRange implements common.Engine.
+// GetKeyRange implements engineapi.Engine.
 func (e *Engine) GetKeyRange() (startKey []byte, endKey []byte, err error) {
 	firstLey, lastKey, err := e.GetFirstAndLastKey(nil, nil)
 	if err != nil {
@@ -330,7 +331,7 @@ func (e *Engine) GetKeyRange() (startKey []byte, endKey []byte, err error) {
 	return firstLey, nextKey(lastKey), nil
 }
 
-// GetRegionSplitKeys implements common.Engine.
+// GetRegionSplitKeys implements engineapi.Engine.
 func (e *Engine) GetRegionSplitKeys() ([][]byte, error) {
 	return e.getRegionSplitKeys(e.regionSplitSize, e.regionSplitKeyCnt)
 }
@@ -617,14 +618,8 @@ func (e *Engine) ingestSSTs(metas []*sstMeta) error {
 	if err := e.sstIngester.ingest(metas); err != nil {
 		return errors.Trace(err)
 	}
-	count := int64(0)
-	size := int64(0)
-	for _, m := range metas {
-		count += m.totalCount
-		size += m.totalSize
-	}
-	e.Length.Add(count)
-	e.TotalSize.Add(size)
+	e.Length.Add(totalCount)
+	e.TotalSize.Add(totalSize)
 	return nil
 }
 
