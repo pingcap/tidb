@@ -526,6 +526,55 @@ func TestProcessChunkWith(t *testing.T) {
 		require.Equal(t, expectedDataChecksum.SumKVS(), actualDataChecksum.SumKVS())
 		require.Equal(t, expectedDataChecksum.Sum(), actualDataChecksum.Sum())
 	})
+
+	t.Run("query chunk with geometry", func(t *testing.T) {
+		tk.MustExec("create table tg(id int, g geometry, p point srid 4326, b blob)")
+		ti := getTableImporter(ctx, t, store, "tg", "", importer.DataFormatCSV, nil)
+		defer func() {
+			ti.LoadDataController.Close()
+			ti.Backend().CloseEngineMgr()
+		}()
+		// A query value typed GEOMETRY is a stored value, the version byte and the bare value;
+		// any other, here a BLOB, is bare. Both are POINT(1 2) at 4326. A GEOMETRY value goes
+		// into a BLOB column bare.
+		point4326 := []byte("\xe6\x10\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\x3f")
+		stored4326 := append([]byte{1}, point4326...)
+		geomType := types.NewFieldType(mysql.TypeGeometry)
+		fields := []*types.FieldType{types.NewFieldType(mysql.TypeLong), geomType, types.NewFieldType(mysql.TypeBlob), geomType}
+		chk := chunk.New(fields, 1, 1)
+		chk.AppendInt64(0, 1)
+		chk.AppendBytes(1, stored4326)
+		chk.AppendBytes(2, point4326)
+		chk.AppendBytes(3, stored4326)
+		chkCh := make(chan importer.QueryChunk, 1)
+		chkCh <- importer.QueryChunk{Fields: fields, Chk: chk}
+		close(chkCh)
+		ti.SetSelectedChunkCh(chkCh)
+		var writtenDataKVs []common.KvPair
+		kvWriter := mock.NewMockEngineWriter(ctrl)
+		kvWriter.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ []string, rows encode.Rows) error {
+				writtenDataKVs = append(writtenDataKVs, backendkv.Rows2KvPairs(rows)...)
+				return nil
+			},
+		).AnyTimes()
+		chunkInfo := &importer.Chunk{RowIDMax: 10000}
+		checksum := verify.NewKVGroupChecksumWithKeyspace(keyspace)
+		err := importer.ProcessChunkWithWriter(ctx, chunkInfo, ti, kvWriter, kvWriter, zap.NewExample(), checksum, nil)
+		require.NoError(t, err)
+		require.Len(t, writtenDataKVs, 1)
+		cols := ti.Table.Meta().Columns
+		row, err := tablecodec.DecodeRowToDatumMap(writtenDataKVs[0].Val, map[int64]*types.FieldType{
+			cols[1].ID: &cols[1].FieldType,
+			cols[2].ID: &cols[2].FieldType,
+			cols[3].ID: &cols[3].FieldType,
+		}, time.UTC)
+		require.NoError(t, err)
+		g, p, b := row[cols[1].ID], row[cols[2].ID], row[cols[3].ID]
+		require.Equal(t, stored4326, g.GetBytes())
+		require.Equal(t, stored4326, p.GetBytes())
+		require.Equal(t, point4326, b.GetBytes())
+	})
 }
 
 func TestPopulateChunks(t *testing.T) {
