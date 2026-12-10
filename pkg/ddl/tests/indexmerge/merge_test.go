@@ -1147,6 +1147,119 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		require.True(t, insertedDup.Load())
 		tk.MustExec("admin check table t")
 	})
+	for _, tc := range []struct {
+		name        string
+		deleteState model.SchemaState
+		deleteSQL   string
+		reinsert    bool
+	}{
+		{"delete-only-tombstone-after-merge", model.StateDeleteOnly, "delete from t where a = 1", true},
+		{"write-only-tombstone-after-merge", model.StateWriteOnly, "delete from t where a = 1", true},
+		{"delete-only-update-frees-value", model.StateDeleteOnly, "update t set b = 9 where a = 1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int primary key, b int)")
+			tk.MustExec("insert into t values (1, 1), (2, 2)")
+			tkNew := testkit.NewTestKit(t, store)
+			tkNew.MustExec("use test")
+			tkOld := testkit.NewTestKit(t, store)
+			tkOld.MustExec("use test")
+
+			var callbackErr, insertErr error
+			var deleted, started, checked bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.Type != model.ActionAddIndex || callbackErr != nil {
+					return
+				}
+				if job.SchemaState == tc.deleteState && !deleted {
+					deleted = true
+					callbackErr = execSQL(tkNew, tc.deleteSQL)
+					return
+				}
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx == nil || idx.BackfillState != model.BackfillStateMerging || started {
+					return
+				}
+				// Keep the Merging schema until the next schema has stopped double-writing.
+				started = true
+				if callbackErr = execSQL(tkOld, "begin pessimistic"); callbackErr == nil {
+					callbackErr = execSQL(tkOld, "select * from t")
+				}
+				if callbackErr != nil {
+					_ = execSQL(tkOld, "rollback")
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
+				if job.Type != model.ActionAddIndex || !started || checked {
+					return
+				}
+				tbl, err := dom.GetSnapshotMeta(kv.MaxVersion.Ver).GetTable(job.SchemaID, job.TableID)
+				if err != nil {
+					callbackErr = err
+					_ = execSQL(tkOld, "rollback")
+					return
+				}
+				idx := tbl.FindIndexByName("idx")
+				if idx == nil || idx.BackfillState != model.BackfillStateInapplicable {
+					return
+				}
+				checked = true
+				defer func() { _ = execSQL(tkOld, "rollback") }()
+				if callbackErr != nil {
+					return
+				}
+				callbackErr = func() error {
+					// Merge ignores pre-reorg deletes but leaves their temporary tombstones.
+					iter, err := store.GetSnapshot(kv.MaxVersion).Iter(tablecodec.GetTableIndexKeyRange(job.TableID, tablecodec.TempIndexPrefix|idx.ID))
+					if err != nil {
+						return err
+					}
+					defer iter.Close()
+					if !iter.Valid() {
+						return errors.New("pre-reorg tombstone did not survive merge")
+					}
+					value, err := tablecodec.DecodeTempIndexValue(iter.Value())
+					if err != nil {
+						return err
+					}
+					elem := value.Current()
+					if !elem.Delete || elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || !elem.Handle.Equal(kv.IntHandle(1)) {
+						return errors.New("expected a pre-reorg delete tombstone for handle 1")
+					}
+					if err := dom.Reload(); err != nil {
+						return err
+					}
+					if tc.reinsert {
+						// The new schema writes only the normal index, leaving the old d tombstone.
+						if err := execSQL(tkNew, "insert into t values (1, 1)"); err != nil {
+							return err
+						}
+					}
+					insertErr = execSQL(tkOld, "insert into t values (3, 1)")
+					if !tc.reinsert && insertErr == nil {
+						return execSQL(tkOld, "commit")
+					}
+					return nil
+				}()
+			})
+			tk.MustExec("alter table t add unique index idx(b)")
+			require.NoError(t, callbackErr)
+			require.True(t, deleted)
+			require.True(t, started)
+			require.True(t, checked)
+			if tc.reinsert {
+				require.ErrorContains(t, insertErr, "Duplicate entry '1' for key 't.idx'")
+				tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "2 2"))
+			} else {
+				require.NoError(t, insertErr)
+				tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 9", "2 2", "3 1"))
+			}
+			tk.MustExec("admin check table t")
+		})
+	}
 	t.Run("mdl-off-write-only-insert-on-empty-table", func(t *testing.T) {
 		if kerneltype.IsNextGen() {
 			t.Skip("setting tidb_enable_metadata_lock is not supported in next-gen")
