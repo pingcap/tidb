@@ -83,7 +83,7 @@ func TestStatementRUReportingModes(t *testing.T) {
 			finalized, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, fixture.stmt.Ctx.GetSessionVars().RUV2Metrics,
 				statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 			require.True(t, ok)
-			require.Equal(t, statementRUEngineResult{TiDB: 1 + float64(len(statementRUSimpleSelectSQLForTest)), TiKV: 31}, finalized.engineRU)
+			require.Equal(t, statementRUEngineResult{TiDB: float64(len(statementRUSimpleSelectSQLForTest)), TiKV: 31}, finalized.engineRU)
 			if mode == config.RUReportModeFull {
 				requireStatementRUReportConservation(t, finalized)
 				require.Equal(t, float64(1), finalized.report.matrix()[statementRUTiKV][statementRURangeScan].OperatorNum)

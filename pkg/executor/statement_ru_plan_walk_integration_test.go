@@ -2278,8 +2278,8 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table ru_scan_bytes (id int primary key, v varchar(30))")
-	tk.MustExec("insert into ru_scan_bytes values (1, 'abc'), (2, 'longer value')")
+	tk.MustExec("create table ru_scan_bytes (id int primary key, v varchar(30), payload int, key idx_v(v))")
+	tk.MustExec("insert into ru_scan_bytes (id,v) values (1, 'abc'), (2, 'longer value')")
 
 	var owner *executor.StatementRUOwnerObservationForTest
 	testfailpoint.EnableCall(t, statementRUOwnerInstallFailpoint, func(stmt *executor.ExecStmt) {
@@ -2288,15 +2288,15 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 		}
 	})
 	connectionID := tk.Session().GetSessionVars().ConnectionID
-	var observedBytes float64
+	var observedBytes, observedOperators float64
 	var published int
 	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64, _ string, _, scanBytes, _, _, _, _, _, _, _, _, _ float64,
+		observedConnectionID uint64, _ string, _, scanBytes, _, _, _, _, _, operators, _, _, _ float64,
 	) {
 		if observedConnectionID != connectionID {
 			return
 		}
-		observedBytes = scanBytes
+		observedBytes, observedOperators = scanBytes, operators
 		published++
 	})
 	var responseBytes atomic.Uint64
@@ -2321,13 +2321,19 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 	t.Cleanup(func() { unistore.UnistoreRPCClientResponseHook.Store(nil) })
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook", "return(true)")
 	for _, tc := range []struct {
-		sql      string
-		nonempty bool
+		sql        string
+		readsBytes bool
+		operators  float64
 	}{
-		{"select * from ru_scan_bytes where id=1", true},
-		{"select * from ru_scan_bytes where id in (1,2)", true},
-		{"select * from ru_scan_bytes where id=999", false},
-		{"select * from ru_scan_bytes where id>0", true},
+		{"select * from ru_scan_bytes where id=1", true, 1},
+		{"select * from ru_scan_bytes where id in (1,2)", true, 1},
+		{"select * from ru_scan_bytes where id=999", false, 1},
+		{"select * from ru_scan_bytes force index(primary) where id>0", true, 1},
+		{"select v from ru_scan_bytes force index(idx_v) where v > 'a'", true, 1},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'a'", true, 2},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'z'", false, 1},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'a' and payload = 10", true, 3},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'z' and payload = 10", false, 1},
 	} {
 		owner, observedBytes, published = nil, 0, 0
 		responseBytes.Store(0)
@@ -2339,11 +2345,40 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 		}
 		require.NotNil(t, owner)
 		require.Equal(t, 1, published)
+		require.Equal(t, tc.operators, observedOperators, tc.sql)
 		require.Equal(t, float64(responseBytes.Load()), observedBytes)
-		if tc.nonempty {
+		if tc.readsBytes {
 			require.Positive(t, observedBytes)
 		} else {
 			require.Zero(t, observedBytes)
 		}
+	}
+
+	if !kerneltype.IsNextGen() {
+		return
+	}
+	tk.MustExec("create table ru_inner (id int primary key, a int, b int, key ia(a), key ib(b), key iab(a,b))")
+	tk.MustExec("insert into ru_inner values (1,1,1)")
+	tk.MustExec("create table ru_outer (id int primary key, a int)")
+	tk.MustExec("insert into ru_outer values (1,1)")
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		rows      int
+		operators float64
+	}{
+		{"table reader with pushed selection", "select * from ru_inner ignore index(ia,ib,iab) where b=1", 1, 2},
+		{"index reader with pushed selection", "select a,b from ru_inner force index(iab) where b=1", 1, 2},
+		{"merge skips table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=8 or b=9", 0, 3},
+		{"merge reads table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=1 or b=9", 1, 4},
+		{"join skips inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>9", 0, 3},
+		{"join reads inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>0", 1, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := published
+			require.Len(t, tk.MustQuery(tc.sql).Rows(), tc.rows)
+			require.Equal(t, before+1, published)
+			require.Equal(t, tc.operators, observedOperators)
+		})
 	}
 }
