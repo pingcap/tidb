@@ -399,7 +399,6 @@ func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64)
 	// transaction so a rollback restores the delete-range entries.
 	var err error
 	if w.sess != nil {
-		jobCtx.mustRollbackTxnOnError = true
 		err = w.delRangeManager.removeFromGCDeleteRangeWithSession(jobCtx.stepCtx, w.sess.Session(), dropJobID)
 	} else {
 		err = w.delRangeManager.removeFromGCDeleteRange(jobCtx.stepCtx, dropJobID)
@@ -2422,6 +2421,10 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrWrongObject.GenWithStackByArgs(job.SchemaName, job.TableName, "MATERIALIZED VIEW")
 	}
+	if err = checkTableModeIsNormal(oldMViewTblInfo); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, err
+	}
 	if len(oldMViewTblInfo.MaterializedView.BaseTableIDs) != 1 {
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrWrongObject.GenWithStack("refresh materialized view complete OUT OF PLACE cutover: materialized view must reference exactly one base table in Stage-1, got %d", len(oldMViewTblInfo.MaterializedView.BaseTableIDs))
@@ -2690,9 +2693,6 @@ func (w *worker) migrateMViewRefreshInfoForOutOfPlaceCutover(
 	if ctx == nil {
 		ctx = w.workCtx
 	}
-	// SQL statement commits release mutations into the transaction buffer, so
-	// later cutover errors must roll back the entire DDL transaction.
-	jobCtx.mustRollbackTxnOnError = true
 
 	oldRows, err := w.sess.Execute(
 		ctx,

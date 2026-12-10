@@ -36,6 +36,15 @@ func indexCol2Col(colInfos []*model.ColumnInfo, cols []*expression.Column, col *
 	return nil
 }
 
+// IndexColumnLength returns the prefix length for range building. An explicit
+// length covering the entire column is equivalent to an unspecified length.
+func IndexColumnLength(indexCol *model.IndexColumn, col *expression.Column) int {
+	if indexCol.Length != types.UnspecifiedLength && indexCol.Length == col.RetType.GetFlen() {
+		return types.UnspecifiedLength
+	}
+	return indexCol.Length
+}
+
 type indexInfo2ColsFlags uint
 
 const (
@@ -77,14 +86,7 @@ func indexInfo2ColsImpl(
 			continue
 		}
 
-		// We use `types.UnspecifiedLength` to specifically indicate that a column does not
-		// have a prefix length (see the `hasPrefix` function in util/ranger, for example).
-		// In other words, `length` is only used for indexed columns with a prefix length
-		// (as long as it is less than the full length).
-		length := c.Length
-		if length != types.UnspecifiedLength && length == col.RetType.GetFlen() {
-			length = types.UnspecifiedLength
-		}
+		length := IndexColumnLength(c, col)
 		if flags&extractPrefixCols != 0 && !prefixComplete {
 			prefixCols = append(prefixCols, col)
 			prefixLens = append(prefixLens, length)

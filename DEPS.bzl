@@ -4134,8 +4134,8 @@ def go_deps():
         name = "com_github_pingcap_tipb",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/tipb",
-        sum = "h1:cUXlcHgqq/LfYp/pXVpreJt8994mB9creB/NtPR7xrY=",
-        version = "v0.0.0-20261015020031-7adb3bb014c4",
+        sum = "h1:DS5vPCgwzNu3Tp61K2KBicIgy3Ny1qwoLixepAnJsls=",
+        version = "v0.0.0-20261119104349-50c2ce536d1a",
     )
     go_repository(
         name = "com_github_pkg_browser",
@@ -4891,16 +4891,16 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:ghGOAXTLSkpVZQHpgVnZXiktcMZMxMQwhFT/YwLxYiU=",
-        version = "v2.0.8-0.20261118060352-2e737721f509",
+        sum = "h1:HtfjNxOm+xBJ6tWROij1KzPqpuCF2+nlpOgFTCtn8ww=",
+        version = "v2.0.8-0.20261209112022-04ee9c45a7b9",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:HCkyXzxLopARh207IMYmkRPPHoxLZkI2I7ASCXTsQbE=",
-        version = "v0.0.0-20261130103046-b76d9768bf02",
+        sum = "h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=",
+        version = "v0.0.0-20261208034717-d5c1ba0823cb",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",

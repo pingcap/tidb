@@ -178,6 +178,12 @@ type ExtraParams struct {
 	// PauseOnKVDiskFull indicates whether the task should be paused instead of
 	// reverted when TiKV reports disk full.
 	PauseOnKVDiskFull bool `json:"pause_on_kv_disk_full,omitempty"`
+	// NonPreemptible indicates that running subtasks of this task on eligible
+	// live nodes are neither canceled for higher-ranking tasks nor moved by the
+	// balancer due to slot pressure.
+	// When a higher-ranking task needs slots on the node, the task executor
+	// finishes its current subtask and exits to release slots.
+	NonPreemptible bool `json:"non_preemptible,omitempty"`
 	// MaxRuntimeSlots is the max slots when running subtasks of this task in
 	// TargetSteps steps.
 	// normally it's 0, means we will use the RequiredSlots to run the subtasks.

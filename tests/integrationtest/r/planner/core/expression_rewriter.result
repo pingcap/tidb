@@ -471,7 +471,7 @@ HashJoin	root		inner join, equal:[eq(planner__core__expression_rewriter.t1.a, pl
     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select t1.a in (select a from t) from t1;
 id	task	access object	operator info
-HashJoin	root		CARTESIAN left outer semi join, left side:TableReader, other cond:eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)
+HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)]
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
 └─TableReader(Probe)	root		data:TableFullScan
@@ -480,7 +480,7 @@ explain format='plan_tree' select * from t1 where (t1.a in (select a from t)) = 
 id	task	access object	operator info
 Projection	root		planner__core__expression_rewriter.t1.a
 └─Selection	root		eq(Column, 1)
-  └─HashJoin	root		CARTESIAN left outer semi join, left side:TableReader, other cond:eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)
+  └─HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)]
     ├─TableReader(Build)	root		data:TableFullScan
     │ └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
     └─TableReader(Probe)	root		data:TableFullScan

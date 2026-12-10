@@ -2916,10 +2916,11 @@ func rewriteKeyRanges(codec tikv.Codec, preAlloced [2]int64) [][2]kv.Key {
 type DDLJobFilterRule func(ddlJob *model.Job) bool
 
 var incrementalRestoreActionBlockList = map[model.ActionType]struct{}{
-	model.ActionSetTiFlashReplica:          {},
-	model.ActionUpdateTiFlashReplicaStatus: {},
-	model.ActionLockTable:                  {},
-	model.ActionUnlockTable:                {},
+	model.ActionSetTiFlashReplica:               {},
+	model.ActionUpdateTiFlashReplicaStatus:      {},
+	model.ActionRecalculateStorageClassInterval: {},
+	model.ActionLockTable:                       {},
+	model.ActionUnlockTable:                     {},
 }
 
 var logIncrementalRestoreCompactibleBlockList = map[model.ActionType]struct{}{
@@ -3116,9 +3117,10 @@ func RunRestoreAbort(c context.Context, g glue.Glue, cmdName string, cfg *Restor
 	}
 	defer mgr.Close()
 
+	isStreamRestore := IsStreamRestore(cmdName)
 	// get upstream cluster ID and startTS from backup storage if not already set
 	if cfg.UpstreamClusterID == 0 {
-		if IsStreamRestore(cmdName) {
+		if isStreamRestore {
 			// For PiTR restore, get cluster ID from log storage
 			_, s, err := GetStorage(ctx, cfg.Config.Storage, &cfg.Config)
 			if err != nil {
@@ -3218,19 +3220,28 @@ func RunRestoreAbort(c context.Context, g glue.Glue, cmdName string, cfg *Restor
 	cfg.RestoreID = deletedRestoreID
 	setOperationContextRestoreID(&cfg.OperationContext, deletedRestoreID)
 
-	// initialize all checkpoint managers for cleanup (deletion is noop if checkpoints not exist)
+	// Initialize the checkpoint managers for the same restore mode as the paused task.
+	defer cfg.CloseCheckpointMetaManager()
 	if len(cfg.CheckpointStorage) > 0 {
 		clusterID := mgr.GetPDClient().GetClusterID(ctx)
 		log.Info("initializing storage checkpoint meta managers for cleanup",
 			zap.Uint64("restoreID", deletedRestoreID),
 			zap.Uint64("clusterID", clusterID))
-		if err := cfg.newStorageCheckpointMetaManagerPITR(ctx, clusterID, deletedRestoreID); err != nil {
+		newManager := cfg.newStorageCheckpointMetaManagerSnapshot
+		if isStreamRestore {
+			newManager = cfg.newStorageCheckpointMetaManagerPITR
+		}
+		if err := newManager(ctx, clusterID, deletedRestoreID); err != nil {
 			log.Warn("failed to initialize storage checkpoint meta managers for cleanup", zap.Error(err))
 		}
 	} else {
 		log.Info("initializing table checkpoint meta managers for cleanup",
 			zap.Uint64("restoreID", deletedRestoreID))
-		if err := cfg.newTableCheckpointMetaManagerPITR(g, mgr.GetDomain(), deletedRestoreID); err != nil {
+		newManager := cfg.newTableCheckpointMetaManagerSnapshot
+		if isStreamRestore {
+			newManager = cfg.newTableCheckpointMetaManagerPITR
+		}
+		if err := newManager(g, mgr.GetDomain(), deletedRestoreID); err != nil {
 			log.Warn("failed to initialize table checkpoint meta managers for cleanup", zap.Error(err))
 		}
 	}

@@ -337,6 +337,10 @@ type PlanBuilder struct {
 	// Retain raw result dependencies for RESTRICT ON checks after masking has
 	// replaced an output expression with a constant.
 	maskingSourcePlans map[int]base.LogicalPlan
+	// tableModeCheckTables records tables resolved outside ResolveContext (such as
+	// expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE targets)
+	// that still need a table-mode check.
+	tableModeCheckTables []*model.TableInfo
 	// Check whether the current building query is a CTE
 	isCTE bool
 	// CTE table name in lower case, it can be nil
@@ -477,6 +481,13 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
+}
+
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead
@@ -594,6 +605,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 	b.ctx = sctx
 	b.is = is
 	b.maskingPolicyTables = nil
+	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()
@@ -2411,7 +2423,7 @@ func (b *PlanBuilder) getPredicateColumns(tbl *resolve.TableNameW, cols *calcOnc
 	tblInfo := tbl.TableInfo
 	cols.data = make(map[int64]struct{}, len(tblInfo.Columns))
 	h := domain.GetAnalyzeStatsHandle(b.ctx)
-	colList, err := h.GetPredicateColumns(tblInfo.ID)
+	colList, err := h.GetPredicateColumns(tblInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -2809,7 +2821,7 @@ func (b *PlanBuilder) buildAnalyzeFullSamplingTask(
 	var predicateCols, mustAnalyzedCols calcOnceMap
 	dynamicPrune := variable.PartitionPruneMode(b.ctx.GetSessionVars().PartitionPruneMode.Load()) == variable.Dynamic
 	isPartitioned := tbl.TableInfo.GetPartitionInfo() != nil
-	targetPhysicalIDsVersionMatch := b.analyzeVersionMatchesForPhysicalIDs(tbl.TableInfo, physicalIDs, version)
+	targetPhysicalIDsVersionMatch := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
 	if !isAnalyzeTable && dynamicPrune && isPartitioned {
 		// Dynamic partition analyze later merges all partitions into table-level stats, so this
 		// rewrite decision must follow table-level/global stats compatibility rather than only the
@@ -3146,38 +3158,17 @@ func pickColumnList(astColChoice ast.ColumnChoice, astColList []*model.ColumnInf
 	return tblSavedColChoice, tblSavedColList
 }
 
-func (b *PlanBuilder) analyzeVersionMatchesForPhysicalIDs(tblInfo *model.TableInfo, physicalIDs []int64, requestedVersion int) bool {
-	statsHandle := domain.GetAnalyzeStatsHandle(b.ctx)
-	intest.Assert(statsHandle != nil, "statsHandle should not be nil")
-	for _, physicalID := range physicalIDs {
-		if !statistics.AnalyzeVersionMatchesForTableStats(statsHandle.GetPhysicalTableStats(physicalID, tblInfo), requestedVersion) {
-			return false
-		}
-	}
-	return true
-}
-
 // analyzeVersionMatchesForTable reports whether the table already matches the requested
 // session version. For partitioned tables it checks the global stats and every partition;
 // for non-partitioned tables it checks the table stats alone.
 func (b *PlanBuilder) analyzeVersionMatchesForTable(tblInfo *model.TableInfo, requestedVersion int) bool {
-	statsHandle := domain.GetAnalyzeStatsHandle(b.ctx)
-	globalStats := statsHandle.GetPhysicalTableStats(tblInfo.ID, tblInfo)
-	if !statistics.AnalyzeVersionMatchesForTableStats(globalStats, requestedVersion) {
-		return false
-	}
-
-	pi := tblInfo.GetPartitionInfo()
-	if pi == nil {
-		return true
-	}
-	for _, def := range pi.Definitions {
-		partitionStats := statsHandle.GetPhysicalTableStats(def.ID, tblInfo)
-		if !statistics.AnalyzeVersionMatchesForTableStats(partitionStats, requestedVersion) {
-			return false
+	physicalIDs := []int64{tblInfo.ID}
+	if pi := tblInfo.GetPartitionInfo(); pi != nil {
+		for _, def := range pi.Definitions {
+			physicalIDs = append(physicalIDs, def.ID)
 		}
 	}
-	return true
+	return domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, requestedVersion)
 }
 
 func (b *PlanBuilder) appendAnalyzeVersionOverwriteWarning() {
@@ -3225,7 +3216,7 @@ func (b *PlanBuilder) buildAnalyzeIndex(as *ast.AnalyzeTableStmt, opts map[ast.A
 	if err != nil {
 		return nil, err
 	}
-	versionIsSame := b.analyzeVersionMatchesForPhysicalIDs(tblInfo, physicalIDs, version)
+	versionIsSame := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
 	if !versionIsSame {
 		b.appendAnalyzeVersionOverwriteWarning()
 	}
@@ -3239,7 +3230,7 @@ func (b *PlanBuilder) buildAnalyzeAllIndex(as *ast.AnalyzeTableStmt, opts map[as
 	if err != nil {
 		return nil, err
 	}
-	versionIsSame := b.analyzeVersionMatchesForPhysicalIDs(tblInfo, physicalIDs, version)
+	versionIsSame := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
 	if !versionIsSame {
 		b.appendAnalyzeVersionOverwriteWarning()
 	}

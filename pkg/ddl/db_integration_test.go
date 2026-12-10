@@ -2025,6 +2025,360 @@ func TestSqlFunctionsInGeneratedColumns(t *testing.T) {
 	})
 }
 
+func TestGeneratedColumnWeekMode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, mode := range []int{0, 3} {
+		t.Run(fmt.Sprintf("Mode%d", mode), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			other := testkit.NewTestKit(t, store)
+			for _, session := range []*testkit.TestKit{tk, other} {
+				session.MustExec("use test")
+			}
+			tk.MustExec(fmt.Sprintf("set default_week_format=%d", mode))
+			other.MustExec(fmt.Sprintf("set default_week_format=%d", 3-mode))
+			week := "1"
+			uniqueWeek := "0"
+			if mode == 3 {
+				week, uniqueWeek = "52", "53"
+			}
+
+			t.Run("UniqueCrossSession", func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				other := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				other.MustExec("use test")
+				tk.MustExec(fmt.Sprintf("set default_week_format=%d", mode))
+				other.MustExec(fmt.Sprintf("set default_week_format=%d", 3-mode))
+				tk.MustExec("drop table if exists t_unique")
+				tk.MustExec("create table t_unique(id int primary key, d date, w int as (week(d)) virtual, unique key uk_w(w))")
+				tk.MustExec("insert into t_unique(id,d) values (1,'2021-01-01')")
+				// Distinct primary keys ensure this checks the generated column's unique index.
+				other.MustGetErrCode("insert into t_unique(id,d) values (2,'2021-01-01')", errno.ErrDupEntry)
+				for _, session := range []*testkit.TestKit{tk, other} {
+					session.MustQuery("select count(*) from t_unique").Check(testkit.Rows("1"))
+					session.MustQuery("select * from t_unique where id=2").Check(testkit.Rows())
+					for _, hint := range []string{"ignore index(uk_w)", "force index(uk_w)"} {
+						session.MustQuery("select id,d,w from t_unique " + hint).Check(testkit.Rows("1 2021-01-01 " + uniqueWeek))
+					}
+					session.MustExec("admin check table t_unique")
+				}
+			})
+
+			tk.MustExec("drop table if exists t_week")
+			tk.MustExec("create table t_week(id int primary key, d date, w int as (week(d)), key idx_w(w))")
+			tk.MustExec("insert into t_week(id,d) values (1,'2023-01-01')")
+			for _, session := range []*testkit.TestKit{tk, other} {
+				for _, hint := range []string{"ignore index(idx_w)", "force index(idx_w)"} {
+					session.MustQuery("select id,d,w from t_week " + hint).Check(testkit.Rows("1 2023-01-01 " + week))
+				}
+				session.MustExec("admin check table t_week")
+			}
+			tbl := external.GetTableByName(t, tk, "test", "t_week")
+			require.Equal(t, fmt.Sprintf("week(`d`, %d)", mode), tbl.Meta().Columns[2].GeneratedExprString)
+			require.Contains(t, tk.MustQuery("show create table t_week").Rows()[0][1], fmt.Sprintf("week(`d`, %d)", mode))
+			other.MustExec("update t_week set d='2023-01-08' where id=1")
+			updatedWeek := "2"
+			if mode == 3 {
+				updatedWeek = "1"
+			}
+			for _, session := range []*testkit.TestKit{tk, other} {
+				session.MustQuery("select w from t_week ignore index(idx_w)").Check(testkit.Rows(updatedWeek))
+				session.MustQuery("select w from t_week force index(idx_w)").Check(testkit.Rows(updatedWeek))
+				session.MustExec("admin check table t_week")
+			}
+			other.MustExec("delete from t_week where id=1")
+			for _, session := range []*testkit.TestKit{tk, other} {
+				session.MustQuery("select * from t_week").Check(testkit.Rows())
+				session.MustExec("admin check table t_week")
+			}
+			// Ordinary WEEK calls retain their session-dependent behavior.
+			tk.MustQuery("select week('2023-01-01')").Check(testkit.Rows(week))
+		})
+	}
+	t.Run("DefinitionPaths", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, definition := range []string{
+			"create table t_paths(d date, w int as (week(d)))",
+			"alter table t_paths add column w int as (week(d))",
+			"alter table t_paths modify column w int as (week(d))",
+			"alter table t_paths change column w w int as (week(d))",
+		} {
+			tk.MustExec("drop table if exists t_paths")
+			tk.MustExec("set default_week_format=0")
+			if strings.Contains(definition, "add column") {
+				tk.MustExec("create table t_paths(d date)")
+			} else if strings.HasPrefix(definition, "alter") {
+				tk.MustExec("create table t_paths(d date, w int as (week(d)))")
+			}
+			tk.MustExec("set default_week_format=3")
+			tk.MustExec(definition)
+			tk.MustExec("insert into t_paths(d) values ('2023-01-01')")
+			tk.MustExec("set default_week_format=0")
+			tk.MustExec("alter table t_paths add index idx_w(w)")
+			tbl := external.GetTableByName(t, tk, "test", "t_paths")
+			require.Equal(t, "week(`d`, 3)", tbl.Meta().Columns[1].GeneratedExprString)
+			tk.MustQuery("select w from t_paths ignore index(idx_w)").Check(testkit.Rows("52"))
+			tk.MustQuery("select w from t_paths force index(idx_w)").Check(testkit.Rows("52"))
+			tk.MustExec("admin check table t_paths")
+		}
+	})
+
+	t.Run("LegacyUnchangedDefinitions", func(t *testing.T) {
+		for _, columnKind := range []string{"stored", "virtual, key idx_w(w)"} {
+			t.Run(columnKind, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set default_week_format=0")
+				tk.MustExec("drop table if exists t_legacy")
+				tk.MustExec("create table t_legacy(d date, w int as (week(d)) " + columnKind + ")")
+
+				// Simulate metadata written before omitted WEEK modes were persisted.
+				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				info := external.GetTableByName(t, tk, "test", "t_legacy").Meta().Clone()
+				info.Columns[1].GeneratedExprString = "week(`d`)"
+				require.NoError(t, kv.RunInNewTxn(context.Background(), store, true, func(_ context.Context, txn kv.Transaction) error {
+					return meta.NewMutator(txn).UpdateTable(db.ID, info)
+				}))
+				tk.MustExec("alter table t_legacy add column extra int") // Load the legacy metadata.
+				require.Equal(t, "week(`d`)", external.GetTableByName(t, tk, "test", "t_legacy").Meta().Columns[1].GeneratedExprString)
+				tk.MustExec("insert into t_legacy(d) values ('2023-01-01')")
+
+				storage := "virtual"
+				if columnKind == "stored" {
+					storage = "stored"
+				}
+				for _, change := range []struct{ definition, name string }{
+					{"modify column w", "w"},
+					{"change column w renamed", "renamed"},
+				} {
+					// An unchanged definition must not capture a new session's week mode.
+					tk.MustExec("set default_week_format=3")
+					tk.MustExec("alter table t_legacy " + change.definition + " int as (week(d)) " + storage + " comment 'preserved'")
+					require.NotContains(t, lastDDLJobQuery(tk), ", 3")
+					col := external.GetTableByName(t, tk, "test", "t_legacy").Meta().Columns[1]
+					require.Equal(t, "week(`d`)", col.GeneratedExprString)
+					require.Equal(t, "preserved", col.Comment)
+					tk.MustGetErrCode("alter table t_legacy modify column "+change.name+" int as (week(d,3)) "+storage, errno.ErrUnsupportedOnGeneratedColumn)
+					tk.MustGetErrCode("alter table t_legacy modify column "+change.name+" int as (week(d) + 1) "+storage, errno.ErrUnsupportedOnGeneratedColumn)
+
+					tk.MustExec("set default_week_format=0")
+					tk.MustQuery("select " + change.name + " from t_legacy").Check(testkit.Rows("1"))
+					if storage == "virtual" {
+						tk.MustQuery("select " + change.name + " from t_legacy ignore index(idx_w)").Check(testkit.Rows("1"))
+						tk.MustQuery("select " + change.name + " from t_legacy force index(idx_w)").Check(testkit.Rows("1"))
+					}
+					tk.MustExec("admin check table t_legacy")
+				}
+			})
+		}
+	})
+
+	t.Run("StoredNestedAndExplicitModes", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set default_week_format=3")
+		tk.MustExec("drop table if exists t_modes")
+		tk.MustExec("create table t_modes(d date, m int, s int as (week(d)) stored, n int as (abs(week(d)) + week(d)), w0 int as (week(d,0)), w3 int as (week(d,3)), wn int as (week(d,null)), wm int as (week(d,m)), we int as (week(d,abs(m))))")
+		tbl := external.GetTableByName(t, tk, "test", "t_modes")
+		for i, expr := range []string{"week(`d`, 3)", "abs(week(`d`, 3)) + week(`d`, 3)", "week(`d`, 0)", "week(`d`, 3)", "week(`d`, null)", "week(`d`, `m`)", "week(`d`, abs(`m`))"} {
+			require.Equal(t, expr, tbl.Meta().Columns[i+2].GeneratedExprString)
+		}
+		for _, mode := range []int{0, 3} {
+			tk.MustExec(fmt.Sprintf("set default_week_format=%d", mode))
+			tk.MustExec("insert into t_modes(d,m) values ('2023-01-01',3)")
+			tk.MustQuery("select distinct s,n,w0,w3,wn,wm,we from t_modes").Check(testkit.Rows("52 104 1 52 1 52 52"))
+		}
+	})
+}
+
+func TestGeneratedColumnWeekModeSessionVars(t *testing.T) {
+	original := config.GetGlobalConfig().Experimental.AllowsExpressionIndex
+	t.Cleanup(func() {
+		config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = original })
+	})
+	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = true })
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	checkJob := func(t *testing.T, query, mode string) {
+		t.Helper()
+		rows := tk.MustQuery("admin show ddl job queries limit 1").Rows()
+		jobID, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		var job *model.Job
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			job, err = meta.NewMutator(txn).GetHistoryDDLJob(jobID)
+			return err
+		}))
+		require.NotNil(t, job)
+		require.Equal(t, query, job.Query)
+		require.Equal(t, mode, job.SessionVars[vardef.DefaultWeekFormat])
+		if job.Type == model.ActionCreateTable {
+			require.Contains(t, job.SessionVars, vardef.TiDBScatterRegion)
+		}
+	}
+	t.Run("prepared statement reuse", func(t *testing.T) {
+		const query = "create table t(d date, w int as (week(d)))"
+		tk.MustExec("set default_week_format=0")
+		tk.MustExec("prepare week_ddl from '" + query + "'")
+		for _, mode := range []string{"3", "0"} {
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("set default_week_format=" + mode)
+			tk.MustExec("execute week_ddl")
+			checkJob(t, query, mode)
+			col := external.GetTableByName(t, tk, "test", "t").Meta().Columns[1]
+			require.Equal(t, "week(`d`, "+mode+")", col.GeneratedExprString)
+		}
+		tk.MustExec("deallocate prepare week_ddl")
+	})
+	for _, tc := range []struct {
+		name, setup, ddl string
+	}{
+		{"create virtual", "", "create table t(d date, w int as (week(d)), key idx(w))"},
+		{"create stored", "", "create table t(d date, w int as (week(d)) stored)"},
+		{"add", "create table t(d date)", "alter table t add column w int as (week(d))"},
+		{"modify", "create table t(d date, w int as (dayofmonth(d)))", "alter table t modify column w int as (week(d))"},
+		{"change", "create table t(d date, old_w int as (dayofmonth(d)))", "alter table t change column old_w w int as (week(d))"},
+		{"create expression index", "", "create table t(d date, key idx((week(d))))"},
+		{"add expression index", "create table t(d date)", "alter table t add index idx((week(d)))"},
+		{"standalone expression index", "create table t(d date)", "create index idx on t((week(d)))"},
+		{"multi schema", "create table t(d date)", "alter table t add column w int as (week(d)), add column explicit_w int as (week(d,0)), add index idx((week(d)))"},
+		{"comments", "", "CREATE TABLE t(d date, w int AS (WEEK(d /* ) */)), tag varchar(20) DEFAULT 'week(d)')"},
+	} {
+		for _, mode := range []string{"0", "3"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				tk.MustExec("drop table if exists t")
+				tk.MustExec("set default_week_format=" + mode)
+				if tc.setup != "" {
+					tk.MustExec(tc.setup)
+				}
+				tk.MustExec(tc.ddl)
+				checkJob(t, tc.ddl, mode)
+				for _, col := range external.GetTableByName(t, tk, "test", "t").Meta().Columns {
+					if !col.IsGenerated() {
+						continue
+					}
+					expectedMode := mode
+					if col.Name.L == "explicit_w" {
+						expectedMode = "0"
+					}
+					require.Equal(t, "week(`d`, "+expectedMode+")", col.GeneratedExprString)
+				}
+			})
+		}
+	}
+}
+
+func TestExpressionIndexWeekMode(t *testing.T) {
+	original := config.GetGlobalConfig().Experimental.AllowsExpressionIndex
+	t.Cleanup(func() {
+		config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = original })
+	})
+	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = false })
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	other := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	other.MustExec("use test")
+	tk.MustExec("drop table if exists t_expr, t_date_sub")
+	tk.MustGetErrCode("create table t_expr(d date, key idx_w((week(d))))", errno.ErrUnsupportedDDLOperation)
+	tk.MustExec("create table t_expr(d date)")
+	tk.MustGetErrCode("create index idx_w on t_expr((week(d)))", errno.ErrUnsupportedDDLOperation)
+	// The experimental gate applies to direct expression indexes, not generated-column indexes.
+	tk.MustExec("create table t_date_sub(d date, prev date as (date_sub(d, interval 1 day)), key idx_prev(prev))")
+	tk.MustExec("insert into t_date_sub(d) values ('2023-01-01')")
+	tk.MustQuery("select prev from t_date_sub force index(idx_prev)").Check(testkit.Rows("2022-12-31"))
+	tk.MustExec("admin check table t_date_sub")
+	config.UpdateGlobal(func(conf *config.Config) { conf.Experimental.AllowsExpressionIndex = true })
+	checkWeekIndexRange := func(session *testkit.TestKit, query string) {
+		plan := session.MustQuery("explain format='brief' " + query).Rows()
+		for _, row := range plan {
+			if strings.Contains(row[0].(string), "IndexRangeScan") &&
+				strings.Contains(row[3].(string), "index:idx_w(") &&
+				strings.Contains(row[4].(string), "range:[52,52]") {
+				return
+			}
+		}
+		require.Failf(t, "expected an equality range on idx_w", "query: %s, plan: %v", query, plan)
+	}
+
+	for _, definition := range []string{
+		"create table t_expr(id int primary key, d date, key idx_w((week(d))))",
+		"create index idx_w on t_expr((week(d)))",
+		"alter table t_expr add index idx_w((week(d)))",
+	} {
+		tk.MustExec("drop table t_expr")
+		tk.MustExec("set default_week_format=3")
+		if !strings.HasPrefix(definition, "create table") {
+			tk.MustExec("create table t_expr(id int primary key, d date)")
+			tk.MustExec("insert into t_expr values (1,'2023-01-01')")
+		}
+		tk.MustExec(definition)
+		if strings.HasPrefix(definition, "create table") {
+			tk.MustExec("insert into t_expr values (1,'2023-01-01')")
+		}
+		tbl := external.GetTableByName(t, tk, "test", "t_expr")
+		require.Len(t, tbl.Meta().Columns, 3)
+		require.True(t, tbl.Meta().Columns[2].Hidden)
+		require.Equal(t, "week(`d`, 3)", tbl.Meta().Columns[2].GeneratedExprString)
+		other.MustExec("set default_week_format=0")
+		other.MustExec("insert into t_expr values (2,'2023-01-01')")
+		for _, session := range []*testkit.TestKit{tk, other} {
+			checkWeekIndexRange(session, "select id from t_expr force index(idx_w) where week(d,3)=52 order by id")
+			session.MustQuery("select id from t_expr force index(idx_w) where week(d,3)=52 order by id").Check(testkit.Rows("1", "2"))
+			session.MustExec("admin check table t_expr")
+		}
+		other.MustExec("update t_expr set d='2023-01-08' where id=2")
+		for _, session := range []*testkit.TestKit{tk, other} {
+			checkWeekIndexRange(session, "select id from t_expr force index(idx_w) where week(d,3)=52")
+			session.MustQuery("select id from t_expr force index(idx_w) where week(d,3)=52").Check(testkit.Rows("1"))
+			session.MustExec("admin check table t_expr")
+		}
+	}
+
+	t.Run("LiteralCollation", func(t *testing.T) {
+		for _, weekExpr := range []string{"week(d,3)", "week(d)"} {
+			t.Run(weekExpr, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+				tk.MustExec("set default_week_format=3")
+				tk.MustExec("drop table if exists t_expr_collation")
+				tk.MustExec(fmt.Sprintf("create table t_expr_collation(id int primary key, d date, unique key uk((concat(%s, if(id=1, 'A', 'a')))))", weekExpr))
+				tk.MustExec("insert into t_expr_collation values (1,'2023-01-01')")
+				tk.MustGetErrCode("insert into t_expr_collation values (2,'2023-01-01')", errno.ErrDupEntry)
+				tbl := external.GetTableByName(t, tk, "test", "t_expr_collation")
+				require.Equal(t, "utf8mb4_general_ci", tbl.Meta().Columns[2].GetCollate())
+				tk.MustQuery("select id from t_expr_collation").Check(testkit.Rows("1"))
+				tk.MustExec("admin check table t_expr_collation")
+			})
+		}
+	})
+
+	t.Run("CastCollation", func(t *testing.T) {
+		for _, weekExpr := range []string{"week(d,3)", "week(d)"} {
+			for _, castExpr := range []string{"cast(if(id=1, 'A', 'a') as char)", "convert(if(id=1, 'A', 'a'), char)"} {
+				t.Run(weekExpr+castExpr, func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("set names utf8mb4 collate utf8mb4_general_ci")
+					tk.MustExec("set default_week_format=3")
+					tk.MustExec("drop table if exists t_expr_cast_collation")
+					tk.MustExec(fmt.Sprintf("create table t_expr_cast_collation(id int primary key, d date, unique key uk((concat(%s, %s))))", weekExpr, castExpr))
+					tk.MustExec("insert into t_expr_cast_collation values (1,'2023-01-01')")
+					tk.MustGetErrCode("insert into t_expr_cast_collation values (2,'2023-01-01')", errno.ErrDupEntry)
+					tbl := external.GetTableByName(t, tk, "test", "t_expr_cast_collation")
+					require.Equal(t, "utf8mb4_general_ci", tbl.Meta().Columns[2].GetCollate())
+					tk.MustQuery("select id from t_expr_cast_collation").Check(testkit.Rows("1"))
+					tk.MustExec("admin check table t_expr_cast_collation")
+				})
+			}
+		}
+	})
+}
+
 func TestSchemaNameAndTableNameInGeneratedExpr(t *testing.T) {
 	store := testkit.CreateMockStore(t, mockstore.WithDDLChecker())
 
