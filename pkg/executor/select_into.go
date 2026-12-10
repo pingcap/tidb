@@ -180,10 +180,15 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			et := typeInfo.EvalType()
 			isBit := typeInfo.GetType() == mysql.TypeBit
 			keepVectorLiteral := et == types.ETVectorFloat32 && optionalEnclosureStartsLineTerminator
-			// A bare N starts an enclosure, while an escaped N alone means NULL.
-			encloseBitNullMarker := isBit && encloseOpt && encloseByte == 'N' &&
-				len(s.FieldsEscapedBy) > 0 && !keepBitLiteral && escapeUnquoted &&
-				!optionalEnclosureStartsLineTerminator && bytes.Equal(row.GetBytes(j), []byte("N"))
+			// LOAD DATA treats an escaped N alone or an unquoted NULL as SQL NULL.
+			encloseBitNullMarker := false
+			if isBit && encloseOpt && encloseByte == 'N' &&
+				len(s.FieldsEscapedBy) > 0 && !keepBitLiteral && escapeUnquoted && !optionalEnclosureStartsLineTerminator {
+				switch string(row.GetBytes(j)) {
+				case "N", "NULL":
+					encloseBitNullMarker = true
+				}
+			}
 			s.enclosed = encloseFlag && (!encloseOpt || encloseBitNullMarker || (!keepVectorLiteral && s.considerEncloseOpt(et)))
 			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)

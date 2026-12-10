@@ -126,6 +126,19 @@ id	HEX(flags)
 6	4E
 7	41
 8	NULL
+CREATE TABLE bit_null_word (id INT PRIMARY KEY, flags BIT(32));
+INSERT INTO bit_null_word VALUES (1, x'4E554C4C'), (2, x'4E554C58'), (3, NULL);
+SELECT * FROM bit_null_word ORDER BY id INTO OUTFILE 'outfile_bit_null_word.txt'
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+TRUNCATE TABLE bit_null_word;
+LOAD DATA LOCAL INFILE 'outfile_bit_null_word.txt' INTO TABLE bit_null_word
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+SELECT id, HEX(flags) FROM bit_null_word ORDER BY id;
+id	HEX(flags)
+1	4E554C4C
+2	4E554C58
+3	NULL
+DROP TABLE bit_null_word;
 CREATE TABLE bit_enclosure (id INT AUTO_INCREMENT PRIMARY KEY, opt_flags BIT(16), required_flags BIT(24));
 INSERT INTO bit_enclosure (opt_flags, required_flags) VALUES (x'4130', x'413042'), (x'4100', x'410042');
 SELECT opt_flags FROM bit_enclosure WHERE id <= 2 ORDER BY id INTO OUTFILE 'outfile_bit_digit_optional.txt'
