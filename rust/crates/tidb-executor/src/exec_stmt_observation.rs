@@ -198,6 +198,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn session_phase_durations(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `StmtCtx.ResourceGroupName`.
     fn observed_resource_group(&self) -> String;
+    /// Borrowed variant of [`Self::observed_resource_group`] to avoid per-statement allocation.
+    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(self.observed_resource_group())
+    }
     /// The start timestamp of the transaction the statement ended, if it
     /// ended one.
     fn statement_ended_txn_start_ts(&self) -> Option<u64>;
@@ -226,6 +230,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn previous_summary_statement(&mut self) -> &mut Option<(String, String)>;
     /// The user the statement summary records.
     fn summary_user(&self) -> String;
+    /// Borrowed variant of [`Self::summary_user`] to avoid per-statement allocation.
+    fn summary_user_str(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(self.summary_user())
+    }
     /// The statement's published plan (Go `StmtCtx`'s plan fields).
     fn process_plan_info_cell(&self) -> Arc<Mutex<crate::ProcessPlanInfo>>;
 
@@ -738,24 +746,44 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         use crate::adapter::{
             decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind,
         };
-        let user = self.summary_user();
+        let summary_enabled = tidb_stmtsummary::v2::stmtsummary::enabled();
+        if !summary_enabled {
+            *self.previous_summary_statement() = None;
+            return;
+        }
+        let in_restricted_sql = self.session_vars().restricted_sql;
+        let summary_internal_enabled = tidb_stmtsummary::v2::stmtsummary::enabled_internal();
+        let user_cow = self.summary_user_str();
+        if (in_restricted_sql || user_cow.is_empty()) && !summary_internal_enabled {
+            *self.previous_summary_statement() = None;
+            return;
+        }
+        let stmt_kind = match observation.label.as_str() {
+            "Prepare" => SummaryStmtKind::Prepare,
+            "Commit" => SummaryStmtKind::Commit,
+            _ => SummaryStmtKind::Other,
+        };
+        if stmt_kind == SummaryStmtKind::Prepare {
+            return;
+        }
+        let user = user_cow.into_owned();
+        let prev_stmt_digest = if stmt_kind == SummaryStmtKind::Commit {
+            self.previous_summary_statement()
+                .as_ref()
+                .map_or_else(String::new, |(_, digest)| digest.clone())
+        } else {
+            String::new()
+        };
         let action = decide_summary_stmt(&SummaryGate {
             // Go `sessVars.InRestrictedSQL`: an internal session's statements
             // are internal. EXPLAIN EXPLORE has no runtime consumer here yet.
-            in_restricted_sql: self.session_vars().restricted_sql,
+            in_restricted_sql,
             user_name: user.clone(),
             in_explain_explore: false,
-            summary_enabled: tidb_stmtsummary::v2::stmtsummary::enabled(),
-            summary_internal_enabled: tidb_stmtsummary::v2::stmtsummary::enabled_internal(),
-            stmt_kind: match observation.label.as_str() {
-                "Prepare" => SummaryStmtKind::Prepare,
-                "Commit" => SummaryStmtKind::Commit,
-                _ => SummaryStmtKind::Other,
-            },
-            prev_stmt_digest: self
-                .previous_summary_statement()
-                .as_ref()
-                .map_or_else(String::new, |(_, digest)| digest.clone()),
+            summary_enabled,
+            summary_internal_enabled,
+            stmt_kind,
+            prev_stmt_digest,
         });
         let (internal, attributed_prev_digest) = match action {
             SummaryAction::ClearPrevDigestAndSkip => {

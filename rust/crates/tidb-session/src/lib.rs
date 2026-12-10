@@ -478,9 +478,9 @@ pub struct Session {
     /// The chunk an executor took from `chunk_alloc` for the connection to
     /// write the statement's result through (Go `ExplainExec`'s record set).
     result_write_chunk: std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>,
-    /// Go `session.commitWaitGroup` (`GetCommitWaitGroup`): the background
-    /// secondary-commit goroutines of this session's transactions.
-    commit_wait_group: std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
+    /// Go `session.commitWaitGroup` (`GetCommitWaitGroup`) plus pre-built
+    /// transaction lifecycle and `last_txn_info` hooks reused across statements.
+    commit_wait_group: SessionCommitWaitState,
     /// Whether a connection writes this session's results (Go `clientConn`'s
     /// `writeChunks`); an in-process caller reads them unpooled, as Go's
     /// testkit `rs.NewChunk(nil)` does.
@@ -1135,6 +1135,13 @@ pub struct Session {
 use tidb_sessmgr::normalize_statement_digest;
 use tidb_sessmgr as process;
 
+struct SessionCommitWaitState {
+    group: std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
+    lifecycle_hooks:
+        tidb_store_driver_txn::session_commit_protocol::BackgroundGoroutineLifecycleHooks,
+    commit_hook: tidb_store_driver_txn::session_commit_protocol::CommitHook,
+}
+
 impl Session {
     /// Builds the Go `createSessionWithOpt` state over an already selected
     /// infoschema. Cluster bootstrap is owned by the store/domain, not by each
@@ -1147,13 +1154,35 @@ impl Session {
         tidb_planner::init();
         let plan_cache_invalidation = catalog.plan_cache_invalidation();
         let stats_handle = catalog.stats_handle();
+        let mut vars = SessionVars::new();
+        vars.swap_globals(Some(std::sync::Arc::new(GlobalSysvars::new())));
+        let commit_wait_group = {
+            let group: std::sync::Arc<tidb_goruntime::wait_group::WaitGroup> =
+                std::sync::Arc::default();
+            let lifecycle_hooks =
+                tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::lifecycle_hooks_for_wait_group(
+                    &group,
+                );
+            let last_txn_info = vars.last_txn_info.clone();
+            let commit_hook =
+                tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(
+                    move |info, _| {
+                        last_txn_info.set(info);
+                    },
+                ));
+            SessionCommitWaitState {
+                group,
+                lifecycle_hooks,
+                commit_hook,
+            }
+        };
         Session {
             chunk_alloc: tidb_chunk::alloc::ChunkAllocator::new(),
             use_chunk_alloc: std::sync::Arc::default(),
             statement_chunk_pool: std::sync::Arc::default(),
             chunk_pool_valid: std::sync::Arc::default(),
             result_write_chunk: std::sync::Arc::default(),
-            commit_wait_group: std::sync::Arc::default(),
+            commit_wait_group,
             connection_writes_results: false,
             chunk_alloc_failed: false,
             nested_chunk_alloc: false,
@@ -1207,11 +1236,7 @@ impl Session {
             // Go `createSession`: `s.sessionVars.GlobalVarsAccessor = s`,
             // the node's accessor over its domain; a factory attaches its
             // shared one (`attach_globals`).
-            vars: {
-                let mut vars = SessionVars::new();
-                vars.swap_globals(Some(std::sync::Arc::new(GlobalSysvars::new())));
-                vars
-            },
+            vars,
             global_config_syncer: None,
             stmt_hints: tidb_hint::StmtHints::default(),
             exec_stmt: None,
@@ -1888,10 +1913,13 @@ impl Session {
     /// Go's `kv.CommitHook` (`sessiontxn/isolation/base.go:531`):
     /// `func(info string, _ error) { sessVars.LastTxnInfo = info }`.
     pub(crate) fn commit_hook(&self) -> tidb_store_driver_txn::session_commit_protocol::CommitHook {
-        let last_txn_info = self.vars.last_txn_info.clone();
-        tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(move |info, _| {
-            last_txn_info.set(info);
-        }))
+        self.commit_wait_group.commit_hook.clone()
+    }
+
+    pub(crate) fn commit_lifecycle_hooks(
+        &self,
+    ) -> tidb_store_driver_txn::session_commit_protocol::BackgroundGoroutineLifecycleHooks {
+        self.commit_wait_group.lifecycle_hooks.clone()
     }
 
     /// [`Self::set_last_txn_info_started`] for the store transaction a server
@@ -2387,20 +2415,20 @@ impl Session {
         }
     }
 
-    pub fn refresh_process_status(&self) {
-        {
-            let mut cell = self
-                .process_plan_info
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(source) = cell.brief_plan_source.take() {
-                cell.brief_binary_plan = (source.0)();
-            }
+    fn materialize_brief_binary_plan_if_pending(&self) {
+        let mut cell = self
+            .process_plan_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(source) = cell.brief_plan_source.take() {
+            cell.brief_binary_plan = (source.0)();
         }
+    }
+
+    pub fn refresh_process_status(&self) {
+        self.materialize_brief_binary_plan_if_pending();
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_finished(guard.id(), &self.vars.current_db, &self.server_status_2_str());
+            guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static());
         }
     }
 
@@ -3258,7 +3286,7 @@ impl Session {
     /// secondary lock cleanup background goroutines.
     #[must_use]
     pub fn commit_wait_group(&self) -> &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup> {
-        &self.commit_wait_group
+        &self.commit_wait_group.group
     }
 
     /// The chunk an executor of the current statement took for its result's
@@ -3692,15 +3720,10 @@ impl Session {
             self.reset_mpp_query_info();
         }
         self.publish_statement_status(result);
-        if let Some(guard) = &self.process {
-            let affected_rows = match result {
-                Ok(StatementCompletion::Affected(count)) => *count,
-                _ => 0,
-            };
-            guard
-                .registry()
-                .statement_affected_rows(guard.id(), affected_rows);
-        }
+        let affected_rows = match result {
+            Ok(StatementCompletion::Affected(count)) => *count,
+            _ => 0,
+        };
         if let Some(collector) = &self.session_index_usage_collector {
             collector
                 .lock()
@@ -3709,7 +3732,16 @@ impl Session {
         }
         if self.routed_statement_observation_depth == 0 {
             self.mark_planless_statement(result.is_ok());
-            self.refresh_process_status();
+            self.materialize_brief_binary_plan_if_pending();
+            if let Some(guard) = &self.process {
+                guard.statement_finished_with_affected_rows(
+                    affected_rows,
+                    &self.vars.current_db,
+                    self.server_status_2_str_static(),
+                );
+            }
+        } else if let Some(guard) = &self.process {
+            guard.statement_affected_rows(affected_rows);
         }
         let mut error_row = None;
         if let Err(error) = &result {

@@ -276,13 +276,17 @@ fn run_discovering_temporary_overlay<T>(
 /// Go `serverStatus2Str` over the two status bits this tier owns, in Go's
 /// `ascServerStatus` order.
 #[must_use]
-pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
+pub(crate) const fn server_status_2_str_static(in_trans: bool, autocommit: bool) -> &'static str {
     match (in_trans, autocommit) {
-        (true, true) => "in transaction; autocommit".to_owned(),
-        (true, false) => "in transaction".to_owned(),
-        (false, true) => "autocommit".to_owned(),
-        (false, false) => String::new(),
+        (true, true) => "in transaction; autocommit",
+        (true, false) => "in transaction",
+        (false, true) => "autocommit",
+        (false, false) => "",
     }
+}
+
+pub(crate) fn server_status_2_str(in_trans: bool, autocommit: bool) -> String {
+    server_status_2_str_static(in_trans, autocommit).to_owned()
 }
 
 impl Session {
@@ -1294,8 +1298,13 @@ impl Session {
     /// The typed autocommit state and transaction presence are the two status
     /// bits this tier owns, in the same order as Go's `ascServerStatus`.
     #[must_use]
+    pub(crate) fn server_status_2_str_static(&self) -> &'static str {
+        server_status_2_str_static(self.server_status_in_trans(), self.is_autocommit())
+    }
+
+    #[must_use]
     pub fn server_status_2_str(&self) -> String {
-        server_status_2_str(self.server_status_in_trans(), self.is_autocommit())
+        self.server_status_2_str_static().to_owned()
     }
 
     /// Go `ServerStatusInTrans` as it will read once the statement's executor

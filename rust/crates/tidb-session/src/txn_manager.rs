@@ -522,7 +522,7 @@ impl TxnManager {
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_kill_signal(session.kv_kill_signal())
-            .with_commit_wait_group(session.commit_wait_group())
+            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
             .with_commit_hook(session.commit_hook())
     }
 
@@ -727,7 +727,7 @@ impl TxnManager {
             .with_guarantee_linearizability(session.guarantee_linearizability())
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
             .with_kill_signal(session.kv_kill_signal())
-            .with_commit_wait_group(session.commit_wait_group())
+            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
             .with_commit_hook(session.commit_hook())
     }
 
