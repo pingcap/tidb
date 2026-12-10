@@ -99,7 +99,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 resource_control_access_location: crate::kv::AccessLocationType::Unknown,
                 predicted_read_bytes: 0,
                 ru_details: None,
-                store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                store_token_count: None,
                 store_token_store_id: 0,
                 region_request_runtime_stats: None,
                 logical_peer_id: None,
@@ -117,6 +117,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 resource_control: None,
                 response_codec,
                 v1_response_codec,
+                last_dispatched_target: None,
             },
             keyspace_name: None,
             rpc_interceptor: None,
@@ -1221,7 +1222,7 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     plan.request_stale_read = store.stale_read;
     plan.request_replica_read = store.is_replica_read();
     plan.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
-    plan.store_token_count = store.store_token_count;
+    plan.store_token_count = Some(store.store_token_count);
     if store.busy_threshold_disabled {
         plan.replica_selector_state.disable_busy_threshold();
     }

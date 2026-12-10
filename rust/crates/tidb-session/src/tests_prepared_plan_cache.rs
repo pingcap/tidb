@@ -632,9 +632,10 @@ fn disabling_the_cache_disables_retained_point_execution() {
     }
 }
 
-/// DDL between two executes is a MISS: the schema version is in Go's cache
-/// key (`NewPlanCacheKey`), which is what keeps a cached plan from reading a
-/// dropped column.
+/// DDL on the statement's table between two executes is a MISS: its
+/// revision is in Go's cache key (`NewPlanCacheKey`), which keeps a cached
+/// plan from reading a dropped column; at repeatable read an unrelated DDL
+/// is not (40c5806c3f6).
 #[test]
 fn ddl_between_executes_invalidates() {
     let mut session = Session::new();
@@ -646,11 +647,12 @@ fn ddl_between_executes_invalidates() {
     session.run("EXECUTE s USING @a").unwrap();
     session.run("CREATE TABLE other (x int)").unwrap();
     session.run("EXECUTE s USING @a").unwrap();
-    assert_eq!(
-        cache_flag(&mut session),
-        "0",
-        "any DDL moves the schema version"
-    );
+    // Go master 40c5806c3f6: at repeatable read a read-only statement keys
+    // its entry by its tables' revisions, so an unrelated DDL keeps it.
+    assert_eq!(cache_flag(&mut session), "1", "an unrelated DDL keeps the plan");
+    session.run("ALTER TABLE t ADD INDEX ia (a)").unwrap();
+    session.run("EXECUTE s USING @a").unwrap();
+    assert_eq!(cache_flag(&mut session), "0", "a DDL on the statement's table invalidates");
     session.run("EXECUTE s USING @a").unwrap();
     assert_eq!(
         cache_flag(&mut session),
@@ -1471,6 +1473,74 @@ fn held_prepared_execution_reuses_published_digest() {
         tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()),
         1,
         "an ordinary statement still derives its process digest exactly once"
+    );
+}
+
+#[test]
+fn prepared_execute_reuses_prepare_time_normalized_sql_and_digest() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE digest_zero (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    session
+        .run("INSERT INTO digest_zero VALUES (1, 10), (2, 20)")
+        .unwrap();
+
+    let sel = crate::tests_support::prepare_binary(
+        &mut session,
+        "SELECT v FROM digest_zero WHERE id=?",
+    );
+    let upd = crate::tests_support::prepare_binary(
+        &mut session,
+        "UPDATE digest_zero SET v=? WHERE id=?",
+    );
+
+    // Warm plan cache
+    assert!(matches!(
+        crate::tests_support::execute_binary(&mut session, &sel, &[1]),
+        crate::StmtOutput::Rows { .. }
+    ));
+    assert_eq!(
+        crate::tests_support::execute_binary(&mut session, &upd, &[11, 1]),
+        crate::StmtOutput::Affected(1)
+    );
+
+    // Subsequent binary EXECUTE (both SELECT and DML) must reuse PREPARE-time
+    // NormalizedSQL and SQLDigest with zero normalizer calls.
+    tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.set(0));
+    assert!(matches!(
+        crate::tests_support::execute_binary(&mut session, &sel, &[2]),
+        crate::StmtOutput::Rows { .. }
+    ));
+    assert_eq!(
+        tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()),
+        0,
+        "binary prepared SELECT EXECUTE must not re-normalize SQL"
+    );
+
+    tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.set(0));
+    assert_eq!(
+        crate::tests_support::execute_binary(&mut session, &upd, &[22, 2]),
+        crate::StmtOutput::Affected(1)
+    );
+    assert_eq!(
+        tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()),
+        0,
+        "binary prepared DML EXECUTE must not re-normalize SQL"
+    );
+
+    // Text EXECUTE normalizes only the outer EXECUTE text once, not the
+    // prepared statement body a second time when retargeting observation.
+    session
+        .run("PREPARE p_zero FROM 'SELECT v FROM digest_zero WHERE id=?'")
+        .unwrap();
+    session.run("SET @id = 1").unwrap();
+    tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.set(0));
+    session.run("EXECUTE p_zero USING @id").unwrap();
+    assert_eq!(
+        tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()),
+        1,
+        "text EXECUTE must reuse PREPARE-time normalized SQL when retargeting"
     );
 }
 

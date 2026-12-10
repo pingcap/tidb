@@ -429,10 +429,24 @@ impl Config {
                 "external-workload can only be configured when deploy-mode is starter".into(),
             ));
         }
+        if is_defined(&table, &["starter-params", "bootstrap-file"])
+            && !self.starter_params.bootstrap_file.is_empty()
+            && self.deploy_mode != Mode::Starter
+        {
+            return Err(LoadError::Other(
+                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
+            ));
+        }
         if self.deploy_mode == Mode::Starter
             && !is_defined(&table, &["standby", "enable-zero-backend"])
         {
             self.standby.enable_zero_backend = true;
+        }
+        if self.deploy_mode == Mode::Starter
+            && !is_defined(&table, &["starter-params", "max-import-data-size"])
+        {
+            self.starter_params.max_import_data_size =
+                tidb_config_configtypes::ByteSize(super::config::DEF_STARTER_MAX_IMPORT_DATA_SIZE);
         }
         if self.token_limit == 0 {
             self.token_limit = 1000;
@@ -1009,7 +1023,7 @@ error-msg-extension = [
     // Go TestConfigExample.
     #[test]
     fn test_config_example() {
-        const SAMPLE: &str = include_str!("../../../../../pkg/config/config.toml.example");
+        const SAMPLE: &str = include_str!("../../testdata/config.toml.example");
 
         fn check_keys(value: &toml::Value) {
             match value {

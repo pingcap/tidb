@@ -91,7 +91,7 @@ pub(crate) struct TxnCtx {
     /// Go `TxnCtx.IsStaleness`: a staleness provider's transaction (`AS OF`,
     /// `READ ONLY AS OF`, `tidb_read_staleness`, `tidb_txn_read_ts`), not a
     /// `tidb_snapshot` read.
-    is_staleness: bool,
+    pub(crate) is_staleness: bool,
 }
 
 impl TxnCtx {
@@ -360,6 +360,11 @@ impl Session {
             self.statement_ended_txn_start_ts =
                 Some(u64::try_from(self.vars.current_tso.value()).unwrap_or(0));
         }
+    }
+
+    /// Go `TxnCtx.StartTS` of the transaction now ending.
+    pub(crate) fn txn_ctx_start_ts(&self) -> u64 {
+        u64::try_from(self.vars.current_tso.value()).unwrap_or(0)
     }
 
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.

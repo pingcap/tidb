@@ -16,12 +16,12 @@
 
 use super::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     // ---- predicates ----
 
     pub(crate) fn parse_predicate(&mut self, left: Expr, not: bool) -> PResult<Expr> {
         if self.is_kw("IN") {
-            self.bump();
+            self.advance();
             // `IN (SELECT ...)` / `IN (WITH ... SELECT ...)` is a
             // subquery; otherwise a value list — see the `"(" =>` prefix
             // arm's own doc (this crate's other widened lookahead) for
@@ -33,7 +33,7 @@ impl Parser {
             // its own `parse_query_subquery` path for the same set-operation
             // shape; scalar and `ANY`/`ALL` remain `SelectStmt`-only here.
             if self.is_op("(") && self.is_query_start_at(1) {
-                self.bump(); // (
+                self.advance(); // (
                 let start = self.peek().offset;
                 let subquery = if self.is_kw("WITH") {
                     self.parse_with_select()?
@@ -56,7 +56,7 @@ impl Parser {
             self.expect_op("(")?;
             let mut list = vec![self.parse_expr(prec::NONE)?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 list.push(self.parse_expr(prec::NONE)?);
             }
             self.expect_op(")")?;
@@ -67,7 +67,7 @@ impl Parser {
             })
         } else if self.is_kw("LIKE") || self.is_kw("ILIKE") {
             let ilike = self.is_kw("ILIKE");
-            self.bump();
+            self.advance();
             // The pattern is a `SimpleExpr`, NOT a `bit_expr` — the source
             // production is `BitExpr LikeOrNotOp SimpleExpr
             // LikeEscapeOpt`, and `pkg/parser/expr_parser.go`'s
@@ -86,7 +86,7 @@ impl Parser {
                 escape,
             })
         } else if self.is_kw("REGEXP") || self.is_kw("RLIKE") {
-            self.bump();
+            self.advance();
             // Same `SimpleExpr` pattern precedence as `LIKE` above:
             // `pkg/parser/expr_parser.go`'s `parseRegexpExpr` is
             // `parseExpression(precUnary)` under the note "yacc: BitExpr
@@ -98,7 +98,7 @@ impl Parser {
                 not,
             })
         } else if self.is_kw("BETWEEN") {
-            self.bump();
+            self.advance();
             let low = self.parse_expr(prec::PREDICATE + 1)?;
             self.expect_kw("AND")?;
             let high = self.parse_expr(prec::PREDICATE)?;
@@ -125,7 +125,7 @@ impl Parser {
         if !self.is_kw("ESCAPE") {
             return Ok(None);
         }
-        self.bump();
+        self.advance();
         if self.peek().kind != TokenKind::Str {
             return Err(self.err_here("expected a string literal after ESCAPE"));
         }
@@ -148,22 +148,22 @@ impl Parser {
         self.expect_kw("IS")?;
         let not = self.is_kw("NOT");
         if not {
-            self.bump();
+            self.advance();
         }
         let (target, chainable) = if self.is_kw("NULL") {
-            self.bump();
+            self.advance();
             (IsTarget::Null, true)
         } else if self.is_kw("TRUE") {
-            self.bump();
+            self.advance();
             (IsTarget::True, false)
         } else if self.is_kw("FALSE") {
-            self.bump();
+            self.advance();
             (IsTarget::False, false)
         } else if self.is_kw("UNKNOWN") {
             // `IS [NOT] UNKNOWN` is the same node as `IS [NOT] NULL` in the Go
             // AST (IsNullExpr), and restores as NULL — but it still does not
             // chain (Go `expr_parser.go:738`).
-            self.bump();
+            self.advance();
             (IsTarget::Null, false)
         } else {
             return Err(self.err_here("expected NULL / TRUE / FALSE / UNKNOWN after IS"));

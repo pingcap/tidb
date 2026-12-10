@@ -133,6 +133,22 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         super::materialized_view::check_base_table_materialized_view_dependency_constraints(&stored, op)
             .map_err(DdlPlanError::from_mysql_error)?;
     }
+    // Go `AlterTablePartitioning`.
+    if matches!(action, tidb_ast::AlterPartitionAction::Repartition(_))
+        && tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+            &schema.go_to_lower(),
+            stored.name.lowercase(),
+        )
+    {
+        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
+            format!(
+                "Change system table '{}.{}' to partitioned table",
+                schema.go_to_lower(),
+                stored.name.lowercase()
+            )
+            .into(),
+        ])));
+    }
     let kv = tidb_ddl_build::partition_ddl::PartitionedTable::new(&stored)
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
     let ctx = context.metabuild_context();
@@ -569,6 +585,16 @@ pub(super) fn on_reorganize_partition(
     let schema = active.job.schema_name.to_string();
     match active.job.schema_state {
         SchemaState::NONE => {
+            // Go master (74567244061): the rules can change after the SQL
+            // node checked them for the new key.
+            if active.job.type_ == ActionType::ACTION_ALTER_TABLE_PARTITIONING {
+                let mut new_info = info.clone_like_go();
+                new_info.partition = Some(GoShared::new(part_info.clone_like_go()));
+                tidb_ddl_build::storage_class_interval::check_storage_class_rules_for_new_partition_key(
+                    &info, &new_info,
+                )
+                .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+            }
             if info.affinity.is_some() {
                 return Err(cancel_ddl_job(
                     active,
@@ -693,6 +719,7 @@ pub(super) fn on_reorganize_partition(
                     &info,
                     &adding_ids,
                     crate::pre_split::SCATTER_TABLE,
+                    &crate::pre_split::system_session_zone(),
                 );
             }
             if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
@@ -949,6 +976,9 @@ pub(super) fn on_reorganize_partition(
                 }
                 meta.auto_ids(database_id, info.id).put(auto_ids).map_err(meta_error)?;
                 meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
+                drop(meta);
+                // Go master `updateMaskingPolicyTableID` (ff28966df44).
+                super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
             }
             // The bundles of the final partitions.
             let bundles =
@@ -1059,11 +1089,14 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
     let changed = changed_indexes(&partition);
     match phase {
         PartitionReorgPhase::CopyRows => (ids(&partition.dropping_definitions), Vec::new()),
-        // Every index but the replaced ones (`DDLChangedIndex` false).
+        // Every index but the replaced ones (`DDLChangedIndex` false) and a
+        // clustered PRIMARY KEY: "A clustered PRIMARY KEY has no index KV of
+        // its own, the record written by the data copy phase is the index."
         PartitionReorgPhase::AddingIndexes => (
             ids(&partition.adding_definitions),
             info.indices
                 .iter_deref()
+                .filter(|index| !(index.read().primary && info.has_clustered_index()))
                 .map(|index| index.read().id)
                 .filter(|id| changed.get(id) != Some(&false))
                 .collect(),
@@ -1082,7 +1115,9 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
                     .iter_deref()
                     .filter(|index| {
                         let index = index.read();
-                        index.global && index.state == SchemaState::WRITE_REORGANIZATION
+                        !(index.primary && info.has_clustered_index())
+                            && index.global
+                            && index.state == SchemaState::WRITE_REORGANIZATION
                     })
                     .map(|index| index.read().id)
                     .collect(),
@@ -1345,6 +1380,7 @@ fn rollback_reorganize_partition_with_err(
     let database_id = active.job.schema_id;
     let write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
     active.job.state = JobState::ROLLINGBACK;
+    super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,

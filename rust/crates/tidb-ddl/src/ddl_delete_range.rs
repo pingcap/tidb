@@ -25,9 +25,13 @@ use tidb_model::{ActionType, Job, JobState};
 
 use tidb_ddl_build::plan_error::DdlPlanError;
 
-/// Go `batchInsertDeleteRangeSize`: drop schema records its tables in
-/// batches of this many.
-const BATCH_INSERT_DELETE_RANGE_SIZE: usize = 256;
+/// Go `batchInsertDeleteRangeSize` (`defaultBatchInsertDeleteRangeSize`,
+/// aa35ae3bb3d): drop schema records its tables in batches of this many.
+/// Every batch is a statement and a transaction of its own, so small
+/// batches make dropping a schema with many tables or partitions slow.
+/// Dropping a table already inserts all its partitions, up to 8192, in one
+/// statement.
+const BATCH_INSERT_DELETE_RANGE_SIZE: usize = 8192;
 
 /// Go `insertDeleteRangeSQLPrefix`.
 const INSERT_DELETE_RANGE_SQL_PREFIX: &str = "INSERT IGNORE INTO mysql.gc_delete_range VALUES ";

@@ -107,6 +107,11 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
     /// The join's equalities over the left-then-right row, one per hash key
     /// (Go `OuterHashKeys` / `InnerHashKeys`).
     pub equalities: Vec<Expression>,
+    /// Each hash key column's own flag word, (left, right) in `equalities`
+    /// order: Go `buildIndexLookUpJoin` hashes with the join KEY's type flags
+    /// (`SetFlag(col.RetType.GetFlag())`), so an ENUM compared with an int
+    /// hashes as its number (`EnumSetAsIntFlag`).
+    pub hash_key_flags: Vec<(u64, u64)>,
     /// The left child's width in that row.
     pub left_width: usize,
     pub joiner: Box<dyn Joiner>,
@@ -140,6 +145,8 @@ pub(super) struct IndexLookUpJoinParts<C: Columns> {
     pub(super) worker_ranges_bytes: i64,
     pub(super) runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
     pub(super) stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
+    /// [`IndexLookUpJoinBuild::hash_key_flags`].
+    pub(super) hash_key_flags: Vec<(u64, u64)>,
 }
 
 impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
@@ -151,6 +158,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             outer,
             plan,
             equalities,
+            hash_key_flags,
             left_width,
             joiner,
             is_outer_join,
@@ -169,6 +177,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             return Err(ExecError::unsupported(
                 "an index lookup join key has no comparable encoding",
             ));
+        }
+        if hash_key_flags.len() != equalities.len() {
+            return Err(ExecError::internal("an index lookup join hash key has no type flags"));
         }
         let tracker = memory.operator_tracker(meta.id());
         let stats = runtime_stats
@@ -214,6 +225,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             worker_ranges_bytes,
             runtime_stats,
             stats,
+            hash_key_flags,
         })
     }
 }
@@ -260,6 +272,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
     }
 
     /// Sets Go `AdaptiveLimitController`.
+    /// Go `IndexLookUpJoin.AdaptiveLimitController != nil`.
+    pub fn has_adaptive_limit_controller(&self) -> bool {
+        self.adaptive_limit_controller.is_some()
+    }
+
     pub fn set_adaptive_limit_controller(&mut self, controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>) {
         self.adaptive_limit_controller = Some(controller);
     }
@@ -397,11 +414,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             finished: Arc::clone(&self.finished),
         };
         let span = tidb_tracing::current_span();
-        let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
         self.outer_worker = Some(
             tidb_goruntime::goroutine::go(move || {
                     let _span = tidb_tracing::with_thread_span(span);
-                    let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
                     outer.run(child.as_mut(), &inner_tx, &result_tx);
                     child
                 })
@@ -426,11 +441,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             let ctx = inner_ctx.clone();
             let finished = Arc::clone(&self.finished);
             let span = tidb_tracing::current_span();
-            let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
             self.inner_workers.push(
                 tidb_goruntime::goroutine::go(move || {
                         let _span = tidb_tracing::with_thread_span(span);
-                        let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
                         inner_worker_run(&shared, &source, &finished, &ctx, &inner_rx);
                     })
                     .map_err(|error| ExecError::internal(format!("index lookup join inner worker: {error}")))?,
@@ -648,6 +661,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         self.shared.inner_opened.store(false, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         self.prepared = false;
+        // Go `Open`: `e.Joiner.resetJoinedRows(e.RuntimeStats() != nil)`.
+        self.joiner.reset_joined_rows(self.runtime_stats.is_some());
         Ok(())
     }
 
@@ -693,9 +708,17 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         } else {
             Ok(())
         };
-        if let Some(child) = self.outer_child.as_mut() {
-            child.close()?;
-        }
+        let child_closed = match self.outer_child.as_mut() {
+            Some(child) => child.close(),
+            None => Ok(()),
+        };
+        // Go `Close`'s first deferred call, which runs last.
+        let (source, plan_id) = self
+            .runtime_stats
+            .as_ref()
+            .map_or((None, 0), |(source, plan_id)| (Some(source.as_ref()), *plan_id));
+        self.joiner.register_joined_rows(source, plan_id);
+        child_closed?;
         closed
     }
 

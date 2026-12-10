@@ -172,6 +172,8 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             low_resolution_tso: false,
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
+            disable_txn_file: false,
+            txn_file_min_mutation_size: 0,
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,

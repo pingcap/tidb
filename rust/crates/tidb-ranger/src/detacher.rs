@@ -635,6 +635,38 @@ pub fn extract_eq_and_in_condition<'a>(
 }
 
 /// Extract the equality prefix using the current statement's constant evaluator.
+enum BoxedExprRef<'a> {
+    Borrowed(&'a Expression),
+    Owned(Box<Expression>),
+}
+
+impl<'a> BoxedExprRef<'a> {
+    #[inline]
+    fn as_ref(&self) -> &Expression {
+        match self {
+            Self::Borrowed(expr) => expr,
+            Self::Owned(expr) => expr,
+        }
+    }
+
+    #[inline]
+    fn to_cow(&self) -> Cow<'a, Expression> {
+        match self {
+            Self::Borrowed(expr) => Cow::Borrowed(expr),
+            Self::Owned(expr) => Cow::Owned((**expr).clone()),
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> Expression {
+        match self {
+            Self::Borrowed(expr) => expr.clone(),
+            Self::Owned(expr) => *expr,
+        }
+    }
+}
+
+/// Extracts EQ and IN conditions over `cols`, borrowing expressions from `conditions` without cloning.
 pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     conditions: &'a [C],
     cols: &[tidb_expr::column::Column],
@@ -643,7 +675,11 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     eval_expression: &ExpressionEvaluator<'_>,
 ) -> EqAndInExtraction<'a> {
     let mut builder = Builder::new(eval_expression);
-    let mut accesses: Vec<Option<Expression>> = vec![None; cols.len()];
+    // Go keeps the original expression pointer until intersection synthesizes
+    // an EQ/IN. Boxing the rare Owned variant keeps `Option<BoxedExprRef>` at
+    // 16 bytes instead of `size_of::<Expression>()` per column slot.
+    let mut accesses: Vec<Option<BoxedExprRef<'a>>> = Vec::with_capacity(cols.len());
+    accesses.resize_with(cols.len(), || None);
     let mut points: Vec<Vec<Point>> = vec![Vec::new(); cols.len()];
     let mut merged: Vec<bool> = vec![false; cols.len()];
     let mut new_conditions = Vec::with_capacity(conditions.len());
@@ -662,20 +698,26 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         let offset = offset as usize;
         if accesses[offset].is_none() {
-            accesses[offset] = Some(cond.borrow().clone());
+            accesses[offset] = Some(BoxedExprRef::Borrowed(cond.borrow()));
             continue;
         }
         // Multiple eq/in for one column: intersect their points.
-        let col_type = cols[offset].ret_type.clone().unwrap_or_else(|| {
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-        });
-        let new_tp = super::ranger::new_field_type(&col_type);
+        let default_col_type;
+        let col_type = match cols[offset].ret_type.as_ref() {
+            Some(ft) => ft,
+            None => {
+                default_col_type =
+                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+                &default_col_type
+            }
+        };
+        let new_tp = super::ranger::new_field_type(col_type);
         let collator = col_type.collation();
         if !merged[offset] {
             merged[offset] = true;
             // Original values kept: no prefix cut, no sort key.
             points[offset] = builder.build(
-                accesses[offset].as_ref().expect("set above"),
+                accesses[offset].as_ref().expect("set above").as_ref(),
                 &new_tp,
                 UNSPECIFIED_LENGTH,
                 false,
@@ -700,11 +742,9 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
     let mut parameters_overwritten = false;
     for i in 0..cols.len() {
         if !merged[i] {
-            // Taken rather than cloned: the two arms that reject the access
-            // drop it, and only the surviving arm needs a second copy.
             if let Some(access) = accesses[i].take() {
-                if all_eq_or_in(&access) {
-                    column_values[i] = extract_value_info(&access);
+                if all_eq_or_in(access.as_ref()) {
+                    column_values[i] = extract_value_info(access.as_ref());
                     // Go drops a NULL-valued access UNCONDITIONALLY (the
                     // detacher's first-column walk re-detaches it under the
                     // checker, where the prefix and single-scan rules
@@ -714,7 +754,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
                         .and_then(|info| info.value.as_ref())
                         .is_some_and(|value| matches!(value, Datum::Null))
                     {
-                        new_conditions.push(Cow::Owned(access.clone()));
+                        new_conditions.push(access.to_cow());
                         accesses[i] = Some(access);
                     }
                 }
@@ -753,7 +793,7 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
                         });
                     }
                 }
-                accesses[i] = Some(rebuilt);
+                accesses[i] = Some(BoxedExprRef::Owned(Box::new(rebuilt)));
                 // `a=@x and a=@y` collapses to `a=@x` only while @x == @y.
                 parameters_overwritten |= contains_mutable_const(conditions);
             }
@@ -766,12 +806,11 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
             new_conditions.push(Cow::Borrowed(conditions[i].borrow()));
         }
     }
-    // The equality chain is the longest all-set PREFIX. `accesses` is dead
-    // after this, so its members are moved into the chain rather than cloned;
-    // only a prefix-index access, which must also filter, needs a copy.
+    // Only the leading equality chain must own its expressions in the result.
     let mut chain: Vec<Expression> = Vec::new();
     for (i, access) in accesses.into_iter().enumerate() {
         let Some(access) = access else { break };
+        let access = access.into_owned();
         // A prefix-index access condition also filters.
         let is_full_length = lengths[i] == UNSPECIFIED_LENGTH
             || cols[i]
@@ -783,10 +822,9 @@ pub fn extract_eq_and_in_condition_in<'a, C: std::borrow::Borrow<Expression>>(
         }
         chain.push(access);
     }
-    let new_conditions = new_conditions
-        .into_iter()
-        .filter(|cond| !contains(&chain, cond.as_ref()))
-        .collect();
+    if !chain.is_empty() {
+        new_conditions.retain(|cond| !contains(&chain, cond.as_ref()));
+    }
     let _ = range_point_cmp;
     EqAndInExtraction {
         accesses: chain,
@@ -831,7 +869,7 @@ pub struct RangeDetacher<'a> {
     /// Go `lengths`.
     pub lengths: &'a [i64],
     /// Go `newTpSlice`.
-    pub new_tp_slice: Vec<tidb_datatype::FieldType>,
+    pub new_tp_slice: Cow<'a, [tidb_datatype::FieldType]>,
     /// Go `mergeConsecutive`.
     pub merge_consecutive: bool,
     /// Go `convertToSortKey`.
@@ -891,9 +929,11 @@ impl RangeDetacher<'_> {
                 return Err(error);
             }
             let tmp_new_tp = if self.convert_to_sort_key {
-                super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[i])
+                Cow::Owned(super::ranger::convert_string_ft_to_binary_collate(
+                    &self.new_tp_slice[i],
+                ))
             } else {
-                self.new_tp_slice[i].clone()
+                Cow::Borrowed(&self.new_tp_slice[i])
             };
             let (new_ranges, fallback) = if i == 0 {
                 super::ranger::points_2_ranges(
@@ -943,11 +983,11 @@ impl RangeDetacher<'_> {
         }
         if eq_and_in_count == 0 || eq_and_in_count < access_conds.len() {
             let tmp_new_tp = if self.convert_to_sort_key {
-                super::ranger::convert_string_ft_to_binary_collate(
+                Cow::Owned(super::ranger::convert_string_ft_to_binary_collate(
                     &self.new_tp_slice[eq_and_in_count],
-                )
+                ))
             } else {
-                self.new_tp_slice[eq_and_in_count].clone()
+                Cow::Borrowed(&self.new_tp_slice[eq_and_in_count])
             };
             let (new_ranges, fallback) = if eq_and_in_count == 0 {
                 super::ranger::points_2_ranges(
@@ -1149,17 +1189,18 @@ pub fn detach_simple_cond_and_build_range_for_index_in(
 > {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| {
-            super::ranger::new_field_type(&col.ret_type.clone().unwrap_or_else(|| {
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-            }))
+        .map(|col| match col.ret_type.as_ref() {
+            Some(ft) => super::ranger::new_field_type(ft),
+            None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
+                tidb_datatype::FieldTypeCode::LongLong,
+            )),
         })
         .collect();
     let mut detacher = RangeDetacher {
         eval_expression,
         cols,
         lengths,
-        new_tp_slice,
+        new_tp_slice: Cow::Owned(new_tp_slice),
         merge_consecutive: true,
         convert_to_sort_key: true,
         range_max_size,
@@ -1336,7 +1377,7 @@ impl RangeDetacher<'_> {
         let mut best: Option<CnfItemRangeResult> = None;
         let mut column_values: Vec<Option<ValueInfo>> = vec![None; self.cols.len()];
         for (i, cond) in conds.iter().enumerate() {
-            if tidb_expr::simple_expr::extract_columns(cond.borrow()).is_empty() {
+            if !tidb_expr::simple_expr::has_any_column(cond.borrow()) {
                 continue;
             }
             // Consecutive-merge OFF here: point ranges must stay points so
@@ -1345,7 +1386,7 @@ impl RangeDetacher<'_> {
                 eval_expression: self.eval_expression,
                 cols: self.cols,
                 lengths: self.lengths,
-                new_tp_slice: self.new_tp_slice.clone(),
+                new_tp_slice: Cow::Borrowed(&self.new_tp_slice),
                 merge_consecutive: false,
                 convert_to_sort_key: self.convert_to_sort_key,
                 range_max_size: self.range_max_size,
@@ -1524,13 +1565,11 @@ impl RangeDetacher<'_> {
         if eq_or_in_count > 0 {
             let new_cols = &self.cols[eq_or_in_count..];
             let new_lengths = &self.lengths[eq_or_in_count..];
-            let new_tps: Vec<tidb_datatype::FieldType> =
-                self.new_tp_slice[eq_or_in_count..].to_vec();
             let mut tail_detacher = RangeDetacher {
                 eval_expression: self.eval_expression,
                 cols: new_cols,
                 lengths: new_lengths,
-                new_tp_slice: new_tps,
+                new_tp_slice: Cow::Borrowed(&self.new_tp_slice[eq_or_in_count..]),
                 merge_consecutive: self.merge_consecutive,
                 convert_to_sort_key: self.convert_to_sort_key,
                 range_max_size: self.range_max_size,
@@ -1670,11 +1709,9 @@ impl RangeDetacher<'_> {
         // The first column's projected FieldType is arm-invariant: computing it
         // once instead of once per arm removes a FieldType clone (or a binary
         // collation conversion) from every DNF arm on the rebuild hot path.
-        let first_new_tp = if self.convert_to_sort_key {
-            super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0])
-        } else {
-            self.new_tp_slice[0].clone()
-        };
+        let converted_first_tp = self
+            .convert_to_sort_key
+            .then(|| super::ranger::convert_string_ft_to_binary_collate(&self.new_tp_slice[0]));
         for (i, item) in dnf_items.iter().enumerate() {
             let is_and = matches!(item, Expression::ScalarFunction(sf)
                 if sf.func_name.lowercase() == "and");
@@ -1756,9 +1793,12 @@ impl RangeDetacher<'_> {
                     self.lengths[0],
                     self.convert_to_sort_key,
                 );
+                let first_new_tp = converted_first_tp
+                    .as_ref()
+                    .unwrap_or(&self.new_tp_slice[0]);
                 let (ranges, fallback) = super::ranger::points_2_ranges(
                     points,
-                    &first_new_tp,
+                    first_new_tp,
                     self.range_max_size,
                     self.eval_expression,
                     &mut self.skip_plan_cache_reason,
@@ -2003,17 +2043,18 @@ fn detach_cond_and_build_range(
 ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
     let new_tp_slice: Vec<tidb_datatype::FieldType> = cols
         .iter()
-        .map(|col| {
-            super::ranger::new_field_type(&col.ret_type.clone().unwrap_or_else(|| {
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-            }))
+        .map(|col| match col.ret_type.as_ref() {
+            Some(ft) => super::ranger::new_field_type(ft),
+            None => super::ranger::new_field_type(&tidb_datatype::FieldType::new(
+                tidb_datatype::FieldTypeCode::LongLong,
+            )),
         })
         .collect();
     let mut detacher = RangeDetacher {
         eval_expression,
         cols,
         lengths,
-        new_tp_slice,
+        new_tp_slice: Cow::Owned(new_tp_slice),
         merge_consecutive,
         convert_to_sort_key,
         range_max_size,
@@ -2315,6 +2356,8 @@ mod tests {
         let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
         assert!(result.accesses.is_empty());
         assert_eq!(result.new_conditions.len(), 1);
+
+        assert!(std::ptr::eq(result.new_conditions[0].as_ref(), &conds[0]));
 
         // a = 1 AND a = 2: provably empty.
         let conds = vec![

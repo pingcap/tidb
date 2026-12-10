@@ -150,6 +150,7 @@ fn run_cases(cases: &[&[StmtCase]], vector: bool, partition: bool) {
 /// Go `TestPauseCancelAndRerunSchemaStmt`: all 14 schema/table/placement cases.
 #[test]
 fn test_pause_cancel_and_rerun_schema_stmt() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     run_cases(
         &[cases::SCHEMA, cases::TABLE, cases::PLACEMENT],
         false,
@@ -160,12 +161,14 @@ fn test_pause_cancel_and_rerun_schema_stmt() {
 /// Go `TestPauseCancelAndRerunColumnStmt`: all 22 column cases.
 #[test]
 fn test_pause_cancel_and_rerun_column_stmt() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     run_cases(&[cases::COLUMN], false, false);
 }
 
 /// Go `TestPauseCancelAndRerunIndexStmt`: all 39 index cases.
 #[test]
 fn test_pause_cancel_and_rerun_index_stmt() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let _stores = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
         "return(true)",
@@ -180,6 +183,7 @@ fn test_pause_cancel_and_rerun_index_stmt() {
 /// Go `TestPauseCancelAndRerunPartitionTableStmt`: all ten partition cases.
 #[test]
 fn test_pause_cancel_and_rerun_partition_table_stmt() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     run_cases(&[cases::PARTITION], false, true);
 }
 
@@ -188,6 +192,7 @@ fn test_pause_cancel_and_rerun_partition_table_stmt() {
 /// and the ADD INDEX it targeted still succeeds.
 #[test]
 fn test_pause_failed_on_commit() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users) =
         cop_backed_stack_with_config(|config| config.schema_lease = Duration::from_millis(600));
     let mut tk1 = stack.factory.open_session(session_context(2907)).unwrap();

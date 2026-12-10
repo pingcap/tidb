@@ -154,6 +154,8 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         true,
         false,
     )?));
+    // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
     Ok(Some(AddIndexSubmission::Job(
         Box::new(tidb_ddl_jobsubmit::JobSpec {
             job,
@@ -343,8 +345,22 @@ fn get_modifiable_column_job(
         new_col.field_type.add_flags(FieldTypeFlags::NOT_NULL);
     }
 
-    tidb_ddl_build::table_info_build::process_modify_column_options(&mut new_col, column, &metabuild)
+    tidb_ddl_build::table_info_build::process_modify_column_options_of(
+        &mut new_col,
+        column,
+        &metabuild,
+        &col.generated_expr_string,
+    )
         .map_err(DdlPlanError::Admission)?;
+    let masked = catalog
+        .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, col.id)
+        .map_err(DdlPlanError::from_mysql_error)?
+        .is_some();
+    if masked && is_masked_column_type_length_or_precision_changed(&col, &new_col) {
+        return Err(unsupported_modify_column(
+            "masked column type/length/precision change is forbidden",
+        ));
+    }
 
     let change = tidb_ddl_build::modify_column_change::analyze_modify_column(stored, &col, &new_col)
         .map_err(driver_refusal)?;
@@ -509,8 +525,10 @@ fn get_replaced_columns(
 fn check_index_in_modifiable_columns(
     columns: &[tidb_model::ColumnInfo],
     index: &IndexInfo,
+    type_changed: bool,
 ) -> Result<(), DdlPlanError> {
     let columnar = index.is_columnar_index();
+    let full_text = index.get_columnar_index_type() == tidb_model::index::ColumnarIndexType::FULLTEXT;
     for part in index.columns.iter_deref() {
         let part = part.read();
         let Some(column) = columns
@@ -522,6 +540,19 @@ fn check_index_in_modifiable_columns(
                 format!("column does not exist: {}", part.name.original()),
             ));
         };
+        // Go (dcce6845eaa): a changed type must still suit each of the
+        // column's full-text analyzers.
+        if full_text && type_changed {
+            if let Some(info) = index.full_text_info.as_ref() {
+                for field in info.read().index_fields_for_column(column.id) {
+                    tidb_ddl_build::index::check_full_text_parser_column_type(
+                        column,
+                        &field.index_field_option.analyzer_type,
+                    )
+                    .map_err(driver_refusal)?;
+                }
+            }
+        }
         if columnar {
             continue;
         }
@@ -558,7 +589,8 @@ fn check_column_with_index_constraint(
         {
             return Ok(());
         }
-        check_index_in_modifiable_columns(&columns, index)?;
+        let type_changed = !original_col.field_type.equal(&new_col.field_type);
+        check_index_in_modifiable_columns(&columns, index, type_changed)?;
         let parts = index
             .columns
             .iter_deref()
@@ -1099,9 +1131,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if new_shard_bits == 0 {
         return Ok(());
     }
-    // Go `autoid.NewShardIDFormat` over the table's (possibly unset) range
-    // bits, in unsigned arithmetic.
-    let range_bits = info.auto_random_range_bits;
+    // Go `autoid.NewShardIDFormat` over the table's range bits, an unset
+    // (zero) one meaning BIGINT's `RowIDBitLength`, in unsigned arithmetic.
+    let range_bits = match info.auto_random_range_bits {
+        0 => 64,
+        bits => bits,
+    };
     let incremental_bits = if new.field_type.is_unsigned() {
         range_bits.wrapping_sub(new_shard_bits)
     } else {
@@ -1164,6 +1199,13 @@ fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
 }
 
 /// Go `ErrUnsupportedModifyColumn` with its reason.
+/// Go `isMaskedColumnTypeLengthOrPrecisionChanged`.
+fn is_masked_column_type_length_or_precision_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
+    old_col.field_type.code() != new_col.field_type.code()
+        || old_col.field_type.flen() != new_col.field_type.flen()
+        || old_col.field_type.decimal() != new_col.field_type.decimal()
+}
+
 fn unsupported_modify_column(reason: &str) -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN,
@@ -1451,6 +1493,27 @@ fn plan_modify_column_step_with_args(
         check_indexes_in_modifiable_columns(&target.info, &old, &new)
             .map_err(|error| cancel_ddl_job(active, error))?;
     }
+    // A masking policy may have been created on the column after this job
+    // was submitted, so the submission-time check alone cannot protect its
+    // shape. Jobs on the same table run serially: checking once before the
+    // first step is enough.
+    if active.job.schema_state == SchemaState::NONE
+        && !active.job.is_rollingback()
+        && is_masked_column_type_length_or_precision_changed(&old, &new)
+    {
+        let policy = super::masking_policy::get_masking_policy_by_table_column_from_sys_table(
+            txn,
+            target.info.id,
+            old.id,
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
+        if policy.is_some() {
+            return Err(cancel_ddl_job(
+                active,
+                unsupported_modify_column("masked column type/length/precision change is forbidden"),
+            ));
+        }
+    }
     // For first time running this job, or the job from older version,
     // validate and resolve ModifyColumnType from current metadata.
     let mut resolved_modify_type = false;
@@ -1654,8 +1717,9 @@ fn check_indexes_in_modifiable_columns(
     new: &tidb_model::ColumnInfo,
 ) -> Result<(), DdlPlanError> {
     let columns = get_replaced_columns(info, old, new);
+    let type_changed = !old.field_type.equal(&new.field_type);
     for index in related_indexes(info, old.id) {
-        check_index_in_modifiable_columns(&columns, &index.read())?;
+        check_index_in_modifiable_columns(&columns, &index.read(), type_changed)?;
     }
     Ok(())
 }
@@ -3209,6 +3273,26 @@ fn do_modify_column_type_with_data(
         }
         SchemaState::WRITE_REORGANIZATION => {
             if analyze_state(&active.job) == tidb_model::reorg::analyze_state::NONE {
+                if reorg_stage(&active.job) == tidb_model::reorg::ReorgStage::NONE {
+                    // Jobs created before staged reorg can reach this state without a stage.
+                    let mut stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN;
+                    if active.job.snapshot_version != 0 && changing_indexes.len() == 1 {
+                        // The current index worker builds all changing indexes together, so
+                        // only a single index can resume from a legacy index checkpoint.
+                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|element| {
+                            element.element_type == tidb_meta::element::INDEX_ELEMENT_KEY
+                                && element.element_id == changing_indexes[0].read().id
+                        }) {
+                            stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX;
+                        }
+                    }
+                    // Legacy indexes require transactional backfill, even when a
+                    // multi-schema parent enabled fast reorg before backfill started.
+                    if let Some(meta) = &active.job.reorg_meta {
+                        meta.write().reorg_type = tidb_model::ReorgType::TXN;
+                    }
+                    set_reorg_stage(&active.job, stage);
+                }
                 let stage = reorg_stage(&active.job);
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN {
                     match do_reorg_work_for_modify_column(
@@ -3732,4 +3816,67 @@ fn build_check_range_for_integer_types(
     let lower_bound = tidb_datatype::integer_signed_lower_bound(changing_tp);
     let upper_bound = tidb_datatype::integer_signed_upper_bound(changing_tp);
     format!("({column_name} < {lower_bound} OR {column_name} > {upper_bound})")
+}
+
+/// Go `index_full_text_test.go`'s
+/// `TestCheckIndexInModifiableColumnsUsesFullTextAnalyzer` (dcce6845eaa).
+#[cfg(test)]
+mod full_text_tests {
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+    use tidb_model::index::{full_text_parser_type, FullTextIndexFieldInfo, FullTextIndexInfo};
+
+    fn index(analyzer_type: &str) -> IndexInfo {
+        let mut field = FullTextIndexFieldInfo {
+            column_id: 1,
+            ..Default::default()
+        };
+        field.index_field_option.analyzer_type = analyzer_type.to_owned();
+        IndexInfo {
+            columns: tidb_model::go_runtime::GoSharedPointerSlice::from(vec![tidb_model::IndexColumn {
+                name: tidb_ast::CiString::new("value"),
+                offset: 0,
+                ..Default::default()
+            }]),
+            full_text_info: Some(tidb_model::go_runtime::GoShared::new(FullTextIndexInfo {
+                parser_type: String::new(),
+                index_fields: Some(vec![field]),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn column(code: FieldTypeCode) -> tidb_model::ColumnInfo {
+        tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("value"),
+            field_type: FieldType::new(code),
+            ..Default::default()
+        }
+    }
+
+    fn check(code: FieldTypeCode, index: &IndexInfo, type_changed: bool) -> Result<(), String> {
+        check_index_in_modifiable_columns(&[column(code)], index, type_changed).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn test_check_index_in_modifiable_columns_uses_full_text_analyzer() {
+        let standard = index(full_text_parser_type::STANDARD_V1);
+        let error = check(FieldTypeCode::LongLong, &standard, true).unwrap_err();
+        assert!(error.contains("fulltext parser STANDARD can only be used on a string-like column"), "{error}");
+        let exact = index(full_text_parser_type::EXACT_VALUE_V1);
+        check(FieldTypeCode::LongLong, &exact, true).unwrap();
+        check(FieldTypeCode::Enum, &exact, true).unwrap();
+        let error = check(FieldTypeCode::NewDecimal, &exact, true).unwrap_err();
+        assert!(error.contains("fulltext parser EXACT does not support column value"), "{error}");
+
+        // Metadata-only changes (e.g. RENAME COLUMN) must not revalidate an
+        // unchanged legacy BLOB column against the new restrictions.
+        // STANDARD also stays valid for binary strings because legacy
+        // FULLTEXT definitions must remain replayable.
+        check(FieldTypeCode::Blob, &standard, false).unwrap();
+        check(FieldTypeCode::Blob, &standard, true).unwrap();
+        // An unchanged type is not rechecked at all.
+        check(FieldTypeCode::LongLong, &standard, false).unwrap();
+    }
 }

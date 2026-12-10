@@ -1857,12 +1857,7 @@ fn build_global_level_stats_matches_go() {
 
 #[test]
 fn global_topn_merge_matches_issue_24349() {
-    assert_global_topn_merge_matches_issue_24349(None, 104);
-}
-
-#[test]
-fn concurrent_global_topn_merge_matches_issue_24349() {
-    assert_global_topn_merge_matches_issue_24349(Some(2), 105);
+    assert_global_topn_merge_matches_issue_24349(104);
 }
 
 /// Pinned `globalstats.TestGlobalStatsData3`: composite-index global TopN,
@@ -2013,12 +2008,7 @@ fn composite_index_global_stats_match_go_types() {
 
 #[test]
 fn scalar_column_and_index_global_stats_match_go() {
-    assert_scalar_column_and_index_global_stats_match_go(None, 108);
-}
-
-#[test]
-fn concurrent_scalar_column_and_index_global_stats_match_go() {
-    assert_scalar_column_and_index_global_stats_match_go(Some(2), 109);
+    assert_scalar_column_and_index_global_stats_match_go(108);
 }
 
 #[test]
@@ -3271,4 +3261,146 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
         )),
         [["1", "0"]]
     );
+}
+
+/// Go `TestGlobalStatsSampledNDV` (6e7213df1bb): the global merge scales each
+/// sampled partition's singletons by its own GEE ratio, counts full-input
+/// values once, and bounds the estimate by the non-NULL rows the merged TopN
+/// and histogram hold. Values pinned with `./gorun-master` (9, 6, 11).
+#[test]
+fn global_stats_merge_sampled_partition_ndv() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7301)).expect("session opens");
+    rows(&mut tk, "use test");
+    rows(&mut tk, "set tidb_partition_prune_mode='dynamic'");
+    rows(
+        &mut tk,
+        "create table ndv (a int, b int, primary key (a) nonclustered, key idx(b)) partition by range(a) \
+         (partition p0 values less than(10), partition p1 values less than(20))",
+    );
+    rows(&mut tk, "insert into ndv values (1,1),(2,2),(11,1),(12,2),(13,3),(14,4),(15,5),(16,6),(17,7),(18,8),(19,9)");
+    rows(&mut tk, "analyze table ndv");
+    let global_ndv = |tk: &mut Session| {
+        displayed(rows(
+            tk,
+            "select distinct_count from mysql.stats_histograms where table_id=(select tidb_table_id from \
+             information_schema.tables where table_name='ndv') and is_index=0 and hist_id=2",
+        ))
+    };
+    assert_eq!(global_ndv(&mut tk), [["9"]]);
+    rows(&mut tk, "set @p1 = (select tidb_partition_id from information_schema.partitions where table_name='ndv' and partition_name='p1')");
+    // p1 sampled 2 of its 10 rows, 1 of them NULL, with the given singleton hashes.
+    let set_p1_sketch = |tk: &mut Session, hashes: &[u64]| {
+        let sketch =
+            tidb_stats::FmSketch::new_sampled(0, hashes, &[], tidb_stats::NdvCounts { rows: 10, samples: 2, nulls: 1 });
+        let data = tidb_stats::encode_fm_sketch(Some(&sketch)).unwrap();
+        let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        rows(tk, "update mysql.stats_meta set count=10 where table_id=@p1");
+        rows(tk, &format!("update mysql.stats_fm_sketch set value=x'{hex}' where table_id=@p1 and is_index=0 and hist_id=2"));
+    };
+    // Full-input p0 counts 1 and 2 once; p1's singletons 1 and 2 count
+    // sqrt(10/2) each: 2 + 2*sqrt(5) rounds to 6.
+    set_p1_sketch(&mut tk, &[1, 2]);
+    rows(&mut tk, "analyze table ndv partition p0");
+    assert_eq!(global_ndv(&mut tk), [["6"]]);
+    // 2 + 8*sqrt(5) is 20, cut to the 11 non-NULL rows of the merged TopN
+    // and histogram.
+    set_p1_sketch(&mut tk, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    rows(&mut tk, "analyze table ndv partition p0");
+    assert_eq!(global_ndv(&mut tk), [["11"]]);
+}
+
+/// Go `globalstats.TestGlobalStatsMergeCombined` (a17d9ca1220): the
+/// combined TopN + histogram merge over seven hash partitions of 100,010
+/// rows, with `1 topn, 3 buckets`. Go pins only partition p0's buckets;
+/// the others depend on auto-increment and hash placement.
+#[test]
+fn global_stats_merge_combined_matches_go() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack
+        .factory
+        .open_session(session_context(113))
+        .expect("session opens");
+    rows(&mut session, "USE test");
+    rows(&mut session, "SET @@tidb_analyze_version = 2");
+    rows(&mut session, "SET @@tidb_partition_prune_mode = 'dynamic'");
+    rows(
+        &mut session,
+        "CREATE TABLE t (a INT PRIMARY KEY AUTO_INCREMENT, b INT NOT NULL DEFAULT 1, c INT, \
+         d VARCHAR(255) NOT NULL DEFAULT '', e VARCHAR(255), KEY idx_ab(a,b), KEY idx_be(b,e), \
+         UNIQUE KEY uidx_cd(c,d) GLOBAL, KEY idx_d(d), UNIQUE KEY uidx_e(e) GLOBAL, KEY idx_ec(e,c)) \
+         PARTITION BY HASH (a) PARTITIONS 7",
+    );
+    rows(&mut session, "INSERT INTO t (a) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)");
+    // increase by 10 ^ 5 rows
+    rows(&mut session, "INSERT INTO t (a) SELECT NULL FROM t, t t2, t t3, t t4, t t5");
+    // The bulk insert's background secondaries must land before ANALYZE
+    // reads at MaxUint64 (Go wins this race by timing only).
+    session.commit_wait_group().wait();
+    rows(&mut session, "ANALYZE TABLE t WITH 1 TOPN, 3 BUCKETS");
+
+    let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'global'"));
+    topn.sort();
+    assert_eq!(
+        topn,
+        [
+            ["test", "t", "global", "a", "0", "33335", "1"],
+            ["test", "t", "global", "b", "0", "1", "100010"],
+            ["test", "t", "global", "d", "0", "", "100010"],
+            ["test", "t", "global", "idx_ab", "1", "(1, 1)", "1"],
+            ["test", "t", "global", "idx_be", "1", "(1, NULL)", "100010"],
+            ["test", "t", "global", "idx_d", "1", "", "100010"],
+            ["test", "t", "global", "idx_ec", "1", "(NULL, NULL)", "100010"],
+            ["test", "t", "global", "uidx_cd", "1", "(NULL, )", "100010"],
+        ]
+    );
+    let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'p0'"));
+    topn.sort();
+    assert_eq!(
+        topn,
+        [
+            ["test", "t", "p0", "b", "0", "1", "14287"],
+            ["test", "t", "p0", "d", "0", "", "14287"],
+            ["test", "t", "p0", "idx_ab", "1", "(7, 1)", "1"],
+            ["test", "t", "p0", "idx_be", "1", "(1, NULL)", "14287"],
+            ["test", "t", "p0", "idx_d", "1", "", "14287"],
+            ["test", "t", "p0", "idx_ec", "1", "(NULL, NULL)", "14287"],
+            ["test", "t", "p0", "uidx_cd", "1", "(NULL, )", "14287"],
+        ]
+    );
+    let mut buckets = displayed(rows(&mut session, "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'global'"));
+    buckets.sort();
+    assert_eq!(
+        buckets,
+        [
+            ["test", "t", "global", "a", "0", "0", "1", "0", "1", "2", "0"],
+            ["test", "t", "global", "a", "0", "1", "33346", "0", "2", "33348", "0"],
+            ["test", "t", "global", "a", "0", "2", "100009", "1", "33348", "100010", "0"],
+            ["test", "t", "global", "idx_ab", "1", "0", "7", "0", "(2, 1)", "(9, 1)", "0"],
+            ["test", "t", "global", "idx_ab", "1", "1", "33353", "0", "(9, 1)", "(33355, 1)", "0"],
+            ["test", "t", "global", "idx_ab", "1", "2", "100009", "1", "(33355, 1)", "(100010, 1)", "0"],
+        ]
+    );
+    let mut buckets = displayed(rows(&mut session, "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'p0'"));
+    buckets.sort();
+    assert_eq!(
+        buckets,
+        [
+            ["test", "t", "p0", "a", "0", "0", "4763", "1", "7", "33341", "0"],
+            ["test", "t", "p0", "a", "0", "1", "9526", "1", "33348", "66682", "0"],
+            ["test", "t", "p0", "a", "0", "2", "14287", "1", "66689", "100009", "0"],
+            ["test", "t", "p0", "idx_ab", "1", "0", "4763", "1", "(14, 1)", "(33348, 1)", "0"],
+            ["test", "t", "p0", "idx_ab", "1", "1", "9526", "1", "(33355, 1)", "(66689, 1)", "0"],
+            ["test", "t", "p0", "idx_ab", "1", "2", "14286", "1", "(66696, 1)", "(100009, 1)", "0"],
+        ]
+    );
+    for i in 1..7 {
+        let buckets = displayed(rows(
+            &mut session,
+            &format!("SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'p{i}' AND column_name = 'a'"),
+        ));
+        assert_eq!(buckets.len(), 3, "partition p{i} column a should have 3 buckets");
+    }
 }

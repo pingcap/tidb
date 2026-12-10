@@ -555,7 +555,7 @@ fn region_split_policies_print_back_and_warn_for_a_new_index() {
     let create = rows(&mut session, "show create table t")[0][1].clone();
     assert!(
         create.ends_with(
-            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\n/*T![region_split] SPLIT INDEX `idx_user_id` BETWEEN (-1000) AND (100000) REGIONS 3 */\n/*T![region_split] SPLIT PRIMARY KEY `PRIMARY` BETWEEN (-10000) AND (1000000) REGIONS 4 */"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\n/*T![region_split] SPLIT INDEX `idx_user_id` BETWEEN (-1000) AND (100000) REGIONS 3 */\n/*T![region_split] SPLIT PRIMARY KEY BETWEEN (-10000) AND (1000000) REGIONS 4 */"
         ),
         "{create}"
     );
@@ -684,5 +684,26 @@ fn show_table_regions_lists_split_regions_as_go_does() {
             1105,
             "[PD:client:ErrClientGetLeader]get leader failed, pd http cli is nil".to_owned()
         )
+    );
+}
+
+/// Go `appendRegionSplitPolicies` (pingcap/tidb#71468, `executor/split_table`):
+/// split policies print after the partition clause -- the CREATE TABLE
+/// grammar's order, so the output parses again.
+#[test]
+fn region_split_policies_print_after_the_partition_clause_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (id bigint primary key, val bigint, index idx_val (val)) partition by range (id) (partition p0 values less than (1000), partition p1 values less than (2000))",
+        "alter table t split index idx_val between (0) and (10000) regions 5",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let create = rows(&mut session, "show create table t")[0][1].clone();
+    assert!(
+        create.ends_with(
+            "PARTITION BY RANGE (`id`)\n(PARTITION `p0` VALUES LESS THAN (1000),\n PARTITION `p1` VALUES LESS THAN (2000))\n/*T![region_split] SPLIT INDEX `idx_val` BETWEEN (0) AND (10000) REGIONS 5 */"
+        ),
+        "{create}"
     );
 }

@@ -3016,7 +3016,8 @@ fn ignored_table_options_warn_through_the_parser_as_go_does() {
 
 /// Go `handleTableOptions` / `AlterTableAffinity` record a table's AFFINITY,
 /// the DDL job creates its PD affinity groups through `pkg/domain/affinity`
-/// (the mock manager on unistore) and deletes them when the affinity goes,
+/// (the mock manager on unistore) and deletes them when the affinity goes
+/// (a dropped table's wait for delete-range GC),
 /// partition management on such a table is refused, and a view is not a
 /// BASE TABLE. This node refused the option outright.
 #[test]
@@ -3067,7 +3068,9 @@ fn table_affinity_and_its_groups_as_go_does() {
     );
     assert!(held(&t2_group));
     rows(&mut session, "DROP TABLE test.t2");
-    assert!(!held(&t2_group));
+    // Go master 6cc48a0c639: the dropped table's group stays until
+    // delete-range GC, so FLASHBACK / RECOVER keep it.
+    assert!(held(&t2_group));
 
     rows(
         &mut session,
@@ -3133,7 +3136,7 @@ fn show_affinity_lists_affinity_tables_as_go_does() {
     let null = "NULL".to_owned();
     let row = |table: &str, partition: &str| {
         let mut row = vec!["test".to_owned(), table.to_owned(), partition.to_owned()];
-        row.extend(std::iter::repeat_n(null.clone(), 5));
+        row.extend(std::iter::repeat_n(null.clone(), 6));
         row
     };
     assert_eq!(
@@ -6545,6 +6548,59 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
     assert_eq!(affected, [2, 1, 0]);
 }
 
+/// Go `TestTTLDeleteRejectsReusedKeyName` (ff2ac1b5f4e): a DELETE built
+/// from a scanned key whose column name was since reused for another
+/// column fails validation with "key column" and is rolled back; a
+/// refreshed binding deletes the originally scanned row.
+#[test]
+fn test_ttl_delete_rejects_reused_key_name() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table ttl_key_reuse (id int primary key clustered, other int, ts datetime) TTL=ts + interval 1 day");
+    rows(&mut session, "insert into ttl_key_reuse values (1,100,'2000-01-01')");
+    let physical_table = |stack: &UnistoreClusterStack| {
+        let info = stack.factory.catalog.get_latest().table_info_by_name("test", "ttl_key_reuse").expect("table").1;
+        tidb_ttl::cache::table::new_physical_table("test".into(), &info, "".into()).expect("physical table")
+    };
+    let tbl = physical_table(&stack);
+    let expire = tidb_timer::go_time::GoTime::from_unix(1_577_836_800, 0);
+    // Retain the scanned key and metadata, then reuse its SQL name for another column.
+    let key_rows = vec![vec![tidb_datatype::Datum::new_int(1)]];
+    rows(&mut session, "insert into ttl_key_reuse values (2,1,'2000-01-01')");
+    rows(&mut session, "alter table ttl_key_reuse rename column id to old_id");
+    rows(&mut session, "alter table ttl_key_reuse rename column other to id");
+    let execute = |tbl: &tidb_ttl::cache::table::PhysicalTable| {
+        let sql = tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, &expire).expect("delete sql");
+        stack
+            .factory
+            .advanced_sys_session_pool()
+            .with_session(|pooled| {
+                pooled.with_session_context(|context| {
+                    let se = tidb_ttl::session::TtlSession::new(
+                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        Box::new(|| {}),
+                    );
+                    let tbl_se = tidb_ttl_ttlworker::session::new_table_session(&se, tbl, &expire);
+                    let (_, retry, err) = tbl_se.execute_sql_with_check(&tidb_gocontext::Context::background(), None, &sql);
+                    Ok::<_, tidb_syssession::SysSessionError>((retry, err))
+                })
+            })
+            .unwrap()
+    };
+    let (retry, err) = execute(&tbl);
+    assert!(err.as_deref().is_some_and(|err| err.contains("key column")), "{err:?}");
+    assert!(!retry);
+    // The DELETE may run before metadata validation, but it must be rolled back.
+    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["1", "100"], ["2", "1"]]);
+    // A refreshed binding still deletes the originally scanned row, not the later row.
+    let tbl = physical_table(&stack);
+    assert_eq!(execute(&tbl), (false, None));
+    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["2", "1"]]);
+    rows(&mut session, "admin check table ttl_key_reuse");
+}
+
 /// Go `ttlworker`'s scan and delete statements carry the expired rows' keys
 /// as literals (`sqlbuilder.BuildDeleteSQL`) and run through
 /// `ExecuteSQLWithCheck(ctx, sql)` with no arguments, which Go's
@@ -6667,6 +6723,135 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     );
 }
 
+/// Go 43b113e85ce: the scan worker runs its SQL in UTC but keeps the job's
+/// expire time in the global time zone, so a DATETIME table's cutoff is the
+/// global-zone wall clock: under a +08:00 global zone, a row 25 hours old
+/// expires and one 23 hours old stays.
+#[test]
+fn ttl_job_compares_datetime_against_the_global_zone_wall_clock() {
+    let _boost = boost_ttl_job_schedule_for_test();
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "set @@global.time_zone='+08:00'");
+    rows(&mut session, "set @@time_zone='+08:00'");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table t(id int primary key, t datetime) TTL=`t` + INTERVAL 1 DAY");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    wait_ttl_job_finished(&mut session, table_id);
+
+    rows(&mut session, "insert into t values(1, now() - interval 25 hour)");
+    rows(&mut session, "insert into t values(2, now() - interval 23 hour)");
+    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    tidb_ttl_client::command::trigger_new_ttl_job(&tidb_ttl_client::Context::background(), cli.as_ref(), "test", "t")
+        .unwrap();
+    wait_ttl_job_finished(&mut session, table_id);
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id")), [["2"]]);
+}
+
+/// Go `TestTriggerTTLJobWithIndexScan` (c5c97d97a64): a table whose TTL
+/// column has a usable secondary index persists that index as the task's
+/// `scan_index_id`, and the index-scan job deletes exactly the expired rows.
+#[test]
+fn ttl_job_with_index_scan_persists_the_scan_index_like_go() {
+    let _boost = boost_ttl_job_schedule_for_test();
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "create table t(id int primary key, t timestamp, index idx_t(t)) TTL=`t` + INTERVAL 1 DAY");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    let index_id = displayed(rows(
+        &mut session,
+        "select INDEX_ID from information_schema.tidb_indexes where table_schema='test' and table_name='t' and key_name='idx_t'",
+    ))[0][0]
+        .clone();
+
+    // make sure the table had run a job one time to make the test stable
+    wait_ttl_job_finished(&mut session, table_id);
+
+    rows(&mut session, "insert into t values(1, now() - interval 48 hour)");
+    rows(&mut session, "insert into t values(2, now())");
+    rows(&mut session, "insert into t values(3, now() - interval 48 hour)");
+    rows(&mut session, "insert into t values(4, now())");
+
+    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), index_id);
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+
+    // Go `lockNewJob(.., allowIndexScan=false)`: with the index scan switched
+    // off the task keeps the PK scan format, a NULL scan_index_id.
+    rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = OFF");
+    rows(&mut session, "insert into t values(5, now() - interval 48 hour)");
+    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), "NULL");
+    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+    rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = ON");
+}
+
+/// Triggers a TTL job on `test.t`, reads its task's `scan_index_id` while the
+/// job's finish transaction is held, then lets the job finish.
+fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mut crate::Session, table_id: i64) -> String {
+    // TriggerNewTTLJob does not keep the job's tasks alive until it returns.
+    // Hold the finish transaction before commit so this session can still
+    // read the persisted scan index before the task rows are removed.
+    let finish_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
+    let held = Arc::clone(&finish_gate);
+    let _finish = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", move |_| {
+        let (allowed, changed) = &*held;
+        let mut allowed = allowed.lock().unwrap();
+        while !*allowed {
+            allowed = changed.wait(allowed).unwrap();
+        }
+    });
+    struct AllowFinish(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for AllowFinish {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+    let allow_finish = AllowFinish(finish_gate);
+
+    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    let res = tidb_ttl_client::command::trigger_new_ttl_job(
+        &tidb_ttl_client::Context::background(),
+        cli.as_ref(),
+        "test",
+        "t",
+    )
+    .unwrap();
+    let table_results = res.table_result.unwrap();
+    assert_eq!(table_results.len(), 1);
+    let table_result = &table_results[0];
+    assert_eq!(table_result.table_id, table_id);
+    assert!(!table_result.job_id.is_empty());
+    assert_eq!(table_result.db_name, "test");
+    assert_eq!(table_result.table_name, "t");
+    assert_eq!(table_result.error_message, "");
+    assert_eq!(table_result.partition_name, "");
+
+    let scan_index_id = displayed(rows(
+        session,
+        &format!("select scan_index_id from mysql.tidb_ttl_task where job_id = '{}'", table_result.job_id),
+    ));
+    assert_eq!(scan_index_id.len(), 1, "{scan_index_id:?}");
+
+    drop(allow_finish);
+    wait_ttl_job_finished(session, table_id);
+    scan_index_id[0][0].clone()
+}
+
 /// Go `PrepareTxnCtx` creates the statement's `TxnCtx` before it plans, so
 /// the tables a statement plans before its reader activates the transaction
 /// are the transaction's `RELATED_TABLE_IDS` (Go tidb-server capture under
@@ -6693,7 +6878,9 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
             .clone()
     };
     let (rt1, rt2) = (id(&mut session, "test", "rt1"), id(&mut session, "test", "rt2"));
-    let trx = id(&mut session, "information_schema", "TIDB_TRX");
+    // Go master c4994b2578d matches the name under the column's collation:
+    // the schema is `INFORMATION_SCHEMA`.
+    let trx = id(&mut session, "INFORMATION_SCHEMA", "TIDB_TRX");
     let related = |session: &mut crate::Session| {
         let row = displayed(rows(
             session,
@@ -6911,4 +7098,403 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
         rows(&mut session, "select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1");
     }
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
+}
+
+/// Go `checkNewAutoRandomBits` (`tests/integrationtest/t/ddl/primary_key_handle.test`):
+/// an explicit AUTO_INCREMENT value rebases the row-ID counter, so converting
+/// to AUTO_RANDOM(4) leaves too few incremental bits for it.
+#[test]
+fn modify_to_auto_random_refuses_shard_bits_the_counter_overflows_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1957)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    rows(&mut session, "set @@tidb_allow_remove_auto_inc = 1");
+    rows(&mut session, "create table t (a bigint auto_increment primary key)");
+    rows(&mut session, "insert into t values (1<<(64-5))");
+    let error = session
+        .node_conn()
+        .execute_write("alter table t modify column a bigint auto_random(4)")
+        .unwrap_err();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            8216,
+            "Invalid auto random: max allowed auto_random shard bits is 3, but got 4 on column `a`"
+        )
+    );
+}
+
+/// Go `TestMDLInternalSessionReadOnlyDoesNotBlockDDLAndValidatesWrite`
+/// (fd418040e3b): an optimistic internal transaction's read-only statements
+/// skip MDL, so DDL on the tables they read does not wait for it, and a later
+/// write of the same transaction fails at commit, its retry turned off; a
+/// table it locked by writing stays out of the commit's delta check.
+#[test]
+fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() {
+    let (stack, _users) = cop_backed_stack();
+    let mut ddl = stack.factory.open_session(session_context(82)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table t_ro(a int)",
+        "insert into t_ro values (1)",
+        "create table t_w(a int)",
+        "create table t_rw(a int)",
+        "create table mysql.mdl_sys_ro(a int)",
+        "insert into mysql.mdl_sys_ro values (1)",
+    ] {
+        rows(&mut ddl, sql);
+    }
+    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
+    for sql in ["set @@tidb_retry_limit=2", "begin optimistic", "select * from test.t_ro", "select * from mysql.mdl_sys_ro"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    for alter in ["alter table mysql.mdl_sys_ro add column b int", "alter table test.t_ro add column b int"] {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let ddl_thread = std::thread::spawn(move || {
+            let result = super::table_mode::refusal(&mut ddl, alter);
+            let _ = done_tx.send(result);
+            ddl
+        });
+        let result = done
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{alter} should not be blocked by a non-pessimistic internal read-only select"));
+        assert_eq!(result, None, "{alter}");
+        ddl = ddl_thread.join().unwrap();
+    }
+    assert_eq!(refused(&mut internal, "insert into test.t_w values (1)"), None);
+    let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
+    assert!(error.contains("Information schema is changed"), "{error}");
+    assert_eq!(displayed(rows(&mut ddl, "select count(*) from test.t_w")), [["0"]]);
+    let _ = refused(&mut internal, "rollback");
+
+    // Writing an MDL-locked user table t_rw (after an earlier DDL) and then
+    // reading t_rw in the same optimistic internal transaction must not
+    // re-add t_rw to delta checks.
+    for sql in ["set @@tidb_retry_limit=0", "begin optimistic"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    rows(&mut ddl, "alter table test.t_rw add column b int");
+    for sql in ["insert into test.t_rw(a) values (1)", "select * from test.t_rw", "commit"] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    assert_eq!(displayed(rows(&mut ddl, "select a, b from test.t_rw")), [["1", "NULL"]]);
+}
+
+/// Go `TestMDLInternalSessionDDLSystemTableWriteValidatedAtCommit`
+/// (fd418040e3b): an internal session takes no MDL on the DDL framework
+/// tables, so a DDL on one is not blocked by its open write, which is then
+/// validated by schema delta at commit -- by standard 2PC, even with async
+/// commit and 1PC on.
+#[test]
+fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
+    let (stack, _users) = cop_backed_stack();
+    let mut ddl = stack.factory.open_session(session_context(83)).expect("session opens");
+    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
+    for sql in [
+        "set @@tidb_retry_limit=0",
+        "set @@tidb_enable_1pc=1",
+        "set @@tidb_enable_async_commit=1",
+        "begin optimistic",
+        "insert into mysql.tidb_ddl_history(job_id, db_name, table_name) values (999992, 'test', 't')",
+    ] {
+        assert_eq!(refused(&mut internal, sql), None, "{sql}");
+    }
+    // No MDL is taken on DDL framework tables, so this DDL is not blocked by
+    // the internal session.
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let ddl_thread = std::thread::spawn(move || {
+        let _ = done_tx.send(super::table_mode::refusal(&mut ddl, "alter table mysql.tidb_ddl_history add column mdl_commit_col int"));
+    });
+    let result = done
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the DDL is not blocked by the internal session");
+    assert_eq!(result, None);
+    ddl_thread.join().unwrap();
+    let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
+    assert!(error.contains("Information schema is changed"), "{error}");
+}
+
+/// Go `TestDDLHistoryBasic`'s ErrEntryTooLarge half (`compactCancelledJobArgsForHistory`):
+/// a cancelled job whose history entry is larger than `txn-entry-size-limit`
+/// Go `DDLJobRetriever.initial` (5f929142dfb): `information_schema.ddl_jobs`
+/// passes the extractor's `MinJobID` to the history iterator as a lower
+/// bound, and a `state` that only running jobs have skips the history. An
+/// unreadable history entry below the bound fails only an unbounded read.
+#[test]
+fn ddl_jobs_never_reads_history_below_min_job_id() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 4101);
+    tk.must_exec("create database if not exists test");
+    tk.must_exec("use test");
+    tk.must_exec("create table hist_bound_t (a int)");
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    stack
+        .factory
+        .meta_store
+        .get()
+        .unwrap()
+        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            let mut txn = txn;
+            tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
+                tidb_meta::key::DDL_JOB_HISTORY,
+                &tidb_meta::key::job_id_key(1),
+                b"{not a job",
+            )
+        })
+        .unwrap();
+    assert!(tk.exec_to_err("select count(*) from information_schema.ddl_jobs").is_some(), "an unbounded read decodes the entry");
+    assert_eq!(
+        tk.must_query(&format!("select job_id, table_name from information_schema.ddl_jobs where job_id >= {job_id}")).rows(),
+        [[job_id.to_string(), "hist_bound_t".to_owned()]]
+    );
+    assert!(tk.must_query("select job_id from information_schema.ddl_jobs where state = 'queueing'").rows().is_empty());
+}
+
+/// moves to history with its arguments dropped instead of failing the step.
+#[test]
+fn cancelled_job_history_entry_too_large_drops_its_args() {
+    struct RestoreLimit(u64);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            tidb_kv::set_txn_entry_size_limit(self.0);
+        }
+    }
+    let _restore = RestoreLimit(tidb_kv::txn_entry_size_limit());
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 4100);
+    tk.must_exec("create database if not exists test");
+    tk.must_exec("use test");
+    // CREATE TABLE ... LIKE a wide table: arguments well above 4 KiB under
+    // a short query (a long query would keep the entry too large).
+    let columns = (0..120)
+        .map(|i| format!("column_with_a_rather_long_name_{i:03} int"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tk.must_exec(&format!("create table wide ({columns})"));
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    let _cancel = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ == tidb_model::ActionType::ACTION_CREATE_TABLE
+            && job.table_name.to_string() == "big"
+            && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tidb_kv::set_txn_entry_size_limit(4096);
+            job.state = tidb_model::JobState::CANCELLING;
+        }
+    });
+    let error = tk.must_exec_to_err("create table big like wide");
+    assert!(error.error_string().contains("Cancelled DDL job"), "{}", error.error_string());
+    tidb_kv::set_txn_entry_size_limit(_restore.0);
+    // Go `GetHistoryJobByID` reads the meta entry, which the step wrote
+    // after the limit was lowered (the history table row went in first).
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    let mut history = None;
+    stack
+        .factory
+        .meta_store
+        .get()
+        .unwrap()
+        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
+            history = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<tidb_model::Job>(job_id)?;
+            Ok(())
+        })
+        .unwrap();
+    let mut history = history.expect("the cancelled job is in history");
+    assert_eq!(history.state, tidb_model::JobState::CANCELLED);
+    let encoded = String::from_utf8(history.encode(false).unwrap()).unwrap();
+    assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
+    tk.must_query("admin show ddl jobs 1").check_contain("cancelled");
+}
+
+/// Go `attributes_sql_test.go`'s `TestDropSchema` (aa35ae3bb3d): DROP
+/// DATABASE deletes only the label rules that exist in PD, looked up in
+/// batches of 10000 table and partition rule IDs, and keeps another
+/// schema's rule.
+#[test]
+fn test_drop_schema_deletes_only_existing_label_rules() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1019)).unwrap();
+    for sql in ["create database drop_db", "use drop_db"] {
+        rows(&mut tk, sql);
+    }
+    for table in ["t1", "t2"] {
+        rows(
+            &mut tk,
+            &format!(
+                "create table {table} (c int) PARTITION BY RANGE (c) (\
+                 PARTITION p0 VALUES LESS THAN (6), PARTITION p1 VALUES LESS THAN (11))"
+            ),
+        );
+    }
+    rows(&mut tk, "create table t3 (c int)");
+    rows(&mut tk, "create table t4 (c int)");
+    // The attributes PD acts on are used: merge_option for a whole table,
+    // with another value for one of its partitions, and for a
+    // non-partitioned table.
+    rows(&mut tk, "alter table t1 attributes=\"merge_option=allow\"");
+    rows(&mut tk, "alter table t1 partition p0 attributes=\"merge_option=deny\"");
+    rows(&mut tk, "alter table t3 attributes=\"merge_option=deny\"");
+    let rule_id = |table: &str, partition: &str| {
+        if partition.is_empty() {
+            format!("schema/drop_db/{table}")
+        } else {
+            format!("schema/drop_db/{table}/{partition}")
+        }
+    };
+    let mut expected = vec![rule_id("t1", ""), rule_id("t1", "p0"), rule_id("t3", "")];
+    // The existing rules are looked up in batches of 10000 tables and
+    // partitions, so use enough partitions for two batches, with rules at the
+    // start, on both sides of the batch boundary and at the end.
+    let partition_cnt = tidb_mysql::consts::PartitionCountLimit;
+    // Cleaning up after that many partitions is slow with the delete-range
+    // settings of the tests.
+    tidb_ddl_util::emulator_gc_disable();
+    for table in ["big1", "big2"] {
+        rows(&mut tk, &format!("create table {table} (c int) partition by hash(c) partitions {partition_cnt}"));
+    }
+    // A rule of a partitioned table covers all its partitions.
+    rows(&mut tk, "alter table big1 attributes=\"merge_option=allow\"");
+    expected.push(rule_id("big1", ""));
+    for (table, partition) in [("big1", "p0"), ("big2", "p1798"), ("big2", "p1799"), ("big2", "p8191")] {
+        rows(&mut tk, &format!("alter table {table} partition {partition} attributes=\"merge_option=deny\""));
+        expected.push(rule_id(table, partition));
+    }
+    // A rule of another schema must be kept.
+    rows(&mut tk, "create table test.t1 (c int)");
+    rows(&mut tk, "alter table test.t1 attributes=\"merge_option=deny\"");
+    assert_eq!(
+        displayed(rows(&mut tk, "select * from information_schema.attributes")).len(),
+        expected.len() + 1
+    );
+
+    // Only the label rules that exist should be deleted from PD, since
+    // deleting a rule for every table and partition is slow when there are
+    // many of them.
+    let deleted = Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+    let observed = Arc::clone(&deleted);
+    let _fp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules",
+        move |rule_ids| {
+            if let Some(rule_ids) = rule_ids.downcast_ref::<Vec<String>>() {
+                *observed.lock().unwrap() = Some(rule_ids.clone());
+            }
+        },
+    );
+    rows(&mut tk, "drop database drop_db");
+    let mut deleted = deleted.lock().unwrap().clone().expect("the drop deletes label rules");
+    deleted.sort();
+    expected.sort();
+    assert_eq!(deleted, expected);
+    assert_eq!(
+        displayed(rows(&mut tk, "select id from information_schema.attributes")),
+        [["schema/test/t1"]]
+    );
+    tidb_ddl_util::emulator_gc_enable();
+}
+
+/// Go `schema_test.go`'s `TestDropSchemaWithManyPartitions` (aa35ae3bb3d):
+/// the drop schema event of all the tables together is larger than the
+/// entry size limit, so the tables are split into several events by their
+/// size, and every table and partition gets its delete range.
+#[test]
+fn test_drop_schema_with_many_partitions() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1020)).unwrap();
+    for sql in ["create database many_parts", "use many_parts"] {
+        rows(&mut tk, sql);
+    }
+    const TABLE_CNT: u64 = 2;
+    let partition_cnt = tidb_mysql::consts::PartitionCountLimit;
+    for i in 0..TABLE_CNT {
+        rows(&mut tk, &format!("create table t{i} (a int) partition by hash(a) partitions {partition_cnt}"));
+    }
+    // Keep the delete ranges so they can be counted below.
+    tidb_ddl_util::emulator_gc_disable();
+    let origin_limit = tidb_kv::txn_entry_size_limit();
+    tidb_kv::set_txn_entry_size_limit(600 * 1024);
+    let step_error = Arc::new(std::sync::Mutex::new(None::<String>));
+    let observed = Arc::clone(&step_error);
+    let _fp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |job| {
+            if let Some(job) = job.downcast_ref::<tidb_model::Job>() {
+                if job.type_ == tidb_model::ActionType::ACTION_DROP_SCHEMA {
+                    if let Some(error) = job.error.as_ref() {
+                        observed.lock().unwrap().get_or_insert_with(|| format!("{error:?}"));
+                    }
+                }
+            }
+        },
+    );
+    let result = tk.node_conn().execute_write("drop database many_parts");
+    tidb_kv::set_txn_entry_size_limit(origin_limit);
+    assert!(step_error.lock().unwrap().is_none(), "{:?}", step_error.lock().unwrap());
+    result.expect("drop database");
+    assert_eq!(
+        displayed(rows(&mut tk, "select count(*) from mysql.gc_delete_range")),
+        [[(TABLE_CNT * (partition_cnt + 1)).to_string()]]
+    );
+    tidb_ddl_util::emulator_gc_enable();
+}
+
+
+/// Go `TestReorgPartitionPrimaryKeyIndexEntries` (Go 39cac66e56f): REORGANIZE
+/// PARTITION backfills a PRIMARY KEY only when it has index entries of its
+/// own; a clustered one does not (issue 70379).
+#[test]
+fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1951)).unwrap();
+    rows(&mut session, "use test");
+    for (table, pk_type, want_pk_entries) in [("tClustered", "clustered", false), ("tNonClustered", "nonclustered", true)] {
+        rows(
+            &mut session,
+            &format!(
+                "create table {table} (a int, b int, c int, primary key (a,b) {pk_type}, key idx_c (c)) \
+                 partition by range (b) (partition p0 values less than (10), partition pMax values less than (MAXVALUE))"
+            ),
+        );
+        rows(&mut session, &format!("insert into {table} values (1,11,1),(2,12,2),(3,13,3),(4,14,4)"));
+        rows(
+            &mut session,
+            &format!(
+                "alter table {table} reorganize partition pMax into \
+                 (partition p1 values less than (20), partition pMax values less than (MAXVALUE))"
+            ),
+        );
+        let ids = displayed(rows(
+            &mut session,
+            &format!(
+                "select p.tidb_partition_id, (select index_id from information_schema.tidb_indexes where table_schema = 'test' and table_name = '{table}' and key_name = 'PRIMARY' limit 1), \
+                 (select index_id from information_schema.tidb_indexes where table_schema = 'test' and table_name = '{table}' and key_name = 'idx_c' limit 1) \
+                 from information_schema.partitions p where p.table_schema = 'test' and p.table_name = '{table}' and p.partition_name = 'p1'"
+            ),
+        ));
+        let [pid, pk, idx] = [0, 1, 2].map(|i| ids[0][i].parse::<i64>().unwrap());
+        let have_entries = |index: i64| {
+            let prefix = tidb_tablecodec::table_key::encode_table_index_prefix(pid, index);
+            let mut found = false;
+            stack
+                .factory
+                .meta_store
+                .get()
+                .unwrap()
+                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS, true, &mut |txn| {
+                    found = !tidb_structure::transaction::RawTransaction::scan_prefix(txn, &prefix)?.is_empty();
+                    Ok(())
+                })
+                .unwrap();
+            found
+        };
+        assert_eq!(have_entries(pk), want_pk_entries, "{table}");
+        assert!(have_entries(idx), "{table}");
+        rows(&mut session, &format!("admin check table {table}"));
+        assert_eq!(
+            displayed(rows(&mut session, &format!("select a,b,c from {table} order by a"))),
+            [["1", "11", "1"], ["2", "12", "2"], ["3", "13", "3"], ["4", "14", "4"]]
+        );
+    }
 }

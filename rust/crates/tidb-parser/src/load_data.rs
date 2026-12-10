@@ -23,7 +23,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses the complete Go-owned `LOAD DATA` grammar.
     ///
     /// Reading client/server/external files and coordinating TiDB's import
@@ -33,13 +33,13 @@ impl Parser {
         self.expect_kw("LOAD")?;
         self.expect_kw("DATA")?;
         let low_priority = if self.is_kw("LOW_PRIORITY") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
         };
         let local = if self.is_kw("LOCAL") {
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -47,16 +47,16 @@ impl Parser {
         self.expect_kw("INFILE")?;
         let path = self.parse_load_string_literal()?;
         let format = if self.is_kw("FORMAT") {
-            self.bump();
+            self.advance();
             Some(self.parse_load_string_literal()?)
         } else {
             None
         };
         let mut on_duplicate = if self.is_kw("REPLACE") {
-            self.bump();
+            self.advance();
             LoadDataOnDuplicate::Replace
         } else if self.is_kw("IGNORE") {
-            self.bump();
+            self.advance();
             LoadDataOnDuplicate::Ignore
         } else {
             LoadDataOnDuplicate::Error
@@ -69,7 +69,7 @@ impl Parser {
         let table = self.parse_name_path()?;
 
         let charset = if self.is_kw("CHARACTER") {
-            self.bump();
+            self.advance();
             self.expect_kw("SET")?;
             let name = self.parse_charset_name()?;
             Some(
@@ -85,10 +85,10 @@ impl Parser {
         let mut lines = LoadDataLines::default();
         loop {
             if self.is_kw("FIELDS") || self.is_kw("COLUMNS") {
-                self.bump();
+                self.advance();
                 fields = self.parse_fields_clause(true)?;
             } else if self.is_kw("LINES") {
-                self.bump();
+                self.advance();
                 lines = self.parse_lines_clause()?;
             } else {
                 break;
@@ -96,7 +96,7 @@ impl Parser {
         }
 
         let ignore_lines = if self.is_kw("IGNORE") && self.peek_n(1).kind == TokenKind::IntLit {
-            self.bump();
+            self.advance();
             let number = self
                 .bump()
                 .text
@@ -109,7 +109,7 @@ impl Parser {
         };
 
         let columns_and_user_vars = if self.is_op("(") {
-            self.bump();
+            self.advance();
             let mut columns = Vec::new();
             while !self.is_op(")") {
                 if self.peek().kind == TokenKind::UserVar {
@@ -125,7 +125,7 @@ impl Parser {
                     columns.push(ColumnOrUserVar::Column(self.parse_name_or_keyword()?));
                 }
                 if self.is_op(",") {
-                    self.bump();
+                    self.advance();
                 } else {
                     break;
                 }
@@ -137,10 +137,10 @@ impl Parser {
         };
 
         let column_assignments = if self.is_kw("SET") {
-            self.bump();
+            self.advance();
             let mut assignments = vec![self.parse_assignment(true)?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 assignments.push(self.parse_assignment(true)?);
             }
             assignments
@@ -149,10 +149,10 @@ impl Parser {
         };
 
         let options = if self.is_kw("WITH") {
-            self.bump();
+            self.advance();
             let mut options = vec![self.parse_load_data_option()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 options.push(self.parse_load_data_option()?);
             }
             options
@@ -181,11 +181,11 @@ impl Parser {
         let mut fields = LoadDataFields::default();
         loop {
             if self.is_kw("TERMINATED") {
-                self.bump();
+                self.advance();
                 self.expect_kw("BY")?;
                 fields.terminated = Some(self.parse_load_string_value()?);
             } else if self.is_kw("OPTIONALLY") {
-                self.bump();
+                self.advance();
                 self.expect_kw("ENCLOSED")?;
                 self.expect_kw("BY")?;
                 let value = self.parse_load_string_value()?;
@@ -193,26 +193,26 @@ impl Parser {
                 fields.enclosed = Some(value);
                 fields.optionally_enclosed = true;
             } else if self.is_kw("ENCLOSED") {
-                self.bump();
+                self.advance();
                 self.expect_kw("BY")?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
             } else if self.is_kw("ESCAPED") {
-                self.bump();
+                self.advance();
                 self.expect_kw("BY")?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.escaped = Some(value);
             } else if load_data_mode && self.is_kw("DEFINED") {
-                self.bump();
+                self.advance();
                 self.expect_kw("NULL")?;
                 self.expect_kw("BY")?;
                 fields.defined_null_by = Some(self.parse_load_string_value()?);
                 if self.is_kw("OPTIONALLY") {
-                    self.bump();
+                    self.advance();
                     if self.is_kw("ENCLOSED") {
-                        self.bump();
+                        self.advance();
                     }
                     fields.null_optionally_enclosed = true;
                 }
@@ -227,11 +227,11 @@ impl Parser {
         let mut lines = LoadDataLines::default();
         loop {
             if self.is_kw("STARTING") {
-                self.bump();
+                self.advance();
                 self.expect_kw("BY")?;
                 lines.starting = Some(self.parse_load_string_value()?);
             } else if self.is_kw("TERMINATED") {
-                self.bump();
+                self.advance();
                 self.expect_kw("BY")?;
                 lines.terminated = Some(self.parse_load_string_value()?);
             } else {
@@ -246,9 +246,9 @@ impl Parser {
         if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
             return Err(self.err_here("expected LOAD DATA option name"));
         }
-        self.bump();
+        self.advance();
         let value = if self.is_op("=") || self.is_op(":=") {
-            self.bump();
+            self.advance();
             Some(self.parse_import_signed_literal()?)
         } else {
             None
@@ -272,16 +272,16 @@ impl Parser {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 Ok(self.decode_string(&token.text))
             }
             TokenKind::HexLit => {
-                self.bump();
+                self.advance();
                 decode_load_hex_literal(&token.text)
                     .ok_or_else(|| self.err_here("invalid LOAD DATA hex delimiter"))
             }
             TokenKind::BitLit => {
-                self.bump();
+                self.advance();
                 decode_load_bit_literal(&token.text)
                     .ok_or_else(|| self.err_here("invalid LOAD DATA bit delimiter"))
             }

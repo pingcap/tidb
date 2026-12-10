@@ -164,6 +164,18 @@ pub struct HashTableContext {
 }
 
 impl HashTableContext {
+    /// Go `hashTableContext.hashStateRows`: the valid keys every built
+    /// partition admitted.
+    #[must_use]
+    pub fn hash_state_rows(&self) -> u64 {
+        self.hash_table
+            .tables
+            .iter()
+            .flatten()
+            .map(|table| table.row_data.valid_key_count())
+            .sum()
+    }
+
     /// Go `(*HashJoinCtxV2).initHashTableContext`.
     #[must_use]
     pub fn new(concurrency: usize, partition_number: usize) -> Self {
@@ -428,6 +440,12 @@ pub struct HashJoinCtxV2 {
     pub max_spill_round: usize,
     /// Go `HashJoinCtxV2.stats`, present while runtime stats are collected.
     pub stats: Option<stats::SharedHashJoinRuntimeStatsV2>,
+    /// Each probe worker's `joinRowCounter` (Go `ProbeWorkers[i].JoinProbe`),
+    /// kept across probe rounds; present while runtime stats are collected.
+    pub joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
+    /// Go `HashJoinV2Exec.hashStateStats`, which each build round adds to
+    /// (`fetchAndBuildHashTable`); present while runtime stats are collected.
+    pub hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
 }
 
 impl HashJoinCtxV2 {
@@ -450,6 +468,8 @@ impl HashJoinCtxV2 {
             // raises it when temporary storage is enabled.
             max_spill_round: 1,
             stats: None,
+            hash_state_stats: None,
+            joined_rows: None,
         };
         ctx.setup_partition_info();
         ctx
@@ -710,6 +730,10 @@ pub trait ProbeV2 {
 
     /// Go `GetProbeCollision`.
     fn get_probe_collision(&self) -> u64;
+
+    /// The candidate pairs probed since the last call (Go's
+    /// `joinRowCounter`, drained by the worker after each probe call).
+    fn take_joined_rows(&mut self) -> i64;
 }
 
 /// Go outerJoinProbe: batched matched rows, persistent unmatched state,
@@ -1009,6 +1033,10 @@ impl ProbeV2 for OuterJoinProbe<'_> {
     fn get_probe_collision(&self) -> u64 {
         self.base.get_probe_collision()
     }
+
+    fn take_joined_rows(&mut self) -> i64 {
+        self.base.take_joined_rows()
+    }
 }
 
 // Go budgets every lookup/advance on a preserved probe side, but only matches
@@ -1102,6 +1130,9 @@ fn collect_outer_join_candidates_mode<
                 build_row,
                 ctx.meta,
             ) {
+                // Go `outerJoinProbe.probeFor{Inner,Outer}SideBuild`'s
+                // `addJoinedRow`.
+                base.add_joined_row();
                 base.append_build_row_to_cached_build_rows_v1_with_location(
                     ctx,
                     ctx.hash_table,
@@ -1340,6 +1371,10 @@ impl ProbeV2 for InnerJoinProbe<'_> {
 
     fn get_probe_collision(&self) -> u64 {
         self.base.get_probe_collision()
+    }
+
+    fn take_joined_rows(&mut self) -> i64 {
+        self.base.take_joined_rows()
     }
 }
 

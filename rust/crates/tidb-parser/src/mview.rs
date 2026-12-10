@@ -31,12 +31,21 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// The bare word `word` `n` tokens ahead: a keyword, or an unquoted
     /// identifier spelled `word` (Go master's unreserved keyword).
     pub(crate) fn is_word_at(&self, n: usize, word: &str) -> bool {
         let token = self.peek_n(n);
-        matches!(token.kind, TokenKind::Keyword | TokenKind::Ident) && token.text.eq_ignore_ascii_case(word)
+        match token.kind {
+            TokenKind::Keyword => token.text.eq_ignore_ascii_case(word),
+            // A Go master token this branch's token map lacks: only its bare
+            // spelling scans as that token; a quoted one is an identifier.
+            TokenKind::Ident => {
+                token.text.eq_ignore_ascii_case(word)
+                    && !matches!(self.source.as_bytes().get(token.offset), Some(b'`' | b'"'))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn expect_word(&mut self, word: &str) -> PResult<()> {

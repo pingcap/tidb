@@ -516,6 +516,16 @@ pub trait Response {
     fn store_batch_counts(&self) -> Option<Arc<crate::StoreBatchCounts>> {
         None
     }
+
+    /// Go `ExecutorWithRetry.ReportsExecutionSummariesDirectly`, the
+    /// `mppReportsDirectly` an MPP select result reads: whether the current
+    /// coordinator reports TiFlash execution summaries through
+    /// `ReportStatus` instead of the streamed responses. `None` for every
+    /// response that is not an MPP gather (Go's nil func).
+    #[must_use]
+    fn reports_execution_summaries_directly(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl<R: Response + ?Sized> Response for Box<R> {
@@ -544,6 +554,10 @@ impl<R: Response + ?Sized> Response for Box<R> {
 
     fn store_batch_counts(&self) -> Option<Arc<crate::StoreBatchCounts>> {
         (**self).store_batch_counts()
+    }
+
+    fn reports_execution_summaries_directly(&self) -> Option<bool> {
+        (**self).reports_execution_summaries_directly()
     }
 }
 

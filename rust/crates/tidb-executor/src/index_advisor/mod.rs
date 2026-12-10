@@ -69,7 +69,12 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
     ) -> Result<StmtOutput> {
         use tidb_ast::RecommendIndexStmt as Stmt;
         match statement {
-            Stmt::Run { sql, options } => {
+            Stmt::Run { .. } | Stmt::ReturnResult { .. } => {
+                let (sql, options, persist) = match statement {
+                    Stmt::Run { sql, options } => (sql.as_deref(), options, true),
+                    Stmt::ReturnResult { sql, options } => (Some(sql.as_str()), options, false),
+                    _ => unreachable!("matched above"),
+                };
                 let columns = vec![
                     ("database".to_owned(), varchar(64)),
                     ("table".to_owned(), varchar(64)),
@@ -81,7 +86,7 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                     ("create_index_statement".to_owned(), blob()),
                 ];
                 let mut sqls = Vec::new();
-                if let Some(text) = sql.as_deref().filter(|text| !text.is_empty()) {
+                if let Some(text) = sql.filter(|text| !text.is_empty()) {
                     for piece in text.split(';') {
                         let piece = piece.trim();
                         if !piece.is_empty() {
@@ -92,11 +97,12 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                         return Err(advisor_error("empty SQLs"));
                     }
                 }
-                let results = tidb_planner_indexadvisor::advise_indexes(
-                    &mut SessionOptimizer::<Self> { session: self },
-                    sqls,
-                    options,
-                )?;
+                let optimizer = &mut SessionOptimizer::<Self> { session: self };
+                let results = if persist {
+                    tidb_planner_indexadvisor::advise_indexes(optimizer, sqls, options)?
+                } else {
+                    tidb_planner_indexadvisor::advise_indexes_without_persist(optimizer, sqls, options)?
+                };
                 let rows = results
                     .iter()
                     .map(|result| {
@@ -214,11 +220,16 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
         let current_db = self.session.session_vars().current_db.clone();
         // Go sets \`StmtCtx.InExplainStmt\`, the only planning mode that reads
         // the session's hypothetical indexes.
+        // Go `adviseIndexesWithOption` marks the analysis read-only with
+        // `RecommendIndexStmtLabel`, which `CollectPredicateColumnsPoint`
+        // reads to skip `UpdateColStatsUsage`: an analyzed workload has not
+        // run, so its predicate columns are not recorded.
         let ctx = self
             .session
             .statement_context(false)
             .with_in_explain_stmt(true)
-            .with_skip_cte_consumer_counts(true);
+            .with_skip_cte_consumer_counts(true)
+            .with_column_stats_usage(None);
         match statement {
             tidb_ast::Stmt::Query(query) => self.session.with_catalog_mut(|catalog| {
                 crate::query_plan_cost(query, catalog, &current_db, &ctx)

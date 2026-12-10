@@ -203,9 +203,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             partition: Option<String>,
             group_id: String,
         }
-        let mut infos = Vec::new();
-        {
-            let catalog = self.lock_catalog()?;
+        // Go master 727915525b9: the statement's infoschema (`e.is`), so a
+        // `tidb_snapshot` read lists the tables as they were.
+        let mut infos = self.with_catalog_mut(|catalog| {
+            let mut infos = Vec::new();
             for database in catalog.database_names() {
                 for name in catalog.table_names(&database).unwrap_or_default() {
                     let Some(crate::TableEntry::Kv(table)) =
@@ -254,7 +255,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     }
                 }
             }
-        }
+            Ok(infos)
+        })?;
         // Go checks `mysql.AllPrivMask` on each table, as SHOW PLACEMENT does.
         infos.retain(|info| {
             self.has_any_scoped_privilege(&info.db, &info.table, tidb_privilege::all_priv_mask())
@@ -310,6 +312,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     }),
                     state.map_or(Datum::Null, |state| Datum::Int(state.region_count)),
                     state.map_or(Datum::Null, |state| Datum::Int(state.affinity_region_count)),
+                    // Go dae13f380e6: PD's policy, `auto` when PD reports none.
+                    state.map_or(Datum::Null, |state| {
+                        text(match state.group.balance_policy.as_str() {
+                            // Go `ast.TableAffinityPolicyAuto`.
+                            "" => "auto",
+                            policy => policy,
+                        })
+                    }),
                 ]
             })
             .collect();
@@ -324,7 +334,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         if contents.tp == tidb_ast::ShowStmtType::CreateDatabase {
             let database = &contents.db_name;
-            let (reported, charset, placement) = self.with_catalog_mut(|catalog| {
+            let (reported, charset, placement, read_only) = self.with_catalog_mut(|catalog| {
                 let (reported, charset) =
                     catalog.database_definition(database).ok_or_else(|| {
                         DriverError::from(
@@ -335,12 +345,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let placement = catalog
                     .database_placement_policy(database)
                     .map(|reference| reference.name.original().to_owned());
-                Ok((reported, charset, placement))
+                let read_only = catalog.schema_by_name(database).is_some_and(|info| info.read().read_only);
+                Ok((reported, charset, placement, read_only))
             })?;
             return Ok(crate::show::create_database::rows(
                 reported,
                 charset,
                 placement.as_deref(),
+                read_only,
                 contents.if_not_exists,
                 self.session_vars().sql_mode().has_ansi_quotes_mode(),
             ));
@@ -573,8 +585,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Charset => crate::show::fetch_show_charset(self),
             T::Collation => crate::show::fetch_show_collation(self, extractor),
             T::Databases => {
-                let domain = self.domain_info_schema();
-                let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Go `infoschema.AllSchemaNames(e.is)`: the statement's
+                // infoschema, a `tidb_snapshot` one included.
+                let catalog = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
                 strings(crate::show::fetch_show_databases(self, &catalog, extractor))
             }
             T::Engines => crate::show::fetch_show_engines(),
@@ -609,8 +622,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Restore)
             },
             T::Tables => {
-                let domain = self.domain_info_schema();
-                let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Go `fetchShowTables` reads `e.is`, the statement's
+                // infoschema (a `tidb_snapshot` one included), and lists no
+                // LOCAL temporary table.
+                let catalog = self.with_catalog_scope(false, |catalog| Ok(catalog.clone()))?;
                 crate::show::fetch_show_tables(
                     self,
                     &catalog,

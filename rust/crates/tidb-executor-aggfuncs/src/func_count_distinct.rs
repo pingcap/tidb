@@ -27,7 +27,9 @@ use tidb_driver_error::ExecError;
 use tidb_goruntime::GoString;
 use tidb_set::{Float64SetWithMemoryUsage, Int64SetWithMemoryUsage, StringSetWithMemoryUsage};
 
-use crate::agg_func::{partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::spill_deserialize_helper::DeserializeHelper;
+use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4CountDistinctIntSize`.
 pub const DEF_PARTIAL_RESULT_4_COUNT_DISTINCT_INT_SIZE: i64 = 32;
@@ -58,18 +60,18 @@ impl BaseCountDistinct {
 /// Go `partialResult4CountDistinctInt` (also `...Duration`, whose set holds
 /// the duration's nanoseconds).
 pub struct PartialResult4CountDistinctInt {
-    val_set: Int64SetWithMemoryUsage,
+    pub(crate) val_set: Int64SetWithMemoryUsage,
 }
 
 /// Go `partialResult4CountDistinctReal`.
 pub struct PartialResult4CountDistinctReal {
-    val_set: Float64SetWithMemoryUsage,
+    pub(crate) val_set: Float64SetWithMemoryUsage,
 }
 
 /// Go `partialResult4CountDistinctDecimal` / `...String` /
 /// `partialResult4CountWithDistinct`: a set of byte keys.
 pub struct PartialResult4CountDistinctString {
-    val_set: StringSetWithMemoryUsage,
+    pub(crate) val_set: StringSetWithMemoryUsage,
 }
 
 /// The calls Go makes on its memory-aware sets (`Exist`, `Insert`, `M`,
@@ -127,6 +129,43 @@ impl DistinctSet for StringSetWithMemoryUsage {
     }
     fn count(&self) -> usize {
         self.len()
+    }
+}
+
+/// Go's per-set spill encoding: `serializeInt64Set` and friends, and the
+/// matching inserts (a string key also charges its bytes).
+trait SpillSet {
+    fn serialize_spill<'h>(&self, helper: &'h mut SerializeHelper) -> &'h [u8];
+    fn deserialize_spill(&mut self, helper: &mut DeserializeHelper<'_>) -> Option<i64>;
+}
+
+impl SpillSet for Int64SetWithMemoryUsage {
+    fn serialize_spill<'h>(&self, helper: &'h mut SerializeHelper) -> &'h [u8] {
+        helper.serialize_int64_set(self.len(), self.iter().copied())
+    }
+    fn deserialize_spill(&mut self, helper: &mut DeserializeHelper<'_>) -> Option<i64> {
+        helper.deserialize_int64_set(|val| self.insert(val))
+    }
+}
+
+impl SpillSet for Float64SetWithMemoryUsage {
+    fn serialize_spill<'h>(&self, helper: &'h mut SerializeHelper) -> &'h [u8] {
+        helper.serialize_float64_set(self.len(), self.iter())
+    }
+    fn deserialize_spill(&mut self, helper: &mut DeserializeHelper<'_>) -> Option<i64> {
+        helper.deserialize_float64_set(|val| self.insert(val))
+    }
+}
+
+impl SpillSet for StringSetWithMemoryUsage {
+    fn serialize_spill<'h>(&self, helper: &'h mut SerializeHelper) -> &'h [u8] {
+        helper.serialize_string_set(self.len(), self.iter())
+    }
+    fn deserialize_spill(&mut self, helper: &mut DeserializeHelper<'_>) -> Option<i64> {
+        helper.deserialize_string_set(|val| {
+            let size = val.len() as i64;
+            self.insert(val) + size
+        })
     }
 }
 
@@ -199,6 +238,21 @@ macro_rules! count_distinct {
                 chk.append_int64(self.0.base.ordinal, p.val_set.count() as i64);
             }
 
+            /// Go `SerializePartialResult`.
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                let buf = partial::<$pr>(pr).val_set.serialize_spill(spill_helper);
+                chk.append_bytes(self.0.base.ordinal, buf);
+            }
+
+            /// Go `DeserializePartialResult` / `deserializeForSpill`.
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
+                    let (mut pr, mem_delta) = self.alloc_partial_result();
+                    let data_mem_delta = partial::<$pr>(&mut pr).val_set.deserialize_spill(helper)?;
+                    Some((pr, mem_delta + data_mem_delta))
+                })
+            }
+
             /// Go `countPartialWithDistinct4X.MergePartialResult`: Go adds no
             /// string bytes for a merged key.
             fn merge_partial_result(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
@@ -260,6 +314,14 @@ macro_rules! count_distinct {
                 self.0.append_final_result_2_chunk(pr, chk);
                 Ok(())
             }
+
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                self.0.serialize_partial_result(pr, chk, spill_helper);
+            }
+
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                self.0.deserialize_partial_result(src)
+            }
         }
 
         impl AggFunc for $original_name {
@@ -288,6 +350,14 @@ macro_rules! count_distinct {
             ) -> Result<(), ExecError> {
                 self.0.append_final_result_2_chunk(pr, chk);
                 Ok(())
+            }
+
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                self.0.serialize_partial_result(pr, chk, spill_helper);
+            }
+
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                self.0.deserialize_partial_result(src)
             }
         }
     };
@@ -539,6 +609,30 @@ macro_rules! approx_count_distinct {
                     chk.append_int64(self.0.base.ordinal, p.fixed_size() as i64);
                 }
                 Ok(())
+            }
+
+            /// Go `baseApproxCountDistinct.SerializePartialResult`: the
+            /// sketch's own `Serialize` encoding.
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, _spill_helper: &mut SerializeHelper) {
+                let p = partial::<PartialResult4ApproxCountDistinct>(pr);
+                chk.append_bytes(self.0.base.ordinal, &p.serialize());
+            }
+
+            /// Go `baseApproxCountDistinct.DeserializePartialResult`: each
+            /// cell `readAndMerge`d into a fresh sketch.
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
+                    let (mut pr, mem_delta) = self.alloc_partial_result();
+                    let p = partial::<PartialResult4ApproxCountDistinct>(&mut pr);
+                    let data_mem_delta = helper.read_row_bytes(|bytes| {
+                        let old_mem_usage = p.mem_usage();
+                        if let Err(err) = p.read_and_merge(bytes) {
+                            panic!("{err}");
+                        }
+                        p.mem_usage() - old_mem_usage
+                    })?;
+                    Some((pr, mem_delta + data_mem_delta))
+                })
             }
         }
     };

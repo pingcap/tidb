@@ -218,7 +218,7 @@ impl CteProducer {
 
     /// Go `cteProducer.reset`: forget the result so the next reader builds
     /// it again.
-    fn reset(&mut self) -> Result<(), ExecError> {
+    pub(crate) fn reset(&mut self) -> Result<(), ExecError> {
         self.current_iteration = 0;
         self.seen.clear();
         self.executor_opened = false;
@@ -228,7 +228,7 @@ impl CteProducer {
         self.iter_in.lock().unwrap().reopen()
     }
 
-    fn has_result(&self) -> bool {
+    pub(crate) fn has_result(&self) -> bool {
         self.result.lock().unwrap().done()
     }
 

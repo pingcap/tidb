@@ -134,23 +134,25 @@ impl ColumnInfo {
         // old-client compatibility.  Schema and table identifiers are sent
         // in full; applying the 256-byte alias limit to them changes the
         // metadata packet even though it looks superficially symmetric.
-        let meta = |bytes: &[u8]| {
-            encoder
-                .encode_meta(bytes)
-                .unwrap_or_else(|_| bytes.to_vec())
+        let append_meta = |buffer: &mut Vec<u8>, bytes: &[u8]| {
+            match encoder.encode_meta_cow(bytes) {
+                Ok(encoded) => append_length_encoded_bytes(buffer, Some(encoded.as_ref())),
+                Err(_) => append_length_encoded_bytes(buffer, Some(bytes)),
+            }
         };
         // A name taken from the client's SQL (an alias, a literal) carries a
         // byte that is not UTF-8 as its `raw_bytes` escape; Go's names are
         // those exact bytes.
-        let raw = |name: &str| tidb_hack::raw_bytes::str_to_bytes(name).into_owned();
-        append_length_encoded_bytes(buffer, Some(&meta(&raw(&self.schema))));
-        append_length_encoded_bytes(buffer, Some(&meta(&raw(&self.table))));
-        append_length_encoded_bytes(buffer, Some(&meta(&raw(&self.org_table))));
-        append_length_encoded_bytes(buffer, Some(&meta(self.truncate_name(&raw(&self.name)))));
-        append_length_encoded_bytes(
-            buffer,
-            Some(&meta(self.truncate_name(&raw(&self.org_name)))),
-        );
+        let schema_raw = tidb_hack::raw_bytes::str_to_bytes(&self.schema);
+        let table_raw = tidb_hack::raw_bytes::str_to_bytes(&self.table);
+        let org_table_raw = tidb_hack::raw_bytes::str_to_bytes(&self.org_table);
+        let name_raw = tidb_hack::raw_bytes::str_to_bytes(&self.name);
+        let org_name_raw = tidb_hack::raw_bytes::str_to_bytes(&self.org_name);
+        append_meta(buffer, schema_raw.as_ref());
+        append_meta(buffer, table_raw.as_ref());
+        append_meta(buffer, org_table_raw.as_ref());
+        append_meta(buffer, self.truncate_name(name_raw.as_ref()));
+        append_meta(buffer, self.truncate_name(org_name_raw.as_ref()));
 
         buffer.push(0x0c);
         let charset_id = encoder.column_charset_id(

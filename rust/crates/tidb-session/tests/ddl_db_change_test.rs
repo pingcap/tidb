@@ -23,7 +23,7 @@ use std::sync::{Arc, Barrier, Mutex};
 /// read the table) and is told the information schema changed.
 #[test]
 fn test_parallel_ddl_before_run_ddl_job() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_millis(200));
     tk.must_exec("create database test_db_state default charset utf8 default collate utf8_bin");
     tk.must_exec("use test_db_state");
     tk.must_exec("create table test_table (c1 int, c2 int default 1, index (c1))");

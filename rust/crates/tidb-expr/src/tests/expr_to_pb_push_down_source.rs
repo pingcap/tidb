@@ -326,6 +326,9 @@ fn expr_push_down_to_flash() {
     let function = func("bitneg", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column)]);
     exprs.push(function.clone());
 
+    let function = func("unaryminus", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column)]);
+    exprs.push(function.clone());
+
     let function = func("bitxor", FieldType::new(FieldTypeCode::LongLong), vec![col(&int_column), col(&int_column)]);
     exprs.push(function.clone());
 
@@ -1077,6 +1080,20 @@ fn expr_push_down_to_tikv() {
     exprs.push(func("unix_timestamp", FieldType::new(FieldTypeCode::NewDecimal), vec![col(&string_column)]));
 
     assert_eq!(remained(&exprs, StoreType::TiKv), NONE);
+}
+
+/// Go `TestNullEQPushDownToTiFlash` (Go 844818561a4).
+#[test]
+fn null_eq_push_down_to_tiflash() {
+    let function = func(
+        "nulleq",
+        FieldType::new(FieldTypeCode::Tiny),
+        vec![col(&gen_column(FieldTypeCode::LongLong, 1)), col(&gen_column(FieldTypeCode::LongLong, 2))],
+    );
+    let exprs = vec![function];
+    assert!(can_exprs_push_down(&exprs, StoreType::TiFlash, &Default::default()));
+    let (pushed, remained) = crate::infer_pushdown::push_down_exprs(exprs, StoreType::TiFlash, &Default::default());
+    assert_eq!((pushed.len(), remained.len()), (1, 0));
 }
 
 /// Go `TestExprOnlyPushDownToTiKV`.

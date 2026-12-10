@@ -63,6 +63,27 @@ pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
 }
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
+#[inline]
+fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
+    if value < 251 {
+        buf[*pos] = value as u8;
+        *pos += 1;
+    } else if value < (1 << 16) {
+        buf[*pos] = 0xfc;
+        buf[*pos + 1..*pos + 3].copy_from_slice(&(value as u16).to_le_bytes());
+        *pos += 3;
+    } else if value < (1 << 24) {
+        buf[*pos] = 0xfd;
+        let b = value.to_le_bytes();
+        buf[*pos + 1..*pos + 4].copy_from_slice(&b[..3]);
+        *pos += 4;
+    } else {
+        buf[*pos] = 0xfe;
+        buf[*pos + 1..*pos + 9].copy_from_slice(&value.to_le_bytes());
+        *pos += 9;
+    }
+}
+
 pub(crate) fn write_affected_rows_ok_with_info<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
@@ -73,6 +94,27 @@ pub(crate) fn write_affected_rows_ok_with_info<O: ConnectionPacketOutput + ?Size
     protocol_41: bool,
     info: &[u8],
 ) -> Result<(), MysqlConnectionError> {
+    // Fast path: encode OK packet directly on the stack (max header + ints + status + warnings = 23 bytes + 9 + info).
+    if info.len() <= 96 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0usize;
+        buf[pos] = 0x00; // OK_HEADER
+        pos += 1;
+        push_lenenc_u64_buf(&mut buf, &mut pos, affected_rows);
+        push_lenenc_u64_buf(&mut buf, &mut pos, last_insert_id);
+        if protocol_41 {
+            buf[pos..pos + 2].copy_from_slice(&status.bits().to_le_bytes());
+            pos += 2;
+            buf[pos..pos + 2].copy_from_slice(&warnings.to_le_bytes());
+            pos += 2;
+        }
+        if !info.is_empty() {
+            push_lenenc_u64_buf(&mut buf, &mut pos, info.len() as u64);
+            buf[pos..pos + info.len()].copy_from_slice(info);
+            pos += info.len();
+        }
+        return write_payload(output, sequence, &buf[..pos]);
+    }
     let payload = encode_ok_packet(&OkPacket {
         affected_rows,
         last_insert_id,

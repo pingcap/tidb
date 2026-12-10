@@ -1422,6 +1422,43 @@ async fn source_connectionctx_release_cancels_retained_pending_stream_and_joins(
     assert!(cli.is_closed_for_test());
 }
 
+/// pd-client `testTSOStreamEvictedWithPendingReq`, through the client's
+/// connection manager: an evicted stream fails its pending request with
+/// `ErrClientTSOStreamClosed`, which callers retry, where a released one
+/// fails it with the cancellation.
+#[tokio::test]
+async fn source_connectionctx_evicted_stream_fails_pending_as_stream_closed() {
+    for evict in [true, false] {
+        let server = Server::start(Reply::StallBody).await;
+        let cli = test_cli(&server, Duration::from_secs(100), crate::pd::opt::Options::new()).await;
+        let pending = tokio::spawn({
+            let cli = cli.clone();
+            async move { cli.get_timestamp().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while server.service.received.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if evict {
+            cli.evict_all_for_test();
+        } else {
+            cli.release_all_for_test();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let stream_closed = matches!(&error, Error::Pd(pd)
+            if pd.definition() == crate::pd::errs::ERR_CLIENT_TSO_STREAM_CLOSED);
+        assert_eq!(stream_closed, evict, "{error:?}");
+        tokio::time::timeout(Duration::from_secs(1), cli.close()).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn tso_requests_report_get_ts_async_and_process_requests_spans() {
     let server = Server::start(Reply::Timestamp).await;

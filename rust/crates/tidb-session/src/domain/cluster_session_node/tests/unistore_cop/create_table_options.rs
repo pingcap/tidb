@@ -164,3 +164,36 @@ fn table_options_follow_go() {
     let insert_method = error(&mut tk, "create table t3 (a int) insert_method = first");
     assert_eq!((insert_method.code, insert_method.message.as_str()), (8233, "CREATE/ALTER table with insert method option is not supported"));
 }
+
+/// Go `TestStarterTTLJobIntervalSQL` and `TestGetTTLInfoInOptionsStarterDefault`
+/// (5da082e132b, NextGen only): a Starter deployment defaults TTL jobs to
+/// `15m` and refuses any other `TTL_JOB_INTERVAL`, on CREATE and ALTER.
+#[test]
+fn starter_ttl_job_interval_sql() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 866);
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table t_default (created_at datetime) TTL = created_at + interval 1 day");
+    assert!(show_create(&mut tk, "t_default").contains("TTL_JOB_INTERVAL='15m'"));
+
+    let (code, message) = query_error(
+        &mut tk,
+        "create table t_create_invalid (created_at datetime) TTL = created_at + interval 1 day TTL_JOB_INTERVAL = '1h'",
+    );
+    assert_eq!(code, 8200, "{message}");
+    assert!(message.contains("TTL_JOB_INTERVAL other than '15m' is not supported in starter deployment mode"), "{message}");
+
+    rows(&mut tk, "create table t_explicit (created_at datetime) TTL = created_at + interval 1 day TTL_JOB_INTERVAL = '15m'");
+    assert!(show_create(&mut tk, "t_explicit").contains("TTL_JOB_INTERVAL='15m'"));
+
+    rows(&mut tk, "create table t_alter (created_at datetime) TTL = created_at + interval 1 day");
+    let (code, _) = query_error(&mut tk, "alter table t_alter TTL_JOB_INTERVAL = '1h'");
+    assert_eq!(code, 8200);
+    assert!(show_create(&mut tk, "t_alter").contains("TTL_JOB_INTERVAL='15m'"));
+    rows(&mut tk, "alter table t_alter TTL_JOB_INTERVAL = '15m'");
+    tidb_config_deploymode::set(tidb_config_deploymode::Mode::Premium).unwrap();
+}

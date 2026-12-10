@@ -271,6 +271,8 @@ pub(crate) struct GcJobContext {
     pub(crate) uuid: String,
     pub(crate) desc: String,
     pub(crate) keyspace_id: u32,
+    /// Go `GCWorker.disableGC`: snapshot of the disable-gc startup setting.
+    pub(crate) disable_gc: bool,
     pub(crate) deps: GcWorkerDeps,
 }
 
@@ -331,6 +333,7 @@ impl GcWorker {
                 uuid,
                 desc,
                 keyspace_id,
+                disable_gc: tidb_config::config_tree::config::get_global_config().disable_gc,
                 deps,
             }),
             gc_is_running: false,
@@ -338,7 +341,7 @@ impl GcWorker {
             has_finished_first_gc_job: false,
             done_tx,
             done_rx,
-            in_test: tidb_intest::IN_TEST,
+            in_test: tidb_intest::in_test(),
         }
     }
 
@@ -765,7 +768,8 @@ impl GcJobContext {
     /// Go `checkPrepare`.
     fn check_prepare(&self) -> GcResult<(bool, u64)> {
         if !self.check_gc_enable()? {
-            logger().warn("gc status is disabled.", &[category()]);
+            let reason = if self.disable_gc { "disable-gc" } else { tidb_vardef::tidb_vars::TIDB_GC_ENABLE };
+            logger().warn("gc status is disabled.", &[category(), str_field("reason", reason)]);
             return Ok((false, 0));
         }
         let now = self.get_oracle_time()?;
@@ -788,6 +792,9 @@ impl GcJobContext {
 
     /// Go `checkGCEnable`.
     pub(crate) fn check_gc_enable(&self) -> GcResult<bool> {
+        if self.disable_gc {
+            return Ok(false);
+        }
         self.load_boolean_with_default(GC_ENABLE_KEY, GC_DEFAULT_ENABLE_VALUE)
     }
 
@@ -1167,6 +1174,9 @@ impl GcJobContext {
         // Table ids whose placement rules are already GC-ed, so one table's
         // rules are not removed once per range.
         let gc_placement_rule_cache = Mutex::new(HashSet::new());
+        // Go master 6cc48a0c639: per-job affinity GC state, so the ranges of a
+        // multi-range job (DROP DATABASE) query and delete its groups once.
+        let gc_affinity_job_cache = Mutex::new(HashMap::new());
         logger().info(
             "start delete ranges",
             &[
@@ -1219,6 +1229,19 @@ impl GcJobContext {
             ) {
                 logger().warn(
                     "gc placement rules failed on range",
+                    &[
+                        category(),
+                        str_field("uuid", self.uuid.clone()),
+                        Field::new("jobID", Value::I64(range.job_id)),
+                        Field::new("elementID", Value::I64(range.element_id)),
+                        error_field(&error),
+                    ],
+                );
+                return;
+            }
+            if let Err(error) = do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache) {
+                logger().warn(
+                    "gc affinity groups failed on range",
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
@@ -2102,6 +2125,51 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
         return None;
     };
     round_trip(job)
+}
+
+/// Go master `doGCAffinityGroups` (6cc48a0c639): deletes the PD affinity
+/// groups a finished DDL job retired, once per job (the cache keeps each
+/// job's outcome for its other ranges), after the GC safe point so FLASHBACK
+/// and RECOVER keep them within the GC window.
+pub(crate) fn do_gc_affinity_groups(
+    session: &mut dyn GcSession,
+    range: &DelRangeTask,
+    gc_affinity_job_cache: &Mutex<HashMap<i64, Result<(), String>>>,
+) -> GcResult<()> {
+    // A multi-keyspace node leaves PD's affinity groups alone, as it does
+    // the TiFlash rules (`node.rs`'s `skip_pd_rule_cleanup`): the groups are
+    // named by bare table IDs, so a tenant's cleanup could delete another
+    // keyspace's (design §10 phase 2).
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
+    let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(outcome) = cache.get(&range.job_id) {
+        return outcome.clone().map_err(GcError::new);
+    }
+    let outcome = (|| -> GcResult<()> {
+        let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", &mut injected);
+        let history_job = match injected.1 {
+            Some(job) => job,
+            None => {
+                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC").is_some()
+                    || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob").is_some()
+                {
+                    return Ok(());
+                }
+                session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
+            }
+        };
+        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&tidb_ddl_label::CodecV1, &history_job)
+            .map_err(GcError::new)?;
+        if group_ids.is_empty() {
+            return Ok(());
+        }
+        tidb_domain_affinity::delete_groups(&group_ids).map_err(|error| GcError::new(error.to_string()))
+    })();
+    cache.insert(range.job_id, outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+    outcome
 }
 
 pub(crate) fn do_gc_placement_rules(

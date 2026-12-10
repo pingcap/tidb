@@ -2,6 +2,15 @@
  "1": 27,
  "2": 80,
  "3": 34,
- "4": 532,
- "5": 9
+ "4": 521,
+ "5": 9,
+ "6": 8,
+ "6.builder_field_copies": 0,
+ "6.record_set_types": 7,
+ "6.session_fields": 196,
+ "6.statement_context_builders": 5,
+ "6.statement_var_snapshot_fields": 104,
+ "6.stmt_context_fields": 303,
+ "6.stmt_context_with_setters": 219,
+ "6.stmt_ctx_session_methods": 135
 }

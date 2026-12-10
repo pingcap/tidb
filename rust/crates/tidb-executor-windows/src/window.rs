@@ -15,6 +15,7 @@
 //! Go `pkg/executor/windows/window.go`: `WindowExec` and its processors.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
@@ -32,6 +33,117 @@ use crate::range_compare::RangeComparison;
 
 /// The error Go's executor recovers a runtime panic into
 /// (`util.GetRecoverError`): `runtime error: <message>`.
+/// Go `chunkPointerSize`.
+pub(crate) const CHUNK_POINTER_SIZE: i64 = 8;
+/// Go `intSize`.
+pub(crate) const INT_SIZE: i64 = 8;
+
+/// Go `windowMemoryTracker` (f5cf8f63376): the window executor's tracker,
+/// shared with its processor, and each window function's partial-result
+/// bytes.
+pub struct WindowMemoryTracker {
+    tracker: Option<Arc<tidb_memory::Tracker>>,
+    stmt_tracker: Option<Arc<tidb_memory::Tracker>>,
+    initial_partial_result_mem_usage: i64,
+    /// Go `partialResultMemUsage`: one executor goroutine updates it; the
+    /// slots are atomics only because the processor shares the tracker.
+    partial_result_mem_usage: Vec<AtomicI64>,
+}
+
+impl WindowMemoryTracker {
+    /// Go `newWindowMemoryTracker`; `tracker` is the executor's (labelled
+    /// with its plan ID) and `stmt_tracker` the statement's.
+    pub(crate) fn new(
+        tracker: Option<Arc<tidb_memory::Tracker>>,
+        stmt_tracker: Option<Arc<tidb_memory::Tracker>>,
+        initial_partial_result_mem_usage: i64,
+        num_window_funcs: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tracker,
+            stmt_tracker,
+            initial_partial_result_mem_usage,
+            partial_result_mem_usage: (0..num_window_funcs).map(|_| AtomicI64::new(0)).collect(),
+        })
+    }
+
+    /// Go `open`.
+    pub(crate) fn open(&self) -> Result<(), ExecError> {
+        let Some(tracker) = &self.tracker else {
+            return Ok(());
+        };
+        tracker.reset();
+        self.partial_result_mem_usage.iter().for_each(|usage| usage.store(0, Relaxed));
+        if let Some(stmt_tracker) = &self.stmt_tracker {
+            tracker.attach_to(stmt_tracker);
+        }
+        tracker.consume(self.initial_partial_result_mem_usage)?;
+        Ok(())
+    }
+
+    /// Go `close`.
+    pub(crate) fn close(&self) {
+        if let Some(tracker) = &self.tracker {
+            tracker.replace_bytes_used_for_cleanup(0);
+        }
+    }
+
+    /// Go `consume`.
+    pub(crate) fn consume(&self, bytes: i64) -> Result<(), ExecError> {
+        match &self.tracker {
+            Some(tracker) if bytes != 0 => tracker.consume(bytes).map_err(ExecError::from),
+            _ => Ok(()),
+        }
+    }
+
+    /// Go `consumePartialResultMemDelta`.
+    fn consume_partial_result_mem_delta(&self, idx: usize, mem_delta: i64) -> Result<(), ExecError> {
+        self.partial_result_mem_usage[idx].fetch_add(mem_delta, Relaxed);
+        self.consume(mem_delta)
+    }
+
+    /// Go `releasePartialResultMemUsage`.
+    fn release_partial_result_mem_usage(&self, idx: usize) {
+        let used = self.partial_result_mem_usage[idx].swap(0, Relaxed);
+        let _ = self.consume(-used);
+    }
+}
+
+/// Go `updatePartialResultAndTrackMemory`.
+pub(crate) fn update_partial_result_and_track_memory(
+    t: &WindowMemoryTracker,
+    idx: usize,
+    window_func: &dyn AggFunc,
+    ctx: &AggFuncUpdateContext,
+    rows: &[Row<'_>],
+    partial_result: &mut PartialResult,
+) -> Result<(), ExecError> {
+    let mem_delta = window_func.update_partial_result(ctx, rows, partial_result)?;
+    t.consume_partial_result_mem_delta(idx, mem_delta)
+}
+
+/// Go `resetPartialResultAndReleaseMemory`.
+pub(crate) fn reset_partial_result_and_release_memory(
+    t: &WindowMemoryTracker,
+    idx: usize,
+    window_func: &dyn AggFunc,
+    partial_result: &mut PartialResult,
+) {
+    window_func.reset_partial_result(partial_result);
+    t.release_partial_result_mem_usage(idx);
+}
+
+/// Go `resetPartialResultsAndReleaseMemory`.
+pub(crate) fn reset_partial_results_and_release_memory(
+    t: &WindowMemoryTracker,
+    window_funcs: &[Box<dyn AggFunc>],
+    partial_results: &mut [PartialResult],
+) {
+    for (i, window_func) in window_funcs.iter().enumerate() {
+        reset_partial_result_and_release_memory(t, i, window_func.as_ref(), &mut partial_results[i]);
+    }
+}
+
 pub(crate) fn go_runtime_error(message: String) -> ExecError {
     ExecError::internal(format!("runtime error: {message}"))
 }
@@ -66,6 +178,11 @@ pub struct WindowExec<C: Columns> {
 
     pub(crate) num_window_funcs: usize,
     pub(crate) processor: Box<dyn WindowProcessor>,
+    /// Go `resultChunksMemUsage`.
+    pub(crate) result_chunks_mem_usage: i64,
+    /// Go `remainingRowsMemUsage`.
+    pub(crate) remaining_rows_mem_usage: i64,
+    pub(crate) mem_tracker: Arc<WindowMemoryTracker>,
 }
 
 impl<C: Columns + 'static> WindowExec<C> {
@@ -86,13 +203,19 @@ impl<C: Columns + 'static> WindowExec<C> {
         let child_rows = self.child_result.num_rows();
         if end - begin == 1 && end < child_rows {
             // This row can be borrowed directly because no more input is needed.
-            return Self::consume_group_rows(
+            // Go charges its one-row groupRows while the group is consumed.
+            let group_rows_mem_usage = tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
+            self.mem_tracker.consume(group_rows_mem_usage)?;
+            let result = Self::consume_group_rows(
                 &self.ctx,
                 self.processor.as_mut(),
+                &self.mem_tracker,
                 &mut self.result_chunks,
                 &mut self.remaining_rows_in_chunk,
                 &[self.child_result.get_row(begin)],
             );
+            let _ = self.mem_tracker.consume(-group_rows_mem_usage);
+            return result;
         }
         let first_span = (Arc::clone(&self.child_result), begin..end);
         let mut other_spans = Vec::new();
@@ -124,18 +247,26 @@ impl<C: Columns + 'static> WindowExec<C> {
         for (chunk, span) in std::iter::once(&first_span).chain(&other_spans) {
             group_rows.extend(span.clone().map(|index| chunk.get_row(index)));
         }
-        Self::consume_group_rows(
+        // Go `appendGroupRows`: the group's row slice, released when the
+        // group is consumed.
+        let group_rows_mem_usage = group_rows.capacity() as i64 * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
+        self.mem_tracker.consume(group_rows_mem_usage)?;
+        let result = Self::consume_group_rows(
             &self.ctx,
             self.processor.as_mut(),
+            &self.mem_tracker,
             &mut self.result_chunks,
             &mut self.remaining_rows_in_chunk,
             &group_rows,
-        )
+        );
+        let _ = self.mem_tracker.consume(-group_rows_mem_usage);
+        result
     }
 
     fn consume_group_rows(
         ctx: &AggFuncUpdateContext,
         processor: &mut dyn WindowProcessor,
+        mem_tracker: &WindowMemoryTracker,
         result_chunks: &mut VecDeque<Chunk>,
         remaining_rows_in_chunk: &mut VecDeque<usize>,
         mut group_rows: &[Row<'_>],
@@ -151,8 +282,11 @@ impl<C: Columns + 'static> WindowExec<C> {
 
             // Go: "The old implementation needs the processor has these
             // three methods but now it does not have to."
+            let old_mem_usage = chunk.memory_usage();
             processor.consume_group_rows(ctx, &mut group_rows)?;
-            processor.append_result_2_chunk(ctx, group_rows, chunk, remained)?;
+            let appended = processor.append_result_2_chunk(ctx, group_rows, chunk, remained);
+            mem_tracker.consume(chunk.memory_usage() - old_mem_usage)?;
+            appended?;
             if remaining_rows_in_group == 0 {
                 processor.reset_partial_result();
                 break;
@@ -173,8 +307,25 @@ impl<C: Columns + 'static> WindowExec<C> {
 
         let mut result_chk = self.meta.new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
         copy_chk(&self.meta, self.num_window_funcs, &mut child_result, &mut result_chk)?;
+        // result_chk references the input columns in child_result. Charge
+        // only the retained result chunk so shared column buffers are not
+        // counted twice.
+        let result_chk_mem_usage = result_chk.memory_usage();
+        let (old_result_chunks_cap, old_remaining_rows_cap) =
+            (self.result_chunks.capacity(), self.remaining_rows_in_chunk.capacity());
         self.result_chunks.push_back(result_chk);
         self.remaining_rows_in_chunk.push_back(num_rows);
+        self.mem_tracker.consume(result_chk_mem_usage)?;
+        if self.result_chunks.capacity() != old_result_chunks_cap {
+            let new_mem_usage = self.result_chunks.capacity() as i64 * CHUNK_POINTER_SIZE;
+            self.mem_tracker.consume(new_mem_usage - self.result_chunks_mem_usage)?;
+            self.result_chunks_mem_usage = new_mem_usage;
+        }
+        if self.remaining_rows_in_chunk.capacity() != old_remaining_rows_cap {
+            let new_mem_usage = self.remaining_rows_in_chunk.capacity() as i64 * INT_SIZE;
+            self.mem_tracker.consume(new_mem_usage - self.remaining_rows_mem_usage)?;
+            self.remaining_rows_mem_usage = new_mem_usage;
+        }
 
         self.child_result = Arc::new(child_result);
         Ok(false)
@@ -199,12 +350,16 @@ pub(crate) fn copy_chk(
 
 impl<C: Columns + Send + 'static> Executor for WindowExec<C> {
     fn open(&mut self) -> Result<(), ExecError> {
+        self.child.open()?;
         self.executed = false;
+        self.child_result = Arc::new(Chunk::new(&[], 0, 0));
+        self.result_chunks = VecDeque::new();
+        self.remaining_rows_in_chunk = VecDeque::new();
+        self.result_chunks_mem_usage = 0;
+        self.remaining_rows_mem_usage = 0;
         self.group_checker.reset();
-        self.result_chunks.clear();
-        self.remaining_rows_in_chunk.clear();
         self.processor.reset_partial_result();
-        self.child.open()
+        self.mem_tracker.open()
     }
 
     fn next(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
@@ -216,13 +371,30 @@ impl<C: Columns + Send + 'static> Executor for WindowExec<C> {
             }
         }
         if let Some(mut result) = self.result_chunks.pop_front() {
+            // The output chunk takes ownership of the referenced input
+            // columns here. Stop charging them to Window before swapping.
+            let _ = self.mem_tracker.consume(-result.memory_usage());
             chk.swap_columns(&mut result);
             self.remaining_rows_in_chunk.pop_front();
+            if self.result_chunks.is_empty() {
+                self.result_chunks = VecDeque::new();
+                self.remaining_rows_in_chunk = VecDeque::new();
+                let _ = self.mem_tracker.consume(-self.result_chunks_mem_usage - self.remaining_rows_mem_usage);
+                self.result_chunks_mem_usage = 0;
+                self.remaining_rows_mem_usage = 0;
+            }
         }
         Ok(())
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.child_result = Arc::new(Chunk::new(&[], 0, 0));
+        self.result_chunks = VecDeque::new();
+        self.remaining_rows_in_chunk = VecDeque::new();
+        self.result_chunks_mem_usage = 0;
+        self.remaining_rows_mem_usage = 0;
+        self.group_checker.reset();
+        self.mem_tracker.close();
         self.child.close()
     }
 
@@ -270,12 +442,20 @@ pub(crate) trait WindowProcessor: Send {
 pub(crate) struct AggWindowProcessor {
     pub(crate) window_funcs: Vec<Box<dyn AggFunc>>,
     pub(crate) partial_results: Vec<PartialResult>,
+    pub(crate) mem_tracker: Arc<WindowMemoryTracker>,
 }
 
 impl WindowProcessor for AggWindowProcessor {
     fn consume_group_rows(&mut self, ctx: &AggFuncUpdateContext, rows: &mut &[Row<'_>]) -> Result<(), ExecError> {
         for (i, window_func) in self.window_funcs.iter().enumerate() {
-            window_func.update_partial_result(ctx, rows, &mut self.partial_results[i])?;
+            update_partial_result_and_track_memory(
+                &self.mem_tracker,
+                i,
+                window_func.as_ref(),
+                ctx,
+                rows,
+                &mut self.partial_results[i],
+            )?;
         }
         *rows = &[];
         Ok(())
@@ -298,9 +478,7 @@ impl WindowProcessor for AggWindowProcessor {
     }
 
     fn reset_partial_result(&mut self) {
-        for (i, window_func) in self.window_funcs.iter().enumerate() {
-            window_func.reset_partial_result(&mut self.partial_results[i]);
-        }
+        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
     }
 }
 
@@ -308,6 +486,7 @@ impl WindowProcessor for AggWindowProcessor {
 pub(crate) struct RowFrameWindowProcessor {
     pub(crate) window_funcs: Vec<Box<dyn AggFunc>>,
     pub(crate) partial_results: Vec<PartialResult>,
+    pub(crate) mem_tracker: Arc<WindowMemoryTracker>,
     pub(crate) start: FrameBound,
     pub(crate) end: FrameBound,
     pub(crate) cur_row_idx: u64,
@@ -369,7 +548,8 @@ impl WindowProcessor for RowFrameWindowProcessor {
         let num_rows = rows.len() as u64;
         let window_funcs = std::mem::take(&mut self.window_funcs);
         let mut partial_results = std::mem::take(&mut self.partial_results);
-        let result = append_frame_results(&window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
+        let mem_tracker = Arc::clone(&self.mem_tracker);
+        let result = append_frame_results(&mem_tracker, &window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
             let start = self.get_start_offset(num_rows);
             let end = self.get_end_offset(num_rows);
             self.cur_row_idx += 1;
@@ -382,6 +562,7 @@ impl WindowProcessor for RowFrameWindowProcessor {
 
     fn reset_partial_result(&mut self) {
         self.cur_row_idx = 0;
+        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
     }
 }
 
@@ -389,6 +570,7 @@ impl WindowProcessor for RowFrameWindowProcessor {
 pub(crate) struct RangeFrameWindowProcessor {
     pub(crate) window_funcs: Vec<Box<dyn AggFunc>>,
     pub(crate) partial_results: Vec<PartialResult>,
+    pub(crate) mem_tracker: Arc<WindowMemoryTracker>,
     pub(crate) start: FrameBound,
     pub(crate) end: FrameBound,
     pub(crate) start_cmp: Vec<RangeComparison>,
@@ -490,7 +672,8 @@ impl WindowProcessor for RangeFrameWindowProcessor {
     ) -> Result<(), ExecError> {
         let window_funcs = std::mem::take(&mut self.window_funcs);
         let mut partial_results = std::mem::take(&mut self.partial_results);
-        let result = append_frame_results(&window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
+        let mem_tracker = Arc::clone(&self.mem_tracker);
+        let result = append_frame_results(&mem_tracker, &window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
             let start = self.get_start_offset(ctx, rows)?;
             let end = self.get_end_offset(ctx, rows)?;
             self.cur_row_idx += 1;
@@ -505,6 +688,7 @@ impl WindowProcessor for RangeFrameWindowProcessor {
         self.cur_row_idx = 0;
         self.last_start_offset = 0;
         self.last_end_offset = 0;
+        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
     }
 }
 
@@ -512,6 +696,7 @@ impl WindowProcessor for RangeFrameWindowProcessor {
 /// `rangeFrameWindowProcessor.appendResult2Chunk`; `next_frame` is each
 /// one's `getStartOffset` / `getEndOffset` followed by `p.curRowIdx++`.
 fn append_frame_results(
+    mem_tracker: &WindowMemoryTracker,
     window_funcs: &[Box<dyn AggFunc>],
     partial_results: &mut [PartialResult],
     ctx: &AggFuncUpdateContext,
@@ -554,19 +739,29 @@ fn append_frame_results(
                         min_max.set_window_start(start);
                     }
                     let frame = &rows[start as usize..end as usize];
-                    window_func.update_partial_result(ctx, frame, &mut partial_results[i])?;
+                    update_partial_result_and_track_memory(
+                        mem_tracker,
+                        i,
+                        window_func.as_ref(),
+                        ctx,
+                        frame,
+                        &mut partial_results[i],
+                    )?;
                 }
             }
             window_func.append_final_result_2_chunk(ctx, &mut partial_results[i], chk)?;
             if sliding.is_none() {
-                window_func.reset_partial_result(&mut partial_results[i]);
+                reset_partial_result_and_release_memory(mem_tracker, i, window_func.as_ref(), &mut partial_results[i]);
             }
         }
         initialized_sliding_window = true;
         (last_start, last_end) = (start, end);
     }
+    // Go f5cf8f63376: only the sliding functions still hold a partial result.
     for (i, window_func) in window_funcs.iter().enumerate() {
-        window_func.reset_partial_result(&mut partial_results[i]);
+        if window_func.as_sliding_window().is_some() {
+            reset_partial_result_and_release_memory(mem_tracker, i, window_func.as_ref(), &mut partial_results[i]);
+        }
     }
     Ok(())
 }

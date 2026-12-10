@@ -35,8 +35,11 @@ pub const TXN_ASSERTION_LEVEL: &str = "tidb_txn_assertion_level";
 pub const ENABLE_MUTATION_CHECKER: &str = "tidb_enable_mutation_checker";
 /// Go `TiDBEnableAdaptiveLimitScan`.
 pub const ENABLE_ADAPTIVE_LIMIT_SCAN: &str = "tidb_enable_adaptive_limit_scan";
+/// Go `TiDBAnalyzeSampledNDVThreshold`.
+pub const ANALYZE_SAMPLED_NDV_THRESHOLD: &str = "tidb_analyze_sampled_ndv_threshold";
 /// System variable controlling pessimistic fair locking.
 pub const PESSIMISTIC_TRANSACTION_FAIR_LOCKING: &str = "tidb_pessimistic_txn_fair_locking";
+pub const REDACT_LOG: &str = "tidb_redact_log";
 
 /// Source facts used to select a dynamic system-variable initial value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -92,6 +95,13 @@ pub fn global_system_variable_initial_value(
                 value = OFF.to_owned();
             }
         }
+        // Go 47dc1214658: "Tests assert SQL and values in errors; redaction
+        // tests enable it explicitly."
+        REDACT_LOG => {
+            if environment.in_test {
+                value = OFF.to_owned();
+            }
+        }
         ROW_FORMAT_VERSION => value = ROW_FORMAT_V2.to_owned(),
         TXN_ASSERTION_LEVEL => {
             value = if environment.next_gen {
@@ -104,6 +114,10 @@ pub fn global_system_variable_initial_value(
         // Go 0b505ecc58b: new clusters admit early-stop LIMIT scans
         // adaptively; upgraded ones keep OFF (`upgradeToVer317`).
         ENABLE_ADAPTIVE_LIMIT_SCAN => value = ON.to_owned(),
+        // Go f40ad1d845c / 42abf54ebbc: new clusters sample NDV for tables and
+        // partitions above 100 million rows; upgraded ones keep 0
+        // (`upgradeToVer319`).
+        ANALYZE_SAMPLED_NDV_THRESHOLD => value = "100000000".to_owned(),
         PESSIMISTIC_TRANSACTION_FAIR_LOCKING => {
             value = if environment.next_gen {
                 OFF.to_owned()
@@ -139,6 +153,7 @@ mod tests {
             (TXN_ASSERTION_LEVEL, "FAST", ASSERTION_FAST),
             (ENABLE_MUTATION_CHECKER, "OFF", ON),
             (ENABLE_ADAPTIVE_LIMIT_SCAN, "OFF", ON),
+            (ANALYZE_SAMPLED_NDV_THRESHOLD, "0", "100000000"),
             (PESSIMISTIC_TRANSACTION_FAIR_LOCKING, "OFF", ON),
         ];
         for (name, val, init_val) in cases {

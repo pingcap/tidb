@@ -13,7 +13,7 @@
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 2] = [
+pub(super) static ENTRIES: [SysVarDef; 4] = [
     SysVarDef {
         name: "tidb_enable_adaptive_limit_scan",
         global_config_name: "",
@@ -28,6 +28,45 @@ pub(super) static ENTRIES: [SysVarDef; 2] = [
         auto_convert_negative_bool: false,
         validation: None,
         set_session: None,
+        set_global: None,
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
+    // Go master bb80c86a127: TiKV short-circuit expression evaluation.
+    SysVarDef {
+        name: "tidb_enable_tikv_short_circuit_expression",
+        global_config_name: "",
+        scope: 3,
+        value: "OFF",
+        var_type: TypeFlag::Bool,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: None,
+        set_global: None,
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
+    SysVarDef {
+        name: "tidb_opt_enable_skip_scan",
+        global_config_name: "",
+        scope: 3,
+        value: "OFF",
+        var_type: TypeFlag::Bool,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: Some(crate::vars::SessionVars::set_session_enable_skip_scan),
         set_global: None,
         get_session: None,
         get_global: None,

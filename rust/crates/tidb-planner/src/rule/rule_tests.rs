@@ -107,7 +107,6 @@ pub(crate) fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
         advanced_join_hint: true,
         hint_warning_sink: None,
         used_stats_recorder: None,
-        ruv2_metrics: None,
         derive_stats_sink: None,
         mpp_enforced: false,
         cte_optimizer: None,
@@ -350,27 +349,27 @@ fn fold_owned_stop_leaves_the_children_untouched() {
 
 #[test]
 fn the_rule_list_and_the_flag_list_are_index_aligned() {
-    assert_eq!(OPT_RULE_LIST.len(), 35);
-    assert_eq!(OPT_RULE_FLAGS.len(), 35);
+    assert_eq!(OPT_RULE_LIST.len(), 34);
+    assert_eq!(OPT_RULE_FLAGS.len(), 34);
     assert_eq!(OPT_RULE_LIST[1], RuleId::ColumnPruner);
     assert_eq!(OPT_RULE_FLAGS[1], flags::PRUNE_COLUMNS);
-    assert_eq!(OPT_RULE_LIST[13], RuleId::PpdSolver);
-    assert_eq!(OPT_RULE_FLAGS[13], flags::PREDICATE_PUSH_DOWN);
-    assert_eq!(OPT_RULE_LIST[21], RuleId::PushDownTopNOptimizer);
-    assert_eq!(OPT_RULE_FLAGS[21], flags::PUSH_DOWN_TOPN);
-    assert_eq!(OPT_RULE_LIST[29], RuleId::ColumnPrunerAgain);
-    assert_eq!(OPT_RULE_FLAGS[29], flags::PRUNE_COLUMNS_AGAIN);
+    assert_eq!(OPT_RULE_LIST[12], RuleId::PpdSolver);
+    assert_eq!(OPT_RULE_FLAGS[12], flags::PREDICATE_PUSH_DOWN);
+    assert_eq!(OPT_RULE_LIST[20], RuleId::PushDownTopNOptimizer);
+    assert_eq!(OPT_RULE_FLAGS[20], flags::PUSH_DOWN_TOPN);
+    assert_eq!(OPT_RULE_LIST[28], RuleId::ColumnPrunerAgain);
+    assert_eq!(OPT_RULE_FLAGS[28], flags::PRUNE_COLUMNS_AGAIN);
 }
 
 #[test]
 fn the_flag_bit_order_deliberately_differs_from_the_execution_order() {
-    // `FlagFullTextIndexResolveWhere` is bit 31 but runs 12th, and
-    // `FlagResolveExpand` is bit 30 but runs last. One table cannot express
+    // `FlagFullTextIndexResolveWhere` is bit 30 but runs 12th, and
+    // `FlagResolveExpand` is bit 29 but runs last. One table cannot express
     // both, which is why there are two.
     assert_eq!(OPT_RULE_LIST[11], RuleId::FullTextIndexResolverWhere);
-    assert_eq!(OPT_RULE_FLAGS[11], 1 << 31);
-    assert_eq!(OPT_RULE_LIST[34], RuleId::ResolveExpand);
-    assert_eq!(OPT_RULE_FLAGS[34], 1 << 30);
+    assert_eq!(OPT_RULE_FLAGS[11], 1 << 30);
+    assert_eq!(OPT_RULE_LIST[33], RuleId::ResolveExpand);
+    assert_eq!(OPT_RULE_FLAGS[33], 1 << 29);
 }
 
 #[test]
@@ -644,195 +643,6 @@ fn ordinary_predicate_simplification_forwards_the_validity_filter() {
         !conditions.iter().any(|condition| is_gt_on_column(condition, 2)),
         "Go forwards the validity filter to constant propagation, so it rejects the derived predicate"
     );
-}
-
-#[test]
-fn convert_outer_to_inner_join_uses_the_parent_selection_predicate() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let left = data_source(&allocator, &[1]);
-    let right = data_source(&allocator, &[2]);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
-    ));
-    join.set_children(vec![left, right]);
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(
-        base(&allocator, "Selection", Some(schema_of(&[1, 2]))),
-        vec![eq_const(2, 7)],
-    ));
-    selection.set_children(vec![join]);
-
-    let (plan, changed) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, selection)
-        .expect("outer-to-inner conversion succeeds");
-    assert!(!changed, "pinned Go keeps planChanged false");
-    let LogicalPlan::Selection(selection) = plan else {
-        panic!("the Selection must remain");
-    };
-    let [LogicalPlan::Join(join)] = selection.base.children() else {
-        panic!("expected the converted Join below the Selection");
-    };
-    assert_eq!(join.join_type, LogicalJoinType::Inner);
-}
-
-#[test]
-fn convert_outer_to_inner_join_preserves_a_non_null_rejecting_outer_join() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
-    ));
-    join.set_children(vec![
-        data_source(&allocator, &[1]),
-        data_source(&allocator, &[2]),
-    ]);
-    let is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "isnull",
-        int_type(),
-        vec![col_expr(2)],
-    ).unwrap();
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(
-        base(&allocator, "Selection", Some(schema_of(&[1, 2]))),
-        vec![is_null],
-    ));
-    selection.set_children(vec![join]);
-
-    let (plan, _) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, selection)
-        .expect("outer-to-inner conversion succeeds");
-    let LogicalPlan::Selection(selection) = plan else {
-        panic!("the Selection must remain");
-    };
-    let [LogicalPlan::Join(join)] = selection.base.children() else {
-        panic!("expected the Join below the Selection");
-    };
-    assert_eq!(join.join_type, LogicalJoinType::LeftOuter);
-}
-
-#[test]
-fn convert_outer_to_inner_join_maps_predicates_through_projection() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
-    ));
-    join.set_children(vec![
-        data_source(&allocator, &[1]),
-        data_source(&allocator, &[2]),
-    ]);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(
-        base(&allocator, "Projection", Some(schema_of(&[3]))),
-        vec![col_expr(2)],
-    ));
-    projection.set_children(vec![join]);
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(
-        base(&allocator, "Selection", Some(schema_of(&[3]))),
-        vec![gt_const(3, 0)],
-    ));
-    selection.set_children(vec![projection]);
-
-    let (plan, _) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, selection)
-        .expect("outer-to-inner conversion succeeds");
-    let LogicalPlan::Selection(selection) = plan else {
-        panic!("the Selection must remain");
-    };
-    let [LogicalPlan::Projection(projection)] = selection.base.children() else {
-        panic!("expected the Projection below the Selection");
-    };
-    let [LogicalPlan::Join(join)] = projection.base.children() else {
-        panic!("expected the Join below the Projection");
-    };
-    assert_eq!(join.join_type, LogicalJoinType::Inner);
-}
-
-#[test]
-fn convert_outer_to_inner_join_propagates_parent_on_clause_to_nested_join() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let mut nested = LogicalPlan::Join(LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
-    ));
-    nested.set_children(vec![
-        data_source(&allocator, &[1]),
-        data_source(&allocator, &[2]),
-    ]);
-    let mut parent = LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2, 3]))),
-        LogicalJoinType::Inner,
-    );
-    parent.other_conditions = vec![gt_const(2, 0)];
-    parent
-        .base
-        .set_children(vec![nested, data_source(&allocator, &[3])]);
-
-    let (plan, _) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, LogicalPlan::Join(parent))
-        .expect("outer-to-inner conversion succeeds");
-    let LogicalPlan::Join(parent) = plan else {
-        panic!("expected the parent Join");
-    };
-    let [LogicalPlan::Join(nested), _] = parent.base.children() else {
-        panic!("expected the nested Join");
-    };
-    assert_eq!(nested.join_type, LogicalJoinType::Inner);
-}
-
-#[test]
-fn convert_outer_to_inner_join_handles_right_outer_inner_side() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
-        base(&allocator, "Join", Some(schema_of(&[1, 2]))),
-        LogicalJoinType::RightOuter,
-    ));
-    join.set_children(vec![
-        data_source(&allocator, &[1]),
-        data_source(&allocator, &[2]),
-    ]);
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(
-        base(&allocator, "Selection", Some(schema_of(&[1, 2]))),
-        vec![gt_const(1, 0)],
-    ));
-    selection.set_children(vec![join]);
-
-    let (plan, _) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, selection)
-        .expect("outer-to-inner conversion succeeds");
-    let LogicalPlan::Selection(selection) = plan else {
-        panic!("the Selection must remain");
-    };
-    let [LogicalPlan::Join(join)] = selection.base.children() else {
-        panic!("expected the Join below the Selection");
-    };
-    assert_eq!(join.join_type, LogicalJoinType::Inner);
-}
-
-#[test]
-fn convert_outer_to_inner_join_matches_go_promoted_apply_method() {
-    let allocator = PlanIdAllocator::new();
-    let ctx = test_context(&allocator);
-    let mut apply = LogicalApply::new(
-        base(&allocator, LogicalApply::TYPE, Some(schema_of(&[1, 2]))),
-        LogicalJoinType::LeftOuter,
-    );
-    apply.join.base.set_children(vec![
-        data_source(&allocator, &[1]),
-        data_source(&allocator, &[2]),
-    ]);
-
-    let (plan, _) = super::rule_outer_to_inner_join::ConvertOuterToInnerJoin
-        .optimize(&ctx, LogicalPlan::Apply(apply))
-        .expect("outer-to-inner conversion succeeds");
-    let LogicalPlan::Join(join) = plan else {
-        panic!("Go's promoted LogicalJoin method returns its embedded Join receiver");
-    };
-    assert_eq!(join.join_type, LogicalJoinType::LeftOuter);
 }
 
 // ***** predicate pushdown, per operator *****

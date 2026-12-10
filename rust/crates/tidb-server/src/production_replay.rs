@@ -36,7 +36,7 @@ use tidb_terror::MysqlError;
 use tidb_executor::StmtOutput;
 
 use crate::domain_test_support::{
-    scramble, session_context, session_context_with_identity, ABC_HASH, SALT,
+    scramble, session_context_with_identity, ABC_HASH, SALT,
 };
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -274,10 +274,13 @@ struct UnistoreConnections {
 
 impl UnistoreConnections {
     /// Opens a root connection with mysql-tester's per-connection setup, on
-    /// `database` when one is named.
+    /// `database` when one is named. Root logs in through the node's own
+    /// account store, as every mysql-tester connection does: a throwaway
+    /// store's sysvar table is not this domain's, and its first read would
+    /// rerun the process-wide `SetGlobal` hooks with registry defaults
+    /// (resetting `tidb_redact_log` to ON over init.sql's OFF).
     fn open_root(&mut self, database: Option<&str>) -> Result<UnistoreSession, String> {
-        let connection_id = self.next_connection_id;
-        self.open_with(session_context(connection_id), database)
+        self.open_account("root", "127.0.0.1", "", database)
     }
 
     /// Logs `user` in from `host` the way mysql-tester does -- its password
@@ -397,6 +400,30 @@ impl ReplayBackend for UnistoreConnections {
             current: DEFAULT_CONNECTION.to_owned(),
             next_connection_id: 1,
         };
+        // Go `run-tests.sh` starts the server with `-initialize-sql-file
+        // init.sql` (47dc1214658: "Keep literal values visible in
+        // integration-test errors and EXPLAIN output"). A corpus recorded
+        // before that file existed was recorded under the then-default
+        // `tidb_redact_log = OFF`, which is what the file sets. It runs on a
+        // session of its own, before any connection the topic uses opens.
+        let init_sql = difftest_result_tests::replay::integrationtest_dir().join("init.sql");
+        let init_sql = std::fs::read_to_string(&init_sql)
+            .unwrap_or_else(|_| "SET GLOBAL tidb_redact_log = OFF;".to_owned());
+        {
+            let mut init = pool.open_root(None)?;
+            for statement in init_sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .split(';')
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty())
+            {
+                init.run_with_columns(statement)
+                    .map_err(|error| format!("init.sql `{statement}`: {error:?}"))?;
+            }
+        }
         let database = topic_database(topic);
         let mut session = pool.open_root(None)?;
         session
@@ -470,6 +497,10 @@ fn replay_topics() {
     let Ok(topics) = std::env::var("INTEGRATION_TOPIC") else {
         return;
     };
+    // The recordings come from Go's `make server` binary, built without the
+    // `intest` tag; this test binary has it (one test feature set), so the
+    // process takes the untagged behavior before it boots a store.
+    tidb_intest::set_in_test(false);
     for topic in topics
         .split(',')
         .map(str::trim)
@@ -543,7 +574,11 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
 /// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
 /// latin1 COLLATE latin1_bin`; Go master (d152e4b78d3) answers LEFT JOIN
-/// LATERAL where the recording has `Error 3809`. An entry starting with
+/// LATERAL where the recording has `Error 3809`; Go master (2bb0d68d5da)
+/// answers `SQL_CALC_FOUND_ROWS` natively where the recording has the noop
+/// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
+/// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it. An
+/// entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -556,6 +591,44 @@ const STALE_RECORDINGS: &[&str] = &[
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
     "[ddl/column_modify] show create table t;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
+    "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
+    "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
+    "[sessionctx/setvar] select @@tidb_paging_size_bytes;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
+    "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
+    // Go master b7007a1a7ef re-recorded this plan (the inner side reads the
+    // index alone after IsSingleScan's refresh); Rust matches master's
+    // recording of the whole topic.
+    "[planner/core/indexjoin] explain format='plan_tree' select /*+ inl_join(st_45) */ td89f296a.col_64 as r0 , substr( st_45.r0 , 2 ) as r1 , ord( st_45.r0 ) as r2 , mid( st_45.r1 , 0 , 6 ) as r3 from td89f296a inner join (select  tac9d3b07.col_61 as r0 , bit_and( tac9d3b07.col_61 ) as r1 from tac9d3b07  group by tac9d3b07.col_61,tac9d3b07.col_60) st_45 on td89f296a.col_64 = st_45.r0 order by r0,r1,r2,r3 ;",
+    // Go master e510c50c933 re-recorded these: a scalar IN with no other
+    // join key is a null-aware left outer semi hash join; Rust matches
+    // master's recordings of these topics.
+    "[explain_easy] explain format = 'plan_tree' select sum(t1.c1 in (select c1 from t2)) from t1;",
+    "[explain_easy] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
+    "[explain_easy] explain format = 'plan_tree' select sum(6 in (select c2 from t2)) from t1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;",
+    "[executor/merge_join] explain format = 'plan_tree' select /*+ TIDB_SMJ(t, s) */ a in (select a from s where s.b >= t.b) from t;",
+    // Go master c4994b2578d re-recorded these: the extracted
+    // information_schema name predicates stay as a Selection for a recheck
+    // under the column's collation, so a differently cased name no longer
+    // matches; Rust matches master's recordings of these topics.
+    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_name = 'T1';",
+    "[explain_easy] explain format = 'plan_tree' select * from information_schema.columns where table_schema = 'TEST' and table_name = 'T1' and column_name = 'c1';",
+    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE (TABLE_SCHEMA= 'mysql' or TABLE_SCHEMA = 'test') and (TABLE_NAME = 't1' or TABLE_NAME = 't2');",
+    "[infoschema/infoschema] explain format='plan_tree' SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA in ('mysql', 'test') and TABLE_NAME in ('t1', 't2');",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or table_name = 't5') and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or upper(table_name) = 'T5') and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where (table_name ='t4' or lower(table_name) = 't5') and  upper(table_schema) = 'INFOSCHEMA__INFOSCHEMA';",
+    "[infoschema/infoschema] explain format='brief' select engine, tidb_pk_type from information_schema.tables where table_name ='t4' and upper(table_name) ='T4' and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select TABLE_NAME, PARTITION_NAME from information_schema.partitions where table_name like 'pt0' and table_schema = 'infoschema__infoschema';",
+    "[infoschema/infoschema] explain format='brief' select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME from information_schema.statistics where table_name like '%t2%' and table_schema = 'infoschema__infoschema_2';",
+    "[infoschema/infoschema] select TABLE_SCHEMA, TABLE_NAME, INDEX_NAME from information_schema.tidb_index_usage where INDEX_NAME = 'IDX_3';",
+    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1';",
+    "[infoschema/infoschema] select sequence_schema, sequence_name from information_schema.sequences where sequence_schema = 'db1' and sequence_name = 's1';",
+    // Go master 781f73cb132 re-recorded this estimate (5.00 -> 3.00): the
+    // table row count reads the clustered primary key's statistics.
+    "[planner/cardinality/selectivity] explain format = 'brief' select * from ct1 where pk>='1' and pk <='4';",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
@@ -580,7 +653,17 @@ fn stale_recording_matches(headline: &str, entry: &str) -> bool {
 #[test]
 #[ignore = "several minutes; replays the whole integration corpus"]
 fn integration_corpus_matches_recordings() {
-    let topics = difftest_result_tests::enrolled_topics::TOPICS;
+    // `INTEGRATION_TOPICS=a,b` replays only those enrolled topics (the
+    // gate's test-impact selection, rust/scripts/tia.py); the stale list's
+    // own check needs every topic, so a subset leaves it to a full run.
+    let only = std::env::var("INTEGRATION_TOPICS").ok();
+    let topics: Vec<&str> = difftest_result_tests::enrolled_topics::TOPICS
+        .iter()
+        .copied()
+        .filter(|topic| only.as_deref().is_none_or(|only| only.split(',').any(|name| name.trim() == *topic)))
+        .collect();
+    let subset = only.is_some();
+    let topics = topics.as_slice();
     let executable = std::env::current_exe().expect("test binary");
     let started = std::time::Instant::now();
     let outputs = run_topics_in_parallel(topics, |_, topic| {
@@ -593,6 +676,9 @@ fn integration_corpus_matches_recordings() {
                 "--exact",
             ])
             .env("INTEGRATION_TOPIC", topic)
+            // The diff itself, so a divergence the gate reports names what
+            // differed, not only the statement.
+            .env("INTEGRATION_SHOW_DIVERGENCES", "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -620,8 +706,16 @@ fn integration_corpus_matches_recordings() {
     let mut divergences = Vec::new();
     let mut refused = Vec::new();
     let mut failures = Vec::new();
+    let mut diffs = Vec::new();
     for (topic, (output, _)) in topics.iter().zip(outputs) {
         let text = String::from_utf8_lossy(&output.stderr);
+        if text.contains("REPLAY-DIVERGENCE\t") {
+            let body: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("REPLAY-") && !line.starts_with("UNALIGNED "))
+                .collect();
+            diffs.push((*topic, body.join("\n")));
+        }
         if !output.status.success() {
             let tail: Vec<&str> = text.lines().rev().take(5).collect();
             failures.push(format!("{topic} exited {}: {tail:?}", output.status));
@@ -634,7 +728,18 @@ fn integration_corpus_matches_recordings() {
                 }
                 ["REPLAY-DIVERGENCE", _, headline] => divergences.push((*headline).to_owned()),
                 ["REPLAY-OUT-OF-DOMAIN", topic, sql, error] => {
-                    refused.push(format!("[{topic}] {sql}\n    {error}"));
+                    // A statement Go master now refuses where the recording
+                    // has the old answer is a stale recording, as a
+                    // divergence would be.
+                    let headline = format!("--- [{topic}] {}", sql.trim_matches('"'));
+                    if STALE_RECORDINGS
+                        .iter()
+                        .any(|entry| stale_recording_matches(&headline, entry))
+                    {
+                        divergences.push(headline);
+                    } else {
+                        refused.push(format!("[{topic}] {sql}\n    {error}"));
+                    }
                 }
                 _ if line.starts_with("UNALIGNED ") => failures.push(line.to_owned()),
                 // A stored table the session could not build: Go has no such
@@ -678,10 +783,29 @@ fn integration_corpus_matches_recordings() {
         still_stale,
         refused.len(),
     );
+    // One verdict line a reader can grep for, whatever else the run printed.
+    eprintln!(
+        "REPLAY-VERDICT {} real_divergences={} stale_no_longer_diverging={} refused={}",
+        if real.is_empty() && (subset || still_stale == STALE_RECORDINGS.len()) && refused.is_empty() {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        real.len(),
+        STALE_RECORDINGS.len() - still_stale,
+        refused.len(),
+    );
     // The refusals print before the divergence assertion fires, so one run
     // reports both lists.
     if !refused.is_empty() && !real.is_empty() {
         eprintln!("{} statements TiDB answered were refused:\n  {}", refused.len(), refused.join("\n  "));
+    }
+    if !real.is_empty() {
+        for (topic, body) in &diffs {
+            if real.iter().any(|headline| headline.starts_with(&format!("--- [{topic}]"))) {
+                eprintln!("divergences of {topic}:\n{body}");
+            }
+        }
     }
     assert!(
         real.is_empty(),
@@ -689,11 +813,13 @@ fn integration_corpus_matches_recordings() {
         real.len(),
         real.iter().map(|headline| headline.as_str()).collect::<Vec<_>>().join("\n  ")
     );
-    assert_eq!(
-        still_stale,
-        STALE_RECORDINGS.len(),
-        "a statement on STALE_RECORDINGS no longer diverges: remove it from the list"
-    );
+    if !subset {
+        assert_eq!(
+            still_stale,
+            STALE_RECORDINGS.len(),
+            "a statement on STALE_RECORDINGS no longer diverges: remove it from the list"
+        );
+    }
     assert!(
         refused.is_empty(),
         "{} statements TiDB answered were refused:\n  {}",

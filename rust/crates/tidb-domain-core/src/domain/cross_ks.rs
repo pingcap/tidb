@@ -9,7 +9,7 @@ use tidb_gocontext::{CancelFunc, Context};
 
 /// Go `Manager.createSessionManager` supplied by the store/session composition.
 pub type SessionManagerFactory =
-    Arc<dyn Fn(&str) -> Result<Arc<dyn SessionManager<dyn SessionContext>>, String> + Send + Sync>;
+    Arc<dyn Fn(&Context, &str) -> Result<Arc<dyn SessionManager<dyn SessionContext>>, String> + Send + Sync>;
 
 /// Go `Domain.crossKSSessMgr` and the worker joined by `Domain.Close`.
 pub(super) struct CrossKsRuntimes {
@@ -67,6 +67,17 @@ impl Domain {
         target: &str,
         holder: &str,
     ) -> Result<Arc<dyn KsRuntimeHandle<dyn SessionContext>>, String> {
+        self.acquire_ks_runtime_with_context(&Context::background(), target, holder)
+    }
+
+    /// Go `Domain.AcquireKSRuntimeWithContext`: allows cancellation while
+    /// waiting for a closing runtime.
+    pub fn acquire_ks_runtime_with_context(
+        &self,
+        ctx: &Context,
+        target: &str,
+        holder: &str,
+    ) -> Result<Arc<dyn KsRuntimeHandle<dyn SessionContext>>, String> {
         if holder.is_empty() {
             return Err("cross keyspace runtime holderID must not be empty".into());
         }
@@ -77,7 +88,7 @@ impl Domain {
             .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
         runtimes
             .manager
-            .acquire(target, holder, |ks| (runtimes.factory)(ks))
+            .acquire_with_context(ctx, target, holder, |ctx, ks| (runtimes.factory)(ctx, ks))
     }
 
     /// Go `Domain.GetKSStore`: the retained runtime's target transaction store.
@@ -92,7 +103,7 @@ impl Domain {
             .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
         Ok(runtimes
             .manager
-            .get_or_create(target, |ks| (runtimes.factory)(ks))?
+            .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
             .store())
     }
 
@@ -108,7 +119,7 @@ impl Domain {
             .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
         Ok(runtimes
             .manager
-            .get_or_create(target, |ks| (runtimes.factory)(ks))?
+            .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
             .info_cache())
     }
 
@@ -124,7 +135,7 @@ impl Domain {
             .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
         Ok(runtimes
             .manager
-            .get_or_create(target, |ks| (runtimes.factory)(ks))?
+            .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
             .sys_session_pool())
     }
 

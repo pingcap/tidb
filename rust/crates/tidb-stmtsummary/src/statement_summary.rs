@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -289,14 +289,80 @@ pub struct StmtExecInfo {
     pub resource_group_name: String,
     /// Go `StmtExecInfo.RUDetail`.
     pub ru_detail: Option<Arc<RuDetails>>,
-    /// Go `StmtExecInfo.TotalRUV2`.
-    pub total_ru_v2: f64,
     /// Go `StmtExecInfo.CPUUsages`.
     pub cpu_usages: CpuUsages,
     /// Go `StmtExecInfo.PlanCacheUnqualified`.
     pub plan_cache_unqualified: String,
     /// Go `StmtExecInfo.LazyInfo`.
     pub lazy_info: Arc<dyn StmtExecLazyInfo>,
+}
+
+/// Borrowed fast-path payload for updating an existing summary bucket without
+/// constructing cold fields (`StmtSummaryStmtCtx`, `LazyStatement`, `PlanCacheParams`,
+/// SQL text clones, charset/collation strings) that are only read when creating a new bucket.
+pub struct StmtExecFastUpdate<'a> {
+    /// Lowercase schema name.
+    pub schema_name: &'a str,
+    /// Lowercase hex SQL digest.
+    pub digest: &'a str,
+    /// Previous SQL digest (for COMMIT attribution).
+    pub prev_sql_digest: &'a str,
+    /// Plan digest.
+    pub plan_digest: &'a str,
+    /// Resource group name.
+    pub resource_group_name: &'a str,
+    /// User name.
+    pub user: &'a str,
+    /// Whether the statement is internal.
+    pub is_internal: bool,
+    /// Whether execution succeeded.
+    pub succeed: bool,
+    /// Warning count.
+    pub warning_count: i64,
+    /// Affected rows.
+    pub affected_rows: u64,
+    /// Total execution latency.
+    pub total_latency: Duration,
+    /// Parse latency.
+    pub parse_latency: Duration,
+    /// Compile latency.
+    pub compile_latency: Duration,
+    /// Coprocessor task summary.
+    pub cop_tasks: Option<&'a CopTasksSummary>,
+    /// Execution details.
+    pub exec_detail: &'a ExecDetails,
+    /// Whether plan came from plan cache.
+    pub plan_in_cache: bool,
+    /// Plan cache unqualified reason, if any.
+    pub plan_cache_unqualified: &'a str,
+    /// Whether plan came from a binding.
+    pub plan_in_binding: bool,
+    /// Max memory usage.
+    pub mem_max: i64,
+    /// Memory arbitration duration.
+    pub mem_arbitration: f64,
+    /// Max disk usage.
+    pub disk_max: i64,
+    /// Statement start time.
+    pub start_time: DateTime<Utc>,
+    /// Execution retry count.
+    pub exec_retry_count: u64,
+    /// Execution retry time.
+    pub exec_retry_time: Duration,
+    /// Result rows returned.
+    pub result_rows: i64,
+    /// TiKV execution details snapshot.
+    pub tikv_exec_details: Option<&'a ExecDetailsSnapshot>,
+    /// Time spent writing SQL response.
+    pub write_sql_resp_duration: Duration,
+    /// CPU usages.
+    pub cpu_usages: CpuUsages,
+    /// Request-unit details.
+    pub ru_detail: Option<&'a RuDetails>,
+    /// Whether statement accessed TiKV.
+    pub storage_kv: bool,
+    /// Whether statement accessed TiFlash/MPP.
+    pub storage_mpp: bool,
 }
 
 /// Go `StmtRUSummary`: the request-units summary for each type of statements.
@@ -314,16 +380,12 @@ pub struct StmtRuSummary {
     pub max_wru: f64,
     /// Go `StmtRUSummary.MaxRUWaitDuration`.
     pub max_ru_wait_duration: Duration,
-    /// Go `StmtRUSummary.SumRUV2`.
-    pub sum_ru_v2: f64,
-    /// Go `StmtRUSummary.MaxRUV2`.
-    pub max_ru_v2: f64,
 }
 
 impl StmtRuSummary {
     /// Go `(*StmtRUSummary).Add`: adds a new sample value to the ru summary
     /// record.
-    pub fn add(&mut self, info: Option<&RuDetails>, total_ru_v2: f64) {
+    pub fn add(&mut self, info: Option<&RuDetails>) {
         if let Some(info) = info {
             let rru = info.read_ru();
             self.sum_rru += rru;
@@ -341,10 +403,6 @@ impl StmtRuSummary {
                 self.max_ru_wait_duration = ru_wait_dur;
             }
         }
-        self.sum_ru_v2 += total_ru_v2;
-        if self.max_ru_v2 < total_ru_v2 {
-            self.max_ru_v2 = total_ru_v2;
-        }
     }
 
     /// Go `(*StmtRUSummary).Merge`: merges the value of 2 ru summary records.
@@ -360,10 +418,6 @@ impl StmtRuSummary {
         }
         if self.max_ru_wait_duration < other.max_ru_wait_duration {
             self.max_ru_wait_duration = other.max_ru_wait_duration;
-        }
-        self.sum_ru_v2 += other.sum_ru_v2;
-        if self.max_ru_v2 < other.max_ru_v2 {
-            self.max_ru_v2 = other.max_ru_v2;
         }
     }
 }
@@ -421,6 +475,17 @@ impl StmtNetworkTrafficSummary {
         self.unpacked_bytes_received_tiflash_total += snapshot.traffic.received_mpp_total;
         self.unpacked_bytes_sent_tiflash_cross_zone += snapshot.traffic.sent_mpp_cross_zone;
         self.unpacked_bytes_received_tiflash_cross_zone += snapshot.traffic.received_mpp_cross_zone;
+    }
+}
+
+/// Cached last user present in [`StmtSummaryStats::auth_users`]; ignored by `PartialEq`.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct LastAuthUserCache(String);
+
+impl PartialEq for LastAuthUserCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
@@ -585,6 +650,9 @@ pub struct StmtSummaryStats {
     pub backoff_types: HashMap<String, i64>,
     /// Go `authUsers`.
     pub auth_users: HashSet<String>,
+    /// Last user confirmed present in `auth_users`; avoids hashing on every repeat statement.
+    #[doc(hidden)]
+    pub last_auth_user: LastAuthUserCache,
     // other
     /// Go `sumMem`.
     pub sum_mem: i64,
@@ -730,6 +798,7 @@ impl Default for StmtSummaryStats {
             sum_backoff_times: 0,
             backoff_types: HashMap::new(),
             auth_users: HashSet::new(),
+            last_auth_user: LastAuthUserCache::default(),
             sum_mem: 0,
             max_mem: 0,
             sum_disk: 0,
@@ -811,18 +880,59 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
 
 impl StmtSummaryStats {
     /// Go `(*stmtSummaryStats).add`.
-    #[allow(clippy::too_many_lines)]
     pub fn add(&mut self, sei: &StmtExecInfo, warning_count: i64, affected_rows: u64) {
-        // add user to auth users set
-        if !sei.user.is_empty() {
-            self.auth_users.insert(sei.user.clone());
+        self.add_fast(&StmtExecFastUpdate {
+            schema_name: sei.schema_name.as_str(),
+            digest: sei.digest.as_str(),
+            prev_sql_digest: sei.prev_sql_digest.as_str(),
+            plan_digest: sei.plan_digest.as_str(),
+            resource_group_name: sei.resource_group_name.as_str(),
+            user: sei.user.as_str(),
+            is_internal: sei.is_internal,
+            succeed: sei.succeed,
+            warning_count,
+            affected_rows,
+            total_latency: sei.total_latency,
+            parse_latency: sei.parse_latency,
+            compile_latency: sei.compile_latency,
+            cop_tasks: sei.cop_tasks.as_ref(),
+            exec_detail: &sei.exec_detail,
+            plan_in_cache: sei.plan_in_cache,
+            plan_cache_unqualified: sei.plan_cache_unqualified.as_str(),
+            plan_in_binding: sei.plan_in_binding,
+            mem_max: sei.mem_max,
+            mem_arbitration: sei.mem_arbitration,
+            disk_max: sei.disk_max,
+            start_time: sei.start_time,
+            exec_retry_count: sei.exec_retry_count,
+            exec_retry_time: sei.exec_retry_time,
+            result_rows: sei.result_rows,
+            tikv_exec_details: sei.tikv_exec_details.as_ref(),
+            write_sql_resp_duration: sei.write_sql_resp_duration,
+            cpu_usages: sei.cpu_usages,
+            ru_detail: sei.ru_detail.as_deref(),
+            storage_kv: sei.stmt_ctx.is_tikv.load(Ordering::SeqCst),
+            storage_mpp: sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst),
+        });
+    }
+
+    /// Updates accumulated statistics from a borrowed fast-path payload.
+    #[allow(clippy::too_many_lines)]
+    pub fn add_fast(&mut self, sei: &StmtExecFastUpdate<'_>) {
+        // add user to auth users set without hashing or cloning on repeat user hit
+        if !sei.user.is_empty() && self.last_auth_user.0.as_str() != sei.user {
+            if !self.auth_users.contains(sei.user) {
+                self.auth_users.insert(sei.user.to_owned());
+            }
+            self.last_auth_user.0.clear();
+            self.last_auth_user.0.push_str(sei.user);
         }
 
         self.exec_count += 1;
         if !sei.succeed {
             self.sum_errors += 1;
         }
-        self.sum_warnings += warning_count;
+        self.sum_warnings += sei.warning_count;
 
         // latency
         self.sum_latency += sei.total_latency;
@@ -842,7 +952,7 @@ impl StmtSummaryStats {
         }
 
         // coprocessor
-        if let Some(cop_tasks) = sei.cop_tasks.as_ref() {
+        if let Some(cop_tasks) = sei.cop_tasks {
             self.sum_num_cop_tasks += cop_tasks.num_cop_tasks;
             self.sum_cop_process_time += cop_tasks.tot_process_time;
             if cop_tasks.max_process_time > self.max_cop_process_time {
@@ -989,15 +1099,16 @@ impl StmtSummaryStats {
         }
         if !sei.plan_cache_unqualified.is_empty() {
             self.plan_cache_unqualified_count += 1;
+            self.last_plan_cache_unqualified.clear();
             self.last_plan_cache_unqualified
-                .clone_from(&sei.plan_cache_unqualified);
+                .push_str(sei.plan_cache_unqualified);
         }
 
         // SPM
         self.plan_in_binding = sei.plan_in_binding;
 
         // other
-        self.sum_affected_rows += affected_rows;
+        self.sum_affected_rows += sei.affected_rows;
         self.sum_mem += sei.mem_max;
         if sei.mem_max > self.max_mem {
             self.max_mem = sei.mem_max;
@@ -1033,7 +1144,7 @@ impl StmtSummaryStats {
         } else {
             self.min_result_rows = 0;
         }
-        if let Some(tikv) = sei.tikv_exec_details.as_ref() {
+        if let Some(tikv) = sei.tikv_exec_details {
             self.sum_kv_total += nanos_to_duration(tikv.wait_kv_response_duration_ns);
             self.sum_pd_total += nanos_to_duration(tikv.wait_pd_response_duration_ns);
             self.sum_backoff_total += nanos_to_duration(tikv.backoff_duration_ns);
@@ -1043,13 +1154,13 @@ impl StmtSummaryStats {
         self.sum_tikv_cpu = self.sum_tikv_cpu.wrapping_add(sei.cpu_usages.tikv_cpu_time);
 
         // network traffic
-        self.network.add(sei.tikv_exec_details.as_ref());
+        self.network.add(sei.tikv_exec_details);
 
         // request-units
-        self.ru.add(sei.ru_detail.as_deref(), sei.total_ru_v2);
+        self.ru.add(sei.ru_detail);
 
-        self.storage_kv = sei.stmt_ctx.is_tikv.load(Ordering::SeqCst);
-        self.storage_mpp = sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst);
+        self.storage_kv = sei.storage_kv;
+        self.storage_mpp = sei.storage_mpp;
     }
 }
 
@@ -1119,6 +1230,12 @@ impl StmtSummaryByDigestElement {
         // refreshInterval may change anytime, update endTime ASAP.
         self.end_time = self.begin_time + interval_seconds;
         self.stats.add(sei, warning_count, affected_rows);
+    }
+
+    /// Fast-path interval update matching [`Self::add`].
+    pub fn add_fast(&mut self, fast: &StmtExecFastUpdate<'_>, interval_seconds: i64) {
+        self.end_time = self.begin_time + interval_seconds;
+        self.stats.add_fast(fast);
     }
 }
 
@@ -1269,6 +1386,37 @@ impl StmtSummaryByDigest {
         }
     }
 
+    /// Updates an already-initialized digest bucket when its active interval
+    /// covers `begin_time`, returning `false` when full initialization is needed.
+    pub fn try_add_fast(
+        &mut self,
+        fast: &StmtExecFastUpdate<'_>,
+        begin_time: i64,
+        interval_seconds: i64,
+        history_size: usize,
+    ) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let Some(last_element) = self.history.back() else {
+            return false;
+        };
+        let element = {
+            let guard = last_element.lock().unwrap();
+            if guard.begin_time < begin_time {
+                return false;
+            }
+            Arc::clone(last_element)
+        };
+        self.is_internal = self.is_internal && fast.is_internal;
+        self.cumulative.add_fast(fast);
+        while self.history.len() > history_size && self.history.len() > 1 {
+            self.history.pop_front();
+        }
+        element.lock().unwrap().add_fast(fast, interval_seconds);
+        true
+    }
+
     /// Go `(*stmtSummaryByDigest).collectHistorySummaries`: puts at most
     /// `historySize` summaries into an array.
     ///
@@ -1358,7 +1506,7 @@ struct MapInner {
 
 /// Go `stmtSummaryByDigestMap`: an LRU cache that stores statement summaries.
 pub struct StmtSummaryByDigestMap {
-    inner: Mutex<MapInner>,
+    inner: RwLock<MapInner>,
 
     // These options are set by global system variables and are accessed
     // concurrently. Go uses `go.uber.org/atomic`.
@@ -1438,7 +1586,7 @@ impl StmtSummaryByDigestMap {
         });
 
         Self {
-            inner: Mutex::new(MapInner {
+            inner: RwLock::new(MapInner {
                 summary_map,
                 begin_time_for_cur_interval: 0,
             }),
@@ -1479,7 +1627,7 @@ impl StmtSummaryByDigestMap {
 
         // Using a global lock here instead of fine-grained locks because the
         // critical sections are very short and layered locks contended badly.
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
 
         // Decide userForKey under the lock so SetGroupByUser's flag flip +
         // Clear is atomic w.r.t. AddStatement; otherwise a post-clear insert
@@ -1541,9 +1689,82 @@ impl StmtSummaryByDigestMap {
         self.update_metrics_locked(&inner);
     }
 
+    /// [`Self::add_statement`] from a borrowed payload: an existing digest
+    /// bucket whose current element covers this interval is updated in place
+    /// (`StmtSummaryByDigest::try_add_fast`), under the same map lock and with
+    /// the same LRU promotion (Go's `summaryMap.Get`) as `AddStatement`;
+    /// `build_full` runs only when a bucket or an element must be created.
+    pub fn add_statement_lazy(
+        &self,
+        fast: &StmtExecFastUpdate<'_>,
+        build_full: impl FnOnce() -> StmtExecInfo,
+    ) {
+        let mut now = unix_now();
+        if let Some(unix_time) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
+        )
+        .and_then(|value| value.as_string())
+        {
+            now = unix_time
+                .parse()
+                .unwrap_or_else(|error: std::num::ParseIntError| panic!("{error}"));
+        }
+
+        let interval_seconds = self.refresh_interval();
+        let history_size = if self.history_enabled() {
+            self.history_size()
+        } else {
+            0
+        };
+        thread_local! {
+            static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
+                std::cell::RefCell::new(StmtDigestKey::new());
+        }
+        let updated = REUSABLE_DIGEST_KEY.with(|cell| {
+            let mut key = cell.borrow_mut();
+            let mut inner = self.inner.write().unwrap();
+            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                fast.user
+            } else {
+                ""
+            };
+            key.init(
+                fast.schema_name,
+                fast.digest,
+                fast.prev_sql_digest,
+                fast.plan_digest,
+                fast.resource_group_name,
+                user_for_key,
+            );
+            if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                return true;
+            }
+            if inner.begin_time_for_cur_interval + interval_seconds <= now {
+                inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
+                self.current_window_evicted_count.store(0, Ordering::SeqCst);
+            }
+            let begin_time = inner.begin_time_for_cur_interval;
+            let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
+                return false;
+            };
+            if !summary
+                .lock()
+                .unwrap()
+                .try_add_fast(fast, begin_time, interval_seconds, history_size)
+            {
+                return false;
+            }
+            self.update_metrics_locked(&inner);
+            true
+        });
+        if !updated {
+            self.add_statement(&build_full());
+        }
+    }
+
     /// Go `(*stmtSummaryByDigestMap).Clear`: removes all statement summaries.
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         self.clear_locked(&mut inner);
     }
 
@@ -1559,7 +1780,7 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).clearInternal`: removes all statement
     /// summaries which are internal summaries.
     pub fn clear_internal(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         // Snapshot keys and values without calling `get`: Go's `Peek` keeps
         // the LRU order unchanged while the record mutex protects
         // `isInternal` from concurrent AddStatement updates.
@@ -1586,7 +1807,7 @@ impl StmtSummaryByDigestMap {
     /// statement summaries, leaving only the current interval.
     pub fn clear_history(&self) {
         let values: Vec<Arc<Mutex<StmtSummaryByDigest>>> = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.read().unwrap();
             inner.summary_map.values().into_iter().cloned().collect()
         };
 
@@ -1670,7 +1891,7 @@ impl StmtSummaryByDigestMap {
         // Hold the lock across the flag flip and clear so add_statement (which
         // reads the flag under the same lock) cannot insert a record with the
         // old grouping mode after the clear completes.
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         if self.opt_group_by_user.load(Ordering::SeqCst) == value {
             return;
         }
@@ -1687,7 +1908,7 @@ impl StmtSummaryByDigestMap {
     pub fn set_max_stmt_count(&self, value: u32) -> Result<(), InvalidCapacity> {
         self.opt_max_stmt_count.store(value, Ordering::SeqCst);
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.write().unwrap();
         let result = inner.summary_map.set_capacity(value as usize);
         self.update_metrics_locked(&inner);
         result
@@ -1718,29 +1939,29 @@ impl StmtSummaryByDigestMap {
 
     /// Go's direct test writes to `ssMap.beginTimeForCurInterval`.
     pub fn set_begin_time_for_cur_interval(&self, value: i64) {
-        self.inner.lock().unwrap().begin_time_for_cur_interval = value;
+        self.inner.write().unwrap().begin_time_for_cur_interval = value;
     }
 
     /// Go's direct test reads of `ssMap.beginTimeForCurInterval`.
     pub fn begin_time_for_cur_interval(&self) -> i64 {
-        self.inner.lock().unwrap().begin_time_for_cur_interval
+        self.inner.read().unwrap().begin_time_for_cur_interval
     }
 
     /// Go's `ssMap.summaryMap.Size()`.
     pub fn summary_map_size(&self) -> usize {
-        self.inner.lock().unwrap().summary_map.size()
+        self.inner.read().unwrap().summary_map.size()
     }
 
     /// Go's `ssMap.summaryMap.Get(key)`.
     #[must_use]
     pub fn summary_map_get(&self, key: &StmtDigestKey) -> Option<Arc<Mutex<StmtSummaryByDigest>>> {
-        self.inner.lock().unwrap().summary_map.get(key).cloned()
+        self.inner.write().unwrap().summary_map.get(key).cloned()
     }
 
     /// Go's `ssMap.summaryMap.Values()`, in most-recently-used order.
     pub fn summary_map_values(&self) -> Vec<Arc<Mutex<StmtSummaryByDigest>>> {
         self.inner
-            .lock()
+            .read()
             .unwrap()
             .summary_map
             .values()
@@ -1847,3 +2068,174 @@ pub fn convert_empty_to_nil(str: &str) -> Option<&str> {
 #[cfg(test)]
 #[path = "statement_summary_tests.rs"]
 pub(crate) mod tests;
+
+
+#[cfg(test)]
+mod fast_update_tests {
+    use super::*;
+
+    #[test]
+    fn add_statement_lazy_matches_add_statement_and_skips_cold_builder_on_hit() {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+
+        let mut first = crate::statement_summary::tests::generate_any_exec_info();
+        first.schema_name = "sbtest".to_owned();
+        first.digest = "abcd1234".to_owned();
+        first.plan_digest = "plan5678".to_owned();
+        first.user = "root".to_owned();
+        first.total_latency = Duration::from_millis(3);
+        first.result_rows = 1;
+        first.succeed = true;
+        first.plan_in_cache = true;
+        first.start_time = Utc::now();
+
+        let fast1 = StmtExecFastUpdate {
+            schema_name: &first.schema_name,
+            digest: &first.digest,
+            prev_sql_digest: &first.prev_sql_digest,
+            plan_digest: &first.plan_digest,
+            resource_group_name: &first.resource_group_name,
+            user: &first.user,
+            is_internal: first.is_internal,
+            succeed: first.succeed,
+            warning_count: 0,
+            affected_rows: 0,
+            total_latency: first.total_latency,
+            parse_latency: first.parse_latency,
+            compile_latency: first.compile_latency,
+            cop_tasks: None,
+            exec_detail: &first.exec_detail,
+            plan_in_cache: first.plan_in_cache,
+            plan_cache_unqualified: "",
+            plan_in_binding: false,
+            mem_max: 0,
+            mem_arbitration: 0.0,
+            disk_max: 0,
+            start_time: first.start_time,
+            exec_retry_count: 0,
+            exec_retry_time: Duration::ZERO,
+            result_rows: first.result_rows,
+            tikv_exec_details: None,
+            write_sql_resp_duration: Duration::ZERO,
+            cpu_usages: first.cpu_usages,
+            ru_detail: None,
+            storage_kv: true,
+            storage_mpp: false,
+        };
+        let mut build_calls = 0usize;
+        map.add_statement_lazy(&fast1, || {
+            build_calls += 1;
+            let mut info = crate::statement_summary::tests::generate_any_exec_info();
+            info.schema_name = "sbtest".to_owned();
+            info.digest = "abcd1234".to_owned();
+            info.plan_digest = "plan5678".to_owned();
+            info.user = "root".to_owned();
+            info.total_latency = Duration::from_millis(3);
+            info.result_rows = 1;
+            info.succeed = true;
+            info.plan_in_cache = true;
+            info.start_time = fast1.start_time;
+            info
+        });
+        assert_eq!(build_calls, 1, "first insert must build full StmtExecInfo");
+
+        let second_start = Utc::now();
+        let fast2 = StmtExecFastUpdate {
+            total_latency: Duration::from_millis(7),
+            result_rows: 2,
+            start_time: second_start,
+            ..fast1
+        };
+        map.add_statement_lazy(&fast2, || {
+            build_calls += 1;
+            panic!("cold builder must not run on existing bucket hit");
+        });
+        assert_eq!(build_calls, 1, "bucket hit must not call cold builder");
+
+        let inner = map.inner.read().unwrap();
+        assert_eq!(inner.summary_map.size(), 1);
+        let entry = inner.summary_map.values().into_iter().next().unwrap();
+        let guard = entry.lock().unwrap();
+        assert_eq!(guard.cumulative.exec_count, 2);
+        assert_eq!(guard.cumulative.sum_latency, Duration::from_millis(10));
+        assert_eq!(guard.cumulative.max_latency, Duration::from_millis(7));
+        assert_eq!(guard.cumulative.min_latency, Duration::from_millis(3));
+        assert_eq!(guard.cumulative.sum_result_rows, 3);
+        assert_eq!(guard.cumulative.plan_cache_hits, 2);
+        assert!(guard.cumulative.auth_users.contains("root"));
+    }
+
+    fn fast_of(info: &StmtExecInfo) -> StmtExecFastUpdate<'_> {
+        StmtExecFastUpdate {
+            schema_name: &info.schema_name,
+            digest: &info.digest,
+            prev_sql_digest: &info.prev_sql_digest,
+            plan_digest: &info.plan_digest,
+            resource_group_name: &info.resource_group_name,
+            user: &info.user,
+            is_internal: info.is_internal,
+            succeed: info.succeed,
+            warning_count: 0,
+            affected_rows: 0,
+            total_latency: info.total_latency,
+            parse_latency: info.parse_latency,
+            compile_latency: info.compile_latency,
+            cop_tasks: None,
+            exec_detail: &info.exec_detail,
+            plan_in_cache: info.plan_in_cache,
+            plan_cache_unqualified: "",
+            plan_in_binding: false,
+            mem_max: 0,
+            mem_arbitration: 0.0,
+            disk_max: 0,
+            start_time: info.start_time,
+            exec_retry_count: 0,
+            exec_retry_time: Duration::ZERO,
+            result_rows: info.result_rows,
+            tikv_exec_details: None,
+            write_sql_resp_duration: Duration::ZERO,
+            cpu_usages: info.cpu_usages,
+            ru_detail: None,
+            storage_kv: true,
+            storage_mpp: false,
+        }
+    }
+
+    /// Go `AddStatement` reads the bucket with `summaryMap.Get`, which makes
+    /// it the most recently used: once the map is full, a digest that keeps
+    /// arriving through the borrowed path outlives an idle one.
+    #[test]
+    fn add_statement_lazy_promotes_the_bucket_like_add_statement() {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        map.set_max_stmt_count(2).unwrap();
+        let info = |digest: &str| {
+            let mut info = crate::statement_summary::tests::generate_any_exec_info();
+            info.digest = digest.to_owned();
+            info.start_time = Utc::now();
+            info
+        };
+        let (a, b, c) = (info("aaaa"), info("bbbb"), info("cccc"));
+        map.add_statement(&a);
+        map.add_statement(&b);
+        map.add_statement_lazy(&fast_of(&a), || panic!("the bucket of aaaa exists"));
+        map.add_statement(&c);
+
+        let inner = map.inner.read().unwrap();
+        let mut digests: Vec<String> = inner
+            .summary_map
+            .values()
+            .into_iter()
+            .map(|entry| entry.lock().unwrap().digest.clone())
+            .collect();
+        digests.sort();
+        assert_eq!(digests, ["aaaa", "cccc"]);
+    }
+}

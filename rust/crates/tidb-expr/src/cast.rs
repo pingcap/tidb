@@ -272,6 +272,11 @@ pub(crate) fn eval_numeric_cast_with_type(
                                 Ok(Datum::Real(converted.value))
                                 }
                                 EvalType::Int => {
+                                // Go `builtinCastDurationAsIntSig`: a YEAR result
+                                // type converts through `Duration.ConvertToYear`.
+                                if let (Datum::Duration(_), FieldTypeCode::Year) = (&value, target.code()) {
+                                return cast_to_year(&value, ctx);
+                                }
                                 let unsigned = target.is_unsigned();
                                 let integer = |value: i64| {
                                 if unsigned {

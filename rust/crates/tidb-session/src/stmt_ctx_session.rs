@@ -170,12 +170,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.telemetry_info
     }
 
-    fn short_point_get_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
-        &self.short_point_get
-    }
-
-    fn read_from_table_cache_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
-        &self.read_from_table_cache
+    fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared> {
+        &self.stmt_ctx_shared
     }
 
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>> {
@@ -544,6 +540,14 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn session_privilege_check(&self) -> Option<tidb_sessionctx::SessionPrivilegeCheck> {
         Session::session_privilege_check(self)
+    }
+
+    fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+        Session::schema_read_only_write_check(self)
+    }
+
+    fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+        Session::sequence_read_only_check(self)
     }
 
     fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {

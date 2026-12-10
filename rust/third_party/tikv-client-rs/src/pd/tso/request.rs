@@ -2,6 +2,8 @@
 
 //! pd-client `clients/tso/request.go`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::oneshot;
@@ -10,13 +12,28 @@ use crate::async_util::Cancellation;
 use crate::proto::pdpb::Timestamp;
 use crate::{Error, Result};
 
+/// Lightweight cancellation flag polled by the TSO dispatcher without
+/// allocating a `Notify` waiter list that is never awaited.
+#[derive(Clone, Default)]
+pub(crate) struct RequestCancel(Arc<AtomicBool>);
+
+impl RequestCancel {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Go `tso.Request`: the caller's result slot and its ctx (`requestCtx`,
 /// whose client span the batch reports to).
 pub(crate) struct Request {
     done: Option<oneshot::Sender<Result<Timestamp>>>,
     pub(crate) client_spans: Option<crate::trace::ClientSpanContext>,
     /// Go `requestCtx`: the caller stopped waiting.
-    pub(crate) request_ctx: Cancellation,
+    pub(crate) request_ctx: RequestCancel,
     /// Go `start`.
     start: Instant,
 }
@@ -24,7 +41,7 @@ pub(crate) struct Request {
 /// Go `TSFuture`: the waiting half of a [`Request`].
 pub(crate) struct TsFuture {
     receiver: oneshot::Receiver<Result<Timestamp>>,
-    request_ctx: Cancellation,
+    request_ctx: RequestCancel,
     start: Instant,
 }
 
@@ -33,7 +50,7 @@ impl Request {
     pub(crate) fn new() -> (Self, TsFuture) {
         let (done, receiver) = oneshot::channel();
         let start = Instant::now();
-        let request_ctx = Cancellation::default();
+        let request_ctx = RequestCancel::default();
         (
             Self {
                 done: Some(done),
@@ -99,10 +116,26 @@ impl TsFuture {
 }
 
 /// A waiter that goes away is Go's cancelled `requestCtx`.
-struct CancelOnDrop(Cancellation);
+struct CancelOnDrop(RequestCancel);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ts_future_wait_honors_client_ctx_cancellation_and_marks_drop() {
+        let (request, future) = Request::new();
+        let client_ctx = Cancellation::default();
+        assert!(!request.request_ctx.is_cancelled());
+        client_ctx.cancel();
+        let err = future.wait(&client_ctx).await.unwrap_err();
+        assert!(matches!(err, Error::ContextCanceled));
+        assert!(request.request_ctx.is_cancelled());
     }
 }

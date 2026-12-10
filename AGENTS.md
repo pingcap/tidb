@@ -16,7 +16,8 @@ Guidance for agents working in this repository. MUST is required, SHOULD is the 
 
 - Do not sit waiting on builds or tests. Start long jobs in the background and keep working; read the result when it lands.
 - Check before running: `cargo check -p <crate> --tests` catches most mistakes in seconds.
-- While iterating, run only the tests that cover the change: `cargo nextest run -p <crate> -E 'test(<name>)'`.
+- While iterating, run only the tests that cover the change, and build only the test binary that holds them: `cargo nextest run -p <crate> --lib -E 'test(<name>)'` (or `--test <target>`). Without it every test binary of the package is relinked and scanned by macOS on first run (~1.5 s each): a `tidb-session` edit-to-test loop is ~16 s with `--lib`, ~23 s without.
+- After adding a crate, a dependency or a feature, rerun `python3 rust/scripts/dev-unify.py` (one test feature set; the gate refuses a stale one).
 - Before a commit, run the suites of the crates whose behavior changed. Workspace-wide runs and the integration-corpus replay (`cargo test -p tidb-server --lib integration_corpus_matches_recordings -- --ignored`) are milestone checks, not per-commit ones.
 - A pure move or rename (behavior unchanged) is verified by `cargo check --tests` alone; batch several such steps before any test run.
 - Build with one setting throughout: `CARGO_INCREMENTAL=1` for checks and tests alike (switching rebuilds every workspace crate). Incremental cuts a one-crate edit's rebuild of the `tidb-session` tests from ~60 s to ~11 s at the same test speed, for ~8 GB more target. Iterate under `--profile gate` / `--cargo-profile gate`, the profile the gate uses.

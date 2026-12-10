@@ -50,6 +50,7 @@ fn pause_first_retry(
 
 #[test]
 fn test_drop_or_truncate_table_recheck_materialized_view_constraints() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for (ddl, op, after_check) in [
         (
             "drop table t_drop_or_truncate_mlog_recheck",
@@ -127,6 +128,7 @@ fn test_drop_or_truncate_table_recheck_materialized_view_constraints() {
 
 #[test]
 fn test_drop_materialized_view_refresh_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -166,6 +168,7 @@ fn test_drop_materialized_view_refresh_info_failure_rolls_back_metadata() {
 
 #[test]
 fn test_drop_materialized_view_notify_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -222,6 +225,7 @@ fn assert_mview_rows(session: &mut Session, mv_id: i64, mlog_id: i64, want: &str
 
 #[test]
 fn test_drop_database_mview_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     let (db_id, mv_id, mlog_id) = drop_database_fixture(&stack, &mut tk, "mv_drop_db_atomic");
     let cleanup = tidb_failpoint::enable_for_test(
@@ -247,6 +251,7 @@ fn test_drop_database_mview_info_failure_rolls_back_metadata() {
 
 #[test]
 fn test_drop_database_notify_failure_rolls_back_mview_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     let (db_id, mv_id, mlog_id) = drop_database_fixture(&stack, &mut tk, "mv_drop_db_notify_atomic");
     let _notify = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/asyncNotifyEventError", "1*return()");
@@ -270,6 +275,7 @@ fn insert_refresh_alert(session: &mut Session, mv_id: i64, schema: &str, name: &
 
 #[test]
 fn test_drop_materialized_view_and_database_clean_mview_state() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     const DB: &str = "mv_drop_cleanup";
     must_exec_all(&mut tk, &[
@@ -314,6 +320,7 @@ fn test_drop_materialized_view_and_database_clean_mview_state() {
 
 #[test]
 fn test_drop_materialized_view_cleans_refresh_alert() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -334,6 +341,7 @@ fn test_drop_materialized_view_cleans_refresh_alert() {
 
 #[test]
 fn test_drop_database_ignores_refresh_alert_delete_failure() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     const DB: &str = "mv_drop_db_alert_delete_fail";
     must_exec_all(&mut tk, &[
@@ -360,6 +368,7 @@ fn test_drop_database_ignores_refresh_alert_delete_failure() {
 
 #[test]
 fn test_drop_materialized_view_ignores_refresh_alert_delete_failure() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -382,6 +391,7 @@ fn test_drop_materialized_view_ignores_refresh_alert_delete_failure() {
 
 #[test]
 fn test_drop_materialized_view_privilege() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",

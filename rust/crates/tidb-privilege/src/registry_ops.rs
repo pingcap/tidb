@@ -1152,6 +1152,26 @@ impl PrivilegeRegistry {
             })
     }
 
+    /// Go `MySQLPrivilege.HasExplicitlyGrantedDynamicPrivilege(activeRoles,
+    /// user, host, ...)`: the account's own `global_grants` row or one of
+    /// its effective roles', with no SUPER fallback.
+    #[must_use]
+    pub fn has_explicitly_granted_dynamic_privilege_with_roles(
+        &self,
+        user: &str,
+        host: &str,
+        active_roles: &[Account],
+        name: &str,
+        with_grant: bool,
+    ) -> bool {
+        let _view = self.read_view();
+        self.identities_for_check(user, host, active_roles)
+            .into_iter()
+            .any(|(role_user, role_host)| {
+                self.has_explicitly_granted_dynamic_privilege(&role_user, &role_host, name, with_grant)
+            })
+    }
+
     /// Go `RequestDynamicVerificationWithUser`: target users carry a presented
     /// host, not necessarily the account's stored host pattern. Default-role
     /// and dynamic-grant rows each match that host independently.

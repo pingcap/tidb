@@ -44,11 +44,15 @@ use super::{TableCommon, KvTableError, NonPublicIndex, TableHandle};
 
 /// Go `tablecodec.TempIndexKeyTypeNone`: not a temporary-index write.
 const TEMP_INDEX_KEY_TYPE_NONE: u8 = 0;
-/// Go `tablecodec.TempIndexKeyTypeDelete`: written in the delete-only stage.
+/// Go `tablecodec.TempIndexKeyTypeDelete`: written before reorg (delete-only
+/// or write-only); it shadows earlier entries on the same handle and merge
+/// drops it (the backfill snapshot already covers it).
 const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
-/// Go `tablecodec.TempIndexKeyTypeBackfill`: written in the backfill stage.
+/// Go `tablecodec.TempIndexKeyTypeBackfill`: written in write-reorganization
+/// with `BackfillStateRunning`; merge replays it onto the origin index.
 const TEMP_INDEX_KEY_TYPE_BACKFILL: u8 = b'b';
-/// Go `tablecodec.TempIndexKeyTypeMerge`: written in the merge stage.
+/// Go `tablecodec.TempIndexKeyTypeMerge`: double-written in
+/// `BackfillStateReadyToMerge` or `BackfillStateMerging`; merge drops it.
 const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
 
 /// Go `GenTempIdxKeyByState`: the index key a DML write uses (`None` when
@@ -66,7 +70,11 @@ fn gen_temp_idx_key_by_state(
     match index.backfill_state {
         tidb_model::BackfillState::RUNNING => {
             let temp = to_temp(index_key)?;
-            let version = if index.state == tidb_model::SchemaState::DELETE_ONLY {
+            // Transactions in DeleteOnly/WriteOnly commit before the backfill
+            // snapshot, so their temp index writes must not be replayed on merge.
+            let version = if index.state == tidb_model::SchemaState::DELETE_ONLY
+                || index.state == tidb_model::SchemaState::WRITE_ONLY
+            {
                 TEMP_INDEX_KEY_TYPE_DELETE
             } else {
                 TEMP_INDEX_KEY_TYPE_BACKFILL
@@ -473,5 +481,61 @@ impl TableCommon {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::Index;
+
+    fn nonpublic(
+        state: tidb_model::SchemaState,
+        backfill_state: tidb_model::BackfillState,
+    ) -> NonPublicIndex {
+        NonPublicIndex {
+            index: Index {
+                info: tidb_model::GoShared::new(tidb_model::IndexInfo::default()),
+                column_offsets: Vec::new(),
+                clustered_primary: false,
+            },
+            state,
+            backfill_state,
+        }
+    }
+
+    /// Go `GenTempIdxKeyByState` (fe76f7d1e2e): a running backfill's temp
+    /// write is 'd' in delete-only AND write-only (those transactions commit
+    /// before the backfill snapshot, so merge must drop them), 'b' only in
+    /// write-reorganization, and 'm' once merging double-writes.
+    #[test]
+    fn temp_index_key_version_follows_the_index_state() {
+        use tidb_model::{BackfillState, SchemaState};
+        let key = tidb_tablecodec::table_key::encode_index_seek_key(100, 1, b"v");
+        let mut temp = key.clone();
+        index_key_to_temp_index_key(&mut temp).unwrap();
+        let cases = [
+            (SchemaState::DELETE_ONLY, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_DELETE),
+            (SchemaState::WRITE_ONLY, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_DELETE),
+            (SchemaState::WRITE_REORGANIZATION, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_BACKFILL),
+            (
+                SchemaState::WRITE_REORGANIZATION,
+                BackfillState::READY_TO_MERGE,
+                Some(key.clone()),
+                TEMP_INDEX_KEY_TYPE_MERGE,
+            ),
+            (SchemaState::WRITE_REORGANIZATION, BackfillState::MERGING, Some(key.clone()), TEMP_INDEX_KEY_TYPE_MERGE),
+        ];
+        for (state, backfill, want_key, want_ver) in cases {
+            let (got_key, got_temp, got_ver) =
+                gen_temp_idx_key_by_state(&nonpublic(state, backfill), key.clone()).unwrap();
+            assert_eq!((got_key, got_temp, got_ver), (want_key, Some(temp.clone()), want_ver), "{state:?} {backfill:?}");
+        }
+        let (got_key, got_temp, got_ver) = gen_temp_idx_key_by_state(
+            &nonpublic(SchemaState::WRITE_ONLY, BackfillState::INAPPLICABLE),
+            key.clone(),
+        )
+        .unwrap();
+        assert_eq!((got_key, got_temp, got_ver), (Some(key), None, TEMP_INDEX_KEY_TYPE_NONE));
     }
 }

@@ -39,6 +39,13 @@ macro_rules! impl_inner_shardable {
             self.inner.shards(pd_client)
         }
 
+        fn take_shards(
+            &mut self,
+            pd_client: &Arc<impl PdClient>,
+        ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+            self.inner.take_shards(pd_client)
+        }
+
         fn apply_shard(&mut self, shard: Self::Shard) {
             self.inner.apply_shard(shard);
         }
@@ -206,6 +213,16 @@ pub trait Shardable {
         &self,
         pd_client: &Arc<impl PdClient>,
     ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>>;
+
+    /// Shards an owned single-use plan, allowing request implementations to
+    /// move their key/mutation buffers directly into shard payloads without
+    /// cloning when `apply_shard` / `clone_then_apply_shard` will replace them.
+    fn take_shards(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        self.shards(pd_client)
+    }
 
     fn apply_shard(&mut self, shard: Self::Shard);
 
@@ -422,6 +439,23 @@ pub trait Batchable {
     type Item;
 
     fn batches(items: Vec<Self::Item>, batch_size: u64) -> Vec<Vec<Self::Item>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        if batch_size > 0 {
+            let mut prefix_size = 0_u64;
+            let mut fits_single_batch = true;
+            for item in &items[..items.len() - 1] {
+                prefix_size = prefix_size.saturating_add(Self::item_size(item));
+                if prefix_size >= batch_size {
+                    fits_single_batch = false;
+                    break;
+                }
+            }
+            if fits_single_batch {
+                return vec![items];
+            }
+        }
         let mut batches: Vec<Vec<Self::Item>> = Vec::new();
         let mut batch: Vec<Self::Item> = Vec::new();
         let mut size = 0;
@@ -446,6 +480,12 @@ pub trait Batchable {
 }
 
 pub(crate) fn key_batches<T>(items: Vec<T>, limit: isize) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if limit >= 0 && items.len() <= (limit as usize).saturating_add(1) {
+        return vec![items];
+    }
     let mut batches = Vec::new();
     let mut batch = Vec::new();
     let mut count = 0_isize;
@@ -495,6 +535,13 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         pd_client: &Arc<impl PdClient>,
     ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
         self.request.shards(pd_client)
+    }
+
+    fn take_shards(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        self.request.take_shards(pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -567,6 +614,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             resource_control: self.resource_control.clone(),
             response_codec: self.response_codec,
             v1_response_codec: self.v1_response_codec,
+            last_dispatched_target: None,
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
         dispatch
@@ -582,7 +630,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.physical_endpoint_type = store.physical_endpoint_type;
         self.resource_control_replica_number = store.resource_control_replica_number;
         self.resource_control_access_location = store.resource_control_access_location;
-        self.store_token_count = store.store_token_count.clone();
+        self.store_token_count = Some(store.store_token_count.clone());
         self.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
         self.logical_peer_id = store.target_peer.as_ref().map(|peer| peer.id);
         self.logical_store_id = store.target_peer.as_ref().map(|peer| peer.store_id);
@@ -841,9 +889,26 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.shards(pd_client)
     }
 
+    fn take_shards(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        self.inner.take_shards(pd_client)
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.shard = Some(shard.clone());
         self.inner.apply_shard(shard)
+    }
+
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
+    where
+        Self: Sized + Clone,
+    {
+        PreserveShard {
+            inner: self.inner.clone_then_apply_shard(shard.clone()),
+            shard: Some(shard),
+        }
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -998,6 +1063,13 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
         pd_client: &Arc<impl PdClient>,
     ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.shards(pd_client)
+    }
+
+    fn take_shards(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        self.inner.take_shards(pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -1325,7 +1397,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1342,6 +1414,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
         dispatch.record_replica_attempt(1);
         dispatch.record_replica_attempt(2);
@@ -1386,7 +1459,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1403,6 +1476,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
         assert!(dispatch.disable_stale_read_after_lock());
         assert_eq!(
@@ -1460,7 +1534,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1477,6 +1551,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
 
         dispatch.replica_selector_state.record_attempt(2);
@@ -1491,7 +1566,7 @@ mod test {
         assert_eq!(dispatch.forwarded_host, "leader:20160");
         assert_eq!(dispatch.store_token_store_id, 3);
         assert!(Arc::ptr_eq(
-            &dispatch.store_token_count,
+            dispatch.store_token_count.as_ref().expect("store_token_count set"),
             &store.store_token_count
         ));
         assert!(dispatch.replica_selector_state.is_leader_selectable(2));
@@ -1531,7 +1606,7 @@ mod test {
             resource_control_access_location: AccessLocationType::Unknown,
             predicted_read_bytes: 0,
             ru_details: None,
-            store_token_count: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            store_token_count: None,
             store_token_store_id: 0,
             region_request_runtime_stats: None,
             logical_peer_id: None,
@@ -1548,6 +1623,7 @@ mod test {
             resource_control: None,
             response_codec: None,
             v1_response_codec: None,
+            last_dispatched_target: None,
         };
 
         dispatch.apply_shard(vec![vec![1]]);

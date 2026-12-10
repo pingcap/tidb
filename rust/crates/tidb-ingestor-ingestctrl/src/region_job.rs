@@ -1908,6 +1908,36 @@ mod tests {
             let error = result.expect_err("a cancelled import is not done");
             assert!(error.to_string().contains("context canceled"), "mid_flight={mid_flight}: {error}");
         }
+
+        // Go "context cancellation waits for running workers" (3f3660863c5):
+        // doImport returns only after a worker blocked in its job exits.
+        let (parent, cancel) = Context::with_cancel(&Context::background());
+        let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _hook = {
+            let exited = std::sync::Arc::clone(&exited);
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
+                move |ctx: &mut dyn std::any::Any| {
+                    let ctx = ctx.downcast_ref::<Context>().expect("beforeExecuteRegionJob passes the worker context");
+                    let _ = started_tx.try_send(());
+                    let _ = ctx.done().recv();
+                    std::thread::sleep(Duration::from_millis(200));
+                    exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            )
+        };
+        std::thread::scope(|scope| {
+            let import = scope.spawn(|| do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000));
+            started.recv_timeout(Duration::from_secs(10)).expect("a region job worker starts");
+            cancel.cancel();
+            let error = import.join().unwrap().expect_err("a cancelled import is not done");
+            assert!(error.to_string().contains("context canceled"), "{error}");
+            assert!(
+                exited.load(std::sync::atomic::Ordering::SeqCst),
+                "doImport returned before its running worker exited"
+            );
+        });
     }
     /// Go `ingestcli/ingest_err_test.go:TestGetIngestFailedMsg`.
     #[test]

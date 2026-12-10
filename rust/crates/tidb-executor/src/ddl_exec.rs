@@ -233,8 +233,9 @@ pub trait DdlExec {
         {
             self.begin_routed_statement_warnings();
             let created = self.run_executor_statement(sql, stmt).map_err(map_error)?;
-            if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_) | DdlStmt::TruncateTable(_)))
-            {
+            // Go `createTableWithInfoPost`; a TRUNCATE's new table is split
+            // by the owner's `onTruncateTable` step.
+            if matches!(stmt, Stmt::Ddl(ddl) if matches!(&**ddl, DdlStmt::CreateTable(_))) {
                 self.pre_split_created_tables(created.as_slice());
             }
             return Ok(());
@@ -394,7 +395,7 @@ pub trait DdlExec {
                 if let Some(policy) = resolved.placement_policy {
                     parts.push(vec![tidb_ast::DatabaseOption::PlacementPolicy(policy)]);
                 }
-                if parts.is_empty() && resolved.tiflash_replica.is_none() {
+                if parts.is_empty() && resolved.tiflash_replica.is_none() && resolved.read_only.is_none() {
                     parts.push(Vec::new());
                 }
                 for options in parts {
@@ -410,6 +411,17 @@ pub trait DdlExec {
                         .unwrap_or_else(|| self.current_database().to_owned());
                     self.modify_schema_set_tiflash_replica(sql, stmt, &name, count, &labels)?;
                 }
+                // Go `AlterSchema` (bf712cf67f6): the read-only change runs
+                // last, as `modifySchemaReadOnlyState`.
+                if let Some(read_only) = resolved.read_only {
+                    let part = Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterDatabase {
+                        name: name.clone(),
+                        options: vec![tidb_ast::DatabaseOption::ReadOnly(
+                            if read_only { "1" } else { "0" }.to_owned(),
+                        )],
+                    }));
+                    self.run_executor_statement(sql, &part).map_err(map_error)?;
+                }
                 return Ok(());
             }
         }
@@ -421,8 +433,14 @@ pub trait DdlExec {
                 self.begin_routed_statement_warnings();
                 self.drain_context_warnings(&context);
                 let resolved = resolved.map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
-                let parts = tidb_ddl::cluster_ddl::split_table_option_alter(&resolved)
-                    .unwrap_or_else(|| vec![resolved]);
+                let parts = match tidb_ddl::cluster_ddl::split_table_option_alter(&resolved) {
+                    Some(parts) => {
+                        tidb_ddl::cluster_ddl::check_table_option_alter_admission(&resolved)
+                            .map_err(SqlQueryError::from)?;
+                        parts
+                    }
+                    None => vec![resolved],
+                };
                 for part in parts {
                     let part =
                         Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::AlterTable(Box::new(part))));

@@ -2163,6 +2163,7 @@ pub trait MviewRefreshExec: MvSession {
                 expected_last_success_read_tso_null: expected.last_success_read_tso_null,
                 next_refresh_unix_seconds,
                 should_update_next_refresh_unix_seconds,
+                old_mview_has_affinity: false,
             };
             let context = self.ddl_statement_context().with_ddl_query(sql);
             self.observe_mv_refresh_step("OUT_OF_PLACE_CUTOVER", || {

@@ -18,7 +18,7 @@ use tidb_ast::CheckConstraintDefinition;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses the body shared by all Go `CHECK` grammar productions after
     /// their leading `CHECK` keyword. A column-level `CHECK (...) NOT NULL`
     /// is a parser-time shorthand: Go preserves the CHECK and injects a
@@ -36,9 +36,9 @@ impl Parser {
         self.expect_op(")")?;
         let mut injected_not_null = false;
         let enforced = if self.is_kw("NOT") {
-            self.bump();
+            self.advance();
             if allow_not_null && self.is_kw("NULL") {
-                self.bump();
+                self.advance();
                 injected_not_null = true;
                 true
             } else {
@@ -46,7 +46,7 @@ impl Parser {
                 false
             }
         } else if self.is_kw("ENFORCED") {
-            self.bump();
+            self.advance();
             true
         } else {
             true

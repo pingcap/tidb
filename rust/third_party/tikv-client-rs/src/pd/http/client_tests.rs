@@ -1,8 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
-use super::super::api::HOT_HISTORY;
+use super::super::api::{affinity_group_by_id_path, affinity_group_policy_by_id_path, config_with_ttl_seconds, AFFINITY_GROUPS, HOT_HISTORY};
+use super::super::interface::{with_inherit_policy_from, with_skip_exist_check};
+use super::super::types::AffinityGroupKeyRange;
 use super::super::testutil::{
     new_client_with_mock_service_discovery, new_http_client_with_request_checker,
 };
@@ -216,4 +219,218 @@ fn a_null_member_decodes_to_the_zero_value() {
     let mut target = JsonTarget::<HistoryHotRegions> { value: None };
     target.unmarshal(b"null").unwrap();
     assert_eq!(target.value, None);
+}
+
+// Go `newJSONTestClient`'s server: checks the request's method, URI and JSON
+// body, then answers `response`.
+struct JsonTestTransport {
+    method: &'static str,
+    uri: String,
+    want_body: String,
+    response: String,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RoundTripper for JsonTestTransport {
+    async fn round_trip(&self, req: HttpRequest) -> Result<HttpResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(self.method, req.method.as_str());
+        assert_eq!(self.uri, req.url.trim_start_matches("http://pd"));
+        if self.want_body.is_empty() {
+            assert!(req.body.is_empty());
+        } else {
+            let want: serde_json::Value = serde_json::from_str(&self.want_body).unwrap();
+            let got: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(want, got);
+        }
+        Ok(HttpResponse {
+            status_code: 200,
+            status: "200 OK".to_owned(),
+            headers: Default::default(),
+            body: self.response.as_bytes().to_vec(),
+            request: req,
+        })
+    }
+}
+
+// Go `newJSONTestClient`.
+fn new_json_test_client(name: &str, method: &'static str, uri: &str, want_body: &str, response: &str) -> Client {
+    let transport = Arc::new(JsonTestTransport {
+        method,
+        uri: uri.to_owned(),
+        want_body: want_body.to_owned(),
+        response: response.to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+    new_client_with_mock_service_discovery(
+        name,
+        &["http://pd".to_owned()],
+        vec![with_http_client(HttpClient::with_transport(transport))],
+    )
+    .unwrap()
+}
+
+// Go `TestConfigWithTrailingSlash` (PD client b76d9768bf02): a member URL's
+// trailing slashes do not double the request path's.
+#[tokio::test]
+async fn test_config_with_trailing_slash() {
+    for suffix in ["", "/", "///", "/proxy%2Ftenant/"] {
+        let mut request_path = config_with_ttl_seconds(5.0);
+        if suffix == "/proxy%2Ftenant/" {
+            request_path = format!("/proxy%2Ftenant{request_path}");
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let http_client = new_http_client_with_request_checker(move |req| {
+            assert_eq!(req.method.as_str(), "POST");
+            recorder.lock().unwrap().push(req.url.clone());
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body, serde_json::json!({"schedule.leader-schedule-limit": 8}));
+            Ok(())
+        });
+        let c = new_client_with_mock_service_discovery(
+            "test-trailing-slash",
+            &[format!("http://pd{suffix}")],
+            vec![with_http_client(http_client)],
+        )
+        .unwrap();
+        let mut config = HashMap::new();
+        config.insert("schedule.leader-schedule-limit".to_owned(), serde_json::json!(8));
+        c.set_config(&config, Some(5.0)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [format!("http://pd{request_path}")], "{suffix}");
+        c.close().await;
+    }
+}
+
+// Go `TestUpdateAffinityGroupPolicy`.
+#[tokio::test]
+async fn test_update_affinity_group_policy() {
+    let c = new_json_test_client(
+        "TestUpdateAffinityGroupPolicy",
+        "PATCH",
+        "/pd/api/v2/affinity-groups/_tidb_t_1/policy",
+        r#"{"balance_policy":"fixed"}"#,
+        r#"{"id":"_tidb_t_1","balance_policy":"fixed"}"#,
+    );
+    let state = c.update_affinity_group_policy("_tidb_t_1", "fixed").await.unwrap();
+    assert_eq!(state.id, "_tidb_t_1");
+    assert_eq!(state.balance_policy, "fixed");
+    c.close().await;
+}
+
+// Go `TestUpdateAffinityGroupPolicies`.
+#[tokio::test]
+async fn test_update_affinity_group_policies() {
+    let c = new_json_test_client(
+        "TestUpdateAffinityGroupPolicies",
+        "PATCH",
+        "/pd/api/v2/affinity-groups/policies",
+        r#"{"ids":["_tidb_pt_1_p2","_tidb_pt_1_p3"],"balance_policy":"fixed"}"#,
+        r#"{"affinity_groups":{"_tidb_pt_1_p2":{"id":"_tidb_pt_1_p2","balance_policy":"fixed"},"_tidb_pt_1_p3":{"id":"_tidb_pt_1_p3","balance_policy":"fixed"}}}"#,
+    );
+    let states = c
+        .update_affinity_group_policies(&["_tidb_pt_1_p2".to_owned(), "_tidb_pt_1_p3".to_owned()], "fixed")
+        .await
+        .unwrap();
+    assert_eq!(states.len(), 2);
+    assert_eq!(states["_tidb_pt_1_p3"].balance_policy, "fixed");
+    c.close().await;
+}
+
+// Go `TestCreateAffinityGroupsWithInheritPolicyFrom`.
+#[tokio::test]
+async fn test_create_affinity_groups_with_inherit_policy_from() {
+    let c = new_json_test_client(
+        "TestCreateAffinityGroupsWithInheritPolicyFrom",
+        "POST",
+        "/pd/api/v2/affinity-groups?skip_exist_check=true",
+        r#"{"affinity_groups":{
+            "_tidb_t_2":{"ranges":[{"start_key":"YQ==","end_key":"Yg=="}],"inherit_policy_from":"_tidb_t_1"},
+            "_tidb_t_3":{"ranges":[{"start_key":"Yg==","end_key":"Yw=="}]}}}"#,
+        r#"{"affinity_groups":{}}"#,
+    );
+    let range = |start: &[u8], end: &[u8]| AffinityGroupKeyRange { start_key: start.to_vec(), end_key: end.to_vec() };
+    let groups: HashMap<String, Vec<AffinityGroupKeyRange>> = [
+        ("_tidb_t_2".to_owned(), vec![range(b"a", b"b")]),
+        ("_tidb_t_3".to_owned(), vec![range(b"b", b"c")]),
+    ]
+    .into_iter()
+    .collect();
+    let sources: HashMap<String, String> = [("_tidb_t_2".to_owned(), "_tidb_t_1".to_owned())].into_iter().collect();
+    c.create_affinity_groups(&groups, &[with_skip_exist_check(), with_inherit_policy_from(sources)])
+        .await
+        .unwrap();
+    c.close().await;
+}
+
+// Go `TestGetAffinityGroupsByPrefix`.
+#[tokio::test]
+async fn test_get_affinity_groups_by_prefix() {
+    let c = new_json_test_client(
+        "TestGetAffinityGroupsByPrefix",
+        "GET",
+        "/pd/api/v2/affinity-groups?prefix=_tidb_ks1_pt_100_p",
+        "",
+        r#"{"affinity_groups":{"_tidb_ks1_pt_100_p101":{"id":"_tidb_ks1_pt_100_p101"}}}"#,
+    );
+    let groups = c.get_affinity_groups_by_prefix("_tidb_ks1_pt_100_p").await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert!(groups.contains_key("_tidb_ks1_pt_100_p101"));
+    c.close().await;
+}
+
+// Go `TestAffinityGroupPathEscaping`.
+#[test]
+fn test_affinity_group_path_escaping() {
+    for (id, escaped) in [
+        ("group", "group"),
+        ("g1?force=true", "g1%3Fforce=true"),
+        ("../affinity-groups?force=true", "..%2Faffinity-groups%3Fforce=true"),
+        ("a/b#c% d", "a%2Fb%23c%25%20d"),
+    ] {
+        let path = format!("{AFFINITY_GROUPS}/{escaped}");
+        assert_eq!(affinity_group_by_id_path(id), path, "{id}");
+        assert_eq!(affinity_group_policy_by_id_path(id), format!("{path}/policy"), "{id}");
+    }
+}
+
+// Go `TestAffinityGroupPathValidation`: an invalid group ID never reaches PD.
+#[tokio::test]
+async fn test_affinity_group_path_validation() {
+    let valid_id = format!("Group_1-{}", "g".repeat(56));
+    for (method, suffix, case) in [("GET", "", 0), ("PUT", "", 1), ("PATCH", "/policy", 2), ("DELETE", "", 3), ("DELETE", "?force=true", 4)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (counter, expected) = (calls.clone(), format!("/pd/api/v2/affinity-groups/{valid_id}{suffix}"));
+        let transport = new_http_client_with_request_checker(move |req| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(req.method.as_str(), method);
+            assert_eq!(req.url.trim_start_matches("http://127.0.0.1"), expected);
+            Ok(())
+        });
+        let c = new_client_with_mock_service_discovery("affinity-path", &["http://127.0.0.1".to_owned()], vec![with_http_client(transport)])
+            .unwrap();
+        let send = |id: String| {
+            let c = c.clone();
+            async move {
+                match case {
+                    0 => c.get_affinity_group(&id).await.map(|_| ()),
+                    1 => c.update_affinity_group_peers(&id, 1, &[1]).await.map(|_| ()),
+                    2 => c.update_affinity_group_policy(&id, "fixed").await.map(|_| ()),
+                    3 => c.delete_affinity_group(&id, false).await,
+                    _ => c.delete_affinity_group(&id, true).await,
+                }
+            }
+        };
+        let error = send(String::new()).await.unwrap_err().to_string();
+        assert!(error.contains("group ID must not be empty"), "{error}");
+        for id in ["g/", "../g", "a/b", "../a?force=true#% b", "a b", "g\n"].map(str::to_owned).into_iter().chain([format!("{valid_id}g")]) {
+            let error = send(id.clone()).await.unwrap_err().to_string();
+            assert!(error.contains("invalid group ID"), "{method} {id:?}: {error}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        send(valid_id.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        c.close().await;
+    }
 }

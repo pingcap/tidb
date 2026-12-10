@@ -145,12 +145,26 @@ pub static ENABLE_FAST_CREATE_TABLE: std::sync::atomic::AtomicBool =
 /// `!security.disconnect-on-expired-password` at startup.
 pub static IS_SAND_BOX_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Go master `StorageClassIntervalRecalcPeriod` (74567244061): the value of
+/// `tidb_storage_class_interval_recalc_period` in nanoseconds.
+pub static STORAGE_CLASS_INTERVAL_RECALC_PERIOD: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD);
+
+/// Go master `SysVarCacheLoaded` (74567244061): this node has loaded the
+/// global system variable cache once. Before that, atomics kept by SetGlobal
+/// hooks hold their defaults instead of the values saved for the cluster.
+pub static SYS_VAR_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
+
 /// Go `vardef.TableCacheLease`: the read lease of a cached table, in seconds.
 pub static TABLE_CACHE_LEASE: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_TABLE_CACHE_LEASE);
 
 /// Go `vardef.AnalyzeDefaultNumBuckets`.
 pub static ANALYZE_DEFAULT_NUM_BUCKETS: AtomicU64 =
     AtomicU64::new(defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS as u64);
+
+/// Go `vardef.AnalyzeSampledNDVThreshold`.
+pub static ANALYZE_SAMPLED_NDV_THRESHOLD: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD);
 
 /// Go `vardef.AnalyzeDefaultNumTopN`.
 pub static ANALYZE_DEFAULT_NUM_TOP_N: AtomicU64 =
@@ -271,6 +285,8 @@ pub static TTL_DELETE_WORKER_COUNT: AtomicI32 =
     AtomicI32::new(defaults::DEF_TIDB_TTL_DELETE_WORKER_COUNT as i32);
 /// Go `vardef.TTLRunningTasks`.
 pub static TTL_RUNNING_TASKS: AtomicI32 = AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32);
+/// Go master `TTLEnableIndexScan` (c5c97d97a64).
+pub static TTL_ENABLE_INDEX_SCAN: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN);
 
 /// The `time.Time` Go's `time.ParseInLocation(FullDayTimeFormat, s, time.UTC)`
 /// yields for a TTL schedule-window variable: a wall clock on Go's zero date
@@ -381,6 +397,10 @@ pub static RUN_AUTO_ANALYZE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENA
 /// mode switch consulted by auto-analyze concurrency validation.
 pub static ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: AtomicBool =
     AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE);
+
+/// Go `vardef.GCMaxWaitTime`, in seconds, stored by `tidb_gc_max_wait_time`'s
+/// `SetGlobal`.
+pub static GC_MAX_WAIT_TIME: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_GC_MAX_WAIT_TIME);
 
 /// Go `vardef.AutoAnalyzeConcurrency`, the process-wide concurrency value.
 pub static AUTO_ANALYZE_CONCURRENCY: AtomicI64 =
@@ -544,6 +564,7 @@ pub mod modes;
 pub mod snapshot;
 pub use snapshot::VardefSnapshot;
 pub mod option_values;
+pub mod sysvar;
 pub mod tidb_vars;
 pub mod txn_mode;
 
@@ -596,6 +617,9 @@ pub static STATS_LOAD_PSEUDO_TIMEOUT: AtomicBool = AtomicBool::new(defaults::DEF
 
 /// Go `vardef.EnableBatchDML` (`tidb_enable_batch_dml`).
 pub static ENABLE_BATCH_DML: AtomicBool = AtomicBool::new(false);
+
+/// Go `vardef.MaskPwd`: the text a masked secret shows.
+pub const MASK_PWD: &str = "******";
 
 /// Go `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
 pub static ENABLE_NOOP_VARIABLES: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES);

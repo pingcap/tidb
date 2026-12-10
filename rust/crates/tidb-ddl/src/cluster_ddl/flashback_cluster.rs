@@ -305,6 +305,58 @@ fn check_system_schema_id(
     Ok(())
 }
 
+/// Go `checkSystemSchemaDiff`: a schema diff must not modify a system
+/// schema.
+fn check_system_schema_diff(
+    store: &dyn SnapshotMetaAt,
+    flashback_ts: u64,
+    diff: &tidb_model::SchemaDiff,
+    flashback_ts_string: &str,
+) -> Result<(), DdlPlanError> {
+    if matches!(
+        diff.action_type,
+        ActionType::ACTION_CREATE_MASKING_POLICY
+            | ActionType::ACTION_ALTER_MASKING_POLICY
+            | ActionType::ACTION_DROP_MASKING_POLICY
+    ) {
+        // The SchemaID of a masking policy diff is the policy ID, allocated
+        // independently of database IDs. Check the bound table instead.
+        return check_system_schema_table_id(store, flashback_ts, diff.table_id, flashback_ts_string);
+    }
+    check_system_schema_id(store, flashback_ts, diff.schema_id, flashback_ts_string)?;
+    if diff.action_type == ActionType::ACTION_RENAME_TABLES {
+        // SchemaID is the target schema of the first table only; the other
+        // targets are in AffectedOpts.
+        for opt in diff.affected_options.iter_deref() {
+            check_system_schema_id(store, flashback_ts, opt.read().schema_id, flashback_ts_string)?;
+        }
+    }
+    Ok(())
+}
+
+/// Go `checkSystemSchemaTableID`: whether the table was in a system schema
+/// at the flashback snapshot. A table entering a system schema later does so
+/// by a diff carrying that schema as a target, which
+/// [`check_system_schema_diff`] refuses.
+fn check_system_schema_table_id(
+    store: &dyn SnapshotMetaAt,
+    flashback_ts: u64,
+    table_id: i64,
+    flashback_ts_string: &str,
+) -> Result<(), DdlPlanError> {
+    for db_info in store.databases_at(flashback_ts)? {
+        if !tidb_filter::is_system_schema(db_info.name.lowercase()) {
+            continue;
+        }
+        if store.table_at(flashback_ts, db_info.id, table_id)?.is_some() {
+            return Err(unknown(format!(
+                "Detected modified system table during [{flashback_ts_string}, now), can't do flashback"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Go `oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)`.
 fn flashback_ts_string(ts: u64) -> String {
     let time = chrono::DateTime::from_timestamp_millis(physical(ts))
@@ -396,6 +448,7 @@ fn check_and_set_flashback_cluster_info(
 
     // If flashbackSchemaVersion not same as nowSchemaVersion, we should
     // check all schema diffs during [flashbackTs, now).
+    let mut affinity_diffs = crate::ddl_affinity::FlashbackAffinityDiffs::default();
     for version in flashback_schema_version + 1..=now_schema_version {
         let Some(diff) = meta.schema_diff(version).map_err(meta_error)? else {
             continue;
@@ -406,7 +459,8 @@ fn check_and_set_flashback_cluster_info(
                 diff.action_type
             )));
         }
-        check_system_schema_id(store, flashback_ts, diff.schema_id, &flashback_ts_string)?;
+        check_system_schema_diff(store, flashback_ts, &diff, &flashback_ts_string)?;
+        affinity_diffs.record(&diff);
     }
 
     // Go `GetAllDDLJobs`.
@@ -430,7 +484,19 @@ fn check_and_set_flashback_cluster_info(
     // MV maintenance tables are not flashed back. Check both endpoints because
     // objects dropped after flashbackTS can reappear without their maintenance state.
     check_flashback_materialized_views(pool, 0)?;
-    check_flashback_materialized_views(pool, flashback_ts)
+    check_flashback_materialized_views(pool, flashback_ts)?;
+    if flashback_schema_version != now_schema_version {
+        crate::ddl_affinity::check_flashback_affinity_groups(
+            pool,
+            store,
+            &crate::ddl_affinity::SnapshotMetaReader { store, ts: flashback_ts },
+            &meta,
+            flashback_ts,
+            &flashback_ts_string,
+            &affinity_diffs,
+        )?;
+    }
+    Ok(())
 }
 
 /// Go master `checkFlashbackMaterializedViews`: a materialized view or log
@@ -487,7 +553,13 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
 
 /// Go `addToSlice`.
 fn add_to_slice(schema: &str, table_name: &str, table_id: i64, flashback_ids: &mut Vec<i64>) {
-    if tidb_filter::is_system_schema(schema) && !table_name.starts_with("stats_") && table_name != "gc_delete_range" {
+    // Go master: policies bind to the user-table IDs flashback restores, so
+    // their rows return to the same snapshot, those DROP deleted included.
+    if tidb_filter::is_system_schema(schema)
+        && !table_name.starts_with("stats_")
+        && table_name != "gc_delete_range"
+        && table_name != "tidb_masking_policy"
+    {
         flashback_ids.push(table_id);
     }
 }
@@ -929,5 +1001,21 @@ pub fn flashback_cluster_job(
         job,
         args: JobArgsValue::FlashbackCluster(Some(GoShared::new(args))),
         id_allocated: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestFlashbackSupportedAffinityActions` (Go master dae13f380e6).
+    #[test]
+    fn flashback_supported_affinity_actions() {
+        for action in [
+            ActionType::ACTION_ALTER_TABLE_AFFINITY,
+            ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        ] {
+            assert!(is_flashback_supported_ddl_action(action), "{action}");
+        }
     }
 }

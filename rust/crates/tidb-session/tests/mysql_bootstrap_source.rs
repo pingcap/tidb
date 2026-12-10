@@ -36,14 +36,6 @@ use tidb_meta::key;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
 use tidb_kv::transaction::BufferMutationOp;
 
-/// Go master's materialized-view tables, which this tree's Go does not create.
-const MATERIALIZED_VIEW_TABLES: [&str; 5] = [
-    "tidb_mview_refresh_info",
-    "tidb_mlog_purge_info",
-    "tidb_mview_refresh_hist",
-    "tidb_mview_refresh_alert",
-    "tidb_mlog_purge_hist",
-];
 
 /// The next-gen plan, which is the layout every test here is about.
 fn plan_mysql_bootstrap(
@@ -127,15 +119,12 @@ fn a_bootstrapped_keyspace_loads_back_as_a_catalog_with_every_mysql_table() {
     let database = catalog
         .schema_by_name("mysql")
         .expect("the bootstrap created the mysql database");
-    // The five materialized-view tables are Go master's, not this tree's.
+    // Go master's next-gen layout holds every `versionedBootstrapSchemas`
+    // table, the next-gen-only ones included.
     let all_tables = DDL_TABLE_VERSION_TABLES
         .iter()
         .flat_map(|version| version.tables)
-        .chain(
-            BOOTSTRAP_TABLES
-                .iter()
-                .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name)),
-        );
+        .chain(BOOTSTRAP_TABLES.iter());
     // Go bootstrap also creates the MDL view, represented by the catalog owner.
     assert!(database
         .read().deprecated_tables
@@ -216,8 +205,9 @@ fn a_second_bootstrap_is_refused_rather_than_layered_on_top() {
 }
 
 /// Go's next-gen bootstrap writes every table straight into meta, with no
-/// schema version, and spends one version on each of its four DDL jobs: the
-/// two views, `test` and the resource group.
+/// schema version, and spends one version on each of its three DDL jobs:
+/// the two views and `test` (Go master 32438d055a8 dropped the resource
+/// group's).
 #[test]
 fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
     let mut store = MetaStore::default();
@@ -226,26 +216,26 @@ fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
         .insert(key::schema_version_kv_key(), b"60".to_vec());
     let write =
         plan_mysql_bootstrap(&mut store, 7, &environment()).expect("the keyspace bootstraps");
-    assert_eq!(write.schema_version, 64);
-    assert_eq!(write.diff.version, 64);
+    assert_eq!(write.schema_version, 63);
+    assert_eq!(write.diff.version, 63);
     assert_eq!(
         write.diff.action_type,
-        tidb_model::action_type::ActionType::ACTION_ALTER_RESOURCE_GROUP
+        tidb_model::action_type::ActionType::ACTION_CREATE_SCHEMA
     );
     apply(&mut store, &write);
-    assert_eq!(store.pairs[&key::schema_version_kv_key()], b"64");
-    for version in 61..=64 {
+    assert_eq!(store.pairs[&key::schema_version_kv_key()], b"63");
+    for version in 61..=63 {
         assert!(
             store.pairs.contains_key(&key::schema_diff_kv_key(version)),
             "version {version} has a diff"
         );
     }
-    // The four jobs are the bootstrap's whole history.
+    // The three jobs are the bootstrap's whole history.
     assert_eq!(BOOTSTRAP_VIEW_COUNT, 2);
     let catalog = load_info_schema(&mut store).expect("the catalog loads");
-    assert_eq!(history_jobs(&mut store).len(), 4);
+    assert_eq!(history_jobs(&mut store).len(), 3);
     // Go draws an id per object and per job from 1: the views are 1 and 3,
-    // `test` is 5, the jobs are 2, 4, 6 and 7.
+    // `test` is 5, the jobs are 2, 4 and 6.
     let (mysql, mdl_view) = catalog.table_info_by_name("mysql", "tidb_mdl_view").unwrap();
     let mdl_view = mdl_view.read();
     assert_eq!(mysql.read().id, tidb_metadef::system::SYSTEM_DATABASE_ID);
@@ -260,7 +250,7 @@ fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
         .schema_by_name("test")
         .unwrap();
     assert_eq!(test.read().id, 5);
-    assert_eq!(store.pairs[&key::next_global_id_kv_key()], b"7");
+    assert_eq!(store.pairs[&key::next_global_id_kv_key()], b"6");
 }
 
 /// Every next-gen table's stored `TableInfo` equals what the Go bootstrap
@@ -302,14 +292,14 @@ fn next_gen_table_infos_are_what_go_stores() {
         assert_eq!(info, expected, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 62);
+    assert_eq!(seen, 69);
     assert!(go.is_empty(), "never created: {:?}", go.keys());
 }
 
 /// The next-gen layout against a Go bootstrap built with `-tags nextgen`
 /// (a throwaway `session` test over `mockstore`, whose meta it listed):
 /// every table's id and clustered-handle flag, the database ids, the counters
-/// and the four bootstrap jobs.
+/// and the three bootstrap jobs (recaptured from Go master 32438d055a8).
 #[test]
 fn the_next_gen_layout_is_what_go_creates() {
     const GO: &str = include_str!("data/mysql_bootstrap_nextgen_layout.json");

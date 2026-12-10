@@ -54,30 +54,58 @@ fn options_from_getter<V: AsRef<str>>(
     )
 }
 
+/// Reads only the transaction assertion level without allocating full options.
+#[must_use]
+pub fn assertion_level_on_txn_active(
+    vars: &tidb_variable::SessionVars,
+) -> tidb_proto::KvrpcAssertionLevel {
+    use tidb_variable::sysvar::StaticSysVarIndex;
+    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
+    static IDX_ASSERTION_LEVEL: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_ASSERTION_LEVEL);
+    let raw = vars
+        .system_value_at(IDX_ASSERTION_LEVEL.get())
+        .expect("transaction options are registered");
+    match tidb_opt_assertion_level(raw.as_ref()) {
+        AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
+        AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
+        AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
+    }
+}
+
 /// Go `SetOptionsOnTxnActive`: capture the validated session values once.
 pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTransactionOptions {
-    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
+    use tidb_variable::sysvar::StaticSysVarIndex;
     use tidb_vardef::tidb_vars::{
-        TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT, TIDB_TXN_ASSERTION_LEVEL,
+        TIDB_BACKOFF_LOCK_FAST, TIDB_BACK_OFF_WEIGHT, TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT,
+        TIDB_TXN_ENTRY_SIZE_LIMIT,
     };
-    let get = |name: &str| {
-        vars.system_value(name)
+    static IDX_ASYNC_COMMIT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE_ASYNC_COMMIT);
+    static IDX_ONE_PC: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE1_PC);
+    static IDX_BACKOFF_LOCK_FAST: StaticSysVarIndex =
+        StaticSysVarIndex::new(TIDB_BACKOFF_LOCK_FAST);
+    static IDX_BACKOFF_WEIGHT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_BACK_OFF_WEIGHT);
+    static IDX_ENTRY_SIZE_LIMIT: StaticSysVarIndex =
+        StaticSysVarIndex::new(TIDB_TXN_ENTRY_SIZE_LIMIT);
+    static IDX_ENABLE_TXN_FILE: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_TXN_FILE);
+    static IDX_TXN_FILE_MIN_MUTATION_SIZE: StaticSysVarIndex =
+        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_FILE_MIN_MUTATION_SIZE);
+
+    let get_at = |idx: &StaticSysVarIndex| {
+        vars.system_value_at(idx.get())
             .expect("transaction options are registered")
     };
     let mut options = options_from_values(
-        get(TIDB_ENABLE_ASYNC_COMMIT).as_ref(),
-        get(TIDB_ENABLE1_PC).as_ref(),
-        match tidb_opt_assertion_level(get(TIDB_TXN_ASSERTION_LEVEL).as_ref()) {
-            AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
-            AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
-            AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
-        },
+        get_at(&IDX_ASYNC_COMMIT).as_ref(),
+        get_at(&IDX_ONE_PC).as_ref(),
+        assertion_level_on_txn_active(vars),
     );
     // Go `txn.SetVars(sessVars.KVVars)`, whose two knobs the variables set
     // through `tidbOptPositiveInt32` (anything but a positive number is the
     // client's default).
-    let positive = |name: &str, default: i32| {
-        get(name)
+    let positive = |idx: &StaticSysVarIndex, default: i32| {
+        get_at(idx)
             .as_ref()
             .parse::<i32>()
             .ok()
@@ -85,12 +113,17 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
             .unwrap_or(default)
     };
     options.backoff_lock_fast = positive(
-        tidb_vardef::tidb_vars::TIDB_BACKOFF_LOCK_FAST,
+        &IDX_BACKOFF_LOCK_FAST,
         tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
     );
-    options.backoff_weight = positive(
-        tidb_vardef::tidb_vars::TIDB_BACK_OFF_WEIGHT,
-        tikv_client::kv::DEF_BACKOFF_WEIGHT,
+    options.backoff_weight = positive(&IDX_BACKOFF_WEIGHT, tikv_client::kv::DEF_BACKOFF_WEIGHT);
+    // Go `tidb_enable_txn_file` / `tidb_txn_file_min_mutation_size`'s
+    // `SetSession` (1f946991340): `KVVars.DisableTxnFile` is the variable's
+    // inverse, the threshold `TidbOptUint64` (0 defers to the client config).
+    options.disable_txn_file = !tidb_vardef::option_values::tidb_opt_on(get_at(&IDX_ENABLE_TXN_FILE).as_ref());
+    options.txn_file_min_mutation_size = tidb_variable::varsutil::tidb_opt_uint64(
+        get_at(&IDX_TXN_FILE_MIN_MUTATION_SIZE).as_ref(),
+        tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE,
     );
     // Go `SetTxnOption`: `kv.RequestSourceInternal` for restricted SQL, the
     // session's `RequestSourceType`, and `kv.ExplicitRequestSourceType`.
@@ -100,7 +133,7 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
         explicit_source_type: vars.explicit_request_source_type().to_owned(),
     });
     // Go `LazyTxn`'s activation: "overwrite entry size limit by sys var".
-    options.entry_size_limit = get(tidb_vardef::tidb_vars::TIDB_TXN_ENTRY_SIZE_LIMIT)
+    options.entry_size_limit = get_at(&IDX_ENTRY_SIZE_LIMIT)
         .as_ref()
         .parse::<u64>()
         .unwrap_or(0);
@@ -127,6 +160,8 @@ pub fn options_from_values(
         low_resolution_tso: false,
         backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
         backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
+        disable_txn_file: false,
+        txn_file_min_mutation_size: 0,
         kill_signal: None,
         commit_ts_upper_bound_check: None,
         request_source: None,

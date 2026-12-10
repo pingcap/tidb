@@ -50,13 +50,7 @@ use crate::mppcoordmanager::{CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_C
 use crate::StatementMemory;
 use tidb_driver_error::ExecError;
 
-/// A task generation error as Go returns it: a terror keeps its code.
-fn exec_error(err: PlanError) -> ExecError {
-    match err.kind() {
-        tidb_planner_core_base::PlanErrorKind::Mysql(err) => ExecError::Mysql(err.clone()),
-        _ => ExecError::Internal(err.to_string().into()),
-    }
-}
+use crate::builder_utils::plan_exec_error as exec_error;
 
 /// Go `UpdateExecutorTableID`: points the table (or partition) scan of
 /// `exec`'s tree at `partition_ids`, following each executor's child when
@@ -827,10 +821,40 @@ impl LocalMppCoordinator {
                 !reports.report_status_closed
             })
             .unwrap_or_else(PoisonError::into_inner);
-        if !reports.report_status_closed {
+        if reports.report_status_closed {
+            tidb_metrics::executor::MPP_COORDINATOR_LATENCY
+                .with_label_values(&["rcvReports"])
+                .observe(start_time.elapsed().as_millis() as f64);
+        } else {
             tidb_metrics::executor::MPP_COORDINATOR_STATS
                 .with_label_values(&["reportNotRcv"])
                 .inc();
+        }
+        drop(reports);
+
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/internal/mpp/beforeMPPReportSnapshot",
+            &mut (),
+        );
+
+        // ReportStatus may still arrive after the timeout. Copy only the
+        // received summary slices while holding its lock; late reports cannot
+        // change this freeze.
+        let (reports, received, all_received) = {
+            let state = self.reports.lock();
+            let reports: Vec<Vec<tipb::ExecutorExecutionSummary>> = state
+                .req_map
+                .values()
+                .filter(|report| report.received_report)
+                .map(|report| report.execution_summaries.clone())
+                .collect();
+            // The final report can arrive after the timeout but before this
+            // snapshot: the frozen count lets complete reports still
+            // contribute legacy stats and RU.
+            let received = state.reported_req_count;
+            (reports, received, received == state.req_map.len())
+        };
+        if !all_received {
             tidb_logutil::bg_logger().info(
                 &format!(
                     "Mpp coordinator not received all reports within {} ms",
@@ -839,21 +863,26 @@ impl LocalMppCoordinator {
                 &[
                     tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.start_ts)),
                     tidb_log::Field::new("gatherID", tidb_log::Value::U64(self.gather_id)),
-                    tidb_log::Field::new("expectCount", tidb_log::Value::U64(reports.req_map.len() as u64)),
-                    tidb_log::Field::new("actualCount", tidb_log::Value::U64(reports.reported_req_count as u64)),
+                    tidb_log::Field::new("expectCount", tidb_log::Value::U64(self.reports.lock().req_map.len() as u64)),
+                    tidb_log::Field::new("actualCount", tidb_log::Value::U64(received as u64)),
                 ],
             );
-            return Ok(());
         }
-        tidb_metrics::executor::MPP_COORDINATOR_LATENCY
-            .with_label_values(&["rcvReports"])
-            .observe(start_time.elapsed().as_millis() as f64);
         let Some(coll) = self.runtime_stats_coll.as_deref() else {
             return Ok(());
         };
+        // Statement RU accepts partial raw evidence independently of legacy
+        // RU consumption.
+        let plan_ids: Vec<i64> = self.plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
+        for summaries in &reports {
+            coll.record_tiflash_execution_summaries(&plan_ids, summaries);
+        }
+        if !all_received {
+            return Ok(());
+        }
         let mut recorded_plan_ids = HashSet::new();
-        for report in reports.req_map.values() {
-            for detail in &report.execution_summaries {
+        for execution_summaries in &reports {
+            for detail in execution_summaries {
                 if detail.time_processed_ns.is_some()
                     && detail.num_produced_rows.is_some()
                     && detail.num_iterations.is_some()
@@ -864,7 +893,7 @@ impl LocalMppCoordinator {
             if !self.ruv2_metrics.as_ref().is_some_and(|metrics| metrics.bypass()) {
                 if let Some(ru_details) = &self.ru_details {
                     tidb_execdetails::tiflash_stats::merge_tiflash_ru_consumption(
-                        &report.execution_summaries,
+                        execution_summaries,
                         ru_details,
                     )
                     .map_err(|err| err.to_string())?;
@@ -1336,6 +1365,10 @@ impl MppGatherResponse for LocalMppCoordinator {
 
     fn close_without_report(&mut self) {
         LocalMppCoordinator::close_without_report(self);
+    }
+
+    fn report_execution_info(&self) -> bool {
+        self.report_execution_info
     }
 }
 
@@ -1858,6 +1891,129 @@ mod tests {
         assert!(!coll.exists_cop_stats(5));
         assert!(!coll.exists_cop_stats(6));
         assert!(not_received.get() >= before + 1.0);
+    }
+
+    fn statement_ru_coordinator(
+        reports: Arc<CoordinatorReports>,
+        coll: &Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>,
+    ) -> LocalMppCoordinator {
+        let mut coordinator = coordinator(reports, true, coll);
+        coordinator.plan_ids = vec![1];
+        coordinator
+    }
+
+    fn rows_only(executor_id: &str, rows: u64) -> tipb::ExecutorExecutionSummary {
+        tipb::ExecutorExecutionSummary {
+            executor_id: Some(executor_id.to_owned()),
+            num_produced_rows: Some(rows),
+            ..Default::default()
+        }
+    }
+
+    /// Go `TestStatementRUMPPPartialReports`.
+    #[test]
+    fn test_statement_ru_mpp_partial_reports() {
+        for all in [false, true] {
+            let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+            let reports = reports_of(&[1, 2]);
+            let c = statement_ru_coordinator(Arc::clone(&reports), &coll);
+            let report_task = |task| reports.report_status(&report(task, "", vec![rows_only("TableScan_1", 7)]));
+            assert!(report_task(1).is_ok());
+            assert!(report_task(1).is_err());
+            if all {
+                assert!(report_task(2).is_ok());
+            }
+            c.handle_all_reports().unwrap();
+            let units = coll.get_tiflash_execution_units(1).expect("found");
+            assert_eq!(units.rows, if all { 14 } else { 7 }, "all={all}");
+            if !all {
+                assert!(report_task(2).is_ok());
+            }
+            c.handle_all_reports().unwrap();
+            assert_eq!(coll.get_tiflash_execution_units(1), Some(units), "all={all}");
+        }
+    }
+
+    /// Go `TestStatementRUMPPConcurrentReports`.
+    #[test]
+    fn test_statement_ru_mpp_concurrent_reports() {
+        const TASKS: i64 = 16;
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let task_ids: Vec<i64> = (1..=TASKS).collect();
+        let reports = reports_of(&task_ids);
+        let c = statement_ru_coordinator(Arc::clone(&reports), &coll);
+        let start = Arc::new(std::sync::Barrier::new(TASKS as usize + 1));
+        let mut workers = Vec::new();
+        for task in 1..=TASKS {
+            let (reports, start) = (Arc::clone(&reports), Arc::clone(&start));
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                reports.report_status(&report(task, "", vec![rows_only("TableScan_1", 7)]))
+            }));
+        }
+        let handler = {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                let result = c.handle_all_reports();
+                (c, result)
+            })
+        };
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Ok(()));
+        }
+        let (c, result) = handler.join().unwrap();
+        result.unwrap();
+        let frozen = coll.get_tiflash_execution_units(1);
+        // Scheduling can exceed the 100ms deadline: either complete or partial
+        // evidence is valid, but the terminal snapshot must never change
+        // afterward.
+        if let Some(frozen) = frozen {
+            assert!(frozen.rows <= (TASKS * 7) as u64);
+            assert!(!frozen.invalid);
+        }
+        c.handle_all_reports().unwrap();
+        assert_eq!(coll.get_tiflash_execution_units(1), frozen);
+    }
+
+    /// Go `TestStatementRUMPPReportsCompleteAtTimeout`.
+    #[test]
+    fn test_statement_ru_mpp_reports_complete_at_timeout() {
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let reports = reports_of(&[1, 2]);
+        let mut c = statement_ru_coordinator(Arc::clone(&reports), &coll);
+        let ru_details = Arc::new(tikv_client::RuDetails::new());
+        c.ru_details = Some(Arc::clone(&ru_details));
+        let consumption = tikv_client::proto::resource_manager::Consumption {
+            r_r_u: 3.0,
+            w_r_u: 2.0,
+            ..Default::default()
+        };
+        let mut detail = summary("TableScan_1", 7);
+        detail.ru_consumption = Some(consumption.encode_to_vec().into());
+        let report_task = {
+            let reports = Arc::clone(&reports);
+            move |task| reports.report_status(&report(task, "", vec![detail.clone()])).unwrap()
+        };
+        report_task(1);
+        // The final report cannot arrive until the timeout branch has been
+        // selected: deliver it before the snapshot, without relying on
+        // thread scheduling.
+        let _fp = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/executor/internal/mpp/beforeMPPReportSnapshot",
+            move |_| report_task(2),
+        );
+        c.handle_all_reports().unwrap();
+        let units = coll.get_tiflash_execution_units(1).expect("found");
+        assert_eq!(units.rows, 14);
+        assert_eq!(ru_details.read_ru(), 6.0);
+        assert_eq!(ru_details.write_ru(), 4.0);
+        assert_eq!(coll.get_cop_count_and_rows(1).1, 14);
+        c.handle_all_reports().unwrap();
+        assert_eq!(coll.get_tiflash_execution_units(1), Some(units));
+        assert_eq!(ru_details.read_ru(), 6.0);
+        assert_eq!(ru_details.write_ru(), 4.0);
+        assert_eq!(coll.get_cop_count_and_rows(1).1, 14);
     }
 
     /// Go `Close`: `handleAllReports`'s error, a report whose RU consumption

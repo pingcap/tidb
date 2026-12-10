@@ -76,8 +76,11 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
         if let Some(etcd) = &self.etcd {
             etcd.close();
         }
-        let store = self.opener.store().store().clone();
-        let _ = self.opener.store().block_on(store.close());
+        // The SYSTEM store's lifecycle is managed outside the runtime.
+        if self.opener.store().get_keyspace() != "SYSTEM" {
+            let store = self.opener.store().store().clone();
+            let _ = self.opener.store().block_on(store.close());
+        }
     }
 }
 
@@ -140,10 +143,14 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let mut txn = tidb_kv::kv_storage::Storage::begin_read_only(&opener)
             .map_err(|error| error.to_string())?;
         let startup_ts = txn.start_ts();
-        let loaded = tidb_infoschema_issyncer::cross_ks::load_info_schema(
-            &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
-        )
-        .map_err(|error| error.to_string())?;
+        // Go `Loader.LoadWithTS`: the first load reads `legacyNextGen`.
+        let legacy_next_gen = std::sync::OnceLock::new();
+        let loaded = {
+            let mut snapshot = TransactionMetaSnapshot::new(txn.as_mut(), timeout);
+            tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(&mut snapshot, &legacy_next_gen)
+                .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
+                .map_err(|error| error.to_string())?
+        };
         txn.rollback()
             .map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
@@ -153,6 +160,9 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             ),
         );
         let catalog = Arc::new(InfoCache::new_for_cross_ks(loaded));
+        if let Some(legacy) = legacy_next_gen.get() {
+            let _ = catalog.legacy_next_gen_cell().set(*legacy);
+        }
         catalog.install_schema_builder(Box::new(move |loaded, previous| {
             tidb_domain_core::cluster_session::cluster_session_catalog_for_cross_ks(
                 loaded,
@@ -209,6 +219,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let pool = new_cross_ks_session_pool(current_keyspace.to_owned(), resources.clone());
         let reload_opener = opener.clone();
         let reload_validator = validator.clone();
+        let reload_catalog = catalog.clone();
         let reloader = InfoSchemaSyncer::spawn(
             catalog.clone(),
             schema_lease / 2,
@@ -219,6 +230,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                 let reloaded = tidb_infoschema_issyncer::catalog_reload::reload_cross_ks_catalog(
                     &mut TransactionMetaSnapshot::new(txn.as_mut(), timeout),
                     current,
+                    reload_catalog.legacy_next_gen_cell(),
                 )
                 .map_err(|error| error.to_string())?;
                 txn.rollback()
@@ -305,14 +317,19 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         self.resources.coordinator.clone()
     }
 
-    /// Go `SessionManager.close`: pool, loops, registration, schema lease, store.
-    pub fn close(&self) {
+    /// Go `SessionManager.close(afterWorkersStopped)`: pool, loops, the
+    /// caller's hook (which hides the drained runtime), registration, schema
+    /// lease, store.
+    pub fn close(&self, after_workers_stopped: Option<&dyn Fn()>) {
         let mut workers = self.workers.lock().unwrap();
         let Some(mut active) = workers.take() else {
             return;
         };
         self.pool.close();
         active.stop();
+        if let Some(after_workers_stopped) = after_workers_stopped {
+            after_workers_stopped();
+        }
         if let Some(etcd) = &self.ddl_client.etcd {
             etcd.close();
         }
@@ -362,8 +379,8 @@ impl<S: StoreClient + Send + 'static>
         Self::info_cache(self)
     }
     /// Go `SessionManager.close`.
-    fn close(&self) {
-        Self::close(self);
+    fn close(&self, after_workers_stopped: Option<&dyn Fn()>) {
+        Self::close(self, after_workers_stopped);
     }
 }
 impl<S: StoreClient> Drop for SessionManager<S> {
@@ -450,13 +467,22 @@ impl StoreFactory {
     /// Go `Manager.createSessionManager` opens the target's native resources.
     fn create(
         &self,
+        ctx: &tidb_gocontext::Context,
         target: &str,
     ) -> Result<
         Arc<dyn tidb_domain_crossks::SessionManager<dyn tidb_dxf_storage::SessionContext>>,
         String,
     > {
+        // Go `RunWithRetryContext` checks cancellation before an open attempt.
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
         let store = self.get_or_create_store(target)?;
         let prepared = (|| {
+            // A driver open runs to completion even if the acquisition is canceled.
+            if let Some(error) = ctx.err() {
+                return Err(error.to_string());
+            }
             let mut client = tidb_pd_client::EtcdClient::connect_with_security(
                 self.config.pd_endpoints.clone(),
                 Duration::from_secs(5),
@@ -472,8 +498,11 @@ impl StoreFactory {
             Ok::<_, String>((client, opener))
         })();
         let (client, opener) = prepared.map_err(|error| {
-            let native = store.store().clone();
-            let _ = store.block_on(native.close());
+            // The SYSTEM store's lifecycle is managed outside the runtime.
+            if target != "SYSTEM" {
+                let native = store.store().clone();
+                let _ = store.block_on(native.close());
+            }
             error
         })?;
         let info = tidb_domain_serverinfo::serverinfo_syncer::server_info_from_config(
@@ -523,7 +552,7 @@ pub fn install_cross_ks_runtime_factory(
         current_keyspace: domain.store_keyspace().to_owned(),
         system: Mutex::new(None),
     });
-    domain.install_cross_ks_factory(Arc::new(move |target| stores.create(target)))
+    domain.install_cross_ks_factory(Arc::new(move |ctx, target| stores.create(ctx, target)))
 }
 
 #[cfg(test)]
@@ -578,17 +607,17 @@ mod live_tests {
             dyn tidb_dxf_storage::SessionContext,
         >::new("SYSTEM".into()));
         let handle = manager
-            .acquire(&target, "o15-live", |target| factory.create(target))
+            .acquire(&target, "o15-live", |ctx, target| factory.create(ctx, target))
             .unwrap();
         assert_eq!(handle.store_keyspace(), target);
         let created: Vec<_> = registrations().difference(&before).cloned().collect();
         assert_eq!(created.len(), 1);
         let second = manager
-            .acquire(&target, "o15-live-second", |_| {
+            .acquire(&target, "o15-live-second", |_, _| {
                 panic!("runtime must be reused")
             })
             .unwrap();
-        second.release();
+        second.release(false);
         let pool = handle.sys_session_pool();
         let session = pool.get().unwrap();
         let marker = format!(
@@ -609,7 +638,7 @@ mod live_tests {
             Ok(())
         }).unwrap();
         pool.put(&session);
-        handle.release();
+        handle.release(false);
         manager.close();
         let after = registrations();
         assert!(

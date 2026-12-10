@@ -84,7 +84,7 @@ fn get_number_example_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockScheduler
     });
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, |input| {
         let (task, _, _) =
-            input.downcast_ref::<(Mutex<Task>, Vec<String>, Step)>().expect("OnNextSubtasksBatch gets (task, exec IDs, step)");
+            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
         let step = task.lock().unwrap().base.step;
         if step == STEP_INIT {
             let metas = vec![vec![b'1']; SUBTASK_CNT];
@@ -113,6 +113,7 @@ fn mock_scheduler_manager(
     set_task_manager(Some(Arc::clone(&mgr)));
     let sch = Manager::new(
         &Context::background(),
+        None,
         Arc::clone(&mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
         "host:port",
         *NODE_RESOURCE_FOR_TEST,
@@ -408,6 +409,64 @@ fn test_pause() {
 #[test]
 fn test_parallel_pause() {
     check_schedule(3, false, false, false, true);
+}
+
+/// Go master `TestOnRevertingDrainsNextStepPausedSubtasks` (f964de317be):
+/// a paused subtask of the next step, left by batched step publication, is
+/// canceled before the reverting task finishes.
+#[test]
+fn test_on_reverting_drains_next_step_paused_subtasks() {
+    let stack = mock_store();
+    let ctrl = Controller::new();
+    let ctx = Context::background();
+
+    let (on_done_verified, on_done_wait) = crossbeam_channel::bounded::<()>(1);
+    let mock_ext = MockSchedulerExtension::new(&ctrl);
+    mock_ext.ret_times("OnTick", Times::Any, ());
+    // Go's test expects no GetEligibleInstances, relying on the balance loop
+    // (every 1.5s) ticking just before the schedule loop (every 3s) starts
+    // the scheduler; both fire at 3s, so the balancer may see the reverting
+    // task first. Answer it as Go `GetTestSchedulerExt` does.
+    mock_ext.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+    mock_ext.expect("OnDone", tidb_gomock::ONCE, move |input| {
+        let got_task = input.downcast_ref::<Mutex<Task>>().expect("OnDone gets the task").lock().unwrap().clone();
+        let mgr = tidb_dxf_storage::get_task_manager().unwrap();
+        let subtasks = mgr.get_subtasks_with_history(&Context::background(), got_task.base.id, STEP_TWO).unwrap();
+        assert_eq!(subtasks.len(), 1);
+        assert_eq!(subtasks[0].base.state, SUBTASK_STATE_CANCELED);
+        on_done_verified.send(()).unwrap();
+        Ok::<(), SchedulerError>(())
+    });
+
+    let (sch_manager, mgr) = mock_scheduler_manager(&stack, Some(mock_ext), None);
+    let scope = tidb_dxf_handle::get_target_scope();
+    mgr.init_meta(&ctx, ":4000", &scope).unwrap();
+
+    let keyspace = stack.factory.store_keyspace();
+    let task_id = mgr
+        .create_task(&ctx, "next-step-paused-revert", &TASK_TYPE_EXAMPLE, keyspace, 1, &scope, 0, &ExtraParams::default(), b"{}")
+        .unwrap();
+    let task = mgr.get_task_by_id(&ctx, task_id).unwrap();
+    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[]).unwrap();
+    let paused_id = testutil::insert_subtask(&mgr, task_id, STEP_TWO, ":4000", Some(b""), &SUBTASK_STATE_PAUSED, &TASK_TYPE_EXAMPLE, 1);
+    let revert_err = std::io::Error::other("revert err");
+    mgr.revert_task(&ctx, task_id, &TASK_STATE_RUNNING, Some(&revert_err)).unwrap();
+
+    sch_manager.start();
+    let _stop = StopScheduler { sch: Arc::clone(&sch_manager), restore_max_concurrent_task: None, ctrl: Arc::clone(&ctrl) };
+
+    on_done_wait
+        .recv_timeout(Duration::from_secs(10))
+        .expect("timed out waiting for OnDone after draining next-step paused subtask");
+
+    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+        mgr.get_task_by_id_with_history(&ctx, task_id).unwrap().base.state == TASK_STATE_REVERTED
+    });
+
+    let subtasks = mgr.get_subtasks_with_history(&ctx, task_id, STEP_TWO).unwrap();
+    assert_eq!(subtasks.len(), 1);
+    assert_eq!(subtasks[0].base.id, paused_id);
+    assert_eq!(subtasks[0].base.state, SUBTASK_STATE_CANCELED);
 }
 
 /// Go `TestManagerScheduleLoop`: the node's own DXF loop (Go's

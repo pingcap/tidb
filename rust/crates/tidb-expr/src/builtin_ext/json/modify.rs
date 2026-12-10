@@ -39,7 +39,7 @@ pub(crate) fn parse_json_path(text: &str) -> Result<JSONPathExpression, EvalErro
 }
 
 /// The Go error a `BinaryJSON` refusal stands for.
-pub(crate) fn binary_json_error(error: BinaryJSONError) -> EvalError {
+pub fn binary_json_error(error: BinaryJSONError) -> EvalError {
     match error {
         BinaryJSONError::TooDeep => EvalError::Json(JsonError::DocumentTooDeep),
         BinaryJSONError::EmptyDocument => EvalError::Json(JsonError::EmptyText),
@@ -54,9 +54,8 @@ pub(crate) fn binary_json_error(error: BinaryJSONError) -> EvalError {
                 message,
             ))
         }
-        BinaryJSONError::KeyTooLong | BinaryJSONError::InvalidBinary => {
-            EvalError::Unsupported("binary JSON document")
-        }
+        BinaryJSONError::KeyTooLong => EvalError::Json(JsonError::ObjectKeyTooLong),
+        BinaryJSONError::InvalidBinary => EvalError::Unsupported("binary JSON document"),
     }
 }
 

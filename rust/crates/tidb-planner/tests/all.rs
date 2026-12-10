@@ -22,6 +22,7 @@ mod cardinality_avg_col_size_source;
 mod cardinality_exponential_backoff_source;
 mod cardinality_live_index_choice_source;
 mod cardinality_mock_stats_ranges_source;
+mod statistics_merge_global_source;
 mod cardinality_ndv_skew_source;
 mod cardinality_selectivity_greedy_source;
 mod casetest_logicalplan_builder_source;

@@ -739,8 +739,60 @@ fn overflow_text(value: &Datum) -> String {
     }
 }
 
+/// Go `tables.FindPartitionByName`: the ID of the partition named
+/// `par_name`, matched with `strings.EqualFold` over both lowered names
+/// (hash partitions are named p0, p1, ... automatically).
+///
+/// # Errors
+///
+/// `table.ErrUnknownPartition` when no partition has the name.
+pub fn find_partition_by_name(
+    meta: &tidb_model::TableInfo,
+    par_name: &str,
+) -> Result<i64, tidb_terror::TerrorError> {
+    let par_name = tidb_hack::go_to_lower(par_name);
+    // Go reads `meta.Partition.Definitions` directly.
+    let found = meta.partition.as_ref().and_then(|partition| {
+        partition
+            .read()
+            .definitions
+            .snapshot()
+            .iter()
+            .find(|definition| definition.name.lowercase().go_equal_fold(&par_name))
+            .map(|definition| definition.id)
+    });
+    found.ok_or_else(|| {
+        crate::table_errors::ERR_UNKNOWN_PARTITION
+            .gen_with_stack_by_args(&[par_name.into(), meta.name.original().to_owned().into()])
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// Go `tables.FindPartitionByName`: both names fold to lower case, so a
+    /// partition defined as `P0` is found by `p0` and `P0`; an unknown name
+    /// is `table.ErrUnknownPartition` with the lowered name.
+    #[test]
+    fn find_partition_by_name_folds_case_like_go() {
+        let definition = |id: i64, name: &str| tidb_model::PartitionDefinition {
+            id,
+            name: tidb_ast::CiString::new(name),
+            ..Default::default()
+        };
+        let mut meta = tidb_model::TableInfo::default();
+        meta.name = tidb_ast::CiString::new("Tp");
+        meta.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
+            definitions: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![definition(7, "P0"), definition(8, "p1")]),
+            ..Default::default()
+        }));
+        for name in ["p0", "P0"] {
+            assert_eq!(super::find_partition_by_name(&meta, name).unwrap(), 7, "{name}");
+        }
+        assert_eq!(super::find_partition_by_name(&meta, "P1").unwrap(), 8);
+        let error = super::find_partition_by_name(&meta, "P9").unwrap_err();
+        assert_eq!(error.to_string(), "[table:1735]Unknown partition 'p9' in table 'Tp'");
+    }
+
 
     /// Scalar LIST reaches routing through Go's `Column.EvalInt`, whose
     /// HYBRID arm converts a `KindMysqlBit` datum with `BinaryLiteral.ToInt`

@@ -1150,9 +1150,25 @@ fn index_task_probes<C: Columns>(
                 continue;
             }
             let row = outer.rows.get_row(ptr);
-            let Some(hash_key) =
-                construct_datum_hash_key(keys, plan, row, outer_types, inner_types, &outer_offset, &inner_offset)
-            else {
+            let hash_key = match construct_datum_hash_key(
+                ctx,
+                keys,
+                plan,
+                row,
+                outer_types,
+                inner_types,
+                &outer_offset,
+                &inner_offset,
+            ) {
+                // Go: "We ignore rows with invalid datetime."
+                Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error)))
+                    if tidb_datatype::types_errors::ERR_WRONG_VALUE.equal(Some(&error)) =>
+                {
+                    None
+                }
+                result => result?,
+            };
+            let Some(hash_key) = hash_key else {
                 encoded.append_null(0);
                 continue;
             };
@@ -1232,11 +1248,15 @@ fn index_task_probes<C: Columns>(
     Ok(probes_by_key.into_iter().map(|(_, probe)| probe).collect())
 }
 
-/// Go `constructDatumLookupKey`'s hash key: every equality key's outer value
-/// converted into its inner column's type, or `None` when the row can match
-/// nothing -- an outer NULL under `=`, or a value the inner type cannot hold
-/// unchanged. The probe keys convert into their lookup object's columns.
-fn construct_datum_hash_key(
+/// Go `innerWorker.constructDatumLookupKey`: each outer key value converted
+/// into the inner key's type (`ConvertTo` under the statement's type
+/// context), which must compare equal to the original under the inner key's
+/// collation; a NULL in a `=` key, a conversion that overflows, or one that
+/// changes the value looks nothing up (`None`). Truncation into an ENUM or
+/// SET keeps the converted value, as Go's `ErrTruncated` exception does.
+#[allow(clippy::too_many_arguments)]
+fn construct_datum_hash_key<C: Columns>(
+    ctx: &C,
     keys: &[EquiKey],
     plan: &IndexProbePlan,
     row: Row<'_>,
@@ -1244,14 +1264,14 @@ fn construct_datum_hash_key(
     inner_types: &[FieldType],
     outer_offset: &dyn Fn(&EquiKey) -> usize,
     inner_offset: &dyn Fn(&EquiKey) -> usize,
-) -> Option<Vec<Datum>> {
+) -> Result<Option<Vec<Datum>>, ExecError> {
     let mut hash_key = Vec::with_capacity(keys.len());
     for (at, key) in keys.iter().enumerate() {
         let offset = outer_offset(key);
         let value = row.get_datum(offset, &outer_types[offset]);
         if value.is_null() {
             if !key.null_safe {
-                return None;
+                return Ok(None);
             }
             hash_key.push(value);
             continue;
@@ -1264,11 +1284,72 @@ fn construct_datum_hash_key(
         }
         let field_type = match plan.probe_keys.iter().position(|probe| *probe == at) {
             Some(probe) => &plan.probe_key_domains[probe].field_type,
-            None => inner_types.get(inner_offset(key))?,
+            None => match inner_types.get(inner_offset(key)) {
+                Some(field_type) => field_type,
+                None => return Ok(None),
+            },
         };
-        hash_key.push(tidb_planner::point_get_value::point_get_value(field_type, &value)?);
+        let Some(inner_value) = convert_lookup_key(ctx, &value, field_type)? else {
+            return Ok(None);
+        };
+        hash_key.push(inner_value);
     }
-    Some(hash_key)
+    Ok(Some(hash_key))
+}
+
+/// One key of Go `constructDatumLookupKey`: `outerValue.ConvertTo(sc.TypeCtx(),
+/// innerColType)`, then `outerValue.Compare(&innerValue, HashCollator)`.
+fn convert_lookup_key<C: Columns>(
+    ctx: &C,
+    value: &Datum,
+    inner_type: &FieldType,
+) -> Result<Option<Datum>, ExecError> {
+    use tidb_datatype::types_errors::{ERR_OVERFLOW, ERR_TRUNCATED, ERR_WARN_DATA_OUT_OF_RANGE};
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
+    let zone = ctx.time_zone();
+    let context = tidb_datatype::ConversionContext::new(
+        ctx.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    // Go `buildIndexLookUpJoin`'s `innerTypes`: a string key converts at
+    // `UnspecifiedLength` ("otherwise there would be truncate error", issue
+    // 21232); a too-long outer value then compares unequal and looks nothing
+    // up.
+    let unspecified;
+    let target = if inner_type.eval_type() == tidb_datatype::EvalType::String {
+        let mut widened = inner_type.clone();
+        widened.set_flen(tidb_datatype::UNSPECIFIED_LENGTH);
+        unspecified = widened;
+        &unspecified
+    } else {
+        inner_type
+    };
+    let converted = value
+        .convert_to_in_context(target, &context, &zone)
+        .map_err(|error| ExecError::internal(format!("index join lookup key conversion: {error}")))?;
+    if let Some(error) = &converted.error {
+        let enum_or_set = matches!(
+            inner_type.code(),
+            tidb_datatype::FieldTypeCode::Enum | tidb_datatype::FieldTypeCode::Set
+        );
+        if !(ERR_TRUNCATED.equal(Some(error)) && enum_or_set) {
+            // "If the converted outerValue overflows or invalid to
+            // innerValue, we don't need to lookup it."
+            if ERR_OVERFLOW.equal(Some(error)) || ERR_WARN_DATA_OUT_OF_RANGE.equal(Some(error)) {
+                return Ok(None);
+            }
+            return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error.clone())));
+        }
+    }
+    let inner_value = converted.value;
+    // "If the converted outerValue is not equal to the origin outerValue, we
+    // don't need to lookup it."
+    match value.compare(&inner_value, inner_type.collation()) {
+        Ok(std::cmp::Ordering::Equal) => Ok(Some(inner_value)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(ExecError::internal(format!("index join lookup key compare: {error}"))),
+    }
 }
 
 /// A charge to a tracker, released when dropped.
@@ -1385,7 +1466,12 @@ fn fetch_index_inner<C: Columns>(
     reuse: Option<PreparedIndexInner>,
 ) -> Result<(PreparedIndexInner, u64, bool), ExecError> {
     let fetch_started = std::time::Instant::now();
+    // Go `fetchInnerResults` (a2fb1922c5d): the inner executor is closed on
+    // errors and panics, including an OOM while the results are collected;
+    // only a bounded window that stopped short of EOF keeps it.
+    let mut inner_exec = CloseInnerOnExit { source, need_close: true };
     let fetched = (|| {
+        let source = &mut *inner_exec.source;
         let mut inner = match reuse {
             Some(mut inner) => {
                 inner.rows.reset();
@@ -1431,11 +1517,25 @@ fn fetch_index_inner<C: Columns>(
         }
         Ok((inner, rows, done))
     })();
-    // Go logs Close errors without replacing the fetch result/error.
-    if !matches!(&fetched, Ok((_, _, false))) {
-        let _ = source.close();
-    }
+    inner_exec.need_close = !matches!(&fetched, Ok((_, _, false)));
     fetched
+}
+
+/// Go `fetchInnerResults`' deferred close of `task.innerExec`, which runs
+/// on unwind too.
+struct CloseInnerOnExit<'a> {
+    source: &'a mut dyn Executor,
+    need_close: bool,
+}
+
+impl Drop for CloseInnerOnExit<'_> {
+    fn drop(&mut self) {
+        if self.need_close {
+            // Go `terror.Log(exec.Close(task.innerExec))`: a Close error
+            // never replaces the fetch result.
+            let _ = self.source.close();
+        }
+    }
 }
 
 /// Go `buildLookUpMap`: every inner row without a NULL in a `=` key, keyed
@@ -4315,6 +4415,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             if !self.na_keys.is_empty() {
                 if selected {
                     self.probe_naaj_row(req, &probe_row, probe_is_left)?;
+                } else {
+                    // Go: "for an outer row unselected, we should fill the
+                    // result" (`OnMissMatch`).
+                    self.naaj_on_miss(req, &probe_row)?;
                 }
                 self.hash
                     .as_mut()
@@ -4561,6 +4665,28 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
     }
 
+    /// Go `nullAware*Joiner.OnMissMatch`: an anti semi join keeps the row,
+    /// a left outer semi join pads it with `0` (IN) and an anti one with `1`
+    /// (NOT IN).
+    fn naaj_on_miss(&mut self, req: &mut Chunk, probe_row: &[Datum]) -> Result<(), ExecError> {
+        match self.kind {
+            JoinKind::AntiSemi => self.append(req, probe_row),
+            JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+                self.append(req, probe_row);
+                req.append_datum(
+                    self.output.width(),
+                    &Datum::Int(i64::from(self.kind == JoinKind::AntiLeftOuterSemi)),
+                );
+            }
+            _ => {
+                return Err(ExecError::internal(
+                    "a null-aware join probe ran for a join kind that is not null-aware",
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Go `joinNAAJMatchProbeSideRow2Chunk`, split into
     /// [`Self::naaj_same_key_matches`] (Go `GetMatchedRowsAndPtrs` /
     /// `matchJoinKey`) and [`Self::naaj_null_bucket_matches`] (Go
@@ -4597,29 +4723,29 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     }
                     Ok(())
                 }
-                JoinKind::AntiLeftOuterSemi => {
+                JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi => {
+                    if !found {
+                        return self.naaj_on_miss(req, probe_row);
+                    }
                     self.append(req, probe_row);
-                    req.append_datum(
-                        self.output.width(),
-                        &if found { Datum::Null } else { Datum::Int(1) },
-                    );
+                    req.append_datum(self.output.width(), &Datum::Null);
                     Ok(())
                 }
                 _ => Err(ExecError::internal(
-                    "a null-aware anti join probe ran for a non-anti join kind",
+                    "a null-aware join probe ran for a join kind that is not null-aware",
                 )),
             };
         }
 
-        if self.kind == JoinKind::AntiLeftOuterSemi {
-            // Same-key bucket FIRST: a real match must win over an
-            // unrelated NULL sitting in the null bucket, because it fixes
-            // the scalar at `0` (Go: "we should return the result as
-            // <rhs-row, 0> from same-key bucket rather than <rhs-row, null>
-            // from null bucket").
+        // Go `joinNAOuterSemiMatchProbeSideRow2Chunk` (e510c50c933 adds
+        // LeftOuterSemiJoin): the same-key bucket FIRST, since a real match
+        // fixes the scalar (`1` for IN, `0` for NOT IN) over an unrelated
+        // NULL in the null bucket (`NULL`); neither is a miss.
+        if matches!(self.kind, JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi) {
+            let matched = Datum::Int(i64::from(self.kind == JoinKind::LeftOuterSemi));
             if self.naaj_same_key_matches(probe_row, probe_is_left)? {
                 self.append(req, probe_row);
-                req.append_datum(self.output.width(), &Datum::Int(0));
+                req.append_datum(self.output.width(), &matched);
                 return Ok(());
             }
             if self.naaj_null_bucket_matches(probe_row, probe_is_left, None)? {
@@ -4627,9 +4753,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 req.append_datum(self.output.width(), &Datum::Null);
                 return Ok(());
             }
-            self.append(req, probe_row);
-            req.append_datum(self.output.width(), &Datum::Int(1));
-            return Ok(());
+            return self.naaj_on_miss(req, probe_row);
         }
 
         // AntiSemiJoin does not care about a scalar value, so the cheaper

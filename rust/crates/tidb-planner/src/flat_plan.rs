@@ -28,6 +28,13 @@ use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, Operat
 use tidb_sessionctx::StmtContext;
 use tidb_sessionctx::explain_format::ExplainFormat;
 
+// Go `FlatPhysicalPlan` / `FlattenPhysicalPlan`, part of `flat_plan.go`.
+#[path = "flat_plan_flatten.rs"]
+mod flatten;
+pub use flatten::{
+    flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+};
+
 /// The plan a finished trace recorded, or the refusal a build site left in it.
 pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
     match format {
@@ -44,6 +51,9 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         ExplainFormat::PlanCache => PlannerExplainFormat::Row,
         // Both render through their own encoders in `render_physical_plan`.
         ExplainFormat::TidbJson | ExplainFormat::Binary => PlannerExplainFormat::Row,
+        // The schema only: RU rows render from the flat plan
+        // (`explain_ru_format_rows`).
+        ExplainFormat::Ru => PlannerExplainFormat::Ru,
     }
 }
 
@@ -674,12 +684,16 @@ fn scan_ranges_text(ranges: &tidb_ranger::types::Ranges, redact: &str) -> String
 /// Go `PhysicalTableScan/PhysicalIndexScan.OperatorInfo`'s order clause:
 /// `keep order:<bool>` followed by `, desc` only when the scan walks
 /// backwards (`physical_table_scan.go:512`, `physical_index_scan.go:296`).
-fn scan_keep_order_text(keep_order: bool, desc: bool) -> String {
+fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) -> String {
+    let mut text = format!("keep order:{keep_order}");
     if desc {
-        format!("keep order:{keep_order}, desc")
-    } else {
-        format!("keep order:{keep_order}")
+        text.push_str(", desc");
     }
+    // Go 5d9691285f3: `, skip scan:true, prefix column count:<n>`.
+    if skip_scan {
+        text.push_str(&format!(", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"));
+    }
+    text
 }
 
 fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<&str>) -> String {
@@ -764,6 +778,15 @@ fn index_access(
         }
         return table_access;
     };
+    // A hypothetical index's parts name the columns of the table EXPLAIN
+    // planned (Go `GetHypoIndexTableInfo`, c09f6278deb).
+    let hypo_table = (!table.indexes().iter().any(|stored| stored.read().id == index_id))
+        .then(|| {
+            let database = catalog.physical_kv_table_database_by_id(table_id)?;
+            tidb_table::tables::hypo_table(hypo_indexes?, &database, &table)
+        })
+        .flatten();
+    let table: &tidb_table::tables::TableCommon = hypo_table.as_ref().unwrap_or(&table);
     // Go `PhysicalIndexScan.AccessObject`: a hidden expression-index column
     // prints its `GeneratedExprString`.
     let cols = index
@@ -975,11 +998,9 @@ fn physical_access(
             access.indexes.extend(columnar_index_accesses(scan));
             Some(AccessObject::Scan(access))
         }
-        PhysicalPlan::TableSample(sample) => Some(AccessObject::Scan(table_access(
-            catalog,
-            sample.physical_table_id,
-            None,
-        ))),
+        // Go `PhysicalTableSample` is no `dataAccesser`: its access object
+        // is empty (gorun-master).
+        PhysicalPlan::TableSample(_) => None,
         PhysicalPlan::MemTable(scan) => Some(AccessObject::Scan(ScanAccessObject {
             database: scan.db_name.clone(),
             table: scan.table.read().name.original().to_owned(),
@@ -994,15 +1015,19 @@ fn physical_access(
             Some(&scan.index_name),
         ))),
         PhysicalPlan::PointGet(point) => {
-            let id = point.partition.as_ref().and_then(|p| p.physical_table_id);
-            let mut access = point_access(
-                catalog,
-                hypo_indexes,
-                id.unwrap_or(point.table_id),
-                point.index_id,
-            );
-            if point.partition.is_some() && id.is_none() {
-                access.partitions = vec!["dual".to_owned()];
+            let mut access = point_access(catalog, hypo_indexes, point.table_id, point.index_id);
+            // Go `PointGetPlan.AccessObject`: the partition `PartitionIdx`
+            // names, `dual` for -1, none when unset.
+            if let Some(idx) = point.partition.as_ref().and_then(|p| p.partition_idx) {
+                access.partitions = match usize::try_from(idx) {
+                    Err(_) => vec!["dual".to_owned()],
+                    Ok(idx) => catalog
+                        .physical_kv_table_by_id(point.table_id)
+                        .and_then(|table| table.meta().read().get_partition_info())
+                        .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original().to_owned()))
+                        .into_iter()
+                        .collect(),
+                };
             }
             Some(AccessObject::Scan(access))
         }
@@ -1544,7 +1569,7 @@ fn physical_operator_own_info(
                     sorted_expressions_text(eval_ctx, &scan.late_materialization_filter_condition)
                 ));
             }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc));
+            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
             if let Some(stats) = used_stats_suffix_for_scan(
                 scan.used_stats_info.as_ref(),
                 scan.physical_table_id,
@@ -1581,6 +1606,8 @@ fn physical_operator_own_info(
         PhysicalPlan::Sequence(_) => {
             tidb_planner_core_operator_physicalop::PhysicalSequence::explain_info().to_owned()
         }
+        // Go `PhysicalCalcFoundRows` inherits the base `ExplainInfo`: empty.
+        PhysicalPlan::CalcFoundRows(_) => String::new(),
         // Go `PhysicalTableReader.ExplainInfo`: the table plan's ExplainID,
         // which names a scan with runtime or correlated ranges
         // `TableRangeScan` exactly as the scan's own row does.
@@ -1610,7 +1637,7 @@ fn physical_operator_own_info(
             {
                 parts.push(format!("range:{}", scan_ranges_text(&scan.ranges, &eval_ctx.tidb_redact_log())));
             }
-            parts.push(scan_keep_order_text(scan.keep_order, scan.desc));
+            parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
             if let Some(stats) = used_stats_suffix_for_scan(
                 scan.used_stats_info.as_ref(),
                 scan.physical_table_id,
@@ -1661,7 +1688,7 @@ fn physical_operator_own_info(
         PhysicalPlan::ExchangeReceiver(receiver) => receiver.explain_info(),
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
-                .kv_table_by_id(point.table_id)
+                .physical_kv_table_by_id(point.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let mut info = if point.index_id.is_some() || common_handle {
                 String::new()
@@ -1685,7 +1712,7 @@ fn physical_operator_own_info(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let common_handle = catalog
-                .kv_table_by_id(batch.table_id)
+                .physical_kv_table_by_id(batch.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let prefix = if batch.index_id.is_none() && !common_handle {
                 let redact = eval_ctx.tidb_redact_log();
@@ -3291,7 +3318,7 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{pushed_down_filter}{}{columnar_indexes}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc)
+                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
             )
         }
         PhysicalPlan::IndexScan(scan) => {
@@ -3299,12 +3326,12 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc)
+                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
             )
         }
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
-                .kv_table_by_id(point.table_id)
+                .physical_kv_table_by_id(point.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let handle = point.index_id.is_none() && !common_handle && !point.ranges.is_empty();
             let mut info = if handle {
@@ -3323,7 +3350,7 @@ fn physical_normalized_info(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let common_handle = catalog
-                .kv_table_by_id(batch.table_id)
+                .physical_kv_table_by_id(batch.table_id)
                 .is_some_and(|table| !table.common_handle_offsets().is_empty());
             let mut info = String::new();
             if batch.index_id.is_none() && !common_handle {

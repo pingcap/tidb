@@ -109,22 +109,77 @@ impl<K: Ord + Clone, V: Clone> Versions<K, V> {
             self.set(key, version, None);
         }
     }
-    /// Go gcCollect*: retain the newest record strictly below the cutoff.
-    fn old_keys(&self, cut: i64) -> Vec<(K, i64)> {
-        let mut last = None;
-        let mut result = Vec::new();
-        for ((key, ver), _) in self.0.iter().rev() {
-            if *ver < cut && last.as_ref().is_some_and(|(k, v)| k == key && *v < cut) {
-                result.push((key.clone(), *ver));
-                if result.len() == 1024 {
-                    break;
+    /// Go `gcVisitOldItems`: walking each key's records newest first, a
+    /// record older than `cut` whose newer neighbour of the same key is also
+    /// older than `cut` is collected. That keeps every key's pivot (its
+    /// newest record below `cut`), which readers in `[cut, next change)`
+    /// still need, unless the pivot is a tombstone with nothing older left.
+    /// Collected keys reach `on_batch` `batch_size` at a time; it returns
+    /// whether to go on.
+    fn gc_visit_old_keys(
+        &self,
+        cut: i64,
+        batch_size: usize,
+        on_batch: impl FnMut(Vec<(K, i64)>) -> bool,
+    ) {
+        struct Batcher<K, F> {
+            dels: Vec<(K, i64)>,
+            batch_size: usize,
+            on_batch: F,
+            tomb_pivot: Option<(K, i64)>,
+        }
+        impl<K, F: FnMut(Vec<(K, i64)>) -> bool> Batcher<K, F> {
+            fn append_del(&mut self, key: (K, i64)) -> bool {
+                self.dels.push(key);
+                self.dels.len() < self.batch_size || (self.on_batch)(std::mem::take(&mut self.dels))
+            }
+            fn flush_tomb_pivot(&mut self) -> bool {
+                match self.tomb_pivot.take() {
+                    Some(pivot) => self.append_del(pivot),
+                    None => true,
                 }
             }
-            last = Some((key.clone(), *ver));
         }
-        result
+        let mut batcher = Batcher { dels: Vec::new(), batch_size, on_batch, tomb_pivot: None };
+        let mut prev: Option<(&K, i64)> = None;
+        for ((key, ver), record) in self.0.iter().rev() {
+            let in_same_group = prev.is_some_and(|(prev_key, _)| prev_key == key);
+            if !in_same_group && !batcher.flush_tomb_pivot() {
+                return;
+            }
+            if *ver < cut {
+                if in_same_group && prev.is_some_and(|(_, prev_ver)| prev_ver < cut) {
+                    if !batcher.append_del((key.clone(), *ver)) {
+                        return;
+                    }
+                } else if record.tomb {
+                    batcher.tomb_pivot = Some((key.clone(), *ver));
+                }
+            }
+            prev = Some((key, *ver));
+        }
+        if batcher.flush_tomb_pivot() && !batcher.dels.is_empty() {
+            (batcher.on_batch)(batcher.dels);
+        }
+    }
+    /// Go `gcDrainBTree`: removes the records [`Self::gc_visit_old_keys`]
+    /// collects -- one batch, or every batch when `drain_all` -- and returns
+    /// them. One write lock covers the scan and the removal, so no live
+    /// record can replace a collected key in between.
+    fn gc_drain(&mut self, cut: i64, batch_size: usize, drain_all: bool) -> Vec<((K, i64), VersionRecord<V>)> {
+        let mut keys = Vec::new();
+        self.gc_visit_old_keys(cut, batch_size, |batch| {
+            keys.extend(batch);
+            drain_all
+        });
+        keys.into_iter()
+            .filter_map(|key| self.0.remove(&key).map(|record| (key, record)))
+            .collect()
     }
 }
+
+/// Go `gcBatchSize`.
+const GC_BATCH_SIZE: usize = 1024;
 
 impl<K: Ord + Clone> Versions<K, TableItem> {
     fn tomb(&mut self, key: K, version: i64) {
@@ -166,6 +221,9 @@ pub struct Data {
     indexes: RwLock<Indexes>,
     pub table_cache: Sieve<TableCacheKey, Arc<CachedTable>>,
     pub recent_min_ts: AtomicU64,
+    /// Go `Data.recentMinTSLowerLimit`: readers at or below it (older than
+    /// `tidb_gc_max_wait_time`) no longer hold the GC safe point back.
+    pub recent_min_ts_lower_limit: AtomicU64,
     // Go singleflight.Group: concurrent callers share a result, including
     // no-refill requests and errors. Finished calls are removed immediately.
     loads: Mutex<HashMap<(i64, i64, i64), Arc<LoadCall>>>,
@@ -189,6 +247,7 @@ impl Data {
             indexes: RwLock::new(Indexes::default()),
             table_cache,
             recent_min_ts: AtomicU64::new(0),
+            recent_min_ts_lower_limit: AtomicU64::new(0),
             loads: Mutex::new(HashMap::new()),
         }
     }
@@ -307,11 +366,12 @@ impl Data {
         idx.by_id.tomb(item.table_id, version);
         idx.global_temporary_tables
             .set(item.table_id, version, None);
-        idx.table_info_resident.set(
-            (item.db_name.lowercase().into(), item.table_id),
-            version,
-            None,
-        );
+        // Go `hasTableInfoResident`: only a table with a resident record
+        // gets its tombstone, so ordinary tables leave no history there.
+        let resident = (item.db_name.lowercase().to_owned(), item.table_id);
+        if idx.table_info_resident.get(&resident, version).is_some() {
+            idx.table_info_resident.set(resident, version, None);
+        }
         for (pid, tid) in idx.pid2tid.visible(version) {
             if tid == item.table_id {
                 idx.pid2tid.set(pid, version, None);
@@ -416,40 +476,46 @@ impl Data {
         idx.table_info_resident.reset(version);
         idx.referred_foreign_keys.reset(version);
     }
-    /// Go `Data.gcOldFKVersion`.
+    /// Go `Data.gcOldFKVersion`: one batch of old referred foreign keys.
     pub fn gc_old_fk_version(&self, version: i64) -> usize {
         let mut idx = self.indexes.write().unwrap();
-        let keys = idx.referred_foreign_keys.old_keys(version);
-        for key in &keys {
-            idx.referred_foreign_keys.0.remove(key);
-        }
-        keys.len()
+        idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, false).len()
     }
-    /// Go `Data.GCOldVersion`.
+    /// Go `Data.GCOldVersion`: removes up to one batch of every index's
+    /// records older than `version`; returns the count and the by-name size.
     pub fn gc_old_version(&self, version: i64) -> (usize, usize) {
+        self.gc_old_version_inner(version, false)
+    }
+    /// Go `Data.gcOldVersionAll`: [`Self::gc_old_version`] drained to the
+    /// end, as the background compaction runs it.
+    pub fn gc_old_version_all(&self, version: i64) -> (usize, usize) {
+        self.gc_old_version_inner(version, true)
+    }
+    /// Go `Data.gcOldVersion`.
+    fn gc_old_version_inner(&self, version: i64, drain_all: bool) -> (usize, usize) {
         let mut idx = self.indexes.write().unwrap();
-        if idx.by_name.0.is_empty() {
-            return (0, 0);
-        }
-        let keys = idx.by_name.old_keys(version);
-        for key in &keys {
-            if let Some(VersionRecord {
-                value: Some(item), ..
-            }) = idx.by_name.0.remove(key)
-            {
-                idx.by_id.0.remove(&(item.table_id, key.1));
-            }
-        }
+        let mut deleted = idx.by_name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        let by_id = idx.by_id.gc_drain(version, GC_BATCH_SIZE, drain_all);
+        deleted += by_id.len();
+        deleted += idx.table_info_resident.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.pid2tid.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.schema_map.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.schema_id2name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
         // This index represents Go base infoSchema.globalTemporaryTableIDs.
         // Retain only history still reachable by a cached schema, just as the
         // Go base maps are released with their InfoSchema images.
-        for key in idx.global_temporary_tables.old_keys(version) {
-            idx.global_temporary_tables.0.remove(&key);
-        }
+        idx.global_temporary_tables.gc_drain(version, usize::MAX, true);
         let total = idx.by_name.0.len();
         drop(idx);
-        self.gc_old_fk_version(version);
-        (keys.len(), total)
+        // Go's by-ID batch callback: a collected live item's table leaves
+        // the table cache with it.
+        for ((table_id, schema_version), record) in by_id {
+            if !record.tomb {
+                self.table_cache.remove(&TableCacheKey { table_id, schema_version });
+            }
+        }
+        (deleted, total)
     }
 }
 
@@ -507,7 +573,12 @@ impl InfoSchemaV2 {
     }
     /// Go `infoschemaV2.keepAlive`.
     pub fn keep_alive(&self) {
-        self.data.recent_min_ts.fetch_min(self.ts, Ordering::AcqRel);
+        if self.ts == 0 || self.ts <= self.data.recent_min_ts_lower_limit.load(Ordering::Acquire) {
+            return;
+        }
+        if self.data.recent_min_ts.load(Ordering::Relaxed) > self.ts {
+            self.data.recent_min_ts.fetch_min(self.ts, Ordering::AcqRel);
+        }
     }
     /// Go `infoschemaV2.TableByName`'s resident identity lookup.
     pub fn table_item_by_name(&self, schema: &str, table: &str) -> Option<TableItem> {
@@ -521,6 +592,7 @@ impl InfoSchemaV2 {
         if id <= 0 {
             return None;
         }
+        self.keep_alive();
         self.data
             .indexes
             .read()
@@ -530,6 +602,7 @@ impl InfoSchemaV2 {
     }
     /// Go `infoschemaV2.IterateAllTableItems`.
     pub fn iterate_all_table_items(&self, mut visit: impl FnMut(TableItem) -> bool) {
+        self.keep_alive();
         let items = self
             .data
             .indexes
@@ -705,10 +778,11 @@ impl InfoSchemaV2 {
     pub fn schema_by_name(&self, schema: &str) -> Option<GoShared<DBInfo>> {
         let idx = self.data.indexes.read().unwrap();
         let name = schema.go_to_lower();
-        idx.specials
-            .get(&name)
-            .map(|(db, _)| db.clone())
-            .or_else(|| idx.schema_map.get(&name, self.schema_meta_version))
+        if let Some((db, _)) = idx.specials.get(&name) {
+            return Some(db.clone());
+        }
+        self.keep_alive();
+        idx.schema_map.get(&name, self.schema_meta_version)
     }
     /// Go `infoschemaV2.SchemaByID`.
     pub fn schema_by_id(&self, id: i64) -> Option<GoShared<DBInfo>> {
@@ -716,11 +790,13 @@ impl InfoSchemaV2 {
         if let Some((db, _)) = idx.specials.values().find(|(db, _)| db.read().id == id) {
             return Some(db.clone());
         }
+        self.keep_alive();
         let name = idx.schema_id2name.get(&id, self.schema_meta_version)?;
         idx.schema_map.get(&name, self.schema_meta_version)
     }
     /// Go `infoschemaV2.AllSchemas`.
     pub fn all_schemas(&self) -> Vec<GoShared<DBInfo>> {
+        self.keep_alive();
         let idx = self.data.indexes.read().unwrap();
         idx.schema_map
             .visible(self.schema_meta_version)
@@ -789,6 +865,8 @@ impl InfoSchemaV2 {
     }
     /// Go `infoschemaV2.TableIDByPartitionID`.
     pub fn table_id_by_partition_id(&self, id: i64) -> Option<i64> {
+        // Go `searchPartitionItemByPartitionID`.
+        self.keep_alive();
         self.data
             .indexes
             .read()
@@ -815,6 +893,7 @@ impl InfoSchemaV2 {
         &self,
         filter: impl Fn(&TableInfo) -> bool,
     ) -> Vec<(String, Vec<GoShared<TableInfo>>)> {
+        self.keep_alive();
         let mut result: Vec<(String, Vec<GoShared<TableInfo>>)> = Vec::new();
         for ((db, _), table) in self
             .data
@@ -854,7 +933,9 @@ pub(crate) struct ReaderPins {
 }
 impl Clone for ReaderPins {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            entries: self.entries.clone_empty(),
+        }
     }
 }
 impl ReaderPins {
@@ -869,14 +950,41 @@ impl ReaderPins {
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
     {
         is.keep_alive();
-        let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
-            return Ok(None);
-        };
+        // A pinned table was visible at this reader's schema version, which
+        // never changes (a new image starts with new pins), so a repeated
+        // lookup is served from the pins without searching the name index.
         if let Some(entry) = self.entries.get(key) {
             return Ok(Some(entry));
         }
+        let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
+            return Ok(None);
+        };
         let table = is.table_for_item(&item, refill)?;
         Ok(Some(self.entries.insert(key.clone(), table)))
+    }
+    pub fn get_entry_by_strs<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        database: &str,
+        table: &str,
+        refill: bool,
+    ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
+    {
+        is.keep_alive();
+        if let Some(entry) = self.entries.get_by_strs(database, table) {
+            return Ok(Some(entry));
+        }
+        let Some(item) = is.table_item_by_name(database, table) else {
+            return Ok(None);
+        };
+        let loaded = is.table_for_item(&item, refill)?;
+        Ok(Some(self.entries.insert(
+            crate::CatalogTableKey {
+                database: database.to_owned(),
+                table: table.to_owned(),
+            },
+            loaded,
+        )))
     }
     pub fn get<'a>(
         &'a self,
@@ -884,6 +992,15 @@ impl ReaderPins {
         key: &crate::CatalogTableKey,
     ) -> Result<Option<&'a Arc<CachedTable>>, ClusterCatalogError> {
         self.get_entry(is, key, true)
+            .map(|entry| entry.map(|(_, table)| table))
+    }
+    pub fn get_by_strs<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<&'a Arc<CachedTable>>, ClusterCatalogError> {
+        self.get_entry_by_strs(is, database, table, true)
             .map(|entry| entry.map(|(_, table)| table))
     }
 }
@@ -913,19 +1030,37 @@ impl<T> Default for BorrowCache<T> {
     }
 }
 impl<T> BorrowCache<T> {
-    fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
-        use std::hash::BuildHasher;
-        self.hash.hash_one(key)
+    pub(crate) fn clone_empty(&self) -> Self {
+        Self {
+            root: std::sync::OnceLock::new(),
+            hash: self.hash.clone(),
+        }
     }
+    #[inline]
+    fn hash_parts(&self, database: &str, table: &str) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = self.hash.build_hasher();
+        database.hash(&mut hasher);
+        table.hash(&mut hasher);
+        hasher.finish()
+    }
+    #[inline]
+    fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
+        self.hash_parts(&key.database, &key.table)
+    }
+    #[inline]
     pub fn get(&self, key: &crate::CatalogTableKey) -> Option<(&crate::CatalogTableKey, &T)> {
-        let hash = self.hash(key);
+        self.get_by_strs(&key.database, &key.table)
+    }
+    pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
+        let hash = self.hash_parts(database, table);
         let mut cell = &self.root;
         loop {
             let node = cell.get()?;
-            match (hash, &key.database, &key.table).cmp(&(
+            match (hash, database, table).cmp(&(
                 node.hash,
-                &node.key.database,
-                &node.key.table,
+                node.key.database.as_str(),
+                node.key.table.as_str(),
             )) {
                 std::cmp::Ordering::Equal => return Some((&node.key, &node.value)),
                 std::cmp::Ordering::Less => cell = &node.left,

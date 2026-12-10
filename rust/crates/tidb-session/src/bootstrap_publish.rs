@@ -41,6 +41,12 @@ pub fn override_layout_on_this_thread(layout: Option<BootstrapLayout>) {
     LAYOUT_OVERRIDE.with(|cell| cell.set(layout));
 }
 
+/// Whether this thread bootstraps an overridden layout, which no shared
+/// bootstrapped image holds.
+pub(crate) fn layout_overridden_on_this_thread() -> bool {
+    LAYOUT_OVERRIDE.with(std::cell::Cell::get).is_some()
+}
+
 /// The layout this build's kernel bootstraps.
 fn layout() -> BootstrapLayout {
     LAYOUT_OVERRIDE
@@ -92,8 +98,8 @@ pub struct PublishedBootstrap {
     pub schema_version: i64,
     /// See [`publish_bootstrap_with_splits`].
     pub splits: BootstrapSplits,
-    /// The resource manager write made before the commit.
-    pub resource_group_update: tidb_ddl::cluster_ddl::ResourceGroupUpdate,
+    /// The resource manager write made before the commit, if any.
+    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
 /// [`publish_bootstrap_with_splits`], also returning the resource manager
@@ -128,7 +134,7 @@ pub fn init_system_tables<S: StoreClient>(
     let layout = layout();
     let mut global_batches = Vec::new();
     if layout == BootstrapLayout::NextGen {
-        global_batches.extend(crate::mysql_bootstrap::bootstrap_schemas(opener, timeout)?);
+        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(opener, timeout)?);
     }
     global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(opener, timeout, layout)?);
     Ok(BootstrapSplits {
@@ -168,12 +174,10 @@ fn publish<S: StoreClient>(
     // with the bootstrap's catalog, before the resource manager write that
     // `resource_group_update` replays (multi-keyspace design §6.2).
     let mut mutations = write.mutations;
-    if let Some(group) = resource_group_update.desired() {
-        mutations.extend(tidb_ddl::real_tikv_ddl::bootstrap_journal(
-            &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
-            group,
-        )?);
-    }
+    mutations.extend(tidb_ddl::real_tikv_ddl::bootstrap_journal(
+        &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
+        resource_group_update.as_ref().and_then(tidb_ddl::cluster_ddl::ResourceGroupUpdate::desired),
+    )?);
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
     transaction.stage_mutations(mutations).map_err(|error| error.to_string())?;
     let commit_ts = transaction
@@ -345,7 +349,7 @@ mod tests {
     /// and cuts one batch per `versionedBootstrapSchemas` group.
     #[test]
     fn bootstrap_on_domain_after_bootstrap_schemas_matches_one_step_publish() {
-        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 2);
+        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 5);
     }
 
     fn bootstrap_on_domain_matches_one_step_publish(layout: BootstrapLayout, schema_batches: usize) {

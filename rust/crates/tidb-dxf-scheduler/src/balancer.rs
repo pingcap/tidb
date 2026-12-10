@@ -45,16 +45,21 @@ pub(crate) struct Balancer {
     /// The used slots of each node during a balance, to avoid passing it
     /// around.
     curr_used_slots: Mutex<HashMap<String, isize>>,
+    /// Go `actualUsedSlots`: best-effort estimate of slots used by active
+    /// subtasks of all tasks (including lower-ranking ones) on each node.
+    /// Loaded lazily once per balance round and updated in memory on
+    /// relocation; concurrent task activity can make it stale.
+    actual_used_slots: Mutex<Option<HashMap<String, isize>>>,
 }
 
 impl Balancer {
     /// Go `newBalancer`.
     pub(crate) fn new(param: Param) -> Self {
         let mut logger = tidb_logutil::err_verbose_logger();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             logger = logger.with_fields(&[Field::new("server-id", Value::Str(param.server_id.clone()))]);
         }
-        Self { param, logger, curr_used_slots: Mutex::new(HashMap::new()) }
+        Self { param, logger, curr_used_slots: Mutex::new(HashMap::new()), actual_used_slots: Mutex::new(None) }
     }
 
     /// Go `balanceLoop`.
@@ -75,6 +80,7 @@ impl Balancer {
         let managed_nodes = self.param.node_mgr.get_nodes();
         *self.curr_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             managed_nodes.iter().map(|n| (n.id.clone(), 0)).collect();
+        *self.actual_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         for sch in sm.get_schedulers() {
             let task = sch.get_task();
@@ -93,6 +99,20 @@ impl Balancer {
         }
     }
 
+    /// Go `liveRunningNodes` (9439cca2440).
+    fn live_running_nodes(&self, subtasks: &[SubtaskBase], eligible_nodes: &[String]) -> HashSet<String> {
+        let curr_used_slots = self.curr_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        subtasks
+            .iter()
+            .filter(|st| {
+                curr_used_slots.contains_key(&st.exec_id)
+                    && st.state == SUBTASK_STATE_RUNNING
+                    && eligible_nodes.contains(&st.exec_id)
+            })
+            .map(|st| st.exec_id.clone())
+            .collect()
+    }
+
     /// Go `balanceSubtasks`.
     pub(crate) fn balance_subtasks(&self, ctx: &Context, sch: &dyn Scheduler, managed_nodes: Vec<String>) -> Result<(), Error> {
         let task = sch.get_task();
@@ -103,12 +123,101 @@ impl Balancer {
         self.do_balance_subtasks(ctx, &task, eligible_nodes)
     }
 
+    /// Go `orderAndFilterNodes`: sorts nodes in place and limits their number
+    /// to MaxNodeCount. `pinned_nodes` holds live nodes running
+    /// non-preemptible subtasks of this task; those outside nodes still count
+    /// towards MaxNodeCount, and those inside nodes are kept first when
+    /// excluding nodes, followed by nodes with more subtasks of this task,
+    /// then those that need no preemption. Otherwise, prefer nodes that need
+    /// no preemption. Ties keep their original order. Sorting alone does not
+    /// move existing subtasks.
+    pub(crate) fn order_and_filter_nodes(
+        &self,
+        task: &Task,
+        mut nodes: Vec<String>,
+        subtasks: &[SubtaskBase],
+        task_nodes: &HashSet<String>,
+        pinned_nodes: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut limit = task.base.max_node_count.max(0) as usize;
+        if limit > 0 && !pinned_nodes.is_empty() {
+            let running_outside = pinned_nodes.len() - nodes.iter().filter(|node| pinned_nodes.contains(*node)).count();
+            // Running nodes outside the candidate set still count towards MaxNodeCount.
+            limit = limit.saturating_sub(running_outside);
+        }
+        let limit_node_cnt = task.base.max_node_count > 0 && nodes.len() > limit;
+        let mut subtask_cnts: HashMap<&str, usize> = HashMap::new();
+        if limit_node_cnt {
+            for st in subtasks {
+                *subtask_cnts.entry(st.exec_id.as_str()).or_insert(0) += 1;
+            }
+        }
+        let cnt = |node: &String| subtask_cnts.get(node.as_str()).copied().unwrap_or(0);
+        let no_preempt: HashMap<String, bool> =
+            nodes.iter().map(|node| (node.clone(), self.can_run_without_preempt(task, task_nodes, node))).collect();
+        // Go `sort.SliceStable` with a less function; `sort_by` is stable.
+        nodes.sort_by(|a, b| {
+            let less = |i: &String, j: &String| {
+                if limit_node_cnt && pinned_nodes.contains(i) != pinned_nodes.contains(j) {
+                    return pinned_nodes.contains(i);
+                }
+                if limit_node_cnt && cnt(i) != cnt(j) {
+                    return cnt(i) > cnt(j);
+                }
+                no_preempt[i] && !no_preempt[j]
+            };
+            if less(a, b) {
+                std::cmp::Ordering::Less
+            } else if less(b, a) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        if limit_node_cnt {
+            nodes.truncate(limit);
+        }
+        nodes
+    }
+
+    /// Go `canRunWithoutPreempt`.
+    fn can_run_without_preempt(&self, task: &Task, task_nodes: &HashSet<String>, node: &str) -> bool {
+        let actual = self.actual_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut required = actual.as_ref().and_then(|slots| slots.get(node)).copied().unwrap_or(0);
+        if !task_nodes.contains(node) {
+            required += task.base.required_slots;
+        }
+        required <= self.param.slot_mgr.get_capacity()
+    }
+
+    /// Go `updateActualUsedSlots`.
+    fn update_actual_used_slots(&self, task: &Task, old_nodes: &HashSet<String>, new_nodes: &HashSet<String>) {
+        let mut actual = self.actual_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let actual = actual.get_or_insert_with(HashMap::new);
+        for node in old_nodes {
+            // Clamp if stale; nodes also in newNodes then keep max(actual, task.RequiredSlots).
+            let slots = actual.entry(node.clone()).or_insert(0);
+            *slots = (*slots - task.base.required_slots).max(0);
+        }
+        for node in new_nodes {
+            *actual.entry(node.clone()).or_insert(0) += task.base.required_slots;
+        }
+    }
+
     /// Go `doBalanceSubtasks`.
     pub(crate) fn do_balance_subtasks(&self, ctx: &tidb_gocontext::Context, task: &Task, eligible_nodes: Vec<String>) -> Result<(), Error> {
-        let subtasks = self.param.task_mgr.get_active_subtasks(ctx, task.base.id).map_err(|err| std::sync::Arc::new(err) as Error)?;
+        let mut subtasks = self.param.task_mgr.get_active_subtasks(ctx, task.base.id).map_err(|err| std::sync::Arc::new(err) as Error)?;
         if subtasks.is_empty() {
             return Ok(());
         }
+        let running_nodes =
+            if task.base.extra_params.non_preemptible { self.live_running_nodes(&subtasks, &eligible_nodes) } else { HashSet::new() };
+        let add_running_used_slots = || {
+            let mut curr_used_slots = self.curr_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for node in &running_nodes {
+                *curr_used_slots.entry(node.clone()).or_insert(0) += task.base.required_slots;
+            }
+        };
 
         // balance subtasks only to nodes with enough slots, from the view of all
         // managed nodes, subtasks of task might not be balanced.
@@ -116,24 +225,47 @@ impl Balancer {
         let mut adjusted_nodes =
             filter_nodes_with_enough_slots(&curr_used_slots, self.param.slot_mgr.get_capacity(), &eligible_nodes, task.base.required_slots);
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockNoEnoughSlots", |_| adjusted_nodes = Vec::new());
-        let adjusted_nodes = filter_nodes_by_max_node_cnt(adjusted_nodes, &subtasks, task.base.max_node_count);
         if adjusted_nodes.is_empty() {
-            // no node has enough slots to run the subtasks, skip balance and skip
-            // update used slots.
+            // no node has enough slots to run the subtasks, skip balance and charge
+            // only protected running subtasks that keep running on live nodes.
+            add_running_used_slots();
+            return Ok(());
+        }
+        {
+            let mut actual = self.actual_used_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if actual.is_none() {
+                *actual = Some(self.param.task_mgr.get_used_slots_on_nodes(ctx).map_err(|err| std::sync::Arc::new(err) as Error)?);
+            }
+        }
+        let old_task_nodes = get_nodes_of_subtasks(&subtasks);
+        let adjusted_nodes = self.order_and_filter_nodes(task, adjusted_nodes, &subtasks, &old_task_nodes, &running_nodes);
+        if adjusted_nodes.is_empty() {
+            // All MaxNodeCount slots are occupied by running subtasks on eligible live
+            // nodes lacking free slots. Leave assignments alone and charge those nodes.
+            add_running_used_slots();
             return Ok(());
         }
         let adjusted_node_map: HashSet<&String> = adjusted_nodes.iter().collect();
         // Go balances the subtasks through pointers, so the exec IDs it
-        // rewrites are the subtasks' own, which updateUsedNodes then counts;
-        // here the lists hold indexes into `subtasks`.
-        let mut subtasks = subtasks;
+        // rewrites are the subtasks' own, which updateUsedNodes then counts
+        // (its deferred call on success); here the lists hold indexes into
+        // `subtasks`.
 
-        let average_subtask_cnt = subtasks.len() / adjusted_nodes.len();
-        let average_subtask_remainder = subtasks.len() - average_subtask_cnt * adjusted_nodes.len();
-        let mut executor_subtasks: HashMap<String, Vec<usize>> =
-            adjusted_nodes.iter().map(|node| (node.clone(), Vec::with_capacity(average_subtask_cnt + 1))).collect();
+        let mut executor_subtasks: HashMap<String, Vec<usize>> = adjusted_nodes
+            .iter()
+            .map(|node| (node.clone(), Vec::with_capacity(subtasks.len() / adjusted_nodes.len() + 1)))
+            .collect();
         let mut executor_pending_cnts: HashMap<String, usize> = HashMap::with_capacity(adjusted_nodes.len());
+        let mut balanceable_cnt = subtasks.len();
         for (idx, subtask) in subtasks.iter().enumerate() {
+            if !adjusted_node_map.contains(&subtask.exec_id)
+                && running_nodes.contains(&subtask.exec_id)
+                && subtask.state == SUBTASK_STATE_RUNNING
+            {
+                // Running subtasks can finish on an eligible live node even if it lacks free slots.
+                balanceable_cnt -= 1;
+                continue;
+            }
             // put running subtask in the front of slice.
             // if subtask fail-over, it's possible that there are multiple running
             // subtasks for one task executor.
@@ -146,8 +278,13 @@ impl Balancer {
             }
         }
 
+        if balanceable_cnt == 0 {
+            self.update_used_nodes(&task.base, &subtasks);
+            return Ok(());
+        }
+        let average_subtask_cnt = balanceable_cnt / adjusted_nodes.len();
+        let mut remainder = balanceable_cnt - average_subtask_cnt * adjusted_nodes.len();
         let mut subtasks_need_schedule: Vec<usize> = Vec::new();
-        let mut remainder = average_subtask_remainder;
         let mut executor_with_one_more_subtask: HashSet<String> = HashSet::with_capacity(remainder);
         let nodes: Vec<String> = executor_subtasks.keys().cloned().collect();
         for node in nodes {
@@ -217,6 +354,8 @@ impl Balancer {
 
         let rescheduled: Vec<SubtaskBase> = subtasks_need_schedule.iter().map(|idx| subtasks[*idx].clone()).collect();
         self.param.task_mgr.update_subtasks_exec_ids(ctx, &rescheduled).map_err(|err| std::sync::Arc::new(err) as Error)?;
+        let new_task_nodes = get_nodes_of_subtasks(&subtasks);
+        self.update_actual_used_slots(task, &old_task_nodes, &new_task_nodes);
         self.logger.info(
             "balance subtasks",
             &[Field::new(
@@ -250,23 +389,16 @@ impl Balancer {
     pub(crate) fn set_curr_used_slots(&self, slots: HashMap<String, isize>) {
         *self.curr_used_slots.lock().unwrap() = slots;
     }
+
+    #[cfg(test)]
+    pub(crate) fn actual_used_slots(&self) -> Option<HashMap<String, isize>> {
+        self.actual_used_slots.lock().unwrap().clone()
+    }
 }
 
-/// Go `filterNodesByMaxNodeCnt`: the max-node-count nodes with the most
-/// subtasks of the task.
-pub(crate) fn filter_nodes_by_max_node_cnt(mut nodes: Vec<String>, subtasks: &[SubtaskBase], max_node_cnt: isize) -> Vec<String> {
-    if max_node_cnt == 0 || nodes.len() <= max_node_cnt as usize {
-        return nodes;
-    }
-    // Order nodes by subtask count.
-    let mut node_subtask_cnt: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for st in subtasks {
-        *node_subtask_cnt.entry(st.exec_id.as_str()).or_insert(0) += 1;
-    }
-    let cnt = |node: &String| node_subtask_cnt.get(node.as_str()).copied().unwrap_or(0);
-    nodes.sort_by(|a, b| cnt(b).cmp(&cnt(a)));
-    nodes.truncate(max_node_cnt as usize);
-    nodes
+/// Go `getNodesOfSubtasks`.
+fn get_nodes_of_subtasks(subtasks: &[SubtaskBase]) -> HashSet<String> {
+    subtasks.iter().map(|st| st.exec_id.clone()).collect()
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@
 
 use super::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Distinguishes `INTERVAL (expr) UNIT` from the unrelated scalar
     /// `INTERVAL(expr, ...)` function.  Go's grammar resolves this ambiguity
     /// with dedicated productions; the hand-written parser must look through
@@ -36,7 +36,7 @@ impl Parser {
         let mut index = self.pos + 1;
         while let Some(token) = self.toks.get(index) {
             if token.kind == TokenKind::Op {
-                match token.text.as_str() {
+                match token.text.as_ref() {
                     "(" => depth += 1,
                     ")" => {
                         depth = depth.saturating_sub(1);
@@ -46,7 +46,7 @@ impl Parser {
                             };
                             return !has_top_level_comma
                                 && unit.kind == TokenKind::Keyword
-                                && is_interval_unit(unit.text.as_str());
+                                && is_interval_unit(unit.text.as_ref());
                         }
                     }
                     "," if depth == 1 => has_top_level_comma = true,
@@ -732,8 +732,8 @@ impl Parser {
             }
             self.expect_op(")")?;
             return Ok(Expr::GenericFuncCall {
-                schema,
-                name,
+                schema: schema.into_owned(),
+                name: name.into_owned(),
                 args,
                 origin_position,
             });
@@ -859,7 +859,7 @@ impl Parser {
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name,
+            name: name.into_owned(),
             args,
             origin_position,
         })
@@ -888,11 +888,11 @@ impl Parser {
             if self.peek().kind != TokenKind::IntLit {
                 return Err(self.err_here("expected integer datetime precision"));
             }
-            args.push(Expr::Int(self.bump().text));
+            args.push(Expr::Int(self.bump().text.into_owned()));
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name,
+            name: name.into_owned(),
             args,
             origin_position,
         })

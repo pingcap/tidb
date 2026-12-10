@@ -66,7 +66,7 @@ pub fn acquire_task_runtime(
             let handle = sql_server.acquire_ks_runtime(task_ks, holder_id).map_err(StorageError::Other)?;
             let release_handle = Arc::clone(&handle);
             // Go `releaseTaskRuntime`: a keyspace runtime handle is released.
-            acquired = Some((handle.as_runtime(), Box::new(move || release_handle.release())));
+            acquired = Some((handle.as_runtime(), Box::new(move || release_handle.release(false))));
             return Ok(());
         }
         acquired = Some((sql_server.get_runtime(), Box::new(|| {})));
@@ -212,7 +212,8 @@ mod tests {
     }
 
     impl KsRuntimeHandle<dyn SessionContext> for MockRuntime {
-        fn release(&self) {
+        fn release(&self, close_if_idle: bool) {
+            assert!(!close_if_idle, "Go expects Release(false)");
             assert!(!self.released.swap(true, Ordering::SeqCst), "released once");
         }
         fn as_runtime(self: Arc<Self>) -> Arc<dyn Runtime<dyn SessionContext>> {

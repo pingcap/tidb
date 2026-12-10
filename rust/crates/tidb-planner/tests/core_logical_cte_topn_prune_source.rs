@@ -122,7 +122,6 @@ fn test_context<'a>(allocator: &'a PlanIdAllocator) -> RuleContext<'a> {
         hint_warning_sink: None,
         used_stats_recorder: None,
         cte_optimizer: None,
-        ruv2_metrics: None,
         derive_stats_sink: None,
         mpp_enforced: false,
         data_source_stats: &tidb_planner::stats::CoreDataSourceStats,

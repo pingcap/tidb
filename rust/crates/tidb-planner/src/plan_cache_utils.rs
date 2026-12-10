@@ -123,8 +123,48 @@ impl std::hash::Hash for StatsHandleRef {
 
 /// Session facts in Go's prepared-plan cache key that can change physical
 /// planning without changing the statement, schema, or parameter types.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Debug)]
+struct CachedEnvHash(std::sync::atomic::AtomicU64);
+
+impl CachedEnvHash {
+    const fn empty() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn load(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn store(&self, val: u64) {
+        self.0.store(val, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Default for CachedEnvHash {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Clone for CachedEnvHash {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(self.load()))
+    }
+}
+
+impl PartialEq for CachedEnvHash {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedEnvHash {}
+
+#[derive(Clone, Debug, Eq)]
 pub struct PreparedPlanCacheEnvironment {
+    cached_hash: CachedEnvHash,
     sql_mode: tidb_mysql::SqlMode,
     user_identity: String,
     /// The statement's statistics handle, which the plan-cache key's
@@ -136,6 +176,9 @@ pub struct PreparedPlanCacheEnvironment {
     /// values must never share a cache entry.
     enable_no_backslash_escapes_in_like: bool,
     foreign_key_checks: bool,
+    /// Go `NewPlanCacheKey`'s `EnableAlternativeLogicalPlans` bit
+    /// (62c036ff635): alternative logical plan rounds can replace the plan.
+    enable_alternative_logical_plans: bool,
     time_zone: String,
     pushdown_blacklist_generation: u64,
     connection_charset: String,
@@ -147,6 +190,9 @@ pub struct PreparedPlanCacheEnvironment {
     pessimistic_transaction: bool,
     /// Go `NewPlanCacheKey` includes SharedLockPromotion.
     shared_lock_promotion: bool,
+    /// Go `vars.IsIsolation(ast.RepeatableRead)`, under which a read-only
+    /// statement keys its entry by its tables' revisions (40c5806c3f6).
+    repeatable_read: bool,
     autocommit: bool,
     invalidate_on_fresh_stats: bool,
     binding_sql: String,
@@ -182,6 +228,157 @@ impl std::hash::Hash for StatsHashObjective {
     fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
+impl PreparedPlanCacheEnvironment {
+    fn compute_hash_u64(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // Exhaustive destructuring guarantees any new field is hashed.
+        let Self {
+            cached_hash: _,
+            sql_mode,
+            user_identity,
+            stats_handle,
+            enable_no_backslash_escapes_in_like,
+            foreign_key_checks,
+            enable_alternative_logical_plans,
+            time_zone,
+            pushdown_blacklist_generation,
+            connection_charset,
+            connection_collation,
+            partition_prune_mode,
+            isolation_read_engines,
+            sql_select_limit,
+            in_transaction,
+            pessimistic_transaction,
+            shared_lock_promotion,
+            repeatable_read,
+            autocommit,
+            invalidate_on_fresh_stats,
+            binding_sql,
+            skip_stats_on_binding,
+            plan_cache_max_plan_size,
+            enable_generated_columns,
+            enable_param_limit,
+            enable_subquery,
+            stats_hash_objective,
+        } = self;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        sql_mode.hash(&mut h);
+        user_identity.hash(&mut h);
+        stats_handle.hash(&mut h);
+        enable_no_backslash_escapes_in_like.hash(&mut h);
+        foreign_key_checks.hash(&mut h);
+        enable_alternative_logical_plans.hash(&mut h);
+        time_zone.hash(&mut h);
+        pushdown_blacklist_generation.hash(&mut h);
+        connection_charset.hash(&mut h);
+        connection_collation.hash(&mut h);
+        partition_prune_mode.hash(&mut h);
+        isolation_read_engines.hash(&mut h);
+        sql_select_limit.hash(&mut h);
+        in_transaction.hash(&mut h);
+        pessimistic_transaction.hash(&mut h);
+        shared_lock_promotion.hash(&mut h);
+        repeatable_read.hash(&mut h);
+        autocommit.hash(&mut h);
+        invalidate_on_fresh_stats.hash(&mut h);
+        binding_sql.hash(&mut h);
+        skip_stats_on_binding.hash(&mut h);
+        plan_cache_max_plan_size.hash(&mut h);
+        enable_generated_columns.hash(&mut h);
+        enable_param_limit.hash(&mut h);
+        enable_subquery.hash(&mut h);
+        stats_hash_objective.hash(&mut h);
+        h.finish() | 1
+    }
+
+    #[inline]
+    fn env_hash(&self) -> u64 {
+        let cached = self.cached_hash.load();
+        if cached != 0 {
+            return cached;
+        }
+        let h = self.compute_hash_u64();
+        self.cached_hash.store(h);
+        h
+    }
+}
+
+impl std::hash::Hash for PreparedPlanCacheEnvironment {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.env_hash().hash(state);
+    }
+}
+
+impl PartialEq for PreparedPlanCacheEnvironment {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let ha = self.cached_hash.load();
+        let hb = other.cached_hash.load();
+        if ha != 0 && hb != 0 && ha != hb {
+            return false;
+        }
+        let Self {
+            cached_hash: _,
+            sql_mode,
+            user_identity,
+            stats_handle,
+            enable_no_backslash_escapes_in_like,
+            foreign_key_checks,
+            enable_alternative_logical_plans,
+            time_zone,
+            pushdown_blacklist_generation,
+            connection_charset,
+            connection_collation,
+            partition_prune_mode,
+            isolation_read_engines,
+            sql_select_limit,
+            in_transaction,
+            pessimistic_transaction,
+            shared_lock_promotion,
+            repeatable_read,
+            autocommit,
+            invalidate_on_fresh_stats,
+            binding_sql,
+            skip_stats_on_binding,
+            plan_cache_max_plan_size,
+            enable_generated_columns,
+            enable_param_limit,
+            enable_subquery,
+            stats_hash_objective,
+        } = self;
+        *sql_mode == other.sql_mode
+            && *user_identity == other.user_identity
+            && *stats_handle == other.stats_handle
+            && *enable_no_backslash_escapes_in_like == other.enable_no_backslash_escapes_in_like
+            && *foreign_key_checks == other.foreign_key_checks
+            && *enable_alternative_logical_plans == other.enable_alternative_logical_plans
+            && *time_zone == other.time_zone
+            && *pushdown_blacklist_generation == other.pushdown_blacklist_generation
+            && *connection_charset == other.connection_charset
+            && *connection_collation == other.connection_collation
+            && *partition_prune_mode == other.partition_prune_mode
+            && *isolation_read_engines == other.isolation_read_engines
+            && *sql_select_limit == other.sql_select_limit
+            && *in_transaction == other.in_transaction
+            && *pessimistic_transaction == other.pessimistic_transaction
+            && *shared_lock_promotion == other.shared_lock_promotion
+            && *repeatable_read == other.repeatable_read
+            && *autocommit == other.autocommit
+            && *invalidate_on_fresh_stats == other.invalidate_on_fresh_stats
+            && *binding_sql == other.binding_sql
+            && *skip_stats_on_binding == other.skip_stats_on_binding
+            && *plan_cache_max_plan_size == other.plan_cache_max_plan_size
+            && *enable_generated_columns == other.enable_generated_columns
+            && *enable_param_limit == other.enable_param_limit
+            && *enable_subquery == other.enable_subquery
+            && *stats_hash_objective == other.stats_hash_objective
+    }
+}
+
 impl Default for PreparedPlanCacheEnvironment {
     fn default() -> Self {
         Self::new(tidb_mysql::SqlMode::default(), String::new(), 0)
@@ -208,12 +405,14 @@ impl PreparedPlanCacheEnvironment {
         handle: std::sync::Arc<tidb_stats_handle::StatsHandle>,
     ) -> Self {
         self.stats_handle = StatsHandleRef(handle);
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
     /// Go plan-cache key's authenticated user/host identity.
     pub fn with_user_identity(mut self, identity: String) -> Self {
         self.user_identity = identity;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -225,11 +424,13 @@ impl PreparedPlanCacheEnvironment {
         pushdown_blacklist_generation: u64,
     ) -> Self {
         Self {
+            cached_hash: CachedEnvHash::empty(),
             sql_mode,
             user_identity: String::new(),
             stats_handle: StatsHandleRef::default(),
             enable_no_backslash_escapes_in_like: true,
             foreign_key_checks: true,
+            enable_alternative_logical_plans: tidb_vardef::defaults::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset: String::new(),
@@ -240,6 +441,7 @@ impl PreparedPlanCacheEnvironment {
             in_transaction: false,
             pessimistic_transaction: false,
             shared_lock_promotion: false,
+            repeatable_read: false,
             autocommit: true,
             invalidate_on_fresh_stats: true,
             binding_sql: String::new(),
@@ -258,6 +460,16 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
         self.foreign_key_checks = enabled;
+        self.cached_hash = CachedEnvHash::empty();
+        self
+    }
+
+    /// Go NewPlanCacheKey includes EnableAlternativeLogicalPlans because
+    /// alternative logical plan rounds can replace the plan.
+    #[must_use]
+    pub const fn with_enable_alternative_logical_plans(mut self, enabled: bool) -> Self {
+        self.enable_alternative_logical_plans = enabled;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -265,13 +477,29 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_pessimistic_transaction(mut self, enabled: bool) -> Self {
         self.pessimistic_transaction = enabled;
+        self.cached_hash = CachedEnvHash::empty();
         self
+    }
+
+    /// Go `vars.IsIsolation(ast.RepeatableRead)` (40c5806c3f6).
+    #[must_use]
+    pub const fn with_repeatable_read(mut self, enabled: bool) -> Self {
+        self.repeatable_read = enabled;
+        self.cached_hash = CachedEnvHash::empty();
+        self
+    }
+
+    /// Whether the session reads at repeatable read (40c5806c3f6).
+    #[must_use]
+    pub const fn repeatable_read(&self) -> bool {
+        self.repeatable_read
     }
 
     /// Go `NewPlanCacheKey`: promoted FOR SHARE plans cannot reuse no-op locks.
     #[must_use]
     pub const fn with_shared_lock_promotion(mut self, enabled: bool) -> Self {
         self.shared_lock_promotion = enabled;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -280,6 +508,7 @@ impl PreparedPlanCacheEnvironment {
     #[must_use]
     pub const fn with_no_backslash_escapes_in_like(mut self, enabled: bool) -> Self {
         self.enable_no_backslash_escapes_in_like = enabled;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -306,6 +535,7 @@ impl PreparedPlanCacheEnvironment {
         self.in_transaction = in_transaction;
         self.autocommit = autocommit;
         self.invalidate_on_fresh_stats = invalidate_on_fresh_stats;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -319,6 +549,7 @@ impl PreparedPlanCacheEnvironment {
     ) -> Self {
         self.plan_cache_max_plan_size = plan_cache_max_plan_size;
         self.enable_generated_columns = enable_generated_columns;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -329,6 +560,7 @@ impl PreparedPlanCacheEnvironment {
     pub fn with_binding_sql(mut self, binding_sql: Option<&str>, skip_stats: bool) -> Self {
         self.binding_sql = binding_sql.unwrap_or_default().to_owned();
         self.skip_stats_on_binding = !self.binding_sql.is_empty() && skip_stats;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -345,6 +577,7 @@ impl PreparedPlanCacheEnvironment {
     pub const fn with_cache_switches(mut self, param_limit: bool, subquery: bool) -> Self {
         self.enable_param_limit = param_limit;
         self.enable_subquery = subquery;
+        self.cached_hash = CachedEnvHash::empty();
         self
     }
 
@@ -403,9 +636,141 @@ impl PreparedPlanCacheEnvironment {
             hash.wrapping_add(version)
         })
     }
+
+    /// Computes Go `statsVerHash` over already-resolved table IDs without
+    /// repeating catalog lookups.
+    #[must_use]
+    pub fn stats_version_hash_for_table_ids(
+        &self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        table_ids: &[i64],
+    ) -> u64 {
+        if !self.hashes_fresh_statistics() {
+            return 0;
+        }
+        table_ids.iter().fold(0u64, |hash, &table_id| {
+            let version = get_latest_version_from_stats_table(
+                &self.stats_handle.0,
+                catalog,
+                table_id,
+                self.stats_hash_objective.determinate,
+            );
+            hash.wrapping_add(version)
+        })
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Borrowed view over a [`PhysicalPlanCacheKey`] enabling allocation-free
+/// plan-cache LRU lookups on hits while keeping `Hash`/`Eq` identical to the
+/// owned key.
+pub trait PhysicalPlanCacheKeyView {
+    /// Statement database + SQL identity.
+    fn statement(&self) -> &str;
+    /// Go `SchemaMetaVersion`.
+    fn schema_version(&self) -> u64;
+    /// Go `statsVerHash`.
+    fn stats_version_hash(&self) -> u64;
+    /// Session environment key.
+    fn environment(&self) -> &PreparedPlanCacheEnvironment;
+    /// Go `limitParams`.
+    fn limit_values(&self) -> &[u64];
+    /// Dirty table IDs in the active transaction.
+    fn dirty_tables(&self) -> &[i64];
+    /// Go `PlanCacheStmt.RelateVersion`.
+    fn relate_version(&self) -> &[(i64, u64)];
+    /// Go `PlanCacheStmt.snapshotVersion`.
+    fn snapshot_version(&self) -> Option<&[(i64, u64)]>;
+}
+
+impl std::hash::Hash for dyn PhysicalPlanCacheKeyView + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.statement().hash(state);
+        self.schema_version().hash(state);
+        self.stats_version_hash().hash(state);
+        self.environment().hash(state);
+        self.limit_values().hash(state);
+        self.dirty_tables().hash(state);
+        self.relate_version().hash(state);
+        self.snapshot_version().hash(state);
+    }
+}
+
+impl PartialEq for dyn PhysicalPlanCacheKeyView + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version() == other.schema_version()
+            && self.stats_version_hash() == other.stats_version_hash()
+            && self.statement() == other.statement()
+            && self.limit_values() == other.limit_values()
+            && self.dirty_tables() == other.dirty_tables()
+            && self.relate_version() == other.relate_version()
+            && self.snapshot_version() == other.snapshot_version()
+            && self.environment() == other.environment()
+    }
+}
+
+impl Eq for dyn PhysicalPlanCacheKeyView + '_ {}
+
+/// Borrowed lookup key matching [`PhysicalPlanCacheKey`] without cloning
+/// strings, vectors, or the environment on cache hits.
+#[derive(Debug)]
+pub struct PhysicalPlanCacheKeyRef<'a> {
+    /// The database and statement text key.
+    pub statement: &'a str,
+    /// Go `SchemaMetaVersion`.
+    pub schema_version: u64,
+    /// Go `statsVerHash`.
+    pub stats_version_hash: u64,
+    /// Borrowed session environment.
+    pub environment: &'a PreparedPlanCacheEnvironment,
+    /// Borrowed `LIMIT` parameter values.
+    pub limit_values: &'a [u64],
+    /// Borrowed dirty table IDs.
+    pub dirty_tables: &'a [i64],
+    /// Borrowed table revision pairs.
+    pub relate_version: &'a [(i64, u64)],
+    /// Borrowed repeatable-read snapshot version pairs.
+    pub snapshot_version: Option<&'a [(i64, u64)]>,
+}
+
+impl PhysicalPlanCacheKeyRef<'_> {
+    /// Materializes an owned [`PhysicalPlanCacheKey`] for insertion on a miss.
+    #[must_use]
+    pub fn to_owned_key(&self) -> PhysicalPlanCacheKey {
+        PhysicalPlanCacheKey {
+            statement: self.statement.to_owned(),
+            schema_version: self.schema_version,
+            stats_version_hash: self.stats_version_hash,
+            environment: self.environment.clone(),
+            limit_values: self.limit_values.to_vec(),
+            dirty_tables: self.dirty_tables.to_vec(),
+            relate_version: self.relate_version.to_vec(),
+            snapshot_version: self.snapshot_version.map(<[(i64, u64)]>::to_vec),
+        }
+    }
+}
+
+impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKeyRef<'_> {
+    #[inline]
+    fn statement(&self) -> &str { self.statement }
+    #[inline]
+    fn schema_version(&self) -> u64 { self.schema_version }
+    #[inline]
+    fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
+    #[inline]
+    fn environment(&self) -> &PreparedPlanCacheEnvironment { self.environment }
+    #[inline]
+    fn limit_values(&self) -> &[u64] { self.limit_values }
+    #[inline]
+    fn dirty_tables(&self) -> &[i64] { self.dirty_tables }
+    #[inline]
+    fn relate_version(&self) -> &[(i64, u64)] { self.relate_version }
+    #[inline]
+    fn snapshot_version(&self) -> Option<&[(i64, u64)]> { self.snapshot_version }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Go `PlanCacheKey` (`NewPlanCacheKey`): the statement, its schema and
 /// statistics versions, the session environment, the LIMIT parameters, the
 /// transaction's dirty tables and the tables' revisions.
@@ -428,6 +793,44 @@ pub struct PhysicalPlanCacheKey {
     /// `GetPlanFromPlanCache` step 3 swapped in a table changed since the
     /// transaction began), so a plan built over an older definition misses.
     pub relate_version: Vec<(i64, u64)>,
+    /// Go `PlanCacheStmt.snapshotVersion` (40c5806c3f6): under repeatable
+    /// read, a read-only statement over ordinary tables keys its entry by
+    /// their revisions (and `schema_version` is 0), so an unrelated schema
+    /// change keeps the plan.
+    pub snapshot_version: Option<Vec<(i64, u64)>>,
+}
+
+impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKey {
+    #[inline]
+    fn statement(&self) -> &str { &self.statement }
+    #[inline]
+    fn schema_version(&self) -> u64 { self.schema_version }
+    #[inline]
+    fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
+    #[inline]
+    fn environment(&self) -> &PreparedPlanCacheEnvironment { &self.environment }
+    #[inline]
+    fn limit_values(&self) -> &[u64] { &self.limit_values }
+    #[inline]
+    fn dirty_tables(&self) -> &[i64] { &self.dirty_tables }
+    #[inline]
+    fn relate_version(&self) -> &[(i64, u64)] { &self.relate_version }
+    #[inline]
+    fn snapshot_version(&self) -> Option<&[(i64, u64)]> { self.snapshot_version.as_deref() }
+}
+
+impl std::hash::Hash for PhysicalPlanCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn PhysicalPlanCacheKeyView).hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PhysicalPlanCacheKeyView + 'a> for PhysicalPlanCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PhysicalPlanCacheKeyView + 'a) {
+        self
+    }
 }
 
 impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
@@ -436,7 +839,9 @@ impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
             - std::mem::size_of::<PreparedPlanCacheEnvironment>()
             + self.limit_values.capacity() * std::mem::size_of::<u64>()
             + self.dirty_tables.capacity() * std::mem::size_of::<i64>()
-            + self.relate_version.capacity() * std::mem::size_of::<(i64, u64)>()) as i64
+            + self.relate_version.capacity() * std::mem::size_of::<(i64, u64)>()
+            + self.snapshot_version.as_ref().map_or(0, |versions| versions.capacity() * std::mem::size_of::<(i64, u64)>()))
+            as i64
     }
 }
 
@@ -451,6 +856,13 @@ pub enum PreparedParameterType {
     Int,
     UInt,
     Decimal {
+        precision: i32,
+        scale: i32,
+    },
+    /// Go `exactDecimalParamOffsets` (e953a09d9d5): a decimal COALESCE
+    /// argument of a non-prepared UPDATE, which only an entry of the same
+    /// precision and scale serves.
+    ExactDecimal {
         precision: i32,
         scale: i32,
     },
@@ -510,6 +922,16 @@ impl PreparedParameterType {
             tidb_datatype::Datum::VectorFloat32(_) => Self::VectorFloat32,
             tidb_datatype::Datum::MinNotNull => Self::MinNotNull,
             tidb_datatype::Datum::MaxValue => Self::MaxValue,
+        }
+    }
+
+    /// Go `PlanCacheValue.matchesParamTypes`' type at an exact-decimal
+    /// offset: a decimal is served only by an equal precision and scale.
+    #[must_use]
+    pub fn exact(self) -> Self {
+        match self {
+            Self::Decimal { precision, scale } => Self::ExactDecimal { precision, scale },
+            other => other,
         }
     }
 
@@ -787,6 +1209,8 @@ pub fn generate_plan_cache_stmt_with_ast(
         cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()),
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
+        read_only: stmt.is_read_only(true),
+        exact_decimal_param_offsets: Vec::new(),
     }
 }
 
@@ -911,8 +1335,12 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .unwrap_or_default(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
+            .with_repeatable_read(
+                session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ",
+            )
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
             .with_foreign_key_checks(session.fk_checks_enabled())
+            .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
             .with_session_state(
                 session
                     .get_session_vars()
@@ -1002,4 +1430,25 @@ pub fn prepared_plan_cache_environment_for_binding<S: PlanCacheSessionContext + 
                 != Ok("OFF"),
         ),
     )
+}
+
+#[cfg(test)]
+mod cached_env_hash_tests {
+    use super::*;
+
+    #[test]
+    fn with_enable_alternative_logical_plans_invalidates_cached_env_hash() {
+        let base = PreparedPlanCacheEnvironment::default();
+        let h_default = base.env_hash();
+        let toggled = base
+            .clone()
+            .with_enable_alternative_logical_plans(!base.enable_alternative_logical_plans);
+        assert_ne!(base, toggled);
+        assert_ne!(h_default, toggled.env_hash());
+        let restored = toggled
+            .clone()
+            .with_enable_alternative_logical_plans(base.enable_alternative_logical_plans);
+        assert_eq!(base, restored);
+        assert_eq!(h_default, restored.env_hash());
+    }
 }

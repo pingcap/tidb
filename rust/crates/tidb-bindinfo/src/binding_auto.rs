@@ -66,6 +66,10 @@ pub trait PlanExploreSession: InternalSqlRunner {
     fn set_use_plan_baselines(&mut self, enabled: bool);
     /// Sets `SessionVars.CostModelVersion`.
     fn set_cost_model_version(&mut self, version: i64);
+    /// Go `SessionVars.EnableRedactLog`.
+    fn enable_redact_log(&self) -> String;
+    /// Sets `SessionVars.EnableRedactLog`.
+    fn set_enable_redact_log(&mut self, value: &str);
     /// `genPlanUnderState`'s assignment of one optimizer variable.
     ///
     /// # Errors
@@ -147,10 +151,18 @@ pub fn explore_plans_for_sql(
     collation: &str,
     sql_or_digest: &str,
     analyze: bool,
+    redact_log: &str,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
     let historical_plans = get_binding_plan_info(pool, current_db, sql_or_digest, charset, collation)?;
-    let mut generated_plans =
-        crate::binding_plan_generation::generate(pool, current_db, sql_or_digest, charset, collation)?;
+    // Go 47dc1214658: `stmtSCtx.GetSessionVars().EnableRedactLog`.
+    let mut generated_plans = crate::binding_plan_generation::generate(
+        pool,
+        current_db,
+        sql_or_digest,
+        charset,
+        collation,
+        redact_log,
+    )?;
     if analyze {
         run_to_get_exec_info(pool, &mut generated_plans)?;
     }
@@ -339,7 +351,7 @@ fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> R
         return Ok(None);
     }
     // Tests need not read the cluster table.
-    let stmt_stats_table = if tidb_intest::IN_TEST {
+    let stmt_stats_table = if tidb_intest::in_test() {
         "information_schema.tidb_statements_stats"
     } else {
         "information_schema.cluster_tidb_statements_stats"

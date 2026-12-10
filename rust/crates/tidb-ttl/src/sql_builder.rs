@@ -18,7 +18,8 @@
 use std::fmt::Write as _;
 
 use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_timer::go_time::GoTime;
 use tidb_model::ColumnInfo;
 use tidb_sqlescape::escape_string;
 
@@ -76,6 +77,10 @@ fn write_datum<W: RestoreWriter>(
     datum: &Datum,
     field_type: &FieldType,
 ) -> Result<()> {
+    if matches!(datum, Datum::Null) {
+        ctx.write_keyword("NULL");
+        return Ok(());
+    }
     match field_type.code().mysql_type() {
         tidb_mysql::TypeBit
         | tidb_mysql::TypeBlob
@@ -260,15 +265,23 @@ impl SqlBuilder {
         Ok(self.restore_ctx.writer.clone())
     }
 
-    /// Go `WriteSelect`.
+    /// Go `WriteSelect`: the table key columns without any condition.
     pub fn write_select(&mut self) -> Result<()> {
+        let key_columns = self.tbl.key_columns.clone();
+        self.write_select_columns(&key_columns)
+    }
+
+    /// Go `writeSelectColumns` (c5c97d97a64).
+    fn write_select_columns(&mut self, cols: &[ColumnInfo]) -> Result<()> {
+        if cols.is_empty() {
+            return Err(error("select columns cannot be empty"));
+        }
         if self.state != SqlBuilderState::Begin {
             return Err(self.invalid_state());
         }
         self.restore_ctx
             .write_plain("SELECT LOW_PRIORITY SQL_NO_CACHE ");
-        let key_columns = self.tbl.key_columns.clone();
-        self.write_col_names(&key_columns, false);
+        self.write_col_names(cols, false);
         self.restore_ctx.write_plain(" FROM ");
         self.write_tbl_name();
         if let Some(partition) = self.tbl.partition_def.clone() {
@@ -278,6 +291,26 @@ impl SqlBuilder {
         }
         self.state = SqlBuilderState::SelOrDel;
         self.is_read_only = true;
+        Ok(())
+    }
+
+    /// Go `writeForceIndex` (c5c97d97a64).
+    fn write_force_index(&mut self, index_name: &str) -> Result<()> {
+        if self.state != SqlBuilderState::SelOrDel || !self.is_read_only {
+            return Err(error(format!("invalid state for FORCE INDEX: {}", self.state.ordinal())));
+        }
+        self.restore_ctx.write_plain(" FORCE INDEX(");
+        self.restore_ctx.write_name(index_name);
+        self.restore_ctx.write_plain(")");
+        Ok(())
+    }
+
+    /// Go `writeUseNoIndex` (c5c97d97a64): a primary-key scan reads the table.
+    fn write_use_no_index(&mut self) -> Result<()> {
+        if self.state != SqlBuilderState::SelOrDel || !self.is_read_only {
+            return Err(error(format!("invalid state for USE INDEX: {}", self.state.ordinal())));
+        }
+        self.restore_ctx.write_plain(" USE INDEX ()");
         Ok(())
     }
 
@@ -328,17 +361,27 @@ impl SqlBuilder {
         self.write_data_point(cols, dp)
     }
 
-    /// Go `WriteExpireCondition`; `expire` is the Unix second the time column
-    /// is compared against.
-    pub fn write_expire_condition(&mut self, expire_unix: i64) -> Result<()> {
+    /// Go `WriteExpireCondition`.
+    pub fn write_expire_condition(&mut self, expire: &GoTime) -> Result<()> {
         self.open_condition()?;
 
         let time_column = self.tbl.time_column_ref()?.clone();
         self.write_col_names(std::slice::from_ref(&time_column), false);
         self.restore_ctx.write_plain(" < ");
-        self.restore_ctx.write_plain("FROM_UNIXTIME(");
-        self.restore_ctx.write_plain(&expire_unix.to_string());
-        self.restore_ctx.write_plain(")");
+        if time_column.field_type.code() == FieldTypeCode::Timestamp {
+            // TTL worker sessions execute in UTC. For TIMESTAMP, the expiration
+            // frontier is an instant, so FROM_UNIXTIME preserves that exact instant.
+            self.restore_ctx.write_plain("FROM_UNIXTIME(");
+            self.restore_ctx.write_plain(&expire.unix().to_string());
+            self.restore_ctx.write_plain(")");
+        } else {
+            // DATE and DATETIME have wall-clock semantics. expire is normalized to
+            // the global time zone by the scan worker; write that wall-clock value as
+            // a DATETIME constant so executing this SQL in UTC does not shift it.
+            self.restore_ctx.write_keyword("CAST(");
+            self.restore_ctx.write_string(&expire.format_date_time());
+            self.restore_ctx.write_keyword(" AS DATETIME)");
+        }
         self.has_write_expire_cond = true;
         Ok(())
     }
@@ -470,36 +513,76 @@ impl SqlBuilder {
 /// Go `ScanQueryGenerator`: generates SQLs for a scan task.
 pub struct ScanQueryGenerator {
     tbl: PhysicalTable,
-    expire_unix: i64,
+    expire: GoTime,
     key_range_start: Vec<Datum>,
     key_range_end: Vec<Datum>,
     stack: Vec<Vec<Datum>>,
     limit: usize,
     first_build: bool,
     exhausted: bool,
+    /// Go `indexPlan` (c5c97d97a64): the index of an index scan.
+    index_plan: Option<crate::cache::table::TtlIndexScanPlan>,
 }
 
 impl ScanQueryGenerator {
-    /// Go `NewScanQueryGenerator`; `expire_unix` is the Unix second of Go's
-    /// `expire time.Time`, the only thing the generator reads from it.
+    /// Go `NewScanQueryGenerator`: a primary-key scan.
     pub fn new(
         tbl: &PhysicalTable,
-        expire_unix: i64,
+        expire: &GoTime,
         range_start: &[Datum],
         range_end: &[Datum],
     ) -> Result<Self> {
         tbl.validate_key_prefix(range_start)?;
         tbl.validate_key_prefix(range_end)?;
+        Self::new_scan_query_generator(tbl, expire, range_start, range_end, None)
+    }
 
+    /// Go `NewIndexScanQueryGenerator` (c5c97d97a64): an index scan over
+    /// `[range_start, range_end)` of the TTL column.
+    pub fn new_index_scan(
+        tbl: &PhysicalTable,
+        expire: &GoTime,
+        range_start: &[Datum],
+        range_end: &[Datum],
+        index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
+    ) -> Result<Self> {
+        let Some(index) = index else {
+            return Err(error("TTL index is required"));
+        };
+        if range_start.len() > 1 {
+            return Err(error(format!(
+                "invalid index scan range start length: {}, expected at most 1",
+                range_start.len()
+            )));
+        }
+        if range_end.len() > 1 {
+            return Err(error(format!(
+                "invalid index scan range end length: {}, expected at most 1",
+                range_end.len()
+            )));
+        }
+        Self::new_scan_query_generator(tbl, expire, range_start, range_end, Some(index))
+    }
+
+    /// Go `newScanQueryGenerator`.
+    fn new_scan_query_generator(
+        tbl: &PhysicalTable,
+        expire: &GoTime,
+        range_start: &[Datum],
+        range_end: &[Datum],
+        index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
+    ) -> Result<Self> {
+        let index_plan = index.map(|index| tbl.build_ttl_index_scan_plan(index)).transpose()?;
         Ok(Self {
             tbl: tbl.clone(),
-            expire_unix,
+            expire: expire.clone(),
             key_range_start: range_start.to_vec(),
             key_range_end: range_end.to_vec(),
             stack: Vec::new(),
             limit: 0,
             first_build: true,
             exhausted: false,
+            index_plan,
         })
     }
 
@@ -518,7 +601,7 @@ impl ScanQueryGenerator {
         }
 
         if continue_from_result.len() >= self.limit {
-            let continue_from_key = continue_from_result.last().cloned();
+            let continue_from_key = continue_from_result.last().map(|row| self.order_key(row).to_vec());
             self.set_stack(continue_from_key.as_deref())?;
         } else {
             self.stack.pop();
@@ -530,6 +613,22 @@ impl ScanQueryGenerator {
         let sql = self.build_sql();
         self.first_build = false;
         sql
+    }
+
+    /// Go `orderColumns`.
+    fn order_columns(&self) -> &[ColumnInfo] {
+        match &self.index_plan {
+            Some(plan) => &plan.order_columns,
+            None => &self.tbl.key_columns,
+        }
+    }
+
+    /// Go `orderKey`.
+    fn order_key<'a>(&self, row: &'a [Datum]) -> &'a [Datum] {
+        match &self.index_plan {
+            Some(plan) => plan.order_key(row),
+            None => row,
+        }
     }
 
     /// Go `IsExhausted`.
@@ -547,7 +646,13 @@ impl ScanQueryGenerator {
             return Ok(());
         }
 
-        self.tbl.validate_key_prefix(&key)?;
+        let max_len = self.order_columns().len();
+        if key.len() > max_len {
+            return Err(error(format!(
+                "invalid pagination key length: {}, expected at most {max_len}",
+                key.len()
+            )));
+        }
 
         self.stack = (0..key.len()).map(|i| key[..=i].to_vec()).collect();
         Ok(())
@@ -564,46 +669,102 @@ impl ScanQueryGenerator {
         }
 
         let mut builder = SqlBuilder::new(&self.tbl);
-        builder.write_select()?;
-        if let Some(top) = self.stack.last().cloned() {
-            let depth = self.stack.len();
-            for (index, datum) in top.iter().enumerate() {
-                let col = vec![self.tbl.key_columns[index].clone()];
-                let val = vec![datum.clone()];
-                if index < depth - 1 {
-                    builder.write_common_condition(&col, "=", &val)?;
-                } else if self.first_build {
-                    // When this is the first build we are querying rows after
-                    // the range start; the range is `[start, end)`, so `>=`
-                    // keeps the start key itself.
-                    builder.write_common_condition(&col, ">=", &val)?;
-                } else {
-                    // Otherwise we are continuing from the previous result, so
-                    // `>` excludes the row already returned.
-                    builder.write_common_condition(&col, ">", &val)?;
-                }
-            }
+        if self.index_plan.is_some() {
+            return self.build_sql_for_index(&mut builder);
         }
+        self.build_sql_for_pk(&mut builder)
+    }
+
+    /// Go `writeStackConditions`: one ordered range for the top cursor
+    /// prefix. For cursor (a, b, c) the stack levels give `a = ? AND b = ?
+    /// AND c > ?`, `a = ? AND b > ?` and `a > ?`. NULL sorts first in TiDB's
+    /// ascending index order: a NULL in the fixed prefix uses `IS NULL`, and
+    /// advancing past a NULL frontier uses `IS NOT NULL`.
+    fn write_stack_conditions(&self, builder: &mut SqlBuilder, cols: &[ColumnInfo]) -> Result<()> {
+        let Some(key) = self.stack.last() else {
+            return Ok(());
+        };
+        for (i, datum) in key.iter().enumerate() {
+            let col = &cols[i..=i];
+            let val = std::slice::from_ref(datum);
+            let is_null = matches!(datum, Datum::Null);
+            if i < key.len() - 1 {
+                builder.write_common_condition(col, if is_null { "IS" } else { "=" }, val)?;
+                continue;
+            }
+            if is_null {
+                // An inclusive lower bound at NULL includes every value at this
+                // prefix, so it needs no condition on the frontier column.
+                if self.first_build {
+                    continue;
+                }
+                builder.write_common_condition(col, "IS NOT", val)?;
+                continue;
+            }
+            builder.write_common_condition(col, if self.first_build { ">=" } else { ">" }, val)?;
+        }
+        Ok(())
+    }
+
+    /// Go `buildSQLForPK`.
+    fn build_sql_for_pk(&self, builder: &mut SqlBuilder) -> Result<String> {
+        builder.write_select()?;
+        builder.write_use_no_index()?;
+        self.write_stack_conditions(builder, &self.tbl.key_columns)?;
 
         if !self.key_range_end.is_empty() {
             let cols = self.tbl.key_columns[0..self.key_range_end.len()].to_vec();
             builder.write_common_condition(&cols, "<", &self.key_range_end)?;
         }
 
-        builder.write_expire_condition(self.expire_unix)?;
-        let key_columns = self.tbl.key_columns.clone();
-        builder.write_order_by(&key_columns, false)?;
+        builder.write_expire_condition(&self.expire)?;
+        builder.write_order_by(&self.tbl.key_columns, false)?;
         builder.write_limit(self.limit as i64)?;
-
         builder.build()
+    }
+
+    /// Go `buildSQLForIndex` (c5c97d97a64).
+    fn build_sql_for_index(&self, builder: &mut SqlBuilder) -> Result<String> {
+        let plan = self.index_plan.as_ref().expect("an index scan has its plan");
+        builder.write_select_columns(&plan.scan_columns)?;
+        builder.write_force_index(plan.index.read().name.original())?;
+        self.write_stack_conditions(builder, &plan.order_columns)?;
+
+        if !self.key_range_end.is_empty() {
+            let time_column = self.tbl.time_column.clone().expect("an index scan plan has the TTL column");
+            builder.write_common_condition(&[time_column], "<", &self.key_range_end)?;
+        }
+
+        builder.write_expire_condition(&self.expire)?;
+        builder.write_order_by(&plan.order_columns, false)?;
+        builder.write_limit(self.limit as i64)?;
+        builder.build()
+    }
+
+    /// Go `ScanColumnTypes`: the SQL result types of this generator.
+    #[must_use]
+    pub fn scan_column_types(&self) -> &[FieldType] {
+        match &self.index_plan {
+            Some(plan) => &plan.scan_column_types,
+            None => &self.tbl.key_column_types,
+        }
+    }
+
+    /// Go `TableKey`: the table key of a scan result row.
+    #[must_use]
+    pub fn table_key(&self, row: &[Datum]) -> Vec<Datum> {
+        match &self.index_plan {
+            Some(plan) => plan.table_key(row),
+            None => row[..self.tbl.key_columns.len()].to_vec(),
+        }
     }
 }
 
-/// Go `BuildDeleteSQL`; `expire_unix` is the Unix second of Go's `expire`.
+/// Go `BuildDeleteSQL`.
 pub fn build_delete_sql(
     tbl: &PhysicalTable,
     rows: &[Vec<Datum>],
-    expire_unix: i64,
+    expire: &GoTime,
 ) -> Result<String> {
     if rows.is_empty() {
         return Err(error("Cannot build delete SQL with empty rows"));
@@ -612,7 +773,7 @@ pub fn build_delete_sql(
     let mut builder = SqlBuilder::new(tbl);
     builder.write_delete()?;
     builder.write_in_condition(&tbl.key_columns, rows)?;
-    builder.write_expire_condition(expire_unix)?;
+    builder.write_expire_condition(expire)?;
     builder.write_limit(rows.len() as i64)?;
     builder.build()
 }

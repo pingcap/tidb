@@ -122,3 +122,5 @@ pub fn extreme_replaces(
 
 #[cfg(test)]
 mod agg_func_tests;
+#[cfg(test)]
+mod spill_helper_test;

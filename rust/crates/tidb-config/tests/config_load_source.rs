@@ -21,9 +21,9 @@ use tidb_config::config_tree::{is_all_removed_config_items, new_config, AtomicBo
 
 fn example_config_text() -> &'static str {
     if tidb_config_kerneltype::is_next_gen() {
-        include_str!("../../../../pkg/config/config.toml.nextgen.example")
+        include_str!("../testdata/config.toml.nextgen.example")
     } else {
-        include_str!("../../../../pkg/config/config.toml.example")
+        include_str!("../testdata/config.toml.example")
     }
 }
 
@@ -81,6 +81,7 @@ repair-mode = true
 max-index-length = 3080
 index-limit = 70
 table-column-count-limit = 4000
+graceful-close-connections-timeout = 120
 skip-register-to-dashboard = true
 deprecate-integer-display-length = true
 enable-enum-length-limit = false
@@ -151,6 +152,7 @@ max_connections = 200
     assert_eq!(conf.max_index_length, 3080);
     assert_eq!(conf.index_limit, 70);
     assert_eq!(conf.table_column_count_limit, 4000);
+    assert_eq!(conf.graceful_close_connections_timeout, 120);
     assert!(conf.skip_register_to_dashboard);
     assert!(conf.deprecate_integer_display_width);
     assert!(!conf.enable_enum_length_limit);
@@ -213,12 +215,129 @@ fn config_example_matches_global_config_except_auto_tls() {
     conf.load_str("config.toml", example_config_text()).unwrap();
 
     conf.security.auto_tls = false;
-    assert_eq!(conf.ru_v2.ru_scale, 2.01);
     let mut expected = new_config();
     expected.security.auto_tls = false;
-    if cfg!(feature = "nextgen") {
+    if tidb_config_kerneltype::is_next_gen() {
         expected.keyspace_name = "SYSTEM".to_owned();
         expected.pessimistic_txn.pessimistic_auto_commit = AtomicBool::new(true);
     }
     assert_eq!(conf, expected);
+}
+
+// Go `TestConfig` "cross AZ weight is not configurable".
+#[test]
+fn cross_az_weight_is_not_configurable() {
+    let mut conf = new_config();
+    // Go's toml decode ignores the `toml:"-"` field (reported undecoded).
+    let _ = conf.load_str("config.toml", "[ru-v2.stmt-weights]\nCrossAZNetByte = 2\ncross-az-net-byte = 2\n");
+    assert_eq!(conf.ru_v2.stmt_weights.cross_az_net_byte, 0.0);
+    let decoded: tidb_config::config_tree::RuV2Config =
+        serde_json::from_str(r#"{"stmt-weights":{"CrossAZNetByte":2,"cross-az-net-byte":2}}"#).unwrap();
+    assert_eq!(decoded.stmt_weights.cross_az_net_byte, 0.0);
+    conf.ru_v2.stmt_weights.cross_az_net_byte = 2.0;
+    let data = serde_json::to_string(&conf.ru_v2.stmt_weights).unwrap();
+    assert!(!data.contains("CrossAZ") && !data.contains("cross-az"), "{data}");
+    let encoded = toml::to_string(&conf.ru_v2.stmt_weights).unwrap();
+    assert!(!encoded.contains("CrossAZ") && !encoded.contains("cross-az"), "{encoded}");
+}
+
+// Go `TestConfig` "RU v2 statement weights".
+#[test]
+fn ru_v2_statement_weights() {
+    assert_eq!(new_config().ru_v2.stmt_weights, tidb_resourcegroup_ruv2::default_weights());
+    let want = tidb_resourcegroup_ruv2::StmtWeights {
+        cross_az_net_byte: 0.0,
+        cpu_work: 2.0,
+        scan_byte: 3.0,
+        net_byte: 5.0,
+        frontend_compile_byte: 7.0,
+        hash_state_row: 11.0,
+        join_output_row: 13.0,
+        write_statement: 17.0,
+        operator_num: 19.0,
+        write_key: 23.0,
+        write_byte: 29.0,
+    };
+    let mut conf = new_config();
+    conf.load_str(
+        "config.toml",
+        r#"
+[ru-v2.stmt-weights]
+cpu-work = 2
+scan-byte = 3
+net-byte = 5
+frontend-compile-byte = 7
+hash-state-row = 11
+join-output-row = 13
+write-statement = 17
+operator-num = 19
+write-key = 23
+write-byte = 29
+"#,
+    )
+    .unwrap();
+    assert_eq!(conf.ru_v2.stmt_weights, want);
+
+    let decoded: tidb_config::config_tree::RuV2Config = serde_json::from_str(
+        r#"{"stmt-weights":{"cpu-work":2,"scan-byte":3,"net-byte":5,"frontend-compile-byte":7,
+            "hash-state-row":11,"join-output-row":13,"write-statement":17,"operator-num":19,
+            "write-key":23,"write-byte":29}}"#,
+    )
+    .unwrap();
+    assert_eq!(decoded.stmt_weights, want);
+
+    conf.ru_v2.stmt_weights.cpu_work = -1.0;
+    assert_eq!(conf.valid().unwrap_err(), "ru-v2.stmt-weights.cpu-work must be finite and non-negative, got -1");
+}
+
+// Go `TestConfig` "RU report mode".
+#[test]
+fn ru_report_mode() {
+    use tidb_config::config_tree::sections::{RU_REPORT_MODE_FULL, RU_REPORT_MODE_RESULT};
+    assert_eq!(new_config().ru_v2.report_mode, RU_REPORT_MODE_RESULT);
+    for mode in [RU_REPORT_MODE_RESULT, RU_REPORT_MODE_FULL] {
+        let mut conf = new_config();
+        conf.load_str("ru.toml", &format!("[ru-v2]\nreport-mode = \"{mode}\"\n")).unwrap();
+        conf.valid().unwrap();
+        assert_eq!(conf.ru_v2.report_mode, mode);
+    }
+    for mode in ["", "FULL", "invalid"] {
+        let mut conf = new_config();
+        conf.ru_v2.report_mode = mode.to_owned();
+        assert!(conf.valid().unwrap_err().contains("invalid ru-v2.report-mode"));
+    }
+}
+
+// Go `TestConfig` "DDL RU weights".
+#[test]
+fn ddl_ru_weights() {
+    let mut conf = new_config();
+    assert_eq!(conf.ru_v2.ddl_weights.txn_kv_bytes, 1.0);
+    assert_eq!(conf.ru_v2.ddl_weights.ingest_kv_bytes, 1.0);
+    conf.load_str("ru.toml", "[ru-v2.ddl-weights]\ntxn-kv-bytes = 2\ningest-kv-bytes = 3\n").unwrap();
+    conf.valid().unwrap();
+    assert_eq!(conf.ru_v2.ddl_weights.txn_kv_bytes, 2.0);
+    assert_eq!(conf.ru_v2.ddl_weights.ingest_kv_bytes, 3.0);
+    let encoded = serde_json::to_string(&conf.ru_v2.ddl_weights).unwrap();
+    assert_eq!(encoded, r#"{"txn-kv-bytes":2.0,"ingest-kv-bytes":3.0}"#);
+
+    for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+        let mut conf = new_config();
+        conf.ru_v2.ddl_weights.txn_kv_bytes = invalid;
+        assert!(conf.valid().unwrap_err().contains("ru-v2.ddl-weights.txn-kv-bytes"));
+        let mut conf = new_config();
+        conf.ru_v2.ddl_weights.ingest_kv_bytes = invalid;
+        assert!(conf.valid().unwrap_err().contains("ru-v2.ddl-weights.ingest-kv-bytes"));
+    }
+}
+
+// Go `TestConfig`: graceful-close-connections-timeout (b1731737246).
+#[test]
+fn graceful_close_connections_timeout() {
+    assert_eq!(new_config().graceful_close_connections_timeout, 15);
+    let mut conf = new_config();
+    conf.graceful_close_connections_timeout = 0;
+    conf.valid().unwrap();
+    conf.graceful_close_connections_timeout = -1;
+    assert!(conf.valid().unwrap_err().contains("graceful-close-connections-timeout"));
 }

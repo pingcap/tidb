@@ -63,21 +63,82 @@ pub fn finish_bootstrap(store: &dyn UpgradeStore) -> UpgradeResult {
         .map_err(|error| format!("finish bootstrap failed: {error}"))
 }
 
-/// Go `InitMDLVariableForBootstrap` initializes the metadata lock variable.
-pub fn init_mdl_variable_for_bootstrap(store: &dyn UpgradeStore) -> UpgradeResult {
-    store.set_metadata_lock(true)?;
-    tidb_vardef::set_enable_mdl(true);
-    Ok(())
+/// Go `mdlInitPolicy` (35599163cae).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MdlInitPolicy {
+    /// Go `mdlInitForceEnable`: always writes ON, then applies it. Fresh
+    /// bootstrap uses this before its DDL scheduler starts.
+    ForceEnable,
+    /// Go `mdlInitEnableOnNull`: loads the persisted value, writing ON only
+    /// if the key is absent. Normal startup uses this.
+    EnableOnNull,
+    /// Go `mdlInitKeepDisabledOnNull`: reads without writing; an absent key
+    /// is OFF and reported. Upgrade and BR use this.
+    KeepDisabledOnNull,
 }
 
-/// Go `upgrade` function will do some upgrade works, when the system is
-/// bootstrapped by low version TiDB server. For example, add new system
-/// variables into mysql.global_variables table.
-pub fn upgrade(s: &mut dyn UpgradeSession) -> UpgradeResult {
-    // Do upgrade works then update bootstrap version.
-    let is_null = init_mdl_variable_for_upgrade(s.get_store())
-        .map_err(|error| format!("init metadata lock failed during upgrade: {error}"))?;
+/// Go `legacyMDLMigration`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyMdlMigration {
+    /// Go `skipLegacyMDLMigration`.
+    Skip,
+    /// Go `requireLegacyMDLMigration`.
+    Require,
+}
 
+/// Go `initMDLVariable`'s transaction body: from the stored key (`None` is
+/// absent; ignored under [`MdlInitPolicy::ForceEnable`]), answers
+/// `(enable, isNull, value to write)`.
+#[must_use]
+pub fn apply_mdl_init_policy(stored: Option<bool>, policy: MdlInitPolicy) -> (bool, bool, Option<bool>) {
+    match (policy, stored) {
+        (MdlInitPolicy::ForceEnable, _) => (true, false, Some(true)),
+        (_, Some(enable)) => (enable, false, None),
+        (MdlInitPolicy::EnableOnNull, None) => {
+            tidb_logutil::bg_logger().info("metadata lock is null, set to enabled", &[]);
+            (true, true, Some(true))
+        }
+        // A missing key is read as disabled and remains absent.
+        (MdlInitPolicy::KeepDisabledOnNull, None) => (false, true, None),
+    }
+}
+
+/// Go `initMDLVariable`: applies `policy` in one transaction and updates the
+/// process-wide MDL setting only after it commits; answers whether the key
+/// was absent.
+pub fn init_mdl_variable(store: &dyn UpgradeStore, policy: MdlInitPolicy) -> Result<bool, String> {
+    let (enable, is_null) = store.init_metadata_lock(policy)?;
+    tidb_vardef::set_enable_mdl(enable);
+    Ok(is_null)
+}
+
+/// Go `initMDLForBootstrap`: the start mode's MDL initialization before the
+/// domain (and its DDL scheduler) starts, and whether the upgrade needs the
+/// legacy version-99 migration.
+pub fn init_mdl_for_bootstrap(
+    store: &dyn UpgradeStore,
+    start_mode: tidb_ddl::StartMode,
+) -> Result<LegacyMdlMigration, String> {
+    let is_null = match start_mode {
+        tidb_ddl::StartMode::Bootstrap => init_mdl_variable(store, MdlInitPolicy::ForceEnable)?,
+        tidb_ddl::StartMode::Upgrade => init_mdl_variable(store, MdlInitPolicy::KeepDisabledOnNull)?,
+        // Another TiDB can complete the upgrade before this instance acquires
+        // the upgrade lock. See https://github.com/pingcap/tidb/issues/64539.
+        tidb_ddl::StartMode::Normal => {
+            init_mdl_variable(store, MdlInitPolicy::EnableOnNull)?;
+            false
+        }
+        tidb_ddl::StartMode::Br => {
+            return Err(format!("unknown start mode {:?} when initializing metadata lock", start_mode.as_str()))
+        }
+    };
+    Ok(if is_null { LegacyMdlMigration::Require } else { LegacyMdlMigration::Skip })
+}
+
+/// Go `upgradeWithMDLMigration`: the upgrade work with the legacy MDL
+/// migration selected before the temporary upgrade domain started.
+pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyMdlMigration) -> UpgradeResult {
+    // Do upgrade works then update bootstrap version.
     let ver = get_bootstrap_version(s)?;
     if ver >= CURRENT_BOOTSTRAP_VERSION {
         // It is already bootstrapped/upgraded by a higher version TiDB server.
@@ -88,7 +149,7 @@ pub fn upgrade(s: &mut dyn UpgradeSession) -> UpgradeResult {
 
     // when upgrade from v6.4.0 or earlier, enables metadata lock automatically,
     // but during upgrade we disable it.
-    if is_null {
+    if migration == LegacyMdlMigration::Require {
         upgrade_to_ver99_before(s)?;
     }
 
@@ -105,7 +166,7 @@ pub fn upgrade(s: &mut dyn UpgradeSession) -> UpgradeResult {
             );
         }
     }
-    if is_null {
+    if migration == LegacyMdlMigration::Require {
         upgrade_to_ver99_after(s)?;
     }
 
@@ -135,19 +196,6 @@ pub fn upgrade(s: &mut dyn UpgradeSession) -> UpgradeResult {
         ));
     }
     Ok(())
-}
-
-/// Go `InitMDLVariableForUpgrade` initializes the metadata lock variable;
-/// answers whether the stored switch was missing.
-pub fn init_mdl_variable_for_upgrade(store: &dyn UpgradeStore) -> Result<bool, String> {
-    let stored = store.get_metadata_lock();
-    let (enable, is_null) = match &stored {
-        Ok(Some(enable)) => (*enable, false),
-        Ok(None) => (false, true),
-        Err(_) => (false, false),
-    };
-    tidb_vardef::set_enable_mdl(!is_null && enable);
-    stored.map(|_| is_null)
 }
 
 /// Go `printClusterState`.
@@ -210,5 +258,32 @@ fn is_upgrading_cluster_state_with_retry(
             );
         }
         std::thread::sleep(interval);
+    }
+}
+
+#[cfg(test)]
+mod mdl_policy_tests {
+    use super::*;
+
+    /// Go `TestMDLInitializationPolicies` (35599163cae): the persisted value
+    /// and the key's presence after each start mode's policy.
+    #[test]
+    fn mdl_initialization_policies() {
+        for (name, policy) in [
+            ("normal", MdlInitPolicy::EnableOnNull),
+            ("bootstrap", MdlInitPolicy::ForceEnable),
+            ("upgrade", MdlInitPolicy::KeepDisabledOnNull),
+            ("BR", MdlInitPolicy::KeepDisabledOnNull),
+        ] {
+            for (state, stored) in [("missing", None), ("enabled", Some(true)), ("disabled", Some(false))] {
+                let expected_enabled =
+                    state == "enabled" || name == "bootstrap" || (state == "missing" && name == "normal");
+                let (enable, _, write) = apply_mdl_init_policy(stored, policy);
+                assert_eq!(enable, expected_enabled, "{name}/{state}");
+                let persisted = write.or(stored);
+                assert_eq!(persisted.unwrap_or(false), expected_enabled, "{name}/{state}");
+                assert_eq!(persisted.is_none(), state == "missing" && !expected_enabled, "{name}/{state}");
+            }
+        }
     }
 }

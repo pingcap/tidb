@@ -43,6 +43,7 @@ fn rows_of(tk: &mut Session, sql: &str) -> Vec<Vec<Option<String>>> {
 
 #[test]
 fn test_create_vector_index_on_materialized_view_log_table_rejected() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // Go `CreateMockStoreAndDomainWithSchemaLease(..., mockstore.WithMockTiFlash(2))`.
     let stack = super::super::tiflash_partition::tiflash_stack(2);
     let mut tk = go_master_mview_tables(&stack);
@@ -62,6 +63,7 @@ fn test_create_vector_index_on_materialized_view_log_table_rejected() {
 
 #[test]
 fn test_alter_materialized_view_log_purge_updates_next_unix_seconds_with_mlog_alter_privilege() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mlog_purge_priv (a int, b int)",
@@ -97,6 +99,7 @@ fn test_alter_materialized_view_log_purge_updates_next_unix_seconds_with_mlog_al
 
 #[test]
 fn test_alter_materialized_view_log_add_column_basic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mlog_add_column (id int not null, n int not null, s varchar(10) not null, d date not null, note text not null, untouched int)",
@@ -192,6 +195,7 @@ fn test_alter_materialized_view_log_add_column_basic() {
 
 #[test]
 fn test_alter_materialized_view_log_add_column_default_semantics() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mlog_add_defaults (id int, nullable_varchar varchar(10), nullable_text text, nn_enum enum('a','b') not null, nn_set set('x','y') not null, nullable_enum enum('a','b'), nullable_set set('x','y'), nn_varchar varchar(10) not null, nn_text text not null)",
@@ -212,6 +216,7 @@ fn test_alter_materialized_view_log_add_column_default_semantics() {
 
 #[test]
 fn test_alter_materialized_view_log_purge_best_effort_info_update_warning() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     let mut tk_lock = stack.factory.open_session(session_context(3004)).unwrap();
     must_exec_all(&mut tk_lock, &["set tidb_mview_enable = on", "use test"]);
@@ -245,6 +250,7 @@ fn test_alter_materialized_view_log_purge_best_effort_info_update_warning() {
 
 #[test]
 fn test_alter_materialized_view_log_add_column_privilege() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_add_mlog_priv (a int, b int)",
@@ -268,6 +274,7 @@ fn test_alter_materialized_view_log_add_column_privilege() {
 
 #[test]
 fn test_alter_materialized_view_log_add_column_supports_new_materialized_view() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_add_mlog_mv (a int not null, b int not null, c int not null)",

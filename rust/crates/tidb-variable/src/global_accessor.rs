@@ -107,6 +107,42 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
     /// Go's typed `vardef.EnableResourceControlStrictMode`.
     fn resource_control_strict_mode(&self) -> bool;
 
+    /// Go's typed `tidb_enable_instance_plan_cache` global switch.
+    fn enable_instance_plan_cache(&self) -> bool {
+        self.get("tidb_enable_instance_plan_cache")
+            .is_ok_and(|value| value == "ON" || value == "1")
+    }
+
+    /// Go's typed `tidb_enable_slow_log` instance switch.
+    fn enable_slow_log(&self) -> bool {
+        self.get(tidb_vardef::tidb_vars::TIDB_ENABLE_SLOW_LOG)
+            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+    }
+
+    /// Go's typed `tidb_slow_log_threshold` instance setting (milliseconds).
+    fn slow_log_threshold(&self) -> i64 {
+        self.get(tidb_vardef::tidb_vars::TIDB_SLOW_LOG_THRESHOLD)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(300)
+    }
+
+    /// Go's typed `vardef.QueryLogMaxLen` (`tidb_query_log_max_len`).
+    fn query_log_max_len(&self) -> i32 {
+        self.get(tidb_vardef::tidb_vars::TIDB_QUERY_LOG_MAX_LEN)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .map_or(4096, |value| i32::try_from(value).unwrap_or(i32::MAX))
+    }
+
+    /// Go's typed `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
+    fn enable_noop_variables(&self) -> bool {
+        self.get(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES)
+            .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES, |value| {
+                value.eq_ignore_ascii_case("ON") || value == "1"
+            })
+    }
+
     /// Go `SysVar.SetGlobal` for a variable another package registered
     /// (`variable.RegisterSysVar` from `workloadrepo`'s `init`): run once
     /// the GLOBAL value is stored, with the stored, type-normalized value.

@@ -32,6 +32,10 @@ mod storage;
 pub mod storeapi;
 #[cfg(test)]
 mod storage_tests;
+#[cfg(test)]
+mod azblob_tests;
+#[cfg(test)]
+mod gcs_tests;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
 pub use error::{berrors, Error, ErrorKind};
@@ -187,7 +191,7 @@ fn parse_backend_inner(
         }))),
         b"hdfs" => Ok(backend(Backend::Hdfs(Hdfs { remote: raw_url }))),
         b"noop" => Ok(backend(Backend::Noop(Noop {}))),
-        b"s3" | b"ks3" | b"oss" => {
+        b"s3" | b"ks3" | b"oss" | b"tos" => {
             if bucket.is_empty() {
                 return Err(invalid_config(&format!(
                     "please specify the bucket for s3 in {}",
@@ -207,7 +211,12 @@ fn parse_backend_inner(
                 |options| options.s3.clone(),
             );
             extract_query_parameters(u, &mut s3_options)?;
-            s3_options.set_force_path_style(&raw_url);
+            if u.scheme.as_slice() == b"tos" {
+                s3_options.provider = tidb_objstore_s3like::TOS_PROVIDER.into();
+                s3_options.force_path_style = false;
+            } else {
+                s3_options.set_force_path_style(&raw_url);
+            }
             s3_options.apply(&mut s3)?;
             match u.scheme.as_slice() {
                 b"ks3" => s3.provider = KS3_SDK_PROVIDER.into(),
@@ -306,6 +315,7 @@ pub fn format_backend_url(backend: &StorageBackend) -> URL {
         }
         Some(Backend::S3(s3)) => {
             u.scheme = match s3.provider.as_str() {
+                tidb_objstore_s3like::TOS_PROVIDER => b"tos".to_vec(),
                 OSS_PROVIDER => b"oss".to_vec(),
                 KS3_SDK_PROVIDER => b"ks3".to_vec(),
                 _ => b"s3".to_vec(),
@@ -340,9 +350,9 @@ pub fn is_local(u: &URL) -> bool {
     matches!(u.scheme.as_slice(), b"local" | b"file" | b"")
 }
 
-/// Go `IsS3Like`: the `s3` or `oss` scheme.
+/// Go `IsS3Like`: the `s3`, `ks3`, `oss` or `tos` scheme.
 pub fn is_s3_like(u: &URL) -> bool {
-    matches!(u.scheme.as_slice(), b"s3" | b"oss")
+    matches!(u.scheme.as_slice(), b"s3" | b"ks3" | b"oss" | b"tos")
 }
 
 /// Go `filepath.Abs` on Unix: `Clean` of the path, joined to the working

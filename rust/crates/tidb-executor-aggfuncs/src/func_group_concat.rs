@@ -303,8 +303,8 @@ impl AggFunc for GroupConcat {
 
 /// Go `partialResult4GroupConcatDistinct`.
 pub struct PartialResult4GroupConcatDistinct {
-    vals_buf: Buffer,
-    val_set: StringToStringMapWithMemoryUsage,
+    pub(crate) vals_buf: Buffer,
+    pub(crate) val_set: StringToStringMapWithMemoryUsage,
     encode_bytes_buffer: EncodeBytesBuffer,
 }
 
@@ -434,6 +434,26 @@ macro_rules! group_concat_distinct {
 
             fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
                 append_distinct(&self.0, sctx, pr, chk)
+            }
+
+            /// Go `baseGroupConcatDistinct4String.SerializePartialResult`.
+            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+                let p = partial::<PartialResult4GroupConcatDistinct>(pr);
+                let buf = spill_helper.serialize_partial_result_4_group_concat_distinct(p.val_set.len(), p.val_set.iter());
+                chk.append_bytes(self.0.base.ordinal, buf);
+            }
+
+            /// Go `baseGroupConcatDistinct4String.DeserializePartialResult`.
+            fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
+                crate::agg_func::deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
+                    let (mut pr, mem_delta) = alloc_distinct();
+                    let p = partial::<PartialResult4GroupConcatDistinct>(&mut pr);
+                    let data_mem_delta = helper.deserialize_partial_result_4_group_concat_distinct(|key, val| {
+                        let (key_len, val_len) = (key.len() as i64, val.len() as i64);
+                        p.val_set.insert(key, val) + key_len + val_len
+                    })?;
+                    Some((pr, mem_delta + data_mem_delta))
+                })
             }
         }
     };
@@ -679,7 +699,7 @@ impl AggFunc for GroupConcatOrder {
 /// Go `partialResult4GroupConcatOrderDistinct`.
 pub struct PartialResult4GroupConcatOrderDistinct {
     top_n: TopNRows,
-    val_set: StringSetWithMemoryUsage,
+    pub(crate) val_set: StringSetWithMemoryUsage,
     encode_bytes_buffer: EncodeBytesBuffer,
 }
 

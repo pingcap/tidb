@@ -69,7 +69,9 @@ pub fn fetch_show_variables(
         {
             continue;
         }
-        if sys_var_hidden_for_sem(ctx, definition.name) || definition.is_internal_session_variable()
+        // Go `fetchShowVariables`: an internal session variable is hidden
+        // from the SESSION listing only; SHOW GLOBAL VARIABLES lists it.
+        if sys_var_hidden_for_sem(ctx, definition.name) || (!global && definition.is_internal_session_variable())
         {
             continue;
         }
@@ -405,6 +407,7 @@ pub fn show_privileges_rows() -> Vec<Vec<Datum>> {
         ("Lock tables", "Databases", "To use LOCK TABLES (together with SELECT privilege)"),
         ("Process", "Server Admin", "To view the plain text of currently executing queries"),
         ("Proxy", "Server Admin", "To make proxy user possible"),
+        ("Operate view", "Tables", "To execute materialized view and materialized view log maintenance operations"),
         ("References", "Databases,Tables", "To have references on tables"),
         ("Reload", "Server Admin", "To reload or refresh tables, logs and privileges"),
         ("Replication client", "Server Admin", "To ask where the slave or master servers are"),

@@ -3322,3 +3322,66 @@ fn slow_log_rules_store_the_raw_text_and_read_back_encoded_like_go() {
     );
     session.run("SET GLOBAL tidb_slow_log_rules = ''").unwrap();
 }
+
+/// Go `fetchShowVariables`: `tidb_redact_log` (Go's one
+/// `InternalSessionVariable`) is hidden from the SESSION listing only
+/// (gorun-master: GLOBAL answers `tidb_redact_log|OFF`, SESSION nothing).
+#[test]
+fn internal_session_variable_is_listed_globally_only() {
+    let mut session = Session::new();
+    let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    assert_eq!(rows(&mut session, "SHOW GLOBAL VARIABLES LIKE 'tidb_redact_log'").len(), 1);
+    assert!(rows(&mut session, "SHOW VARIABLES LIKE 'tidb_redact_log'").is_empty());
+    assert!(rows(&mut session, "SHOW SESSION VARIABLES LIKE 'tidb_redact_log'").is_empty());
+}
+
+/// Go master `TestResetContextOfStmtTiKVShortCircuitExpression` (bb80c86a127):
+/// each statement copies the session's `tidb_enable_tikv_short_circuit_expression`
+/// into its context, and so into the pushed-down flags.
+#[test]
+fn reset_context_of_stmt_copies_tikv_short_circuit_expression() {
+    let mut session = Session::new();
+    let flag = tidb_sessionctx::statement_pushdown::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
+    let context = session.statement_context(false);
+    assert!(!context.enable_tikv_short_circuit_expression());
+    assert_eq!(context.push_down_flags() & flag, 0);
+    session.run("SET tidb_enable_tikv_short_circuit_expression = ON").unwrap();
+    let context = session.statement_context(false);
+    assert!(context.enable_tikv_short_circuit_expression());
+    assert_eq!(context.push_down_flags() & flag, flag);
+    session.run("SET tidb_enable_tikv_short_circuit_expression = OFF").unwrap();
+    assert!(!session.statement_context(false).enable_tikv_short_circuit_expression());
+}
+
+/// Go master `TestTiDBEnableSharedLockUpgradeGate` (94eb995357f): only the
+/// next-gen kernel can turn shared lock upgrade on.
+#[test]
+fn shared_lock_upgrade_gate() {
+    let mut session = Session::new();
+    let read = |session: &mut Session, sql: &str| scalar_text(session, sql);
+    if !tidb_config_kerneltype::is_next_gen() {
+        for value in ["ON", "1"] {
+            for sql in [
+                format!("SET tidb_enable_shared_lock_upgrade = {value}"),
+                format!("SET GLOBAL tidb_enable_shared_lock_upgrade = {value}"),
+            ] {
+                let error = session.run(&sql).unwrap_err().to_mysql_error();
+                assert_eq!(error.code, 1231, "{sql}");
+                assert!(error.message.contains(&format!("value of '{value}'")), "{sql}: {error:?}");
+            }
+            assert_eq!(read(&mut session, "SELECT @@tidb_enable_shared_lock_upgrade"), Some("0".to_owned()));
+            assert_eq!(read(&mut session, "SELECT @@global.tidb_enable_shared_lock_upgrade"), Some("0".to_owned()));
+        }
+        session.run("SET tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        session.run("SET GLOBAL tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        return;
+    }
+    for value in ["ON", "1"] {
+        session.run(&format!("SET tidb_enable_shared_lock_upgrade = {value}")).unwrap();
+        assert_eq!(read(&mut session, "SELECT @@tidb_enable_shared_lock_upgrade"), Some("1".to_owned()));
+        session.run("SET tidb_enable_shared_lock_upgrade = OFF").unwrap();
+        session.run(&format!("SET GLOBAL tidb_enable_shared_lock_upgrade = {value}")).unwrap();
+        assert_eq!(read(&mut session, "SELECT @@global.tidb_enable_shared_lock_upgrade"), Some("1".to_owned()));
+        session.run("SET GLOBAL tidb_enable_shared_lock_upgrade = OFF").unwrap();
+    }
+}

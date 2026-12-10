@@ -49,7 +49,7 @@ use tidb_expr::expression::Expression;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 
 mod virtual_columns;
-pub use virtual_columns::expand as expand_virtual_column;
+pub use virtual_columns::{expand as expand_virtual_column, expand_schema as expand_virtual_column_schema};
 
 /// Go `utilfuncp.Attach2Task4X`: core's `attach2Task` bodies (`core/task.go`),
 /// which the operators reach through these variables -- here, the physical
@@ -541,6 +541,9 @@ pub struct CopTask {
     /// Go `PartialOrderMatchResult`, set when a prefix index supplies the
     /// partial order requested by a TopN child property.
     pub partial_order_match_result: Option<tidb_planner_property::PartialOrderMatchResult>,
+    /// Go `SkipScan` (5d9691285f3): the single-read subtree contains a skip
+    /// scan.
+    pub skip_scan: bool,
     /// Go `PhysPlanPartInfo`: shared with the table scan below and carried
     /// onto the reader this task becomes.
     pub phys_plan_part_info: Option<std::sync::Arc<crate::PhysPlanPartInfo>>,
@@ -985,9 +988,34 @@ impl CopTask {
             );
             let table_plan = self.table_plan.take();
             let handle_cols = crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_deref());
-            let receipt = table_plan.as_deref().unwrap_or(first);
-            base.base.set_stats(receipt.stats_info().cloned());
-            base.base.set_schema(receipt.schema().cloned());
+            // Go `PhysicalIndexMergeReader.Init`: with a table plan, its stats
+            // and schema; without one (an index-only merge, Go 44174cf4745),
+            // the first partial's stats scaled to the partials' total row
+            // count, and the schema of the first partial's leaf scan — an
+            // index scan's DataSourceSchema, a table scan's own schema.
+            if let Some(table_plan) = table_plan.as_deref() {
+                base.base.set_stats(table_plan.stats_info().cloned());
+                base.base.set_schema(table_plan.schema().cloned());
+            } else {
+                let total_row_count: f64 = partial_plans_raw
+                    .iter()
+                    .map(|plan| plan.stats_count().unwrap_or_default())
+                    .sum();
+                base.base.set_stats(first.stats_info().map(|stats| {
+                    stats.scale_by_expect_cnt(total_row_count, stats_context.scale_ndv_skew_ratio)
+                }));
+                let leaf = crate::flatten_list_push_down_plan(first)[0];
+                let schema = match leaf {
+                    PhysicalPlan::TableScan(_) => leaf.schema().cloned(),
+                    PhysicalPlan::IndexScan(scan) => scan.data_source_schema.as_deref().cloned(),
+                    _ => {
+                        return Err(PlanError::internal(
+                            "an index-merge partial plan must start with a table or index scan",
+                        ))
+                    }
+                };
+                base.base.set_schema(schema);
+            }
             let reader =
                 PhysicalPlan::IndexMergeReader(crate::PhysicalIndexMergeReader {
                     base,

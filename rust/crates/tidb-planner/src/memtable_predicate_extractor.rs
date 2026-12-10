@@ -247,6 +247,18 @@ impl ExtractHelper {
         extract_cols: &BTreeMap<i64, String>,
         function: &ScalarFunction,
     ) -> Option<(String, Vec<Datum>, bool)> {
+        Self::extract_col_binary_op_cons_expr_with(enable_scalar_push_down, extract_cols, function, None)
+    }
+
+    /// Go `extractHelper.extractColBinaryOpConsExpr` with the helper's
+    /// `enableDeferredConst`: `deferred` is the context a runtime-constant
+    /// deferred expression (a prepared `FROM_UNIXTIME(?)`) is evaluated in.
+    fn extract_col_binary_op_cons_expr_with(
+        enable_scalar_push_down: bool,
+        extract_cols: &BTreeMap<i64, String>,
+        function: &ScalarFunction,
+        deferred: Option<&dyn Columns>,
+    ) -> Option<(String, Vec<Datum>, bool)> {
         let args = &function.args;
         if args.len() < 2 {
             return None;
@@ -267,7 +279,20 @@ impl ExtractHelper {
         let Expression::Constant(constant) = &args[1 - col_idx] else {
             return None;
         };
-        let value = constant_value(constant)?;
+        let value = match (&constant.deferred_expr, deferred) {
+            (None, _) => constant.value.clone(),
+            (Some(expr), Some(ctx))
+                if tidb_expr::expr_util::is_runtime_const_expr(expr)
+                    && !tidb_expr::expr_util::is_mutable_effects_expr(expr) =>
+            {
+                let value = constant.eval_in(ctx).ok()?;
+                // The extracted range belongs to this execution's bindings.
+                // Even an empty-range plan must not cache it for the next one.
+                ctx.set_skip_plan_cache("statement summary time range depends on deferred constants");
+                value
+            }
+            (Some(_), _) => return None,
+        };
         Some((name.clone(), vec![value], col_idx == 0))
     }
 
@@ -520,6 +545,24 @@ impl ExtractHelper {
         extract_col_name: &str,
         timezone: &SessionTimeZone,
     ) -> (Vec<Expression>, i64, i64) {
+        Self::extract_time_range_with(ctx, schema, names, predicates, extract_col_name, timezone, false, false)
+    }
+
+    /// Go `extractHelper.extractTimeRange` under the helper's
+    /// `enableDeferredConst` (63cd22c529a: statement summary pruning may
+    /// resolve execution-bound constants) and `conservativeTimeRange`
+    /// (coarse pruning must keep every exact SQL match).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_time_range_with(
+        ctx: &dyn Columns,
+        schema: &Schema,
+        names: &[FieldName],
+        predicates: Vec<Expression>,
+        extract_col_name: &str,
+        timezone: &SessionTimeZone,
+        enable_deferred_const: bool,
+        conservative_time_range: bool,
+    ) -> (Vec<Expression>, i64, i64) {
         let (mut start_time, mut end_time) = (0_i64, 0_i64);
         let extract_cols = Self::find_column(schema, names, extract_col_name);
         if extract_cols.is_empty() {
@@ -533,7 +576,8 @@ impl ExtractHelper {
             };
             let mut fn_name = function_name(function).to_owned();
             let extracted = if matches!(fn_name.as_str(), "gt" | "ge" | "lt" | "le" | "eq") {
-                Self::extract_col_binary_op_cons_expr(false, &extract_cols, function)
+                let deferred = enable_deferred_const.then_some(ctx);
+                Self::extract_col_binary_op_cons_expr_with(false, &extract_cols, function, deferred)
             } else {
                 None
             };
@@ -553,10 +597,21 @@ impl ExtractHelper {
                 }
                 .to_owned();
             }
-            let Some(timestamp) = datum_to_unix_nanos(ctx, &datums[0], timezone) else {
+            let Some(timestamp) = datum_to_unix_nanos(ctx, &datums[0], timezone, conservative_time_range) else {
                 remained.push(expr);
                 continue;
             };
+            if conservative_time_range {
+                // Retained SQL predicates enforce strictness. Inclusive coarse
+                // bounds avoid millisecond adjustments that can invert or
+                // overflow.
+                fn_name = match fn_name.as_str() {
+                    "gt" => "ge",
+                    "lt" => "le",
+                    other => other,
+                }
+                .to_owned();
+            }
             // Go adds or subtracts one millisecond for a strict bound because
             // the log search precision is a millisecond.
             match fn_name.as_str() {
@@ -672,6 +727,7 @@ fn datum_to_unix_nanos(
     ctx: &dyn Columns,
     datum: &Datum,
     timezone: &SessionTimeZone,
+    conservative: bool,
 ) -> Option<i64> {
     let mut target = FieldType::new(FieldTypeCode::Datetime);
     target.set_decimal(6);
@@ -704,6 +760,13 @@ fn datum_to_unix_nanos(
                 core.microsecond(),
             )?;
     let local = timezone.from_local_datetime(&naive);
+    // Go `isUniqueLocalTime` under `conservativeTimeRange`: a nonexistent or
+    // repeated wall-clock time can match records on either side of a zone
+    // transition, and a bound past UnixNano's range has no instant; neither
+    // is safe for coarse pruning.
+    if conservative && !matches!(local, chrono::LocalResult::Single(_)) {
+        return None;
+    }
     let instant = match local.earliest() {
         Some(instant) => instant,
         None => timezone.from_utc_datetime(&naive),
@@ -1762,9 +1825,6 @@ pub struct StatementsSummaryExtractor {
     pub coarse_time_range: Option<TimeRange>,
 }
 
-/// Go `defaultStatementsDuration`.
-const DEFAULT_STATEMENTS_DURATION: chrono::Duration = chrono::Duration::hours(1);
-
 impl StatementsSummaryExtractor {
     fn extract(
         &mut self,
@@ -1787,8 +1847,10 @@ impl StatementsSummaryExtractor {
             return remained;
         };
         if range.start_time > range.end_time {
-            self.skip_request = true;
-            return Vec::new();
+            // These bounds constrain different columns. A window spanning
+            // both bounds can still match, so inversion does not imply an
+            // empty result (63cd22c529a).
+            return remained;
         }
         self.coarse_time_range = Some(range);
         remained
@@ -1802,21 +1864,29 @@ impl StatementsSummaryExtractor {
         predicates: &[Expression],
     ) -> Option<TimeRange> {
         let tz = ctx.time_zone();
-        let (_, _, end_time) = ExtractHelper::extract_time_range(
+        // FROM_UNIXTIME(?) remains a deferred constant while planning
+        // prepared queries. Resolve it only for this coarse prefilter; the
+        // original predicates stay for the exact SQL comparison and the
+        // nonpersistent reader.
+        let (_, _, end_time) = ExtractHelper::extract_time_range_with(
             ctx,
             schema,
             names,
             predicates.to_vec(),
             "summary_begin_time",
             &tz,
+            true,
+            true,
         );
-        let (_, start_time, _) = ExtractHelper::extract_time_range(
+        let (_, start_time, _) = ExtractHelper::extract_time_range_with(
             ctx,
             schema,
             names,
             predicates.to_vec(),
             "summary_end_time",
             &tz,
+            true,
+            true,
         );
         Self::build_time_range(start_time, end_time)
     }
@@ -1834,11 +1904,12 @@ impl StatementsSummaryExtractor {
         if end != 0 {
             end_time = ExtractHelper::convert_to_time(end);
         }
+        // Go master (8d826c0273a): an open end is MinDatetime / MaxDatetime.
         if start == 0 {
-            start_time = end_time - DEFAULT_STATEMENTS_DURATION;
+            start_time = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc();
         }
         if end == 0 {
-            end_time = start_time + DEFAULT_STATEMENTS_DURATION;
+            end_time = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc();
         }
         Some(TimeRange {
             start_time,
@@ -2051,7 +2122,7 @@ impl MemTableExtractor {
             "TABLES" => info_schema(Kind::Tables),
             "PARTITIONS" => info_schema(Kind::Partitions),
             "STATISTICS" => info_schema(Kind::Statistics),
-            "SCHEMATA" => info_schema(Kind::Schemata),
+            "SCHEMATA" | "SCHEMATA_EXTENSIONS" => info_schema(Kind::Schemata),
             "SEQUENCES" => info_schema(Kind::Sequence),
             "TIDB_INDEX_USAGE" => info_schema(Kind::TiDBIndexUsage),
             "DDL_JOBS" => info_schema(Kind::Ddl),
@@ -2486,10 +2557,10 @@ mod tests {
     #[test]
     fn a_time_that_does_not_convert_keeps_its_predicate() {
         let utc = SessionTimeZone::utc();
-        assert!(datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 01:00:00"), &utc)
+        assert!(datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 01:00:00"), &utc, false)
             .is_some());
         assert_eq!(
-            datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 25:00:00"), &utc),
+            datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 25:00:00"), &utc, false),
             None
         );
     }

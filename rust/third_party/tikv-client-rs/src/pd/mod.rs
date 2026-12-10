@@ -21,6 +21,7 @@ pub(crate) mod router;
 mod router_service_discovery;
 pub(crate) mod tso;
 pub mod tso_batch;
+mod tso_retry;
 mod tso_service_discovery;
 
 pub use self::client::PdRpcClient;

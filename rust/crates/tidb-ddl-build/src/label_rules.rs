@@ -396,19 +396,25 @@ pub fn partition_label_writes(
     Ok(writes)
 }
 
-/// The rule IDs Go's `onDropSchema` deletes when the schema leaves the
+/// The rule IDs Go's `onDropSchema` collects when the schema leaves the
 /// public state: each table's partition rules, then its own.
 #[must_use]
-pub fn drop_schema_label_rules(
+pub fn drop_schema_label_rule_ids(
     codec: &dyn LabelCodec,
     schema_name: &str,
     tables: &[LabelRuleTable],
-) -> LabelRuleWrite {
+) -> Vec<String> {
     let mut rule_ids = Vec::new();
     for table in tables {
         rule_ids.extend(table.partition_rule_ids(codec, schema_name));
         rule_ids.push(ddl_label::new_rule_id(codec, schema_name, &table.name, ""));
     }
+    rule_ids
+}
+
+/// Go `onDropSchema`'s `label.NewRulePatch([]*label.Rule{}, ruleIDs)`.
+#[must_use]
+pub fn drop_schema_label_rules(rule_ids: Vec<String>) -> LabelRuleWrite {
     LabelRuleWrite::Patch(ddl_label::new_rule_patch(Vec::new(), rule_ids))
 }
 

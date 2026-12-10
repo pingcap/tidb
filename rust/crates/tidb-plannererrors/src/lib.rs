@@ -54,6 +54,10 @@ pub static ERR_SCHEMA_CHANGED: LazyLock<TerrorError> =
 pub static ERR_TABLENAME_NOT_ALLOWED_HERE: LazyLock<TerrorError> =
     LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1250));
 
+/// Go `plannererrors.ErrCantUseOptionHere` (`ClassOptimizer.NewStd(errno.ErrCantUseOptionHere)`).
+pub static ERR_CANT_USE_OPTION_HERE: LazyLock<TerrorError> =
+    LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1234));
+
 /// Go `plannererrors.ErrNotSupportedYet` (`ClassOptimizer.NewStd(errno.ErrNotSupportedYet)`).
 pub static ERR_NOT_SUPPORTED_YET: LazyLock<TerrorError> =
     LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1235));
@@ -555,6 +559,7 @@ mod tests {
             &ERR_WRONG_PARAM_COUNT,
             &ERR_SCHEMA_CHANGED,
             &ERR_TABLENAME_NOT_ALLOWED_HERE,
+            &ERR_CANT_USE_OPTION_HERE,
             &ERR_NOT_SUPPORTED_YET,
             &ERR_WRONG_USAGE,
             &ERR_UNKNOWN_TABLE,

@@ -1,13 +1,15 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! PD's two metric packages, with one shared initialization/consumer lifecycle.
-//! Definitions and prebound observers are generated from the pinned Go packages.
-//! Construction is unregistered; the first PD initialization chooses labels.
+//! PD's two metric packages (d5c1ba0823cb). Definitions and prebound
+//! observers are generated from the pinned Go packages. The collectors are
+//! built once, without constant labels, and never replaced; the first
+//! `init_and_register_metrics` registers them under its constant labels.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::{LabelPair, MetricFamily};
 use prometheus::Registry;
 
 #[path = "metrics/pd_definitions.rs"]
@@ -17,96 +19,162 @@ mod resource_group_definitions;
 
 pub use pd_definitions::Metrics;
 
-/// A consumer is called immediately and again when labeled metrics are installed.
-/// Keep only collector handles from this snapshot; callbacks run serially.
+/// Go `RegisterConsumer`'s initializer: called at once with the collectors,
+/// which registration never replaces.
 pub type Consumer = Box<dyn Fn(&Metrics) + Send + Sync>;
 
+/// Go `prometheus.WrapRegistererWith(constLabels, reg)` for one collector:
+/// the constant labels join its descriptors and every sample it collects.
+struct WrappedCollector {
+    inner: Box<dyn Collector>,
+    labels: Vec<LabelPair>,
+    descs: Vec<Desc>,
+}
+
+impl WrappedCollector {
+    fn new(inner: Box<dyn Collector>, labels: &HashMap<String, String>) -> prometheus::Result<Self> {
+        let descs = inner
+            .desc()
+            .into_iter()
+            .map(|desc| {
+                let mut const_labels: HashMap<String, String> = desc
+                    .const_label_pairs
+                    .iter()
+                    .map(|pair| (pair.get_name().to_owned(), pair.get_value().to_owned()))
+                    .collect();
+                const_labels.extend(labels.clone());
+                Desc::new(desc.fq_name.clone(), desc.help.clone(), desc.variable_labels.clone(), const_labels)
+            })
+            .collect::<prometheus::Result<Vec<_>>>()?;
+        let labels = labels
+            .iter()
+            .map(|(name, value)| {
+                let mut pair = LabelPair::default();
+                pair.set_name(name.clone());
+                pair.set_value(value.clone());
+                pair
+            })
+            .collect();
+        Ok(Self { inner, labels, descs })
+    }
+}
+
+impl Collector for WrappedCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descs.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let mut families = self.inner.collect();
+        for family in &mut families {
+            for metric in family.mut_metric() {
+                let mut pairs = metric.take_label();
+                pairs.extend(self.labels.iter().cloned());
+                pairs.sort_by(|a, b| a.get_name().cmp(b.get_name()));
+                metric.set_label(pairs);
+            }
+        }
+        families
+    }
+}
+
+/// Go `InitAndRegisterMetrics`' registration: `"le"` is refused, and
+/// constant labels wrap the registerer (`maps.Clone(constLabels)`).
+fn register_collectors(
+    registry: &Registry,
+    labels: &HashMap<String, String>,
+    collectors: Vec<Box<dyn Collector>>,
+) -> prometheus::Result<()> {
+    if labels.contains_key("le") {
+        panic!("\"le\" is not allowed as label name in histograms");
+    }
+    for collector in collectors {
+        if labels.is_empty() {
+            registry.register(collector)?;
+        } else {
+            registry.register(Box::new(WrappedCollector::new(collector, labels)?))?;
+        }
+    }
+    Ok(())
+}
+
+/// Go `sync.Once`: a first call that panics still counts as done, and
+/// concurrent callers wait for it.
+#[derive(Default)]
+struct GoOnce(Mutex<bool>);
+
+impl GoOnce {
+    fn call_once(&self, f: impl FnOnce()) {
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return;
+        }
+        *done = true;
+        f();
+    }
+}
+
 struct MetricsOwner {
-    initialized: AtomicBool,
-    metrics: RwLock<Arc<Metrics>>,
-    consumers: Mutex<Vec<Consumer>>,
+    /// Go `registerOnce`.
+    register_once: GoOnce,
+    metrics: Arc<Metrics>,
     resource_group: Arc<ResourceGroupOwner>,
 }
 
 impl MetricsOwner {
+    /// Go `init`: `initMetrics(nil)` and `initLabelValues()`.
     fn new(resource_group: Arc<ResourceGroupOwner>) -> Self {
         Self {
-            initialized: AtomicBool::new(false),
-            metrics: RwLock::new(Arc::new(Metrics::new(HashMap::new()).unwrap())),
-            consumers: Mutex::new(Vec::new()),
+            register_once: GoOnce::default(),
+            metrics: Arc::new(Metrics::new(HashMap::new()).unwrap()),
             resource_group,
         }
     }
 
     fn snapshot(&self) -> Arc<Metrics> {
-        self.metrics
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.metrics.clone()
     }
 
+    /// Go `RegisterConsumer`: calls the initializer at once.
     fn register_consumer(&self, consumer: Consumer) {
-        let mut consumers = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep the consumer even if its first invocation panics, like Go's append.
-        consumers.push(consumer);
-        consumers.last().unwrap()(&self.snapshot());
+        consumer(&self.metrics);
     }
 
+    /// Go `InitAndRegisterMetrics`: the first call registers the PD client
+    /// and resource-group collectors under its constant labels.
     fn init_and_register(&self, labels: HashMap<String, String>, registry: &Registry) {
-        if self
-            .initialized
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-        let metrics = Arc::new(Metrics::new(labels.clone()).expect("invalid PD metrics"));
-        {
-            // Publishing and rebinding share the registration lock, so a racing
-            // consumer cannot miss the new generation or bind an older one last.
-            let consumers = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
-            *self.metrics.write().unwrap_or_else(|e| e.into_inner()) = metrics.clone();
-            for consumer in consumers.iter() {
-                consumer(&metrics);
-            }
-        }
-        metrics
-            .register_metrics(registry)
-            .expect("PD metric registration failed");
-        self.resource_group.init_and_register(labels, registry);
+        self.register_once.call_once(|| {
+            register_collectors(registry, &labels, self.metrics.registered_collectors())
+                .expect("PD metric registration failed");
+            self.resource_group.init_and_register(labels, registry);
+        });
     }
 }
 
 struct ResourceGroupOwner {
-    metrics: RwLock<Arc<resource_group_definitions::Metrics>>,
+    /// Go `registerOnce` of the resource-group package.
+    register_once: GoOnce,
+    metrics: Arc<resource_group_definitions::Metrics>,
 }
 
 impl ResourceGroupOwner {
     fn new() -> Self {
         Self {
-            metrics: RwLock::new(Arc::new(
-                resource_group_definitions::Metrics::new(HashMap::new()).unwrap(),
-            )),
+            register_once: GoOnce::default(),
+            metrics: Arc::new(resource_group_definitions::Metrics::new(HashMap::new()).unwrap()),
         }
     }
 
     fn snapshot(&self) -> Arc<resource_group_definitions::Metrics> {
-        self.metrics
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.metrics.clone()
     }
 
+    /// Go `InitAndRegisterMetrics` of the resource-group package.
     fn init_and_register(&self, labels: HashMap<String, String>, registry: &Registry) {
-        let metrics = Arc::new(
-            resource_group_definitions::Metrics::new(labels)
-                .expect("invalid resource-group metrics"),
-        );
-        *self.metrics.write().unwrap_or_else(|e| e.into_inner()) = metrics.clone();
-        // This package has no once guard in Go. Duplicate registration fails.
-        metrics
-            .register_metrics(registry)
-            .expect("resource-group metric registration failed");
+        self.register_once.call_once(|| {
+            register_collectors(registry, &labels, self.metrics.registered_collectors())
+                .expect("resource-group metric registration failed");
+        });
     }
 }
 
@@ -120,13 +188,13 @@ pub fn global_metrics() -> Arc<Metrics> {
     OWNER.snapshot()
 }
 
-/// Register and initialize a consumer, as in PD `metrics.RegisterConsumer`.
+/// PD `metrics.RegisterConsumer`.
 pub fn register_consumer(consumer: Consumer) {
     OWNER.register_consumer(consumer);
 }
 
-/// Initialize both packages and register them once in the default registry.
-/// The first caller chooses the constant labels; registration failures panic.
+/// PD `metrics.InitAndRegisterMetrics`: registers both packages once in the
+/// default registry; the first caller chooses the constant labels.
 pub fn init_and_register_metrics(labels: HashMap<String, String>) {
     OWNER.init_and_register(labels, prometheus::default_registry());
 }
@@ -141,7 +209,7 @@ pub mod resource_group {
         RESOURCE_GROUP.snapshot()
     }
 
-    /// Reinitialize and register resource-group metrics, without a once guard.
+    /// Go `InitAndRegisterMetrics` of the resource-group package: once.
     pub fn init_and_register_metrics(labels: HashMap<String, String>) {
         RESOURCE_GROUP.init_and_register(labels, prometheus::default_registry());
     }

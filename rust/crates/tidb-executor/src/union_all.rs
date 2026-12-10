@@ -128,7 +128,7 @@ impl UnionExec {
             };
             // Go's `go e.resultPuller(ctx, i)` inherits the statement's
             // profiler labels.
-            let spawned = tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || puller.run()));
+            let spawned = tidb_goruntime::goroutine::go(move || puller.run());
             match spawned {
                 Ok(handle) => self.workers.push(handle),
                 Err(error) => {

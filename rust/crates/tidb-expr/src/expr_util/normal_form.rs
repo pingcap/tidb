@@ -36,17 +36,22 @@ use std::collections::BTreeMap;
 /// past a leaf. In practice on an `and`/`or` tree the two agree; they differ
 /// on an input that is not a scalar function at all, where this returns the
 /// single item.
-fn split_normal_form_items(on_expr: &Expression, func_name: &str) -> Vec<Expression> {
+fn push_normal_form_items(on_expr: &Expression, func_name: &str, out: &mut Vec<Expression>) {
     if let Expression::ScalarFunction(function) = on_expr {
         if function.func_name.lowercase() == func_name {
-            return function
-                .get_args()
-                .iter()
-                .flat_map(|arg| split_normal_form_items(arg, func_name))
-                .collect();
+            for arg in function.get_args() {
+                push_normal_form_items(arg, func_name, out);
+            }
+            return;
         }
     }
-    vec![on_expr.clone()]
+    out.push(on_expr.clone());
+}
+
+fn split_normal_form_items(on_expr: &Expression, func_name: &str) -> Vec<Expression> {
+    let mut out = Vec::with_capacity(2);
+    push_normal_form_items(on_expr, func_name, &mut out);
+    out
 }
 
 /// Go `SplitCNFItems` (`expression.go:939`): the conjuncts of `on_expr`.
@@ -62,13 +67,17 @@ pub fn split_cnf_items(on_expr: &Expression) -> Vec<Expression> {
 ///
 /// Go hands out expression interfaces without cloning their trees. A Rust
 /// builder can likewise move freshly built conjuncts into their next owner.
-#[must_use]
-pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
+fn into_normal_form_items(on_expr: Expression, func_name: &str) -> Vec<Expression> {
+    // Fast path: non-matching top-level node needs no scratch stack.
+    match &on_expr {
+        Expression::ScalarFunction(function) if function.func_name.lowercase() == func_name => {}
+        _ => return vec![on_expr],
+    }
     let mut pending = vec![on_expr];
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(2);
     while let Some(on_expr) = pending.pop() {
         match on_expr {
-            Expression::ScalarFunction(function) if function.func_name.lowercase() == "and" => {
+            Expression::ScalarFunction(function) if function.func_name.lowercase() == func_name => {
                 // The stack visits children in Go's left-to-right order.
                 pending.extend(function.args.into_iter().rev());
             }
@@ -76,6 +85,17 @@ pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
         }
     }
     items
+}
+
+#[must_use]
+pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
+    into_normal_form_items(on_expr, "and")
+}
+
+/// Owned counterpart of [`split_dnf_items`]: moves conjuncts instead of cloning.
+#[must_use]
+pub fn into_dnf_items(on_expr: Expression) -> Vec<Expression> {
+    into_normal_form_items(on_expr, "or")
 }
 
 /// Go `SplitDNFItems` (`expression.go:945`): the disjuncts of `on_expr`.
@@ -183,7 +203,7 @@ pub fn expr_from_schema(expr: &Expression, schema: &Schema) -> bool {
 /// callers below hold shared references, so they pay one clone. The code is
 /// structural and context-free, so the clone changes nothing observable.
 fn hash_code_of(expr: &Expression) -> Vec<u8> {
-    expr.clone().hash_code().to_vec()
+    expr.hash_code_bytes()
 }
 
 /// Go `extractFiltersFromDNF` (`util.go:1222`): lifts out the conjuncts that

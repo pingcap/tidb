@@ -227,18 +227,26 @@ pub fn reload_cluster_catalog<S: MetaSnapshot>(
     current: &SessionExtendedInfoSchema,
     row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>,
 ) -> Result<ReloadedCatalog, ClusterCatalogError> {
-    reload_catalog(snapshot, current, row_ids, false)
+    reload_catalog(snapshot, current, row_ids, None)
 }
 
 /// Go `Loader.LoadWithTS` after `NewLoaderForCrossKS`.
+/// `legacy_next_gen` is the loader's `legacyNextGen`, read from the first
+/// loaded snapshot.
 pub fn reload_cross_ks_catalog<S: MetaSnapshot>(
     snapshot: &mut S,
     current: &SessionExtendedInfoSchema,
+    legacy_next_gen: &std::sync::OnceLock<bool>,
 ) -> Result<ReloadedCatalog, ClusterCatalogError> {
-    reload_catalog(snapshot, current, None, true)
+    reload_catalog(snapshot, current, None, Some(legacy_next_gen))
 }
 
-fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedInfoSchema, row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>, cross_ks: bool) -> Result<ReloadedCatalog, ClusterCatalogError> {
+fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedInfoSchema, row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>, legacy_next_gen: Option<&std::sync::OnceLock<bool>>) -> Result<ReloadedCatalog, ClusterCatalogError> {
+    let cross_ks = legacy_next_gen.is_some();
+    let is_legacy_next_gen = match legacy_next_gen {
+        Some(cell) => crate::cross_ks::init_legacy_next_gen(snapshot, cell)?,
+        None => false,
+    };
     let needed = get_schema_version_with_non_empty_diff(snapshot)?;
     let loaded = current.schema_meta_version();
     if needed == loaded {
@@ -256,7 +264,7 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
             to: needed,
         }
     } else {
-        match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks)? {
+        match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen)? {
             Ok(applied) => return Ok(applied),
             Err(reason) => reason,
         }
@@ -295,6 +303,7 @@ fn apply_diff_range<S: MetaSnapshot>(
     needed: i64,
     row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>,
     cross_ks: bool,
+    is_legacy_next_gen: bool,
 ) -> Result<Result<ReloadedCatalog, FullReloadReason>, ClusterCatalogError> {
     // Go `InitWithOldInfoSchema`: the diffs apply to a copy over the
     // current version's `DBInfo` pointers.
@@ -347,7 +356,7 @@ fn apply_diff_range<S: MetaSnapshot>(
             catalog.record_empty_schema_version(version);
             continue;
         };
-        if crate::cross_ks::skip_loading_diff(cross_ks, &diff) {
+        if crate::cross_ks::skip_loading_diff(snapshot, current, cross_ks, is_legacy_next_gen, &diff)? {
             catalog.set_schema_meta_version(version);
             continue;
         }
@@ -467,7 +476,11 @@ fn apply_schema_diff<S: MetaSnapshot>(
             }
             Ok(Ok(ids))
         }
-        ActionType::ACTION_RECOVER_SCHEMA => recover_schema(snapshot, catalog, diff),
+        // Go `ApplyDiff`: `refreshMaskingPoliciesForTableIDs` first.
+        ActionType::ACTION_RECOVER_SCHEMA => {
+            catalog.reset_masking_policy_cache();
+            recover_schema(snapshot, catalog, diff)
+        }
         ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE => modify_schema(
             snapshot,
             catalog,
@@ -485,6 +498,17 @@ fn apply_schema_diff<S: MetaSnapshot>(
             diff.schema_id,
             |loaded, fresh| {
                 loaded.placement_policy_ref = fresh.placement_policy_ref;
+            },
+        ),
+        // Go `applyModifySchemaReadOnly` (bf712cf67f6): the database read
+        // back from meta lends the cached one its flag.
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => modify_schema(
+            snapshot,
+            catalog,
+            version,
+            diff.schema_id,
+            |loaded, fresh| {
+                loaded.read_only = fresh.read_only;
             },
         ),
         // Go `applyCreateOrAlterResourceGroup` (`builder_misc.go:74-86`):
@@ -772,8 +796,8 @@ fn table_ids<S: MetaSnapshot>(
 /// The catalog rebuilds table maps when a database changes.
 ///
 /// The IDs answered are Go's `tblIDs`: the dropped table's (`applyDropTable`,
-/// only when it was loaded) then the created table's (`applyCreateTable`,
-/// except for a truncated partition, `builder.go:836-838`).
+/// only when it was loaded and is not the created one) then the created
+/// table's (`applyCreateTable`, except for a truncated partition).
 fn apply_table_update<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &mut SessionExtendedInfoSchema,
@@ -799,7 +823,10 @@ fn apply_table_update<S: MetaSnapshot>(
             diff.schema_id
         };
         match drop_table(catalog, version, drop_from, old_table_id)? {
-            Ok(dropped) => ids.extend(dropped),
+            // Go `dropTableForUpdate`: "Update tblIDs only when oldTableID !=
+            // newTableID because applyCreateTable() also updates tblIDs."
+            Ok(dropped) if old_table_id != new_table_id => ids.extend(dropped),
+            Ok(_) => {}
             Err(reason) => return Ok(Err(reason)),
         }
     }
@@ -820,12 +847,8 @@ fn apply_table_update<S: MetaSnapshot>(
             Err(reason) => return Ok(Err(reason)),
         }
     }
-    // Go applyTableUpdateV2 intentionally has no masking-policy reset.
-    if !catalog.uses_infoschema_v2()
-        && tidb_infoschema::masking_policy::need_refresh_masking_policies_for_table_diff(
-            diff.action_type,
-        )
-    {
+    // Go `applyTableUpdate` and `applyTableUpdateV2`.
+    if tidb_infoschema::masking_policy::need_refresh_masking_policies_for_table_diff(diff) {
         catalog.reset_masking_policy_cache();
     }
     Ok(Ok(ids))
@@ -1027,6 +1050,10 @@ fn refresh_meta<S: MetaSnapshot>(
         let present = catalog.schema_by_id(schema_id).is_some();
         if present {
             catalog.edit_schema_by_id(schema_id, |loaded| {
+                // Go (bf712cf67f6): `needsReadOnlyUpdate`.
+                if loaded.read_only != fresh.read_only {
+                    loaded.read_only = fresh.read_only;
+                }
                 if loaded.charset != fresh.charset || loaded.collate != fresh.collate {
                     loaded.charset = fresh.charset;
                     loaded.collate = fresh.collate;

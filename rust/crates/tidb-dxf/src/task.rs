@@ -245,6 +245,13 @@ pub struct ExtraParams {
     /// disk full.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pause_on_kv_disk_full: bool,
+    /// Go `NonPreemptible` (9439cca2440): running subtasks of this task on
+    /// eligible live nodes are neither canceled for higher-ranking tasks nor
+    /// moved by the balancer due to slot pressure. When a higher-ranking task
+    /// needs slots on the node, the task executor finishes its current
+    /// subtask and exits to release slots.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub non_preemptible: bool,
     /// The max slots when running subtasks of this task in `target_steps`.
     ///
     /// Normally 0, meaning `required_slots` is used. If set, the effective

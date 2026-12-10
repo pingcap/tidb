@@ -37,6 +37,7 @@ fn show_create(tk: &mut Session, table: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_log_pre_split_options() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // Go `atomic.StoreUint32(&ddl.EnableSplitTableRegion, 1)`.
     tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
     let (stack, _users, mut tk) = mview_test_kit();
@@ -77,6 +78,7 @@ fn purge_check(tk: &mut Session, mlog_id: i64, columns: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_log_purge_info_next_unix_seconds_uses_utc() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     let mlog_id = |stack: &UnistoreClusterStack, base: &str| latest_table(stack, &format!("$mlog${base}")).id;
     must_exec_all(&mut tk, &[
@@ -125,6 +127,7 @@ fn test_create_materialized_view_log_purge_info_next_unix_seconds_uses_utc() {
 
 #[test]
 fn test_create_materialized_view_log_purge_info_failure_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t (a int not null, b int not null)"]);
     let _missing = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists", "return(true)");
@@ -160,6 +163,7 @@ fn pause_second_log_rollback_attempt() -> (Latch, Latch, Arc<std::sync::atomic::
 
 #[test]
 fn test_create_materialized_view_log_rollback_purge_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_create_mlog_rollback_atomic (a int not null, b int not null)"]);
     let db_id = stack.factory.catalog.get_latest().schema_by_name("test").unwrap().read().id;
@@ -187,6 +191,7 @@ fn test_create_materialized_view_log_rollback_purge_info_failure_rolls_back_meta
 
 #[test]
 fn test_create_materialized_view_log_rollback_update_schema_version_failure_retries() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_create_mlog_rollback_retry (a int not null, b int not null)"]);
     let db_id = stack.factory.catalog.get_latest().schema_by_name("test").unwrap().read().id;
@@ -236,6 +241,7 @@ fn test_create_materialized_view_log_rollback_update_schema_version_failure_retr
 
 #[test]
 fn test_create_materialized_view_log_privilege() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_create_mlog_priv (a int)"]);
     let names = ["u_create_mlog_no_create", "u_create_mlog_no_select", "u_create_mlog_table_create", "u_create_mlog_ok"];
@@ -279,6 +285,7 @@ fn test_create_materialized_view_log_privilege() {
 
 #[test]
 fn test_create_materialized_view_and_log() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "set div_precision_increment = 9",
@@ -325,6 +332,7 @@ fn test_create_materialized_view_and_log() {
 
 #[test]
 fn test_create_materialized_view_log_if_not_exists_with_ddl_checker() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // Go's `mockstore.WithDDLChecker()` re-checks each DDL's schema; the
     // statements and answers are what this port compares.
     let (_stack, _users, mut tk) = mview_test_kit();

@@ -71,6 +71,11 @@ use crate::DriverError;
 pub struct PreparedStatement {
     pub id: u32,
     pub original_sql: String,
+    /// Go `PlanCacheStmt.NormalizedSQL`: computed once at `PREPARE` so
+    /// `EXECUTE` does not re-normalize the prepared SQL text.
+    pub normalized_sql: String,
+    /// Go `PlanCacheStmt.SQLDigest`: computed once at `PREPARE`.
+    pub sql_digest: tidb_parser::Digest,
     pub database: String,
     /// The statement text to run, with every unaliased marker-bearing select
     /// field already carrying its Go column name (see [`alias_marker_fields`]).
@@ -561,11 +566,14 @@ pub trait PrepareExec: super::CompilerSession {
         // Go `PrepareExec`'s `vars.AddPreparedStmt`.
         self.session_vars_mut().add_prepared_stmt().map_err(DriverError::from)?;
         let database = self.session_vars().current_db.clone();
+        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&original_sql);
         self.prepared_statements_mut().insert(
             name.to_owned(),
             PreparedStatement {
                 id,
                 original_sql,
+                normalized_sql,
+                sql_digest,
                 database,
                 sql,
                 statement,

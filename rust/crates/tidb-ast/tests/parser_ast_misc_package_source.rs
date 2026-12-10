@@ -1282,6 +1282,7 @@ fn redact_url() {
         ("s3://bucket/file?external-id=tenant-123&role-arn=role&profile=default", "s3://bucket/file?external-id=tenant-123&profile=default&role-arn=role"),
         ("ks3://bucket/file?access-key=123", "ks3://bucket/file?access-key=xxxxxx"),
         ("ks3://bucket/file?secret-access-key=123", "ks3://bucket/file?secret-access-key=xxxxxx"),
+        ("tos://bucket/file?region=cn-beijing&session-token=fake", "tos://bucket/file?region=cn-beijing&session-token=xxxxxx"),
         ("oss://bucket/file?access-key=123", "oss://bucket/file?access-key=xxxxxx"),
         ("oss://bucket/file?secret-access-key=123", "oss://bucket/file?secret-access-key=xxxxxx"),
         ("s3://bucket/file?access_key=123", "s3://bucket/file?access_key=xxxxxx"),

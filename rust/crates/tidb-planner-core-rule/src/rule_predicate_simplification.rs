@@ -249,6 +249,17 @@ fn update_in(
     }
 }
 
+/// Go `iCol.Equals(jCol)` over `FindPredicateType`'s columns: structural
+/// `Column.Equals` (including the lazily initialized coercibility), and a
+/// nil column equals only nil.
+fn columns_equal(left: Option<&Column>, right: Option<&Column>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.equals(right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn merge_in_and_not_equal(
     ctx: &RuleContext<'_>,
     mut predicates: Vec<Expression>,
@@ -261,9 +272,7 @@ fn merge_in_and_not_equal(
         for right in left + 1..predicates.len() {
             let (left_column, left_type) = predicate_type(ctx, &predicates[left]);
             let (right_column, right_type) = predicate_type(ctx, &predicates[right]);
-            if left_column.map(|column| column.unique_id)
-                != right_column.map(|column| column.unique_id)
-            {
+            if !columns_equal(left_column, right_column) {
                 continue;
             }
             let (in_offset, ne_offset) = match (left_type, right_type) {
@@ -392,7 +401,7 @@ fn is_unsatisfiable(ctx: &RuleContext<'_>, left: &Expression, right: &Expression
     let (Some(left_column), Some(right_column)) = (left_column, right_column) else {
         return false;
     };
-    if left_column.unique_id != right_column.unique_id {
+    if !left_column.equals(right_column) {
         return false;
     }
     if is_null_in_contradiction(ctx, left, left_type, right, right_type) {

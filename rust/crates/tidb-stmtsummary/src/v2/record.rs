@@ -577,7 +577,7 @@ impl StmtRecord {
     pub fn add(&mut self, info: &StmtExecInfo) {
         self.is_internal = self.is_internal && info.is_internal;
         // Add user to auth users set.
-        if !info.user.is_empty() {
+        if !info.user.is_empty() && !self.auth_users.contains(&info.user) {
             self.auth_users.insert(info.user.clone());
         }
         self.exec_count += 1;
@@ -799,7 +799,7 @@ impl StmtRecord {
         // Networks.
         self.network.add(info.tikv_exec_details.as_ref());
         // RU.
-        self.ru.add(info.ru_detail.as_deref(), info.total_ru_v2);
+        self.ru.add(info.ru_detail.as_deref());
 
         self.storage_kv = info.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         self.storage_mpp = info.stmt_ctx.is_tiflash.load(Ordering::SeqCst);
@@ -1339,8 +1339,6 @@ impl StmtRecord {
         map.serialize_entry("max_rru", &self.ru.max_rru)?;
         map.serialize_entry("max_wru", &self.ru.max_wru)?;
         map.serialize_entry("max_ru_wait_duration", &nanos(self.ru.max_ru_wait_duration))?;
-        map.serialize_entry("sum_ruv2", &self.ru.sum_ru_v2)?;
-        map.serialize_entry("max_ruv2", &self.ru.max_ru_v2)?;
         map.serialize_entry(
             "plan_cache_unqualified_count",
             &self.plan_cache_unqualified_count,
@@ -1544,7 +1542,6 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo {
             3.4,
             Duration::from_millis(2),
         ))),
-        total_ru_v2: 12345.0,
         cpu_usages: CpuUsages {
             tidb_cpu_time: 20,
             tikv_cpu_time: 10000,
@@ -1630,8 +1627,6 @@ mod tests {
         assert!((record1.ru.sum_wru - ru.write_ru()).abs() < f64::EPSILON);
         assert_eq!(record1.ru.max_ru_wait_duration, ru.ru_wait_duration());
         assert_eq!(record1.ru.sum_ru_wait_duration, ru.ru_wait_duration());
-        assert!((record1.ru.max_ru_v2 - info.total_ru_v2).abs() < f64::EPSILON);
-        assert!((record1.ru.sum_ru_v2 - info.total_ru_v2).abs() < f64::EPSILON);
         assert_eq!(record1.sum_tidb_cpu, info.cpu_usages.tidb_cpu_time);
         assert_eq!(record1.sum_tikv_cpu, info.cpu_usages.tikv_cpu_time);
         assert_eq!(record1.ia_exec_count, 1);
@@ -1650,7 +1645,6 @@ mod tests {
         assert!((record2.ru.sum_rru - ru.read_ru() * 2.0).abs() < f64::EPSILON);
         assert!((record2.ru.sum_wru - ru.write_ru() * 2.0).abs() < f64::EPSILON);
         assert_eq!(record2.ru.sum_ru_wait_duration, ru.ru_wait_duration() * 2);
-        assert!((record2.ru.sum_ru_v2 - info.total_ru_v2 * 2.0).abs() < f64::EPSILON);
         assert_eq!(record2.sum_tidb_cpu, info.cpu_usages.tidb_cpu_time * 2);
         assert_eq!(record2.sum_tikv_cpu, info.cpu_usages.tikv_cpu_time * 2);
         assert_eq!(record2.ia_exec_count, 2);

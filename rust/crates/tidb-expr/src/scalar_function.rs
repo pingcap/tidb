@@ -271,7 +271,7 @@ fn append_canonical_args_reversed(output: &mut Vec<u8>, args: &[Vec<u8>]) {
 /// `from_binary` errors where the root-side one would warn.
 pub fn into_coprocessor_form(expr: &mut Expression) {
     if let Expression::ScalarFunction(function) = expr {
-        function.cannot_convert_string_as_warning = false;
+        if let Some(extra) = function.extra.get_mut() { extra.cannot_convert_string_as_warning = false; }
         function.args.iter_mut().for_each(into_coprocessor_form);
     }
 }
@@ -286,10 +286,112 @@ impl std::fmt::Debug for RandGenerator {
     }
 }
 
+/// Cold metadata and per-signature caches behind `ScalarFunction`.
+/// Kept lazily out-of-line so common expressions (`=`, `<`, `AND`, `OR`, `IN`)
+/// stay compact and never allocate or clone unused cache slots.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScalarFunctionExtra {
+    pub(super) in_cache: Option<std::sync::Arc<crate::builtin_other::InHashSet>>,
+    pub(super) rand_rng: Option<RandGenerator>,
+    pub(super) grouping_metadata: Option<GroupingMetadata>,
+    pub(super) cannot_convert_string_as_warning: bool,
+    pub(super) json_sum_crc32_type: Option<FieldType>,
+    pub(super) gl_signature: Option<crate::builtin_ext::GlSignature>,
+    pub(super) fts_modifier: tidb_ast::MatchModifier,
+    pub(super) in_string_hash_set: Option<std::collections::HashSet<Vec<u8>>>,
+    pub(super) in_string_non_const_args: Vec<usize>,
+    pub(super) in_string_has_null: bool,
+    pub(super) json_schema_cache: crate::builtin_ext::JsonSchemaCache,
+    pub(super) json_path_cache:
+        crate::builtin_ext::BuiltinFuncCache<Option<Vec<tidb_datatype::JSONPathExpression>>>,
+    pub(super) find_in_set_cache:
+        crate::builtin_ext::BuiltinFuncCache<crate::builtin_ext::FindInSetLookup>,
+    pub(super) regexp_cache: crate::builtin_ext::BuiltinFuncCache<crate::regexp::RegexpMemorizedSig>,
+    pub(super) regexp_like_cache: crate::builtin_ext::BuiltinFuncCache<
+        crate::regexp::RegexpMemorizedSig<tidb_go_regexp::RegexpPredicate>,
+    >,
+    pub(super) regexp_replace_instruction_cache:
+        crate::builtin_ext::BuiltinFuncCache<Vec<crate::builtin_ext::regexp::ReplacementPart>>,
+    pub(super) like_pattern_cache:
+        crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledLikePattern>,
+    pub(super) ilike_pattern_cache:
+        crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledIlikePattern>,
+}
+
+impl ScalarFunctionExtra {
+    fn has_persistent_state(&self) -> bool {
+        self.in_cache.is_some()
+            || self.rand_rng.is_some()
+            || self.grouping_metadata.is_some()
+            || self.cannot_convert_string_as_warning
+            || self.json_sum_crc32_type.is_some()
+            || self.gl_signature.is_some()
+            || self.fts_modifier != Default::default()
+            || self.in_string_hash_set.is_some()
+            || !self.in_string_non_const_args.is_empty()
+            || self.in_string_has_null
+    }
+
+    fn invalidate_cached_arguments(&mut self) {
+        self.in_cache = None;
+        self.in_string_hash_set = None;
+        self.in_string_non_const_args.clear();
+        self.in_string_has_null = false;
+        self.json_schema_cache = Default::default();
+        self.json_path_cache = Default::default();
+        self.find_in_set_cache = Default::default();
+        self.regexp_cache = Default::default();
+        self.regexp_like_cache = Default::default();
+        self.regexp_replace_instruction_cache = Default::default();
+        self.like_pattern_cache = Default::default();
+        self.ilike_pattern_cache = Default::default();
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LazyScalarFunctionExtra(std::sync::OnceLock<Box<ScalarFunctionExtra>>);
+
+impl LazyScalarFunctionExtra {
+    #[inline]
+    pub(super) fn get(&self) -> Option<&ScalarFunctionExtra> {
+        self.0.get().map(|b| b.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn get_or_init(&self) -> &ScalarFunctionExtra {
+        self.0.get_or_init(|| Box::new(ScalarFunctionExtra::default()))
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self) -> Option<&mut ScalarFunctionExtra> {
+        self.0.get_mut().map(|b| b.as_mut())
+    }
+
+    #[inline]
+    pub(super) fn get_mut_or_init(&mut self) -> &mut ScalarFunctionExtra {
+        if self.0.get().is_none() {
+            let _ = self.0.set(Box::new(ScalarFunctionExtra::default()));
+        }
+        self.0.get_mut().expect("just initialized")
+    }
+}
+
+impl Clone for LazyScalarFunctionExtra {
+    fn clone(&self) -> Self {
+        match self.0.get() {
+            Some(extra) if extra.has_persistent_state() => {
+                let lock = std::sync::OnceLock::new();
+                let _ = lock.set(Box::new((**extra).clone()));
+                Self(lock)
+            }
+            _ => Self(std::sync::OnceLock::new()),
+        }
+    }
+}
+
 /// Go `ScalarFunction`: the application of a built-in function to arguments.
 #[derive(Clone, Debug)]
 pub struct ScalarFunction {
-    in_cache: Option<std::sync::Arc<crate::builtin_other::InHashSet>>,
     /// Go `FuncName` (an `ast.CIStr`): the function's name.
     pub func_name: CiString,
     /// Go `RetType` (a `*types.FieldType`; `None` mirrors a nil pointer).
@@ -299,57 +401,14 @@ pub struct ScalarFunction {
     /// Go `Function`: the builtin signature a function class's `getFunction`
     /// or `getSignatureByPB` returned. Every node has one.
     pb_builtin: PbBuiltin,
-    /// Go `builtinRandSig.mysqlRng`; Clone shares its generator.
-    rand_rng: Option<RandGenerator>,
     /// Lazily-filled `HashCode` cache (Go `hashcode`).
     hashcode: Vec<u8>,
-    /// Go `BuiltinGroupingImplSig` metadata installed by `SetMetadata`.
-    ///
-    /// Grouping is built through `NewFunctionWithInit`, so carrying the
-    /// validated metadata on the node is what lets clones and substitution
-    /// preserve the function's grouping-id semantics and hash identity.
-    grouping_metadata: Option<GroupingMetadata>,
-    /// Go `builtinInternalFromBinarySig.cannotConvertStringAsWarning`: the
-    /// `from_binary` an explicit CAST builds warns where an implicit one
-    /// errors. The protobuf signature has no field for it, so a copy pushed
-    /// to the coprocessor errors either way.
-    cannot_convert_string_as_warning: bool,
-    /// Go `builtinJSONSumCRC32Sig.tp`: the `ARRAY` type `JSON_SUM_CRC32`
-    /// converts each element to, distinct from its `BIGINT` result type.
-    json_sum_crc32_type: Option<FieldType>,
-    /// Go `builtinGreatest*Sig` / `builtinLeast*Sig`: the signature
-    /// `resolveType4Extremum` chose from the arguments before
-    /// `newBaseBuiltinFuncWithTp` cast them (a compare-as-time call's
-    /// `cmpAsDate` survives its arguments' cast to strings).
-    gl_signature: Option<crate::builtin_ext::GlSignature>,
-    /// Go `builtinFtsMysqlMatchAgainstSig.modifier`, which the protobuf
-    /// signature has no field for: a copy read back from the wire searches
-    /// in natural-language mode.
-    fts_modifier: tidb_ast::MatchModifier,
     /// The fields of the Go signature struct `getFunction` built.
     sig: crate::builtin::SigFields,
-
     /// Go embedded collation state (via the `Function`'s `collationInfo`).
     pub collation: CollationInfo,
-    /// Go `builtinInStringSig.hashSet`, prepared after collation derivation.
-    /// Only strict string/byte literals enter it; every other argument keeps
-    /// the ordinary evaluation path so casts, warnings and errors are not
-    /// skipped.
-    in_string_hash_set: Option<std::collections::HashSet<Vec<u8>>>,
-    in_string_non_const_args: Vec<usize>,
-    in_string_has_null: bool,
-    json_schema_cache: crate::builtin_ext::JsonSchemaCache,
-    json_path_cache:
-        crate::builtin_ext::BuiltinFuncCache<Option<Vec<tidb_datatype::JSONPathExpression>>>,
-    find_in_set_cache: crate::builtin_ext::BuiltinFuncCache<crate::builtin_ext::FindInSetLookup>,
-    regexp_cache: crate::builtin_ext::BuiltinFuncCache<crate::regexp::RegexpMemorizedSig>,
-    regexp_like_cache: crate::builtin_ext::BuiltinFuncCache<
-        crate::regexp::RegexpMemorizedSig<tidb_go_regexp::RegexpPredicate>,
-    >,
-    regexp_replace_instruction_cache:
-        crate::builtin_ext::BuiltinFuncCache<Vec<crate::builtin_ext::regexp::ReplacementPart>>,
-    like_pattern_cache: crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledLikePattern>,
-    ilike_pattern_cache: crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledIlikePattern>,
+    /// Lazily-allocated cold metadata and per-signature caches.
+    pub(super) extra: LazyScalarFunctionExtra,
 }
 
 fn arithmetic_symbol(op: tidb_ast::BinaryOp) -> Option<&'static str> {
@@ -583,7 +642,7 @@ impl ScalarFunction {
 
     /// Go `builtinInternalFromBinarySig.cannotConvertStringAsWarning`.
     pub(crate) fn set_cannot_convert_string_as_warning(&mut self, warning: bool) {
-        self.cannot_convert_string_as_warning = warning;
+        if warning || self.extra.get().is_some() { self.extra.get_mut_or_init().cannot_convert_string_as_warning = warning; }
     }
 
     /// Go `BuildJSONSumCrc32FunctionWithCheck`'s node: a `BIGINT` result over
@@ -596,13 +655,14 @@ impl ScalarFunction {
         // Go `builtinJSONSumCRC32Sig.evalInt`, which reads the signature's `tp`.
         let f = f.evaluated_by(Kernel::Method(|function, values, _| {
             let array_type = function
-                .json_sum_crc32_type
-                .as_ref()
+                .extra
+                .get()
+                .and_then(|e| e.json_sum_crc32_type.as_ref())
                 .expect("a json_sum_crc32 node carries its ARRAY type");
             crate::cast::eval_json_sum_crc32(values[0].clone(), array_type)
         }));
         let mut function = Self::from_builtin_func(CiString::new("json_sum_crc32"), ret_type, f);
-        function.json_sum_crc32_type = Some(array_type);
+        function.extra.get_mut_or_init().json_sum_crc32_type = Some(array_type);
         function
     }
 
@@ -635,7 +695,7 @@ impl ScalarFunction {
             f.collation,
             f.sig,
         );
-        function.in_cache = f.in_cache;
+        if f.in_cache.is_some() { function.extra.get_mut_or_init().in_cache = f.in_cache; }
         function
     }
 
@@ -648,35 +708,21 @@ impl ScalarFunction {
         collation: CollationInfo,
         sig: crate::builtin::SigFields,
     ) -> Self {
+        let mut extra = LazyScalarFunctionExtra::default();
+        if let crate::builtin::SigFields::Rand { seed } = sig {
+            extra.get_mut_or_init().rand_rng = Some(RandGenerator(std::sync::Arc::new(
+                crate::MysqlRng::new_with_seed(seed),
+            )));
+        }
         Self {
             func_name,
             ret_type: Some(ret_type),
             args,
             pb_builtin,
-            in_cache: None,
-            rand_rng: match sig {
-                crate::builtin::SigFields::Rand { seed } => Some(RandGenerator(std::sync::Arc::new(crate::MysqlRng::new_with_seed(seed)))),
-                _ => None,
-            },
             hashcode: Vec::new(),
-            grouping_metadata: None,
-            cannot_convert_string_as_warning: false,
-            json_sum_crc32_type: None,
-            gl_signature: None,
-            fts_modifier: Default::default(),
             sig,
             collation,
-            in_string_hash_set: None,
-            in_string_non_const_args: Vec::new(),
-            in_string_has_null: false,
-            json_schema_cache: Default::default(),
-            json_path_cache: Default::default(),
-            find_in_set_cache: Default::default(),
-            regexp_cache: Default::default(),
-            regexp_like_cache: Default::default(),
-            regexp_replace_instruction_cache: Default::default(),
-            like_pattern_cache: Default::default(),
-            ilike_pattern_cache: Default::default(),
+            extra,
         }
     }
 
@@ -771,19 +817,10 @@ impl ScalarFunction {
     /// argument-derived cache must be discarded before the rebound tree is
     /// used by ranger or executor code.
     pub fn invalidate_cached_arguments(&mut self) {
-        self.in_cache = None;
         self.hashcode.clear();
-        self.in_string_hash_set = None;
-        self.in_string_non_const_args.clear();
-        self.in_string_has_null = false;
-        self.json_schema_cache = Default::default();
-        self.json_path_cache = Default::default();
-        self.find_in_set_cache = Default::default();
-        self.regexp_cache = Default::default();
-        self.regexp_like_cache = Default::default();
-        self.regexp_replace_instruction_cache = Default::default();
-        self.like_pattern_cache = Default::default();
-        self.ilike_pattern_cache = Default::default();
+        if let Some(extra) = self.extra.get_mut() {
+            extra.invalidate_cached_arguments();
+        }
     }
 
     /// Go `BuiltinGroupingImplSig.SetMetadata`: install validated grouping
@@ -796,23 +833,26 @@ impl ScalarFunction {
         grouping_marks: Vec<BTreeSet<u64>>,
     ) -> Result<(), GroupingMetadataError> {
         self.clean_hash_code();
-        self.grouping_metadata = None;
+        if let Some(extra) = self.extra.get_mut() {
+            extra.grouping_metadata = None;
+        }
         let metadata = GroupingMetadata::new(mode, grouping_marks)?;
-        self.grouping_metadata = Some(metadata);
+        self.extra.get_mut_or_init().grouping_metadata = Some(metadata);
         Ok(())
     }
 
     /// Returns the validated grouping metadata installed on this function.
     pub fn grouping_metadata(&self) -> Result<&GroupingMetadata, GroupingMetadataError> {
-        self.grouping_metadata
-            .as_ref()
+        self.extra
+            .get()
+            .and_then(|e| e.grouping_metadata.as_ref())
             .ok_or(GroupingMetadataError::Uninitialized)
     }
 
     /// Whether this function has completed the source `SetMetadata` step.
     #[must_use]
     pub fn has_grouping_metadata(&self) -> bool {
-        self.grouping_metadata.is_some()
+        self.extra.get().is_some_and(|e| e.grouping_metadata.is_some())
     }
 
     /// Go `ScalarFunction.Decorrelate`: recursively decorrelate every
@@ -860,14 +900,8 @@ impl ScalarFunction {
         }
         self.hashcode.push(SCALAR_FUNCTION_FLAG);
         encode_compact_bytes(&mut self.hashcode, self.func_name.lowercase().as_bytes());
-        // Collect the args' hash codes first to avoid overlapping borrows.
-        let arg_codes: Vec<Vec<u8>> = self
-            .args
-            .iter_mut()
-            .map(|a| a.hash_code().to_vec())
-            .collect();
-        for code in arg_codes {
-            self.hashcode.extend_from_slice(&code);
+        for arg in &mut self.args {
+            self.hashcode.extend_from_slice(arg.hash_code());
         }
         let name = self.func_name.lowercase();
         if name == "values" {
@@ -884,8 +918,7 @@ impl ScalarFunction {
         }
         if name == "grouping" {
             let metadata = self
-                .grouping_metadata
-                .as_ref()
+                .extra.get().and_then(|e| e.grouping_metadata.as_ref())
                 .expect("grouping metadata is not initialized");
             encode_int(&mut self.hashcode, metadata.mode() as u8 as i64);
             encode_int(
@@ -905,6 +938,53 @@ impl ScalarFunction {
             }
         }
         &self.hashcode
+    }
+
+    /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
+    /// requiring `&mut self` or cloning the expression tree.
+    pub fn write_hash_code(&self, out: &mut Vec<u8>) {
+        if !self.hashcode.is_empty() {
+            out.extend_from_slice(&self.hashcode);
+            return;
+        }
+        out.push(SCALAR_FUNCTION_FLAG);
+        encode_compact_bytes(out, self.func_name.lowercase().as_bytes());
+        for arg in &self.args {
+            arg.write_hash_code(out);
+        }
+        let name = self.func_name.lowercase();
+        if name == "values" {
+            let offset = self
+                .values_offset()
+                .map_or(-1, |offset| i64::try_from(offset).unwrap_or(i64::MAX));
+            encode_int(out, offset);
+        }
+        if name == "cast" {
+            if let Some(rt) = &self.ret_type {
+                out.push(rt.eval_type() as u8);
+            }
+        }
+        if name == "grouping" {
+            let metadata = self
+                .extra
+                .get()
+                .and_then(|e| e.grouping_metadata.as_ref())
+                .expect("grouping metadata is not initialized");
+            encode_int(out, metadata.mode() as u8 as i64);
+            encode_int(
+                out,
+                i64::try_from(metadata.grouping_marks().len()).expect("grouping mark count fits"),
+            );
+            for mark in metadata.grouping_marks() {
+                encode_int(
+                    out,
+                    i64::try_from(mark.len()).expect("grouping mark size fits"),
+                );
+                for key in mark {
+                    encode_int(out, *key as i64);
+                }
+            }
+        }
     }
 
     /// Go `ScalarFunction.CanonicalHashCode` and
@@ -1244,9 +1324,10 @@ impl ScalarFunction {
                 _ => non_const_args.push(index),
             }
         }
-        self.in_string_hash_set = Some(hash_set);
-        self.in_string_non_const_args = non_const_args;
-        self.in_string_has_null = has_null;
+        let extra = self.extra.get_mut_or_init();
+        extra.in_string_hash_set = Some(hash_set);
+        extra.in_string_non_const_args = non_const_args;
+        extra.in_string_has_null = has_null;
     }
 
     /// The user-variable name a `getvar`/`setvar` call carries in its first
@@ -1269,7 +1350,7 @@ impl ScalarFunction {
         let signature = self.pb_code();
         if signature == JsonExtractSig {
             let Some(value) = crate::builtin_ext::json::json_extract_row(
-                &self.args, ctx, row, &self.json_path_cache,
+                &self.args, ctx, row, &self.extra.get_or_init().json_path_cache,
             )? else {
                 return Ok(Datum::Null);
             };
@@ -1281,7 +1362,7 @@ impl ScalarFunction {
         }
         if matches!(signature, JsonLengthSig | JsonContainsPathSig) {
             let result = if signature == JsonLengthSig {
-                crate::builtin_ext::json::json_length_row(&self.args, ctx, row, &self.json_path_cache)?
+                crate::builtin_ext::json::json_length_row(&self.args, ctx, row, &self.extra.get_or_init().json_path_cache)?
             } else {
                 crate::builtin_ext::json::json_contains_path_row(&self.args, ctx, row)?.map(usize::from)
             };
@@ -1358,7 +1439,7 @@ impl ScalarFunction {
         let matched = if case_insensitive {
             if cache_pattern && cache_escape {
                 let cached =
-                    self.ilike_pattern_cache
+                    self.extra.get_or_init().ilike_pattern_cache
                         .get_or_init_cache(ctx.context_id(), || {
                             Ok::<_, EvalError>(crate::like::CompiledIlikePattern::new(
                                 &pattern,
@@ -1378,7 +1459,7 @@ impl ScalarFunction {
         } else {
             if cache_pattern && cache_escape {
                 let cached = self
-                    .like_pattern_cache
+                    .extra.get_or_init().like_pattern_cache
                     .get_or_init_cache(ctx.context_id(), || {
                         Ok::<_, EvalError>(crate::like::CompiledLikePattern::new(
                             &pattern,
@@ -1623,8 +1704,8 @@ impl ScalarFunction {
             cache_pattern && cache_match_type,
             cache_replacement,
             self.derived_collation(),
-            &self.regexp_cache,
-            &self.regexp_replace_instruction_cache,
+            &self.extra.get_or_init().regexp_cache,
+            &self.extra.get_or_init().regexp_replace_instruction_cache,
         )
         .expect("the native regexp family is registered")
     }
@@ -1683,7 +1764,7 @@ impl ScalarFunction {
         let cache_match_type =
             self.args.len() < 3 || self.args[2].const_level() >= ConstLevel::ONLY_IN_CONTEXT;
         let matched = crate::regexp::regexp_like_with_cache(
-            &self.regexp_like_cache,
+            &self.extra.get_or_init().regexp_like_cache,
             ctx.context_id(),
             cache_pattern && cache_match_type,
             &text,
@@ -1766,7 +1847,7 @@ impl ScalarFunction {
                 "unexpected builtin signature for match_against: {signature:?}"
             )));
         }
-        self.fts_modifier = modifier;
+        self.extra.get_mut_or_init().fts_modifier = modifier;
         Ok(())
     }
 
@@ -1775,13 +1856,13 @@ impl ScalarFunction {
     #[must_use]
     pub fn fts_mysql_match_against_modifier(&self) -> Option<tidb_ast::MatchModifier> {
         (self.pb_code() == tidb_proto::tipb::ScalarFuncSig::FtsMatchExpression)
-            .then_some(self.fts_modifier)
+            .then(|| self.extra.get().map_or_else(Default::default, |e| e.fts_modifier))
     }
 
     /// The GREATEST/LEAST signature: the one chosen at construction, else
     /// the one the arguments select.
     pub(crate) fn extremum_signature(&self) -> Option<crate::builtin_ext::GlSignature> {
-        self.gl_signature
+        self.extra.get().and_then(|e| e.gl_signature)
             .or_else(|| crate::builtin_ext::GlSignature::of_signature(self.pb_code()))
             .or_else(|| crate::result_type::gl_signature(&self.args))
     }
@@ -3959,8 +4040,8 @@ use tidb_charset::Collation;
         ).unwrap().into_scalar_function().unwrap();
         function.prepare_in_string_hash_set();
 
-        assert_eq!(function.in_string_hash_set.as_ref().unwrap().len(), 2);
-        assert!(function.in_string_non_const_args.is_empty());
+        assert_eq!(function.extra.get().and_then(|e| e.in_string_hash_set.as_ref()).unwrap().len(), 2);
+        assert!(function.extra.get().map_or(true, |e| e.in_string_non_const_args.is_empty()));
         let chunk = Chunk::new_chunk_with_capacity(&[], 1);
         assert_eq!(
             function.eval(&crate::NoColumns, chunk.get_row(0)).unwrap(),
@@ -4021,7 +4102,7 @@ use tidb_charset::Collation;
         }
         let mut large = crate::new_function::new_function_base(&crate::NoColumns, "in", ft(), many).unwrap().into_scalar_function().unwrap();
         large.prepare_in_string_hash_set();
-        assert!(large.in_string_hash_set.as_ref().unwrap().capacity() >= 1000);
+        assert!(large.extra.get().and_then(|e| e.in_string_hash_set.as_ref()).unwrap().capacity() >= 1000);
     }
     /// The stock-level shape: `ge(ol_o_id, minus(d_next_o_id, 20))` over a
     /// joined chunk row -- the exact residual predicate class jTPCC's

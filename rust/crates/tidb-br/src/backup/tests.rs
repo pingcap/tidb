@@ -837,3 +837,27 @@ fn timeout_recv() {
         start.elapsed()
     );
 }
+
+/// Go `TestSkipUnsupportedDDLJob`'s job types (Go master dae13f380e6): the
+/// placement, attribute and AFFINITY_POLICY jobs are skipped, the balance
+/// policy being stored only in PD; ALTER TABLE ... AFFINITY is kept.
+#[test]
+fn skip_unsupported_ddl_job_types() {
+    use tidb_model::ActionType as A;
+    let skipped = |type_| {
+        let mut job = tidb_model::Job::default();
+        job.type_ = type_;
+        super::client::skip_unsupported_ddl_job(&job)
+    };
+    for action in [
+        A::ACTION_CREATE_PLACEMENT_POLICY,
+        A::ACTION_ALTER_TABLE_ATTRIBUTES,
+        A::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
+        A::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+    ] {
+        assert!(skipped(action), "{action}");
+    }
+    for action in [A::ACTION_ALTER_TABLE_AFFINITY, A::ACTION_CREATE_TABLE, A::ACTION_TRUNCATE_TABLE] {
+        assert!(!skipped(action), "{action}");
+    }
+}

@@ -161,7 +161,7 @@ impl BaseScheduler {
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
         let mut fields = vec![Field::new("task-id", Value::I64(task.base.id)), str_field("task-key", task.base.key.clone())];
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             fields.push(str_field("server-id", param.server_id.clone()));
         }
         let logger = tidb_logutil::err_verbose_logger().with_fields(&fields);
@@ -479,11 +479,17 @@ impl BaseScheduler {
             "on reverting state",
             &[str_field("state", task.base.state.to_string()), str_field("step", step_2_str(&task.base.tp, task.base.step))],
         );
+        // Go master f964de317be: batched step publication can leave paused
+        // subtasks beyond task.Step. Drain the whole task before deciding
+        // whether reversion is complete.
+        self.task_mgr().cancel_paused_subtasks(&self.ctx, task.base.id).map_err(storage)?;
         let cnt_by_states = self.task_mgr().get_subtask_cnt_group_by_states(&self.ctx, task.base.id, task.base.step).map_err(|err| {
             self.logger.warn("check task failed", &[str_field("error", err.to_string())]);
             storage(err)
         })?;
-        let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING) + cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING);
+        let runnable_subtask_cnt = cnt(&cnt_by_states, &SUBTASK_STATE_PENDING)
+            + cnt(&cnt_by_states, &SUBTASK_STATE_RUNNING)
+            + cnt(&cnt_by_states, &SUBTASK_STATE_PAUSED);
         if runnable_subtask_cnt == 0 {
             self.ext().on_done(&self.ctx, self, &mut task)?;
             self.task_mgr().reverted_task(&self.ctx, task.base.id).map_err(storage)?;
@@ -676,20 +682,19 @@ impl BaseScheduler {
 
         let nodes = self.param.node_mgr.get_nodes();
         let node_ids = filter_by_scope(&nodes, &task.base.target_scope);
-        let mut eligible_nodes = get_eligible_nodes(&self.ctx, self.ext().as_ref(), &task, node_ids)?;
-        if task.base.max_node_count > 0 && eligible_nodes.len() > task.base.max_node_count as usize {
-            // OnNextSubtasksBatch may use len(eligibleNodes) as a hint to
-            // calculate the number of subtasks, so we need to do this before
-            // filtering nodes by available slots in scheduleSubtask.
-            eligible_nodes.truncate(task.base.max_node_count as usize);
+        let eligible_nodes = get_eligible_nodes(&self.ctx, self.ext().as_ref(), &task, node_ids)?;
+        // Limit the planning hint without restricting the nodes available for placement.
+        let mut node_cnt = eligible_nodes.len();
+        if task.base.max_node_count > 0 {
+            node_cnt = node_cnt.min(task.base.max_node_count as usize);
         }
 
-        self.logger.info("eligible instances", &[Field::new("num", Value::I64(eligible_nodes.len() as i64))]);
-        if eligible_nodes.is_empty() {
+        self.logger.info("eligible instances", &[Field::new("num", Value::I64(node_cnt as i64))]);
+        if node_cnt == 0 {
             return Err(plain("no available TiDB node to dispatch subtasks"));
         }
 
-        let metas = match self.ext().on_next_subtasks_batch(&self.ctx, self, &mut task, &eligible_nodes, next_step) {
+        let metas = match self.ext().on_next_subtasks_batch(&self.ctx, self, &mut task, node_cnt, next_step) {
             Ok(metas) => metas,
             Err(err) => {
                 self.logger.warn("generate part of subtasks failed", &[str_field("error", err.to_string())]);
@@ -725,14 +730,28 @@ impl BaseScheduler {
             ],
         );
 
+        let size: u64 = metas.iter().map(|meta| meta.len() as u64).sum();
+        // as other fields and generated key and index KV takes space too, we limit
+        // the size of subtasks to 80% of the transaction limit.
+        let limit = ((tidb_kv::txn_total_size_limit() as f64 * 0.8) as u64).max(1);
+        let in_batch = size >= limit;
+
         // the scheduled node of the subtask might not be optimal, as we run all
         // scheduler in parallel, and update might be called too many times when
         // multiple tasks are switching to next step.
         // balancer will assign the subtasks to the right instance according to
         // the system load of all nodes.
         self.param.slot_mgr.update(&self.ctx, &self.param.node_mgr, self.task_mgr()).map_err(storage)?;
-        let adjusted_eligible_nodes = self.param.slot_mgr.adjust_eligible_nodes(eligible_nodes, task.base.required_slots);
-        let mut size: u64 = 0;
+        // Prefer nodes with enough slots, falling back to all eligible nodes if none qualify.
+        // Then limit the number of execution nodes to MaxNodeCount.
+        let mut adjusted_eligible_nodes = self.param.slot_mgr.adjust_eligible_nodes(eligible_nodes, task.base.required_slots);
+        if in_batch {
+            adjusted_eligible_nodes =
+                self.keep_existing_step_nodes(task.base.id, subtask_step, eligible_nodes, adjusted_eligible_nodes)?;
+        }
+        if task.base.max_node_count > 0 && adjusted_eligible_nodes.len() > task.base.max_node_count as usize {
+            adjusted_eligible_nodes.truncate(task.base.max_node_count as usize);
+        }
         let mut sub_tasks = Vec::with_capacity(metas.len());
         for (i, meta) in metas.into_iter().enumerate() {
             // our schedule target is to maximize the resource usage of all nodes while
@@ -744,7 +763,6 @@ impl BaseScheduler {
             let pos = i % adjusted_eligible_nodes.len();
             let instance_id = adjusted_eligible_nodes[pos].clone();
             self.logger.debug("create subtasks", &[str_field("instanceID", instance_id.clone())]);
-            size += meta.len() as u64;
             sub_tasks.push(Subtask::new(
                 subtask_step,
                 task.base.id,
@@ -757,10 +775,6 @@ impl BaseScheduler {
         }
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/cancelBeforeUpdateTask", &mut { task.base.id });
 
-        // as other fields and generated key and index KV takes space too, we limit
-        // the size of subtasks to 80% of the transaction limit.
-        let limit = ((tidb_kv::txn_total_size_limit() as f64 * 0.8) as u64).max(1);
-        let in_batch = size >= limit;
         if in_batch {
             // On default, transaction size limit is controlled by tidb_mem_quota_query
             // which is 1G on default, so it's unlikely to reach this limit, but in
@@ -784,6 +798,34 @@ impl BaseScheduler {
             }
         })
         .map_err(retry_error)
+    }
+
+    /// Go `keepExistingStepNodes` (e04f0af14ed): preserves still-eligible
+    /// nodes that already hold partially inserted subtasks for (taskID, step)
+    /// ahead of slot-filtered nodes before applying MaxNodeCount. This
+    /// prevents SwitchTaskStepInBatch recovery from counting the task's own
+    /// pending rows as used slots, picking different hosts, and exceeding
+    /// MaxNodeCount once the step becomes runnable.
+    fn keep_existing_step_nodes(
+        &self,
+        task_id: i64,
+        step: Step,
+        eligible_nodes: &[String],
+        adjusted_eligible_nodes: Vec<String>,
+    ) -> std::result::Result<Vec<String>, Error> {
+        let active_subtasks = self.task_mgr().get_active_subtasks(&self.ctx, task_id).map_err(storage)?;
+        let existing: std::collections::HashSet<&str> =
+            active_subtasks.iter().filter(|st| st.step == step).map(|st| st.exec_id.as_str()).collect();
+        if existing.is_empty() {
+            return Ok(adjusted_eligible_nodes);
+        }
+
+        // Preserving eligibleNodes order is enough here: previous batches already
+        // respected MaxNodeCount and distributed subtasks round-robin.
+        let mut res = Vec::with_capacity(eligible_nodes.len());
+        res.extend(eligible_nodes.iter().filter(|node| existing.contains(node.as_str())).cloned());
+        res.extend(adjusted_eligible_nodes.into_iter().filter(|node| !existing.contains(node.as_str())));
+        Ok(res)
     }
 
     /// Go `handlePrepareOrPlanErr`: retries a retryable error, else reverts.
@@ -851,10 +893,10 @@ impl Extension for BaseScheduler {
         ctx: &Context,
         h: &dyn TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, Error> {
-        self.ext().on_next_subtasks_batch(ctx, h, task, exec_ids, next_step)
+        self.ext().on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
     }
     fn on_done(&self, ctx: &Context, h: &dyn TaskHandle, task: &mut Task) -> std::result::Result<(), Error> {
         self.ext().on_done(ctx, h, task)

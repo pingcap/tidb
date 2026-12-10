@@ -202,9 +202,19 @@ impl CircuitBreaker {
             > 0
     }
 
+    /// Enabling or disabling the breaker resets it to the closed state and
+    /// starts a new evaluation window.
     pub fn change_settings(&self, apply: impl FnOnce(&mut Settings)) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = inner.settings.error_rate_threshold_pct > 0;
         apply(&mut inner.settings);
+        if was_enabled != (inner.settings.error_rate_threshold_pct > 0) {
+            inner.state = Arc::new(Mutex::new(State::new(
+                Instant::now(),
+                StateType::CLOSED,
+                &inner.settings,
+            )));
+        }
         log::debug!(config:% = inner.settings.go_reflect(); "circuit breaker settings changed");
     }
 

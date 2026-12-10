@@ -47,6 +47,11 @@ macro_rules! ddl_std_errors {
     };
 }
 
+/// Source `dbterror.ErrSchemaInReadOnlyMode` (bf712cf67f6): rejects writes
+/// to a read-only database.
+pub static ERR_SCHEMA_IN_READ_ONLY_MODE: LazyLock<TerrorError> =
+    LazyLock::new(|| super::CLASS_SCHEMA.new_std(errcode::ErrSchemaInReadOnlyMode));
+
 ddl_std_errors! {
     /// Source `dbterror.ErrInvalidWorker`.
     ERR_INVALID_WORKER => errcode::ErrInvalidDDLWorker,
@@ -58,6 +63,8 @@ ddl_std_errors! {
     ERR_INVALID_DDL_JOB => errcode::ErrInvalidDDLJob,
     /// Source `dbterror.ErrCancelledDDLJob`.
     ERR_CANCELLED_DDL_JOB => errcode::ErrCancelledDDLJob,
+    /// Source `dbterror.ErrAccessSystemDBRejected` (bf712cf67f6).
+    ERR_ACCESS_SYSTEM_DB_REJECTED => errcode::ErrAccessSysDBRejected,
     /// Source `dbterror.ErrPausedDDLJob`.
     ERR_PAUSED_DDL_JOB => errcode::ErrPausedDDLJob,
     /// Source `dbterror.ErrBDRRestrictedDDL`.
@@ -140,6 +147,12 @@ ddl_std_errors! {
     ERR_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnFunctionIsNotAllowed,
     /// Source `dbterror.ErrGeneratedColumnRowValueIsNotAllowed`.
     ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnRowValueIsNotAllowed,
+    /// Source `dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed` (2cceb0728ea).
+    ERR_GENERATED_COLUMN_NAMED_FUNCTION_IS_NOT_ALLOWED => errcode::ErrGeneratedColumnNamedFunctionIsNotAllowed,
+    /// Source `dbterror.ErrMaskingPolicyExists`.
+    ERR_MASKING_POLICY_EXISTS => errcode::ErrMaskingPolicyExists,
+    /// Source `dbterror.ErrMaskingPolicyNotExists`.
+    ERR_MASKING_POLICY_NOT_EXISTS => errcode::ErrMaskingPolicyNotExists,
     /// Source `dbterror.ErrFunctionalIndexFunctionIsNotAllowed`.
     ERR_FUNCTIONAL_INDEX_FUNCTION_IS_NOT_ALLOWED => errcode::ErrFunctionalIndexFunctionIsNotAllowed,
     /// Source `dbterror.ErrFunctionalIndexRowValueIsNotAllowed`.
@@ -406,6 +419,21 @@ ddl_std_errors! {
     ERR_FORBIDDEN_DDL => errcode::ErrForbiddenDDL,
 }
 
+/// Source `dbterror.ErrInvalidAffinityPolicy` (Go master dae13f380e6).
+pub static ERR_INVALID_AFFINITY_POLICY: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrInvalidAffinityOption,
+        "AFFINITY_POLICY must be 'auto' or 'fixed', got %s",
+    )
+});
+/// Source `dbterror.ErrUnsupportedTTLJobIntervalInStarter` (Go master
+/// 5da082e132b): a Starter TTL job interval other than the Starter default.
+pub static ERR_UNSUPPORTED_TTL_JOB_INTERVAL_IN_STARTER: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrUnsupportedDDLOperation,
+        "TTL_JOB_INTERVAL other than '%s' is not supported in starter deployment mode",
+    )
+});
 /// Source `dbterror.ErrRunMultiSchemaChanges`.
 pub static ERR_RUN_MULTI_SCHEMA_CHANGES: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(
@@ -777,6 +805,8 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         ("ErrCantDecodeRecord", &*ERR_CANT_DECODE_RECORD),
         ("ErrInvalidDDLJob", &*ERR_INVALID_DDL_JOB),
         ("ErrCancelledDDLJob", &*ERR_CANCELLED_DDL_JOB),
+        ("ErrAccessSystemDBRejected", &*ERR_ACCESS_SYSTEM_DB_REJECTED),
+        ("ErrSchemaInReadOnlyMode", &*ERR_SCHEMA_IN_READ_ONLY_MODE),
         ("ErrPausedDDLJob", &*ERR_PAUSED_DDL_JOB),
         ("ErrBDRRestrictedDDL", &*ERR_BDR_RESTRICTED_DDL),
         (
@@ -872,6 +902,12 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
             "ErrGeneratedColumnRowValueIsNotAllowed",
             &*ERR_GENERATED_COLUMN_ROW_VALUE_IS_NOT_ALLOWED,
         ),
+        (
+            "ErrGeneratedColumnNamedFunctionIsNotAllowed",
+            &*ERR_GENERATED_COLUMN_NAMED_FUNCTION_IS_NOT_ALLOWED,
+        ),
+        ("ErrMaskingPolicyExists", &*ERR_MASKING_POLICY_EXISTS),
+        ("ErrMaskingPolicyNotExists", &*ERR_MASKING_POLICY_NOT_EXISTS),
         (
             "ErrFunctionalIndexFunctionIsNotAllowed",
             &*ERR_FUNCTIONAL_INDEX_FUNCTION_IS_NOT_ALLOWED,
@@ -1174,6 +1210,7 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
             &*ERR_STORAGE_CLASS_INVALID_SPEC,
         ),
         ("ErrInvalidTableAffinity", &*ERR_INVALID_TABLE_AFFINITY),
+        ("ErrInvalidAffinityPolicy", &*ERR_INVALID_AFFINITY_POLICY),
         ("ErrForbiddenDDL", &*ERR_FORBIDDEN_DDL),
         ("ErrRunMultiSchemaChanges", &*ERR_RUN_MULTI_SCHEMA_CHANGES),
         ("ErrOperateSameColumn", &*ERR_OPERATE_SAME_COLUMN),

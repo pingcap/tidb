@@ -433,6 +433,8 @@ impl_go_json_merge_object!(Job, destination, map, key, {
         map.next_value_seed(NullNoopSeed(&mut destination.cdc_write_source))?;
     } else if go_json_field_matches(&key, "local_mode") {
         map.next_value_seed(NullNoopSeed(&mut destination.local_mode))?;
+    } else if go_json_field_matches(&key, "check_schema_read_only") {
+        map.next_value_seed(NullNoopSeed(&mut destination.check_schema_read_only))?;
     } else if go_json_field_matches(&key, "sql_mode") {
         map.next_value_seed(NullNoopSeed(&mut destination.sql_mode))?;
     } else if go_json_field_matches(&key, "session_vars") {

@@ -348,7 +348,7 @@ fn validate_partitioning(
     subpartition: &mut Option<PartitionMethod>,
     definitions: &[PartitionDefinition],
     partitions_written: bool,
-    parser: &Parser,
+    parser: &Parser<'_>,
 ) -> PResult<()> {
     if !definitions.is_empty() {
         if method.count != 0 && method.count != definitions.len() as u64 {
@@ -407,7 +407,7 @@ fn validate_partitioning(
 fn validate_definition(
     method: &PartitionMethod,
     definition: &PartitionDefinition,
-    parser: &Parser,
+    parser: &Parser<'_>,
 ) -> PResult<()> {
     // `PartitionType` is a value-preserving newtype, so its named constants
     // are ordinary constant patterns: they need the kind by value, not by

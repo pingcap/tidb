@@ -450,8 +450,8 @@ pub fn init_logger_with_write_syncer(
     let level = Level::parse(&config.level)?;
     let encoder = TextEncoder::new(config)?;
     if config.timeout > 0 {
-        output = TimeoutSyncer::wrap(output, config.timeout as u64);
-        error_output = TimeoutSyncer::wrap(error_output, config.timeout as u64);
+        output = TimeoutSyncer::wrap(output, config.timeout as u64, &config.timeout_action);
+        error_output = TimeoutSyncer::wrap(error_output, config.timeout as u64, &config.timeout_action);
     }
     let atomic_level = AtomicLevel::new(level);
     let core = TextIoCore::new(encoder, output.clone(), atomic_level.clone());
@@ -580,39 +580,55 @@ impl WriteSyncer for MemorySink {
     }
 }
 
+/// pingcap/log `lockWithTimeoutWrapper`.
 struct TimeoutSyncer {
     inner: Arc<dyn WriteSyncer>,
     lock: Mutex<()>,
     timeout: Duration,
+    /// `timeoutAction == LogTimeoutActionDiscard`.
+    discard: bool,
+    /// `timedOut`: a discarding writer timed out and has not taken the lock
+    /// since, so it does not wait again.
+    timed_out: std::sync::atomic::AtomicBool,
 }
 
 impl TimeoutSyncer {
-    fn wrap(inner: Arc<dyn WriteSyncer>, timeout_seconds: u64) -> Arc<dyn WriteSyncer> {
+    fn wrap(inner: Arc<dyn WriteSyncer>, timeout_seconds: u64, action: &str) -> Arc<dyn WriteSyncer> {
         Arc::new(Self {
             inner,
             lock: Mutex::new(()),
             timeout: Duration::from_secs(timeout_seconds),
+            // `normalizeTimeoutAction`: anything but `discard` panics.
+            discard: action == crate::config::LOG_TIMEOUT_ACTION_DISCARD,
+            timed_out: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
+    /// `getLockOrBlock` and the operation, or `None` when the lock was not
+    /// taken in time.
     fn with_lock<T>(
         &self,
         operation: impl FnOnce(&dyn WriteSyncer) -> io::Result<T>,
-    ) -> io::Result<T> {
+    ) -> Option<io::Result<T>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let run = |guard| {
+            let _guard = guard;
+            self.timed_out.store(false, SeqCst);
+            Some(operation(self.inner.as_ref()))
+        };
+        if self.discard && self.timed_out.load(SeqCst) {
+            return match self.lock.try_lock() {
+                Ok(guard) => run(guard),
+                Err(TryLockError::Poisoned(error)) => run(error.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+        }
         let deadline = Instant::now() + self.timeout;
         loop {
             match self.lock.try_lock() {
-                Ok(_guard) => return operation(self.inner.as_ref()),
-                Err(TryLockError::Poisoned(error)) => {
-                    let _guard = error.into_inner();
-                    return operation(self.inner.as_ref());
-                }
-                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                    panic!(
-                        "Timeout of {}s when trying to write log",
-                        self.timeout.as_secs()
-                    );
-                }
+                Ok(guard) => return run(guard),
+                Err(TryLockError::Poisoned(error)) => return run(error.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -621,11 +637,23 @@ impl TimeoutSyncer {
 
 impl WriteSyncer for TimeoutSyncer {
     fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.with_lock(|inner| inner.write(bytes))
+        self.with_lock(|inner| inner.write(bytes)).unwrap_or_else(|| {
+            if self.discard {
+                self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(bytes.len());
+            }
+            panic!("Timeout of {}s when trying to write log", self.timeout.as_secs())
+        })
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.with_lock(WriteSyncer::sync)
+        self.with_lock(WriteSyncer::sync).unwrap_or_else(|| {
+            if self.discard {
+                self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+            panic!("Timeout of {}s when trying to sync log", self.timeout.as_secs())
+        })
     }
 }
 
@@ -635,7 +663,18 @@ where
     W: WriteSyncer,
 {
     let sink: Arc<dyn WriteSyncer> = sink;
-    TimeoutSyncer::wrap(sink, timeout_seconds)
+    TimeoutSyncer::wrap(sink, timeout_seconds, crate::config::LOG_TIMEOUT_ACTION_PANIC)
+}
+
+/// pingcap/log `LockWithTimeoutAction`: [`lock_with_timeout`] whose stuck
+/// write/sync panics or, with `discard`, drops it and the writes that follow
+/// until the lock is free again.
+pub fn lock_with_timeout_action<W>(sink: Arc<W>, timeout_seconds: u64, action: &str) -> Arc<dyn WriteSyncer>
+where
+    W: WriteSyncer,
+{
+    let sink: Arc<dyn WriteSyncer> = sink;
+    TimeoutSyncer::wrap(sink, timeout_seconds, action)
 }
 
 /// Wraps a file sink the way `InitLogger` does for `is-buffered` file

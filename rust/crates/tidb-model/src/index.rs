@@ -30,8 +30,8 @@ use crate::reorg::BackfillState;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::{
     go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
-    FatalSeed, NullNoopSeed, OptionSharedMergeSeed, SharedPointerSliceSeed, SharedStringSliceSeed,
-    ValueMergeSeed,
+    FatalSeed, NullNoopSeed, OptionBoxMergeSeed, OptionObjectSliceSeed, OptionSharedMergeSeed,
+    SharedPointerSliceSeed, SharedStringSliceSeed, ValueMergeSeed,
 };
 use crate::table_info::TableInfo;
 
@@ -101,21 +101,63 @@ pub fn gen_unique_changing_index_name(table: &TableInfo, index: &IndexInfo) -> S
     })
 }
 
-/// Full-text-parser-type values (Go `FullTextParserType`, a string).
+/// Full-text-parser-type values (Go `ast.FullTextParserType`, a string;
+/// `FullTextAnalyzerType` is its alias).
 pub mod full_text_parser_type {
     /// An invalid/unknown parser type.
     pub const INVALID: &str = "INVALID";
-    /// The standard v1 parser.
+    /// The standard v1 parser, for English texts.
     pub const STANDARD_V1: &str = "STANDARD_V1";
     /// The multilingual v1 parser.
     pub const MULTILINGUAL_V1: &str = "MULTILINGUAL_V1";
+    /// Go `FullTextParserTypeNgramV1` (dcce6845eaa).
+    pub const NGRAM_V1: &str = "NGRAM_V1";
+    /// Go `FullTextParserTypeExactV1`: the whole input as one exact token.
+    pub const EXACT_VALUE_V1: &str = "EXACT_VALUE_V1";
+    /// Go `FullTextParserTypePathHierarchyV1`: delimiter-separated path
+    /// prefixes.
+    pub const PATH_HIERARCHY_V1: &str = "PATH_HIERARCHY_V1";
 }
 
-/// Go `FullTextParserType.SQLName`: the SQL keyword for a parser type.
+/// Go `DefaultFullTextNgramMinGram`.
+pub const DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM: u64 = 3;
+/// Go `DefaultFullTextNgramMaxGram`.
+pub const DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM: u64 = 3;
+/// Go `DefaultFullTextNgramLowerCase`.
+pub const DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE: bool = true;
+/// Go `DefaultFullTextPathHierarchyDelimiter`.
+pub const DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER: &str = "/";
+
+/// Go `FullTextNgramGranularity` values.
+pub mod full_text_ngram_granularity {
+    /// Go `FullTextNgramGranularityWord`: tokenizes by word before
+    /// generating ngrams.
+    pub const WORD: &str = "WORD";
+    /// Go `FullTextNgramGranularityChar`: ngrams on character windows.
+    pub const CHAR: &str = "CHAR";
+}
+
+/// Go `DefaultFullTextNgramGranularity`.
+pub const DEFAULT_FULL_TEXT_NGRAM_GRANULARITY: &str = full_text_ngram_granularity::WORD;
+
+/// Go `GetFullTextNgramGranularityBySQLName`.
+pub fn get_full_text_ngram_granularity_by_sql_name(name: &str) -> Option<&'static str> {
+    match tidb_mysql::to_uppercase(name).as_str() {
+        full_text_ngram_granularity::WORD => Some(full_text_ngram_granularity::WORD),
+        full_text_ngram_granularity::CHAR => Some(full_text_ngram_granularity::CHAR),
+        _ => None,
+    }
+}
+
+/// Go `FullTextParserType.SQLName`: the SQL keyword for a parser type,
+/// without any version or internal suffix.
 pub fn full_text_parser_sql_name(parser_type: &str) -> &'static str {
     match parser_type {
         full_text_parser_type::STANDARD_V1 => "STANDARD",
         full_text_parser_type::MULTILINGUAL_V1 => "MULTILINGUAL",
+        full_text_parser_type::NGRAM_V1 => "NGRAM",
+        full_text_parser_type::EXACT_VALUE_V1 => "EXACT",
+        full_text_parser_type::PATH_HIERARCHY_V1 => "PATH_HIERARCHY",
         _ => "INVALID",
     }
 }
@@ -126,6 +168,26 @@ pub fn get_full_text_parser_type_by_sql_name(name: &str) -> &'static str {
     match tidb_mysql::to_uppercase(name).as_str() {
         "STANDARD" => full_text_parser_type::STANDARD_V1,
         "MULTILINGUAL" => full_text_parser_type::MULTILINGUAL_V1,
+        "NGRAM" => full_text_parser_type::NGRAM_V1,
+        "EXACT" => full_text_parser_type::EXACT_VALUE_V1,
+        "PATH_HIERARCHY" => full_text_parser_type::PATH_HIERARCHY_V1,
+        _ => full_text_parser_type::INVALID,
+    }
+}
+
+/// Go `GetFullTextParserTypeByName`: a SQL keyword, or a stored parser type
+/// name (case-insensitive).
+pub fn get_full_text_parser_type_by_name(name: &str) -> &'static str {
+    let parser_type = get_full_text_parser_type_by_sql_name(name);
+    if parser_type != full_text_parser_type::INVALID {
+        return parser_type;
+    }
+    match tidb_mysql::to_uppercase(name).as_str() {
+        full_text_parser_type::STANDARD_V1 => full_text_parser_type::STANDARD_V1,
+        full_text_parser_type::MULTILINGUAL_V1 => full_text_parser_type::MULTILINGUAL_V1,
+        full_text_parser_type::NGRAM_V1 => full_text_parser_type::NGRAM_V1,
+        full_text_parser_type::EXACT_VALUE_V1 => full_text_parser_type::EXACT_VALUE_V1,
+        full_text_parser_type::PATH_HIERARCHY_V1 => full_text_parser_type::PATH_HIERARCHY_V1,
         _ => full_text_parser_type::INVALID,
     }
 }
@@ -208,6 +270,11 @@ pub struct RegionSplitPolicy {
     /// The number of regions.
     #[serde(rename = "regions", default)]
     pub regions: i64,
+    /// Go `TimeZone` (fa3d56e6c65): the session time zone that defined this
+    /// policy, in which temporal bounds are interpreted when it is applied;
+    /// empty for a policy stored before the zone was persisted.
+    #[serde(rename = "time_zone", default, skip_serializing_if = "String::is_empty")]
+    pub time_zone: String,
 }
 
 impl_go_json_merge_object!(RegionSplitPolicy, destination, map, key, {
@@ -217,6 +284,8 @@ impl_go_json_merge_object!(RegionSplitPolicy, destination, map, key, {
         map.next_value_seed(SharedStringSliceSeed(&mut destination.upper))?;
     } else if go_json_field_matches(&key, "regions") {
         map.next_value_seed(NullNoopSeed(&mut destination.regions))?;
+    } else if go_json_field_matches(&key, "time_zone") {
+        map.next_value_seed(NullNoopSeed(&mut destination.time_zone))?;
     } else {
         ignore_unknown(&mut map)?;
     }
@@ -241,6 +310,7 @@ impl RegionSplitPolicy {
             lower: clone_bound(&self.lower),
             upper: clone_bound(&self.upper),
             regions: self.regions,
+            time_zone: self.time_zone.clone(),
         }
     }
 
@@ -290,9 +360,16 @@ impl_go_json_merge_object!(IndexColumn, destination, map, key, {
 
 impl_go_json_deserialize!(IndexColumn);
 
+/// Go `VectorIndexKindHNSW`.
+pub const VECTOR_INDEX_KIND_HNSW: &str = "HNSW";
+
 /// Go `VectorIndexInfo`: a vector index's parameters.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct VectorIndexInfo {
+    /// Go `Kind`: the kind of vector index; only [`VECTOR_INDEX_KIND_HNSW`]
+    /// is supported.
+    #[serde(rename = "kind", default)]
+    pub kind: String,
     /// The vector dimension.
     #[serde(rename = "dimension", default)]
     pub dimension: u64,
@@ -302,7 +379,9 @@ pub struct VectorIndexInfo {
 }
 
 impl_go_json_merge_object!(VectorIndexInfo, destination, map, key, {
-    if go_json_field_matches(&key, "dimension") {
+    if go_json_field_matches(&key, "kind") {
+        map.next_value_seed(NullNoopSeed(&mut destination.kind))?;
+    } else if go_json_field_matches(&key, "dimension") {
         map.next_value_seed(NullNoopSeed(&mut destination.dimension))?;
     } else if go_json_field_matches(&key, "distance_metric") {
         map.next_value_seed(NullNoopSeed(&mut destination.distance_metric))?;
@@ -368,23 +447,198 @@ pub fn field_type_to_inverted_index_info(
     })
 }
 
-/// Go `FullTextIndexInfo`: a full-text index's parameters.
+/// Go `ast.FullTextIndexInfo` (dcce6845eaa): a full-text index's analyzer
+/// metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FullTextIndexInfo {
-    /// The parser type (see [`full_text_parser_type`]).
-    #[serde(rename = "parser_type", default)]
+    /// Go `ParserType`: the legacy parser metadata for indexes that have one
+    /// parser shared by all indexed columns (see [`full_text_parser_type`]).
+    #[serde(rename = "parser_type", default, skip_serializing_if = "String::is_empty")]
     pub parser_type: String,
+    /// Go `IndexFields`: the canonical analyzer metadata. Entries preserve
+    /// the SQL column declaration order and, within each column, the parser
+    /// declaration order. Each array position is a Tantivy field ID.
+    #[serde(rename = "index_fields", default, skip_serializing_if = "option_vec_is_empty")]
+    pub index_fields: Option<Vec<FullTextIndexFieldInfo>>,
+}
+
+fn option_vec_is_empty<T>(value: &Option<Vec<T>>) -> bool {
+    value.as_ref().is_none_or(Vec::is_empty)
 }
 
 impl_go_json_merge_object!(FullTextIndexInfo, destination, map, key, {
     if go_json_field_matches(&key, "parser_type") {
         map.next_value_seed(NullNoopSeed(&mut destination.parser_type))?;
+    } else if go_json_field_matches(&key, "index_fields") {
+        map.next_value_seed(OptionObjectSliceSeed(&mut destination.index_fields))?;
     } else {
         ignore_unknown(&mut map)?;
     }
 });
 
 impl_go_json_deserialize!(FullTextIndexInfo);
+
+/// Go `ast.FullTextIndexFieldInfo`: one analyzer field of a column.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FullTextIndexFieldInfo {
+    /// Go `ColumnID`.
+    #[serde(rename = "column_id", default)]
+    pub column_id: i64,
+    /// Go `IndexFieldOption`.
+    #[serde(rename = "index_field_option", default)]
+    pub index_field_option: FullTextIndexFieldOption,
+}
+
+impl_go_json_merge_object!(FullTextIndexFieldInfo, destination, map, key, {
+    if go_json_field_matches(&key, "column_id") {
+        map.next_value_seed(NullNoopSeed(&mut destination.column_id))?;
+    } else if go_json_field_matches(&key, "index_field_option") {
+        map.next_value_seed(ValueMergeSeed(&mut destination.index_field_option))?;
+    } else {
+        ignore_unknown(&mut map)?;
+    }
+});
+
+impl_go_json_deserialize!(FullTextIndexFieldInfo);
+
+/// Go `ast.FullTextIndexFieldOption`: how one full-text index field is built.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FullTextIndexFieldOption {
+    /// Go `AnalyzerType` (see [`full_text_parser_type`]).
+    #[serde(rename = "analyzer_type", default)]
+    pub analyzer_type: String,
+    /// Go `EnableBM25`.
+    #[serde(rename = "enable_bm25", default)]
+    pub enable_bm25: bool,
+    /// Go `Ngram`.
+    #[serde(rename = "ngram", default, skip_serializing_if = "Option::is_none")]
+    pub ngram: Option<Box<FullTextNgramOption>>,
+    /// Go `PathHierarchy`.
+    #[serde(rename = "path_hierarchy", default, skip_serializing_if = "Option::is_none")]
+    pub path_hierarchy: Option<Box<FullTextPathHierarchyOption>>,
+}
+
+impl_go_json_merge_object!(FullTextIndexFieldOption, destination, map, key, {
+    if go_json_field_matches(&key, "analyzer_type") {
+        map.next_value_seed(NullNoopSeed(&mut destination.analyzer_type))?;
+    } else if go_json_field_matches(&key, "enable_bm25") {
+        map.next_value_seed(NullNoopSeed(&mut destination.enable_bm25))?;
+    } else if go_json_field_matches(&key, "ngram") {
+        map.next_value_seed(OptionBoxMergeSeed(&mut destination.ngram))?;
+    } else if go_json_field_matches(&key, "path_hierarchy") {
+        map.next_value_seed(OptionBoxMergeSeed(&mut destination.path_hierarchy))?;
+    } else {
+        ignore_unknown(&mut map)?;
+    }
+});
+
+impl_go_json_deserialize!(FullTextIndexFieldOption);
+
+/// Go `ast.FullTextNgramOption`: the typed parameter set for an NGRAM
+/// analyzer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FullTextNgramOption {
+    /// Go `MinGram`.
+    #[serde(rename = "min_gram", default)]
+    pub min_gram: u64,
+    /// Go `MaxGram`.
+    #[serde(rename = "max_gram", default)]
+    pub max_gram: u64,
+    /// Go `Granularity` (see [`full_text_ngram_granularity`]).
+    #[serde(rename = "granularity", default)]
+    pub granularity: String,
+    /// Go `LowerCase`.
+    #[serde(rename = "lower_case", default)]
+    pub lower_case: bool,
+}
+
+impl_go_json_merge_object!(FullTextNgramOption, destination, map, key, {
+    if go_json_field_matches(&key, "min_gram") {
+        map.next_value_seed(NullNoopSeed(&mut destination.min_gram))?;
+    } else if go_json_field_matches(&key, "max_gram") {
+        map.next_value_seed(NullNoopSeed(&mut destination.max_gram))?;
+    } else if go_json_field_matches(&key, "granularity") {
+        map.next_value_seed(NullNoopSeed(&mut destination.granularity))?;
+    } else if go_json_field_matches(&key, "lower_case") {
+        map.next_value_seed(NullNoopSeed(&mut destination.lower_case))?;
+    } else {
+        ignore_unknown(&mut map)?;
+    }
+});
+
+impl_go_json_deserialize!(FullTextNgramOption);
+
+/// Go `ast.FullTextPathHierarchyOption`: the parameter set for a
+/// path-hierarchy analyzer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FullTextPathHierarchyOption {
+    /// Go `Delimiter`.
+    #[serde(rename = "delimiter", default)]
+    pub delimiter: String,
+}
+
+impl_go_json_merge_object!(FullTextPathHierarchyOption, destination, map, key, {
+    if go_json_field_matches(&key, "delimiter") {
+        map.next_value_seed(NullNoopSeed(&mut destination.delimiter))?;
+    } else {
+        ignore_unknown(&mut map)?;
+    }
+});
+
+impl_go_json_deserialize!(FullTextPathHierarchyOption);
+
+impl FullTextIndexInfo {
+    /// Go `PrimaryIndexFieldForColumn`: the first index field for a column.
+    /// Legacy metadata synthesizes one from the shared parser.
+    #[must_use]
+    pub fn primary_index_field_for_column(&self, column_id: i64) -> Option<FullTextIndexFieldInfo> {
+        if let Some(fields) = self.index_fields.as_ref().filter(|fields| !fields.is_empty()) {
+            return fields.iter().find(|field| field.column_id == column_id).cloned();
+        }
+        if self.parser_type.is_empty() || self.parser_type == full_text_parser_type::INVALID {
+            return None;
+        }
+        Some(FullTextIndexFieldInfo {
+            column_id,
+            index_field_option: FullTextIndexFieldOption {
+                analyzer_type: self.parser_type.clone(),
+                enable_bm25: true,
+                ..FullTextIndexFieldOption::default()
+            },
+        })
+    }
+
+    /// Go `IndexFieldsForColumn`: all index fields for a column in analyzer
+    /// order. Legacy metadata is expanded into one synthetic field.
+    #[must_use]
+    pub fn index_fields_for_column(&self, column_id: i64) -> Vec<FullTextIndexFieldInfo> {
+        match self.index_fields.as_ref().filter(|fields| !fields.is_empty()) {
+            None => self.primary_index_field_for_column(column_id).into_iter().collect(),
+            Some(fields) => fields
+                .iter()
+                .filter(|field| field.column_id == column_id)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Go `HasAnalyzerTypeForColumn`.
+    #[must_use]
+    pub fn has_analyzer_type_for_column(&self, column_id: i64, analyzer: &str) -> bool {
+        self.index_fields_for_column(column_id)
+            .iter()
+            .any(|field| field.index_field_option.analyzer_type == analyzer)
+    }
+
+    /// Go `AnalyzerTypeForColumn`: the primary analyzer type for a column.
+    #[must_use]
+    pub fn analyzer_type_for_column(&self, column_id: i64) -> String {
+        self.primary_index_field_for_column(column_id).map_or_else(
+            || full_text_parser_type::INVALID.to_owned(),
+            |field| field.index_field_option.analyzer_type,
+        )
+    }
+}
 
 /// Go `IndexInfo`: metadata describing a table index.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -863,6 +1117,7 @@ mod tests {
             vector_info: Some(GoShared::new(VectorIndexInfo {
                 dimension: 3,
                 distance_metric: "old".to_owned(),
+                ..VectorIndexInfo::default()
             })),
             ..Default::default()
         };
@@ -902,6 +1157,13 @@ mod tests {
             serde_json::from_str(r#"{"lower":null,"upper":[]}"#).unwrap();
         assert!(!region.lower.is_allocated());
         assert!(region.upper.is_allocated());
+        // Go `TimeZone string `json:"time_zone,omitempty"`` (fa3d56e6c65):
+        // decoded, cloned, and written only when set.
+        assert!(serde_json::to_value(&region).unwrap().get("time_zone").is_none());
+        let zoned: RegionSplitPolicy =
+            serde_json::from_str(r#"{"regions":4,"time_zone":"+08:00"}"#).unwrap();
+        assert_eq!(zoned.clone_like_go().time_zone, "+08:00");
+        assert_eq!(serde_json::to_value(&zoned).unwrap()["time_zone"], "+08:00");
 
         let allocated_empty = GoSharedSlice::<String>::from_vec_with_capacity(Vec::new(), 4);
         let empty_region = RegionSplitPolicy {
@@ -1001,6 +1263,7 @@ mod tests {
         let vector = GoShared::new(VectorIndexInfo {
             dimension: 3,
             distance_metric: distance_metric::L2.to_owned(),
+            ..VectorIndexInfo::default()
         });
         let inverted = GoShared::new(InvertedIndexInfo {
             column_id: 7,
@@ -1009,11 +1272,13 @@ mod tests {
         });
         let full_text = GoShared::new(FullTextIndexInfo {
             parser_type: "standard".to_owned(),
+            index_fields: None,
         });
         let region = GoShared::new(RegionSplitPolicy {
             lower: GoSharedSlice::from_vec(vec!["a".to_owned()]),
             upper: GoSharedSlice::from_vec(Vec::new()),
             regions: 2,
+            time_zone: String::new(),
         });
         let column = GoShared::new(IndexColumn {
             name: CiString::new("a"),
@@ -1181,6 +1446,7 @@ mod tests {
         idx.vector_info = Some(GoShared::new(VectorIndexInfo {
             dimension: 128,
             distance_metric: distance_metric::COSINE.to_owned(),
+            ..VectorIndexInfo::default()
         }));
         assert!(idx.is_columnar_index());
         assert_eq!(idx.get_columnar_index_type(), ColumnarIndexType::VECTOR);
@@ -1728,5 +1994,202 @@ mod tests {
         let found = find_index_by_columns_for_foreign_key(&tbl, &indices, &names(&["c_0", "c_1"]))
             .expect("the safe partial index must be found");
         assert!(found.ptr_eq(&safe_handle));
+    }
+}
+
+/// Go `pkg/parser/ast/model_test.go`'s full-text index metadata tests
+/// (dcce6845eaa).
+#[cfg(test)]
+mod full_text_index_info_tests {
+    use super::*;
+
+    fn field(column_id: i64, analyzer_type: &str, enable_bm25: bool) -> FullTextIndexFieldInfo {
+        FullTextIndexFieldInfo {
+            column_id,
+            index_field_option: FullTextIndexFieldOption {
+                analyzer_type: analyzer_type.to_owned(),
+                enable_bm25,
+                ..FullTextIndexFieldOption::default()
+            },
+        }
+    }
+
+    /// Go `TestFullTextIndexInfoFlattenedJSON`.
+    #[test]
+    fn test_full_text_index_info_flattened_json() {
+        let expected_json = r#"{"parser_type":"NGRAM_V1","index_fields":[{"column_id":1,"index_field_option":{"analyzer_type":"NGRAM_V1","enable_bm25":true,"ngram":{"min_gram":2,"max_gram":3,"granularity":"CHAR","lower_case":false}}}]}"#;
+        let info = FullTextIndexInfo {
+            parser_type: full_text_parser_type::NGRAM_V1.to_owned(),
+            index_fields: Some(vec![FullTextIndexFieldInfo {
+                column_id: 1,
+                index_field_option: FullTextIndexFieldOption {
+                    analyzer_type: full_text_parser_type::NGRAM_V1.to_owned(),
+                    enable_bm25: true,
+                    ngram: Some(Box::new(FullTextNgramOption {
+                        min_gram: 2,
+                        max_gram: 3,
+                        granularity: full_text_ngram_granularity::CHAR.to_owned(),
+                        lower_case: false,
+                    })),
+                    path_hierarchy: None,
+                },
+            }]),
+        };
+        assert_eq!(crate::serde_helpers::to_go_json(&info).unwrap(), expected_json.as_bytes());
+        let decoded: FullTextIndexInfo = serde_json::from_str(expected_json).unwrap();
+        assert_eq!(decoded, info);
+        let primary = decoded.primary_index_field_for_column(1).unwrap();
+        assert_eq!(primary.index_field_option.analyzer_type, full_text_parser_type::NGRAM_V1);
+        // Go `omitempty`: neither an empty parser type nor empty fields are
+        // written.
+        assert_eq!(
+            crate::serde_helpers::to_go_json(&FullTextIndexInfo::default()).unwrap(),
+            b"{}"
+        );
+    }
+
+    /// Go `TestFullTextIndexInfoLegacyParserFallback`.
+    #[test]
+    fn test_full_text_index_info_legacy_parser_fallback() {
+        let info = FullTextIndexInfo {
+            parser_type: full_text_parser_type::STANDARD_V1.to_owned(),
+            index_fields: None,
+        };
+        let field = info.primary_index_field_for_column(42).unwrap();
+        assert_eq!(field.column_id, 42);
+        assert_eq!(field.index_field_option.analyzer_type, full_text_parser_type::STANDARD_V1);
+        assert!(field.index_field_option.enable_bm25);
+        // An empty or invalid legacy parser has no field.
+        for parser_type in ["", full_text_parser_type::INVALID] {
+            let info = FullTextIndexInfo {
+                parser_type: parser_type.to_owned(),
+                index_fields: None,
+            };
+            assert!(info.primary_index_field_for_column(42).is_none());
+            assert_eq!(info.analyzer_type_for_column(42), full_text_parser_type::INVALID);
+        }
+    }
+
+    /// Go `TestFullTextIndexInfoPrimaryFieldPreservesOrder`.
+    #[test]
+    fn test_full_text_index_info_primary_field_preserves_order() {
+        let info = FullTextIndexInfo {
+            parser_type: String::new(),
+            index_fields: Some(vec![
+                field(1, full_text_parser_type::MULTILINGUAL_V1, false),
+                field(1, full_text_parser_type::STANDARD_V1, false),
+            ]),
+        };
+        let primary = info.primary_index_field_for_column(1).unwrap();
+        assert_eq!(primary, info.index_fields.as_ref().unwrap()[0]);
+        assert_eq!(primary.index_field_option.analyzer_type, full_text_parser_type::MULTILINGUAL_V1);
+        assert!(info.primary_index_field_for_column(2).is_none());
+    }
+
+    /// Go `TestFullTextParserSQLNames`.
+    #[test]
+    fn test_full_text_parser_sql_names() {
+        for (parser_type, sql_name) in [
+            (full_text_parser_type::STANDARD_V1, "STANDARD"),
+            (full_text_parser_type::MULTILINGUAL_V1, "MULTILINGUAL"),
+            (full_text_parser_type::NGRAM_V1, "NGRAM"),
+            (full_text_parser_type::EXACT_VALUE_V1, "EXACT"),
+            (full_text_parser_type::PATH_HIERARCHY_V1, "PATH_HIERARCHY"),
+        ] {
+            assert_eq!(full_text_parser_sql_name(parser_type), sql_name);
+            assert_eq!(get_full_text_parser_type_by_sql_name(sql_name), parser_type);
+            assert_eq!(get_full_text_parser_type_by_sql_name(&sql_name.to_lowercase()), parser_type);
+            // Go `GetFullTextParserTypeByName` also takes the stored name.
+            assert_eq!(get_full_text_parser_type_by_name(&parser_type.to_lowercase()), parser_type);
+        }
+        assert_eq!(get_full_text_parser_type_by_sql_name("unknown"), full_text_parser_type::INVALID);
+        assert_eq!(get_full_text_parser_type_by_sql_name("PREFIX"), full_text_parser_type::INVALID);
+        assert_eq!(get_full_text_parser_type_by_sql_name("NGRAM_V1"), full_text_parser_type::INVALID);
+        assert_eq!(get_full_text_ngram_granularity_by_sql_name("char"), Some(full_text_ngram_granularity::CHAR));
+        assert_eq!(get_full_text_ngram_granularity_by_sql_name("line"), None);
+    }
+
+    /// Go `TestFullTextIndexInfoMultipleFieldsForColumn`.
+    #[test]
+    fn test_full_text_index_info_multiple_fields_for_column() {
+        let mut path = field(1, full_text_parser_type::PATH_HIERARCHY_V1, true);
+        path.index_field_option.path_hierarchy =
+            Some(Box::new(FullTextPathHierarchyOption { delimiter: "/".to_owned() }));
+        let info = FullTextIndexInfo {
+            parser_type: String::new(),
+            index_fields: Some(vec![
+                field(1, full_text_parser_type::EXACT_VALUE_V1, true),
+                path,
+                field(2, full_text_parser_type::STANDARD_V1, false),
+            ]),
+        };
+        let data = crate::serde_helpers::to_go_json(&info).unwrap();
+        let decoded: FullTextIndexInfo = serde_json::from_slice(&data).unwrap();
+        assert_eq!(decoded, info);
+        let fields = decoded.index_fields_for_column(1);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].index_field_option.analyzer_type, full_text_parser_type::EXACT_VALUE_V1);
+        assert_eq!(fields[1].index_field_option.analyzer_type, full_text_parser_type::PATH_HIERARCHY_V1);
+        assert_eq!(fields[1].index_field_option.path_hierarchy.as_ref().unwrap().delimiter, "/");
+        assert!(decoded.has_analyzer_type_for_column(1, full_text_parser_type::EXACT_VALUE_V1));
+        assert!(!decoded.has_analyzer_type_for_column(2, full_text_parser_type::EXACT_VALUE_V1));
+    }
+
+    /// A Go node's per-column index survives a Rust decode and re-encode of
+    /// the table's index metadata.
+    #[test]
+    fn go_index_fields_survive_a_rust_round_trip() {
+        let go_json = r#"{"id":3,"idx_name":{"O":"ft","L":"ft"},"tbl_name":{"O":"","L":""},"idx_cols":[{"name":{"O":"body","L":"body"},"offset":1,"length":-1}],"state":5,"backfill_state":0,"comment":"","index_type":7,"is_unique":false,"is_primary":false,"is_invisible":false,"is_global":false,"mv_index":false,"full_text_index":{"index_fields":[{"column_id":2,"index_field_option":{"analyzer_type":"PATH_HIERARCHY_V1","enable_bm25":true,"path_hierarchy":{"delimiter":"."}}}]}}"#;
+        let index: IndexInfo = serde_json::from_str(go_json).unwrap();
+        let full_text = index.full_text_info.as_ref().unwrap().read().clone();
+        assert!(full_text.parser_type.is_empty());
+        assert_eq!(full_text.analyzer_type_for_column(2), full_text_parser_type::PATH_HIERARCHY_V1);
+        let reencoded = String::from_utf8(crate::serde_helpers::to_go_json(&index).unwrap()).unwrap();
+        assert!(
+            reencoded.contains(r#""full_text_index":{"index_fields":[{"column_id":2,"index_field_option":{"analyzer_type":"PATH_HIERARCHY_V1","enable_bm25":true,"path_hierarchy":{"delimiter":"."}}}]}"#),
+            "{reencoded}"
+        );
+    }
+}
+
+/// Go `HypoIndexInfo` (c09f6278deb): a session-local hypothetical index with
+/// the hidden columns its expression key parts name. Go embeds `IndexInfo`,
+/// so the JSON is an index object with an optional `hidden_columns` array.
+#[derive(Clone, Debug, Default)]
+pub struct HypoIndexInfo {
+    /// The embedded index.
+    pub index: IndexInfo,
+    /// `HiddenColumns`: the expression columns, empty for a column index.
+    pub hidden_columns: Vec<crate::ColumnInfo>,
+}
+
+impl Serialize for HypoIndexInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Embedded<'a> {
+            #[serde(flatten)]
+            index: &'a IndexInfo,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            hidden_columns: &'a [crate::ColumnInfo],
+        }
+        Embedded { index: &self.index, hidden_columns: &self.hidden_columns }.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HypoIndexInfo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        // The model decoders read raw JSON text, so each part is decoded
+        // from its own text.
+        let mut object =
+            std::collections::BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+        let hidden_columns = match object.remove("hidden_columns") {
+            None => Vec::new(),
+            Some(raw) if raw.get() == "null" => Vec::new(),
+            Some(raw) => serde_json::from_str::<Vec<crate::ColumnInfo>>(raw.get()).map_err(D::Error::custom)?,
+        };
+        let text = serde_json::to_string(&object).map_err(D::Error::custom)?;
+        let index = serde_json::from_str::<IndexInfo>(&text).map_err(D::Error::custom)?;
+        Ok(Self { index, hidden_columns })
     }
 }

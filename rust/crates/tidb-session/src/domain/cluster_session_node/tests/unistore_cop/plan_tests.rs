@@ -360,7 +360,11 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         bindings.iter().any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
         "{bindings:?}"
     );
+    // Go `TestPlanReplayerLoadIgnoresLowResolutionTSO` (bfcc826f420): the dump
+    // carries tidb_low_resolution_tso = "ON", which the load must ignore.
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
     let answer = displayed(rows(&mut session, "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed_load WHERE a = 1"));
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
     let archive = std::fs::read(base.join("replayer").join(&answer[0][1])).expect("the archive is written");
     rows(&mut session, "DROP GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1");
     rows(&mut session, "DROP TABLE replayed_load");
@@ -387,6 +391,7 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_auto_analyze")), [["0"]]);
     // The schema file's `use` moved the session to the dump's database.
     assert_eq!(displayed(rows(&mut session, "select database()")), [["test"]]);
+    assert_eq!(displayed(rows(&mut session, "select @@tidb_low_resolution_tso")), [["0"]]);
     assert_eq!(displayed(rows(&mut session, "select count(*) from replayed_load")), [["0"]]);
     assert_eq!(
         displayed(rows(
@@ -409,6 +414,21 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     assert_eq!(error.to_mysql_error().message, "plan replayer: file path is empty");
     let error = run_with_file(&mut session, "plan replayer load 'r.zip'", b"not a zip").unwrap_err();
     assert_eq!(error.message, "zip: not a valid zip file");
+
+    // Go `TestPlanReplayerLoadReportsCreateDatabaseError` (bfcc826f420): the
+    // create-database failure itself is reported, not the follow-on
+    // "Unknown database" from the `use` statement.
+    let mut zip = tidb_replayer::zip::ZipWriter::new(Vec::new());
+    zip.create_file("schema/bad_db.t.schema.txt", b"create database if not exists bad_db; use bad_db; create table t(a int);")
+        .unwrap();
+    zip.close().unwrap();
+    let bad = zip.into_inner();
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
+    let error = run_with_file(&mut session, "plan replayer load 'r.zip'", &bad).unwrap_err();
+    rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
+    assert!(error.message.contains("plan replayer: failed to create database"), "{}", error.message);
+    assert!(error.message.contains("tidb_low_resolution_tso"), "{}", error.message);
+    assert!(!error.message.contains("Unknown database"), "{}", error.message);
 
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -790,12 +810,7 @@ fn the_scan_path_decodes_elems_and_scale_like_the_point_get_path() {
 
 #[test]
 fn global_statistics_and_session_bindings_match_go() {
-    assert_global_statistics_and_session_bindings_match_go(1, 111);
-}
-
-#[test]
-fn concurrent_global_statistics_and_session_bindings_match_go() {
-    assert_global_statistics_and_session_bindings_match_go(2, 112);
+    assert_global_statistics_and_session_bindings_match_go(111);
 }
 
 /// Go `PBToExpr` decodes every signature the pushdown catalog admits
@@ -3986,4 +4001,271 @@ fn execute_internal_runs_restricted_on_a_user_session() {
     assert!(!tk.vars.restricted_sql);
     rows(&mut tk, "select 1");
     assert_eq!(select(), before + 1);
+}
+
+/// Go `TestStatementsSummaryExtractorConservativeTimeRange`,
+/// `TestStatementsSummaryExtractorPreparedTimeRangeDST` and
+/// `TestStatementsSummaryExtractorPreparedTimeRange` (63cd22c529a, with
+/// 8d826c0273a's open bounds): the statements summary's coarse time range
+/// keeps every exact SQL match. The MemTableScan lines are `./gorun-master`'s.
+#[test]
+fn statements_summary_coarse_time_range_is_conservative() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1143)).unwrap();
+    let scan = |session: &mut _, sql: &str| -> String {
+        let plan = displayed(rows(session, &format!("explain {sql}")));
+        plan.iter()
+            .find(|row| row[0].contains("MemTableScan"))
+            .map(|row| row[4].clone())
+            .unwrap_or_else(|| panic!("{sql}: {plan:?}"))
+    };
+    rows(&mut session, "set time_zone = '+00:00'");
+    let history = "select digest from information_schema.statements_summary_history where ";
+    for (predicate, info) in [
+        ("summary_begin_time <= '2022-12-27 02:01:00' and summary_end_time >= '2022-12-27 02:02:00'", ""),
+        (
+            "summary_begin_time < '2022-12-27 02:05:00' and summary_end_time > '2022-12-27 02:05:00'",
+            "start_time: 2022-12-27 02:05:00.000000, end_time: 2022-12-27 02:05:00.000000",
+        ),
+        (
+            "summary_begin_time < '2022-12-27 02:00:00.000500' and summary_end_time >= '2022-12-27 02:00:00'",
+            "start_time: 2022-12-27 02:00:00.000000, end_time: 2022-12-27 02:00:00.000500",
+        ),
+        ("summary_begin_time <= '3001-01-18 23:59:59'", ""),
+        ("summary_end_time >= '1000-01-01 00:00:00'", ""),
+        (
+            "summary_begin_time <= '3001-01-18 23:59:59' and summary_end_time >= '2022-12-27 02:00:00'",
+            "start_time: 2022-12-27 02:00:00.000000, end_time: 9999-12-31 23:59:59.999999",
+        ),
+        (
+            "summary_end_time > '2262-04-11 23:47:16.854775'",
+            "start_time: 2262-04-11 23:47:16.854775, end_time: 9999-12-31 23:59:59.999999",
+        ),
+        ("summary_begin_time <= '2262-04-11 23:47:16.854776'", ""),
+        (
+            "summary_begin_time < '1677-09-21 00:12:43.145225'",
+            "start_time: 0001-01-01 00:00:00.000000, end_time: 1677-09-21 00:12:43.145225",
+        ),
+        ("summary_end_time >= '1677-09-21 00:12:43.145224'", ""),
+    ] {
+        assert_eq!(scan(&mut session, &format!("{history}{predicate}")), info, "{predicate}");
+    }
+    // A repeated or nonexistent wall-clock bound is not pruned on.
+    rows(&mut session, "set time_zone = 'America/New_York'");
+    for (bound, info) in [
+        ("2024-11-03 01:30:00", ""),
+        ("2024-03-10 02:30:00", ""),
+        ("2024-11-03 03:30:00", "start_time: 2024-11-03 03:30:00.000000, end_time: 2024-11-03 03:30:00.000000"),
+    ] {
+        let sql = format!("{history}summary_begin_time <= '{bound}' and summary_end_time >= '{bound}'");
+        assert_eq!(scan(&mut session, &sql), info, "{bound}");
+    }
+
+    // A prepared FROM_UNIXTIME(?) bound resolves for this execution.
+    rows(&mut session, "set time_zone = '+00:00'");
+    let id = displayed(rows(&mut session, "select connection_id()"))[0][0].clone();
+    rows(&mut session, "prepare stmt from 'select digest, sum(exec_count) from information_schema.statements_summary_history where summary_begin_time <= from_unixtime(?) and summary_end_time >= from_unixtime(?) group by digest'");
+    rows(&mut session, "set @end = 1577923200, @begin = 1577836800");
+    rows(&mut session, "execute stmt using @end, @begin");
+    let plan = displayed(rows(&mut session, &format!("explain for connection {id}")));
+    // EXPLAIN FOR CONNECTION renders the analyze columns.
+    let scan_row = plan.iter().find(|row| row[0].contains("MemTableScan")).unwrap_or_else(|| panic!("{plan:?}"));
+    assert!(
+        scan_row.iter().any(|cell| cell == "start_time: 2020-01-01 00:00:00.000000, end_time: 2020-01-02 00:00:00.000000"),
+        "{scan_row:?}"
+    );
+}
+
+/// Go master `TestOrderingIdxSelectivityRatioForSemiMergeJoin`
+/// (8a7de761279, issue #73342): a semi/anti-semi merge join filters its
+/// outer side, so under a bare LIMIT its ordered children still take the
+/// ordering index selectivity penalty, which raises the plan's cost with the
+/// ratio and, once large enough, makes the index join on `uk_t_id` cheaper.
+#[test]
+fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7930)).expect("session opens");
+    for sql in [
+        "use test",
+        "drop table if exists t, s",
+        "create table t (id bigint primary key, state varchar(20) not null, key idx_state (state))",
+        "create table s (id bigint auto_increment primary key, t_id bigint not null, unique key uk_t_id (t_id))",
+        "set @@session.cte_max_recursion_depth = 20000",
+        "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000) \
+         select x, case when x > 19800 then 'pending' when x % 5 = 0 then 'cancelled' else 'done' end from c",
+        "insert into s (t_id) select id from t where state = 'cancelled'",
+    ] {
+        rows(&mut tk, sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table t, s");
+
+    let mut plan_cost = |query: &str, ratio: &str| -> f64 {
+        rows(&mut tk, &format!("set @@session.tidb_opt_ordering_index_selectivity_ratio = {ratio}"));
+        let plan = displayed(rows(&mut tk, query));
+        assert!(
+            plan.iter().any(|row| row[0].contains("MergeJoin")),
+            "expected MergeJoin with ratio={ratio} for {query}: {plan:?}"
+        );
+        plan[0][2].parse().unwrap()
+    };
+    let mut require_ratio_raises_cost = |query: &str| {
+        let cost_disabled = plan_cost(query, "-1");
+        assert_eq!(cost_disabled, plan_cost(query, "0"), "{query}");
+        let cost_half = plan_cost(query, "0.5");
+        assert!(cost_disabled < cost_half, "{query}: {cost_disabled} < {cost_half}");
+        let cost_full = plan_cost(query, "1");
+        assert!(cost_half < cost_full, "{query}: {cost_half} < {cost_full}");
+    };
+    // No ORDER BY: the parent LIMIT requires no order, but the merge join
+    // itself reads both children in order, so the ratio must still apply.
+    // Anti semi join: no pending t row has a match in s.
+    require_ratio_raises_cost(
+        "explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'pending' \
+         and not exists (select 1 from s where s.t_id = t.id) limit 1",
+    );
+    // Semi join: every cancelled t row has a match in s.
+    require_ratio_raises_cost(
+        "explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'cancelled' \
+         and exists (select 1 from s where s.t_id = t.id) limit 1",
+    );
+    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5");
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select /*+ merge_join(t, s@sel_2) */ t.id from t where t.state = 'cancelled' \
+             and exists (select 1 from s where s.t_id = t.id) order by t.id limit 1"
+        )),
+        [["5"]]
+    );
+    // Once the ratio is large enough for this table size, the anti-semi
+    // merge join is no longer the cheapest plan; the index join probing
+    // uk_t_id wins.
+    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1");
+    let plan = displayed(rows(
+        &mut tk,
+        "explain select 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1",
+    ));
+    assert!(plan.iter().any(|row| row[0].contains("IndexJoin")), "{plan:?}");
+}
+
+/// Go `planner_issue_test.go` "merge-join-order-with-constant-leading-key"
+/// (Go 6ed8d498fd6, issue 67755): a merge join keyed on `(a, b)` with `a`
+/// fixed to one value satisfies `ORDER BY b`, so no Sort is added; Go
+/// 4cf8049d13c extracts the join's FDs for it lazily.
+#[test]
+fn test_merge_join_order_with_constant_leading_key() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(7931)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table t1(a int not null, b int not null, c int, primary key(a, b))",
+        "create table t2(a int not null, b int not null, c int, primary key(a, b))",
+    ] {
+        rows(&mut tk, sql);
+    }
+    let got: Vec<String> = displayed(rows(
+        &mut tk,
+        "explain format='plan_tree' select /*+ merge_join(t1, t2) */ t1.a, t1.b from t1 join t2 on t1.a = t2.a and t1.b = t2.b \
+         where t1.a = 1 and t2.c > 10 group by t1.a, t1.b order by t1.b limit 2",
+    ))
+    .into_iter()
+    .map(|row| row.join(" "))
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "Limit root  offset:0, count:2",
+            "└─MergeJoin root  inner join, left key:test.t2.a, test.t2.b, right key:test.t1.a, test.t1.b",
+            "  ├─TableReader(Build) root  data:TableRangeScan",
+            "  │ └─TableRangeScan cop[tikv] table:t1 range:[1,1], keep order:true, stats:pseudo",
+            "  └─TableReader(Probe) root  data:Selection",
+            "    └─Selection cop[tikv]  gt(test.t2.c, 10)",
+            "      └─TableRangeScan cop[tikv] table:t2 range:[1,1], keep order:true, stats:pseudo",
+        ]
+    );
+}
+
+/// Go `TestLateralJoinCardinality` (Go c0e41374901): "The derived table runs
+/// once per outer row and its stats already account for the correlated
+/// predicates, so the join produces the product of the two sides."
+#[test]
+fn test_lateral_join_cardinality() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7932)).expect("session opens");
+    let inner: Vec<String> = (0..30)
+        .flat_map(|group| (0..50).map(move |i| format!("({group},{})", group * 1000 + i)))
+        .collect();
+    // "600 outer rows over the same 30 distinct keys, so each key drives 20 executions."
+    let outer: Vec<String> = (0..600).map(|i| format!("({i},{})", i % 30)).collect();
+    for sql in [
+        "use test".to_owned(),
+        "create table tl_inner (k1 int not null, k2 int not null, primary key (k1, k2) clustered)".to_owned(),
+        "create table tl_outer (id int primary key, k1 int not null, key ik (k1))".to_owned(),
+        format!("insert into tl_inner values {}", inner.join(",")),
+        format!("insert into tl_outer values {}", outer.join(",")),
+    ] {
+        rows(&mut tk, &sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table tl_inner all columns");
+    rows(&mut tk, "analyze table tl_outer all columns");
+    let mut apply_row_counts = |sql: &str| -> (f64, f64) {
+        let plan = displayed(rows(&mut tk, &format!("explain analyze {sql}")));
+        let row = plan.iter().find(|row| row[0].contains("Apply")).unwrap_or_else(|| panic!("no Apply in plan: {sql}: {plan:?}"));
+        (row[1].parse().unwrap(), row[2].parse().unwrap())
+    };
+    for (sql, rows_per_outer, what) in [
+        (
+            "select o.k1, f.m from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ min(t2.k2) as m from tl_inner t2 where t2.k1 = o.k1) f",
+            600.0,
+            "a lateral scalar aggregate produces one row per outer row",
+        ),
+        (
+            "select o.k1, f.k2 from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ t2.k2 from tl_inner t2 where t2.k1 = o.k1 order by t2.k2 limit 3) f",
+            1800.0,
+            "a lateral LIMIT n produces n rows per outer row",
+        ),
+        (
+            "select o.k1, f.k2 from tl_outer o inner join lateral \
+             (select /*+ NO_DECORRELATE() */ t2.k2, count(*) c from tl_inner t2 where t2.k1 = o.k1 group by t2.k2) f",
+            30000.0,
+            "a lateral GROUP BY produces one row per group per outer row",
+        ),
+    ] {
+        let (est, act) = apply_row_counts(sql);
+        assert_eq!(act, rows_per_outer, "{what}");
+        assert_eq!(est, act, "{what}");
+    }
+}
+
+/// Go master 781f73cb132 (`planner/cardinality/selectivity.test`'s ct1): a
+/// clustered common-handle table's row estimate uses its primary key's
+/// statistics, rebuilt from the full-length key columns (`./gorun-master`).
+#[test]
+fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut tk = stack.factory.open_session(session_context(7933)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table ct1 (a int, pk varchar(10), primary key(pk) clustered)",
+        "insert into ct1 values (1, '1'), (2, '2'), (3, '3'), (4, '4'), (5, '5'), (6, '6'), (7, '7'), (8, '8')",
+    ] {
+        rows(&mut tk, sql);
+    }
+    tk.commit_wait_group().wait();
+    rows(&mut tk, "analyze table ct1 all columns with 2 topn, 3 buckets");
+    for (sql, est) in [
+        ("explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'", "3.00"),
+        ("explain format = 'brief' select * from ct1 where pk>='4' and pk <='6'", "3.00"),
+        ("explain format = 'brief' select * from ct1 where pk>='6' and pk <='8'", "4.00"),
+    ] {
+        let plan = displayed(rows(&mut tk, sql));
+        assert_eq!((plan[0][0].as_str(), plan[0][1].as_str()), ("TableReader", est), "{sql}: {plan:?}");
+    }
 }

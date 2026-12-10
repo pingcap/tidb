@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
-pub(crate) struct Connection(Box<dyn Socket>);
+pub(crate) struct Connection(Box<dyn Socket>, crate::user_admin_handler::StatusPeer);
 impl AsyncRead for Connection {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -84,7 +84,8 @@ pub(crate) async fn serve(
                 let Some(socket) = next else { return Ok(()); };
                 let socket = socket?;
                 let builder = builder.clone();
-                let service = hyper_util::service::TowerToHyperService::new(router.clone());
+                let peer = socket.1.clone();
+                let service = hyper_util::service::TowerToHyperService::new(router.clone().layer(axum::Extension(peer)));
                 connections.spawn(async move {
                     let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(socket), service).await;
                 });
@@ -92,6 +93,15 @@ pub(crate) async fn serve(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+}
+
+/// Go `clientCertCommonName`: the verified leaf certificate's subject CN.
+fn client_cert_common_name(certificates: Option<&[CertificateDer<'_>]>) -> String {
+    certificates
+        .and_then(|certificates| certificates.first())
+        .and_then(|leaf| x509_parser::parse_x509_certificate(leaf.as_ref()).ok())
+        .and_then(|(_, cert)| cert.subject().iter_common_name().next().and_then(|cn| cn.as_str().ok().map(str::to_owned)))
+        .unwrap_or_default()
 }
 
 pub(crate) fn incoming(
@@ -104,10 +114,18 @@ pub(crate) fn incoming(
             tokio::select! {
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((socket, _)) => {
+                        Ok((socket, addr)) => {
+                            // Go `req.RemoteAddr` and `StatusConnContext`'s TLS state.
+                            let mut peer = crate::user_admin_handler::StatusPeer { remote_addr: addr.to_string(), ..Default::default() };
                             if let Some(tls) = tls.clone() {
-                                handshakes.spawn(async move { tls.accept(socket).await.map(|socket| Connection(Box::new(socket))) });
-                            } else { yield Ok(Connection(Box::new(socket))); }
+                                handshakes.spawn(async move {
+                                    tls.accept(socket).await.map(|socket| {
+                                        peer.tls = true;
+                                        peer.client_common_name = client_cert_common_name(socket.get_ref().1.peer_certificates());
+                                        Connection(Box::new(socket), peer)
+                                    })
+                                });
+                            } else { yield Ok(Connection(Box::new(socket), peer)); }
                         }
                         Err(error) => { yield Err(error); break; }
                     }

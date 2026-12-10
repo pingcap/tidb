@@ -89,16 +89,20 @@ impl RecordChannels {
 
 /// Go `Manager.activeGroup`: the active watch count per resource group.
 #[derive(Default)]
-struct ActiveGroups(RwLock<HashMap<String, Arc<AtomicI64>>>);
+struct ActiveGroups {
+    groups: RwLock<HashMap<String, Arc<AtomicI64>>>,
+    any_registered: std::sync::atomic::AtomicBool,
+}
 
 impl ActiveGroups {
     /// Go `loadOrStoreActiveCounter`.
     fn load_or_store_active_counter(&self, name: &str) -> Arc<AtomicI64> {
-        if let Some(counter) = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
+        if let Some(counter) = self.groups.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
             return Arc::clone(counter);
         }
+        self.any_registered.store(true, Ordering::Release);
         Arc::clone(
-            self.0
+            self.groups
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(name.to_owned())
@@ -108,7 +112,10 @@ impl ActiveGroups {
 
     /// Go `getActiveWatchCount`.
     fn get_active_watch_count(&self, name: &str) -> i64 {
-        self.0
+        if !self.any_registered.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.groups
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)

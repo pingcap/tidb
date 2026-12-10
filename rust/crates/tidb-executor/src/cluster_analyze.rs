@@ -225,6 +225,8 @@ where
         timeout,
         cancellation,
         resource_group,
+        in_restricted_sql: statement.auto_analyze,
+        runtime_stats: &statement.runtime_stats,
     };
     let (built, count) = exec.analyze_index_pushdown(progress)?;
     Ok(AnalyzeReport {
@@ -372,7 +374,8 @@ fn cluster_analyze_plan(
         }
         indexes.push(AnalyzedIndex {
             id: index.id,
-            single_column_unique: tidb_stats::index::is_single_col_non_prefix_unique_index(&index),
+            // Go `analyze_col_sampling`: `UniqueBySchema(tableInfo, true, id)`.
+            single_column_unique: tidb_stats::index::unique_by_schema(table, true, index.id),
             column_positions,
             prefix_lengths,
         });
@@ -461,6 +464,7 @@ mod tests {
             statement.table = "t".to_owned();
             statement.options.sample_rate = Some(1.0);
             let proto = RowSampleCollectorProto {
+                ndv_sample_count: None,
                 count: 4,
                 null_counts: vec![if all_null { 4 } else { 0 }, 4],
                 total_sizes: vec![if all_null { 0 } else { 4 }, 0],
@@ -468,6 +472,7 @@ mod tests {
                     Some(tidb_stats::FmSketchProto {
                         mask: 0,
                         hashset: if all_null { vec![] } else { vec![1, 2, 3] },
+                        multi_hashset: vec![],
                     }),
                     None,
                 ],

@@ -1140,6 +1140,39 @@ fn kv_vars_backoff_knobs_reach_the_transaction_options() {
     assert_eq!(options(&session).backoff_weight, 6);
 }
 
+/// Go `TestTxnFileSysVars` (1f946991340): `tidb_enable_txn_file` (OFF) is
+/// the inverse of `KVVars.DisableTxnFile`, and `tidb_txn_file_min_mutation_size`
+/// (0 = the client config's threshold) refuses a nonzero size below 1 MiB,
+/// keeping the previous value.
+#[test]
+fn txn_file_sysvars_reach_the_transaction_options() {
+    let mut session = Session::new();
+    let options =
+        |session: &Session| tidb_domain_core::session_transaction::set_options_on_txn_active(session.vars());
+    assert!(options(&session).disable_txn_file);
+    assert_eq!(options(&session).txn_file_min_mutation_size, 0);
+    session.run("SET tidb_enable_txn_file = ON").unwrap();
+    assert!(!options(&session).disable_txn_file);
+    session.run("SET tidb_enable_txn_file = OFF").unwrap();
+    assert!(options(&session).disable_txn_file);
+
+    session.run("SET tidb_txn_file_min_mutation_size = 1048576").unwrap();
+    assert_eq!(options(&session).txn_file_min_mutation_size, 1 << 20);
+    for value in ["1", "1048575"] {
+        let err = session.run(&format!("SET tidb_txn_file_min_mutation_size = {value}")).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("Variable 'tidb_txn_file_min_mutation_size' can't be set to the value of '{value}'")),
+            "{value}: {err}"
+        );
+    }
+    assert_eq!(options(&session).txn_file_min_mutation_size, 1 << 20);
+    session.run("SET tidb_txn_file_min_mutation_size = 2097152").unwrap();
+    session.run("SET tidb_txn_file_min_mutation_size = 0").unwrap();
+    assert_eq!(options(&session).txn_file_min_mutation_size, 0);
+    session.run("SET GLOBAL tidb_txn_file_min_mutation_size = 2097152").unwrap();
+    assert!(session.run("SET GLOBAL tidb_txn_file_min_mutation_size = 1").is_err());
+}
+
 /// Go `session.setRequestSource` and `SetTxnOption`: a user statement's
 /// label is the session's request source, which the transaction activates
 /// with beside `tidb_request_source_type`; restricted SQL is internal and

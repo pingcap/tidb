@@ -89,6 +89,7 @@ fn rows_of(session: &mut Session, sql: &str) -> String {
 /// still logs its write in the log's current schema.
 #[test]
 fn test_mdl_create_materialized_view_log_new_txn_write_m_log() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     let mut tk_ddl = stack.factory.open_session(session_context(2201)).unwrap();
     must_exec_all(&mut tk, &["use test", "set tidb_mview_enable = on"]);

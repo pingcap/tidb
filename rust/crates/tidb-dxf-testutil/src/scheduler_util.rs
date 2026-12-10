@@ -97,7 +97,7 @@ pub fn get_mock_scheduler_ext(ctrl: &Arc<Controller>, scheduler_info: SchedulerI
     });
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, move |input| {
         let (_, _, next_step) =
-            input.downcast_ref::<(Mutex<Task>, Vec<String>, Step)>().expect("OnNextSubtasksBatch gets (task, exec IDs, step)");
+            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
         // Go reads a copy of the map's value, so the call count it bumps never
         // reaches the map: a step with an error fails every call.
         let Some(step_info) = step_info_map.get(next_step).cloned() else {
@@ -180,7 +180,7 @@ pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<Tes
     let test_context = Arc::clone(test_context);
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, move |input| {
         let (task, _, _) =
-            input.downcast_ref::<(Mutex<Task>, Vec<String>, Step)>().expect("OnNextSubtasksBatch gets (task, exec IDs, step)");
+            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
         let step = task.lock().unwrap().base.step;
         if step == STEP_INIT {
             let mut call_time = test_context.call_time.lock().unwrap();

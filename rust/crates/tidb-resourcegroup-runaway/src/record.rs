@@ -324,8 +324,9 @@ impl Manager {
             Ok(tb) => tb,
             Err(error) => return log_error("delete system table failed", error.to_string()),
         };
-        let expire_unix = expired_time.timestamp();
-        let mut generator = match tidb_ttl::sql_builder::ScanQueryGenerator::new(&tb, expire_unix, &[], &[]) {
+        // Go `time.Now().Add(-expiredDuration)`: a local-zone time.
+        let expired_time = tidb_timer::go_time::GoTime::from_instant(expired_time, &tidb_timeutil::TimeZone::Local);
+        let mut generator = match tidb_ttl::sql_builder::ScanQueryGenerator::new(&tb, &expired_time, &[], &[]) {
             Ok(generator) => generator,
             Err(error) => return log_error("delete system table failed", error.to_string()),
         };
@@ -356,7 +357,7 @@ impl Manager {
             );
             left_rows = rows;
             for batch in left_rows.chunks(delete_size) {
-                let sql = match tidb_ttl::sql_builder::build_delete_sql(&tb, batch, expire_unix) {
+                let sql = match tidb_ttl::sql_builder::build_delete_sql(&tb, batch, &expired_time) {
                     Ok(sql) => sql,
                     Err(error) => {
                         tidb_logutil::bg_logger().error(

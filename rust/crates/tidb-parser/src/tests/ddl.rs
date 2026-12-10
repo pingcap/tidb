@@ -444,6 +444,44 @@ fn test_alter_database_restore() {
     assert!(parse("alter database db1").is_err());
 }
 
+/// Go `TestDDL`'s database read-only rows (`pkg/parser/parser_test.go`,
+/// bf712cf67f6): `READ ONLY [=] {DEFAULT | 0 | 1}` is ALTER DATABASE's only
+/// option, restored as `READ ONLY = value`.
+#[test]
+fn test_alter_database_read_only() {
+    for (sql, restored) in [
+        ("ALTER DATABASE test READ ONLY = 1", "ALTER DATABASE `test` READ ONLY = 1"),
+        ("ALTER DATABASE test READ ONLY = 0", "ALTER DATABASE `test` READ ONLY = 0"),
+        ("ALTER DATABASE test READ ONLY = default", "ALTER DATABASE `test` READ ONLY = DEFAULT"),
+        ("ALTER SCHEMA test READ ONLY = 1", "ALTER DATABASE `test` READ ONLY = 1"),
+        ("ALTER DATABASE test READ ONLY 1", "ALTER DATABASE `test` READ ONLY = 1"),
+        ("ALTER DATABASE READ ONLY 1", "ALTER DATABASE READ ONLY = 1"),
+    ] {
+        assert_eq!(r(sql), restored, "{sql}");
+    }
+    for sql in [
+        "ALTER DATABASE test READ ONLY = 2",
+        "ALTER DATABASE test READ ONLY = '1'",
+        "ALTER DATABASE test READ ONLY = `1`",
+        "ALTER DATABASE test READ ONLY = true",
+        "CREATE DATABASE test READ ONLY = 1",
+        "ALTER DATABASE test CHARSET = gbk READ ONLY = 1",
+        "ALTER SCHEMA S READ ONLY only=on",
+        "ALTER SCHEMA S READ ONLY=off",
+        "ALTER SCHEMA S READ ONLY=-1",
+        "ALTER SCHEMA S READ-ONLY=0",
+        "ALTER SCHEMA S READ ONLY=0 READ ONLY=0",
+        "ALTER SCHEMA S READ ONLY=1 READ ONLY=0",
+        "ALTER SCHEMA S READ ONLY=default READ ONLY=1",
+        "ALTER SCHEMA S READ ONLY=default CHARSET=gbk",
+        "ALTER SCHEMA S READ ONLY=default COLLATION = utf8_general_ci",
+        "CREATE SCHEMA S(a INT, READ ONLY=0)",
+        "CREATE TABLE t(a INT READ ONLY=0)",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
+
 /// `pkg/parser/parser_test.go::TestCharset`.
 #[test]
 fn test_charset() {

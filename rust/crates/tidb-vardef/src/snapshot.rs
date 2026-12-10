@@ -127,6 +127,7 @@ vardef_snapshot! {
     ttl_scan_worker_count: AtomicI32 = TTL_SCAN_WORKER_COUNT (AtomicI32::new(defaults::DEF_TIDB_TTL_SCAN_WORKER_COUNT as i32));
     ttl_delete_worker_count: AtomicI32 = TTL_DELETE_WORKER_COUNT (AtomicI32::new(defaults::DEF_TIDB_TTL_DELETE_WORKER_COUNT as i32));
     ttl_running_tasks: AtomicI32 = TTL_RUNNING_TASKS (AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32));
+    ttl_enable_index_scan: AtomicBool = TTL_ENABLE_INDEX_SCAN (AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN));
     txn_entry_size_limit: AtomicU64 = TXN_ENTRY_SIZE_LIMIT (AtomicU64::new(defaults::DEF_TIDB_TXN_ENTRY_SIZE_LIMIT as u64));
     run_auto_analyze: AtomicBool = RUN_AUTO_ANALYZE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE));
     enable_auto_analyze_priority_queue: AtomicBool = ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE));
@@ -161,6 +162,7 @@ vardef_snapshot! {
     max_delta_schema_count: AtomicI64 = MAX_DELTA_SCHEMA_COUNT (AtomicI64::new(defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT));
     analyze_default_num_buckets: AtomicU64 = ANALYZE_DEFAULT_NUM_BUCKETS (AtomicU64::new(defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS as u64));
     analyze_default_num_top_n: AtomicU64 = ANALYZE_DEFAULT_NUM_TOP_N (AtomicU64::new(defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N as u64));
+    analyze_sampled_ndv_threshold: AtomicI64 = ANALYZE_SAMPLED_NDV_THRESHOLD (AtomicI64::new(defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD));
 }
 
 /// The process-backed snapshot.

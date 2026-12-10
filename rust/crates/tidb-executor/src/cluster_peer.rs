@@ -96,13 +96,14 @@ pub struct PeerRows {
     pub warnings: Vec<(u16, String)>,
 }
 
-/// Go buildTiDBMemCopTasks: ignore unavailable IPs and optionally filter server ID.
+/// Go buildTiDBMemCopTasks: skip processes that cannot receive TiDB RPC
+/// (3c54db9b782) and optionally filter server ID.
 pub fn peer_addresses(servers: &[ServerInfo], server_id: Option<u64>) -> Vec<String> {
     servers
         .iter()
         .filter(|server| {
             let info = &server.static_info;
-            info.ip != "<nil>"
+            !info.is_disable_rpc()
                 && server_id.is_none_or(|wanted| {
                     wanted
                         == info

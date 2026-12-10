@@ -386,6 +386,10 @@ pub struct ParameterizedSelect {
     pub statement: Stmt,
     /// The replaced literals, in marker order.
     pub values: Vec<Datum>,
+    /// Go `PlanCacheStmt.exactDecimalParamOffsets` (e953a09d9d5): the
+    /// markers inside an admitted UPDATE assignment's COALESCE, whose
+    /// DECIMAL precision and scale a cached plan must match exactly.
+    pub exact_decimal_param_offsets: Vec<usize>,
 }
 
 /// Go `NonPreparedPlanCacheableWithCtx`'s UPDATE/INSERT/DELETE arms plus the
@@ -412,6 +416,8 @@ pub fn parameterize_dml(
         sum_in_list_len: 0,
         filter_depth: 0,
         max_num_param,
+        admit_coalesce: false,
+        exact_decimal_param_offsets: Vec::new(),
     };
     let statement = match stmt {
         Stmt::Dml(dml) => match &**dml {
@@ -520,6 +526,7 @@ pub fn parameterize_dml(
         key,
         statement,
         values: walk.params,
+        exact_decimal_param_offsets: walk.exact_decimal_param_offsets,
     })
 }
 
@@ -549,8 +556,18 @@ impl Walk<'_> {
         if update.with.is_some() {
             return Err(Refusal::walk("query has some unsupported Node"));
         }
-        for assignment in &mut update.assignments {
-            self.check_expr(&assignment.value)?;
+        // Go `NonPreparedPlanCacheableWithCtx`: only a single-table UPDATE's
+        // assignments may admit COALESCE.
+        let admitted: Vec<bool> = update
+            .assignments
+            .iter()
+            .map(|assignment| self.tables.len() == 1 && self.supported_coalesce_assignment(assignment))
+            .collect();
+        for (assignment, &admitted) in update.assignments.iter().zip(&admitted) {
+            self.admit_coalesce = admitted;
+            let checked = self.check_expr(&assignment.value);
+            self.admit_coalesce = false;
+            checked?;
         }
         if let Some(where_clause) = update.where_clause.as_ref() {
             self.check_inside_filter(|walk| walk.check_expr(where_clause))?;
@@ -565,8 +582,14 @@ impl Walk<'_> {
             }
             self.check_expr(&limit.count)?;
         }
-        for assignment in &mut update.assignments {
+        for (assignment, admitted) in update.assignments.iter_mut().zip(admitted) {
+            let first = self.params.len();
             self.replace_expr(&mut assignment.value)?;
+            // Go `GeneratePlanCacheStmtWithAST`: every marker of an admitted
+            // assignment sits inside its COALESCE.
+            if admitted {
+                self.exact_decimal_param_offsets.extend(first..self.params.len());
+            }
         }
         if let Some(where_clause) = update.where_clause.as_mut() {
             self.replace_expr(where_clause)?;
@@ -663,6 +686,8 @@ pub fn get_param_sql_from_ast(
         sum_in_list_len: 0,
         filter_depth: 0,
         max_num_param,
+        admit_coalesce: false,
+        exact_decimal_param_offsets: Vec::new(),
     };
     // Go `NonPreparedPlanCacheableWithCtx`: a locking read is "not a SELECT
     // statement" only while `tidb_enable_non_prepared_plan_cache_for_dml` is
@@ -685,6 +710,7 @@ pub fn get_param_sql_from_ast(
         key,
         statement,
         values: walk.params,
+        exact_decimal_param_offsets: walk.exact_decimal_param_offsets,
     })
 }
 
@@ -708,6 +734,12 @@ struct Walk<'a> {
     /// field.
     filter_depth: usize,
     max_num_param: usize,
+    /// Go `checker.coalesceAssignments`: set while checking an UPDATE
+    /// assignment whose whole COALESCE tree `supported_coalesce_assignment`
+    /// admitted, so its COALESCE nodes are not un-cacheable functions.
+    admit_coalesce: bool,
+    /// Go `paramMarkerExtractor.coalesceMarkers`, as marker orders.
+    exact_decimal_param_offsets: Vec<usize>,
 }
 
 impl Walk<'_> {
@@ -949,7 +981,8 @@ impl Walk<'_> {
                 Ok(())
             }
             Expr::Func { name, args, .. } | Expr::GenericFuncCall { name, args, .. } => {
-                if UNCACHEABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) {
+                let admitted = self.admit_coalesce && name.eq_ignore_ascii_case("coalesce");
+                if !admitted && UNCACHEABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) {
                     return Err(Refusal::walk("query has un-cacheable functions"));
                 }
                 for arg in args {
@@ -1117,6 +1150,85 @@ impl Walk<'_> {
 
     /// Go's `ColumnName` arm: inside a filter the column must resolve, and its
     /// type must not be one whose comparison Go declines to parameterize.
+    /// Go `supportedCoalesceAssignment`: whether every node of an UPDATE
+    /// assignment is a two-argument COALESCE whose first argument is an
+    /// integer or decimal literal (or a nested COALESCE) and whose second is
+    /// a column of the target's exact type (or a nested COALESCE), the
+    /// target being an integer or DECIMAL column. A valid subtree of an
+    /// unsupported assignment is never admitted.
+    fn supported_coalesce_assignment(&self, assignment: &tidb_ast::Assignment) -> bool {
+        fn coalesce_args(expr: &Expr) -> Option<&[Expr]> {
+            match expr {
+                Expr::Func { name, args, .. } | Expr::GenericFuncCall { name, args, .. }
+                    if name.eq_ignore_ascii_case("coalesce") =>
+                {
+                    Some(args)
+                }
+                _ => None,
+            }
+        }
+        fn check(expr: &Expr, target: &tidb_datatype::FieldType, columns: &[(String, tidb_datatype::FieldType)]) -> bool {
+            let Some([first, second]) = coalesce_args(expr) else {
+                return false;
+            };
+            let first_ok = match first {
+                Expr::Int(_) | Expr::Decimal(_) => true,
+                other => check(other, target, columns),
+            };
+            if !first_ok {
+                return false;
+            }
+            match second {
+                Expr::Column(name) => {
+                    let fallback = name
+                        .last()
+                        .and_then(|name| columns.iter().find(|(held, _)| held.go_lower_eq(name)))
+                        .map(|(_, field_type)| field_type);
+                    // Equal covers precision, signedness, charset and
+                    // collation. Keep scale and value-related flags identical
+                    // at every fallback leaf.
+                    let flags = (tidb_mysql::NotNullFlag | tidb_mysql::UnsignedFlag | tidb_mysql::ZerofillFlag) as u32;
+                    fallback.is_some_and(|fallback| {
+                        target.equal(fallback)
+                            && target.decimal() == fallback.decimal()
+                            && target.flags() & flags == fallback.flags() & flags
+                    })
+                }
+                other => check(other, target, columns),
+            }
+        }
+        if coalesce_args(&assignment.value).is_none() {
+            return false;
+        }
+        let [(schema, table)] = self.tables.as_slice() else {
+            return false;
+        };
+        let Some(entry) = self.catalog.table_in(schema, table) else {
+            return false;
+        };
+        let columns = entry.column_types();
+        let Some((_, target)) = assignment
+            .col
+            .last()
+            .and_then(|name| columns.iter().find(|(held, _)| held.go_lower_eq(name)))
+        else {
+            return false;
+        };
+        use tidb_datatype::FieldTypeCode;
+        if !matches!(
+            target.code(),
+            FieldTypeCode::Tiny
+                | FieldTypeCode::Short
+                | FieldTypeCode::Int24
+                | FieldTypeCode::Long
+                | FieldTypeCode::LongLong
+                | FieldTypeCode::NewDecimal
+        ) {
+            return false;
+        }
+        check(&assignment.value, target, &columns)
+    }
+
     fn column(&mut self, name: &[String]) -> Result<(), Refusal> {
         if self.filter_depth == 0 {
             return Ok(());

@@ -91,7 +91,7 @@ fn collect_references(expr: &Expr, references: &mut References) {
 
 /// Go `detectSelectAgg`: GROUP BY, or an aggregate in a field, HAVING or
 /// ORDER BY.
-fn detect_select_agg(select: &SelectStmt) -> bool {
+pub(crate) fn detect_select_agg(select: &SelectStmt) -> bool {
     if !select.group_by.is_empty() {
         return true;
     }

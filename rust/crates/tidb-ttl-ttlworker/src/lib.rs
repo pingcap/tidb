@@ -48,6 +48,7 @@ pub mod config;
 pub mod del;
 pub mod job;
 pub mod job_manager;
+pub mod job_version_checker;
 pub mod scan;
 pub mod session;
 pub mod task_manager;
@@ -155,6 +156,8 @@ pub trait SessionVars: Send + Sync {
     fn distsql_scan_concurrency(&self) -> i64;
     /// Go `EnablePaging`.
     fn enable_paging(&self) -> bool;
+    /// Go `InternalSQLScanUserTable`.
+    fn internal_sql_scan_user_table(&self) -> bool;
     /// Go `InternalSQLScanUserTable = value`.
     fn set_internal_sql_scan_user_table(&self, value: bool);
     /// The session's keyspace's values of the vardef global statics (Go

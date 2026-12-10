@@ -51,6 +51,15 @@ impl TestKit {
         tk
     }
 
+    /// Go `testkit.NewTestKit(t, store)` over
+    /// `testkit.CreateMockStoreAndDomainWithSchemaLease(t, lease)`.
+    #[must_use]
+    pub fn new_with_schema_lease(lease: std::time::Duration) -> Self {
+        let mut tk = Self::from_session(Session::new_on_mock_store_with_schema_lease(lease));
+        tk.must_exec("use test");
+        tk
+    }
+
     /// Go `testkit.NewTestKit(t, testkit.CreateMockStore(t,
     /// mockstore.WithMockTiFlash(nodes)))`.
     #[must_use]

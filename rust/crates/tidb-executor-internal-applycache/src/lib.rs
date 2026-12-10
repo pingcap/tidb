@@ -80,16 +80,6 @@ impl<V> ApplyCache<V> {
         self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Go `put`.
-    fn put(&self, key: Vec<u8>, entry: CacheEntry<V>) {
-        self.lock().put(key, entry);
-    }
-
-    /// Go `removeOldest`.
-    fn remove_oldest(&self) -> Option<(Vec<u8>, CacheEntry<V>)> {
-        self.lock().remove_oldest()
-    }
-
     /// Go `Get`: the cached value, marked most recently used.
     pub fn get(&self, key: &[u8]) -> Option<Arc<V>> {
         self.lock().get(key).map(|entry| Arc::clone(&entry.value))
@@ -103,7 +93,8 @@ impl<V> ApplyCache<V> {
         self.set_shared(key, Arc::new(value), value_memory)
     }
 
-    /// Go `Set`: ignores an item larger than the quota, else evicts the
+    /// Go `Set`: inserts or replaces an item, ignoring one larger than the
+    /// quota, else evicts the
     /// oldest entries until it fits and stores it. Apply keeps iterating the
     /// inner relation it caches, so the value is shared.
     ///
@@ -115,14 +106,22 @@ impl<V> ApplyCache<V> {
         if mem > self.mem_capacity {
             return Ok(false);
         }
-        while mem + self.mem_tracker.bytes_consumed() > self.mem_capacity {
-            let Some((_, evicted)) = self.remove_oldest() else {
+        // Go master 185ec0a0e0b: the lock covers the whole replacement,
+        // together with the memory accounting.
+        let mut cache = self.lock();
+        // Release the old charge before choosing victims for a replacement.
+        if let Some(old) = cache.peek(&key).map(|old| old.memory) {
+            cache.delete(&key);
+            self.mem_tracker.consume(-old)?;
+        }
+        while mem > self.mem_capacity - self.mem_tracker.bytes_consumed() {
+            let Some((_, evicted)) = cache.remove_oldest() else {
                 return Ok(false);
             };
             self.mem_tracker.consume(-evicted.memory)?;
         }
         self.mem_tracker.consume(mem)?;
-        self.put(key, CacheEntry { value, memory: mem });
+        cache.put(key, CacheEntry { value, memory: mem });
         Ok(true)
     }
 
@@ -130,5 +129,59 @@ impl<V> ApplyCache<V> {
     #[must_use]
     pub fn get_mem_tracker(&self) -> &Arc<Tracker> {
         &self.mem_tracker
+    }
+}
+
+/// Go master `TestApplyCacheReplacement` (185ec0a0e0b), with each value's
+/// memory given as the caller charges it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_cache_replacement() {
+        // A one-byte key plus the value's memory.
+        let (small, large, oversized) = (Arc::new("small"), Arc::new("large"), Arc::new("oversized"));
+        let (small_value, large_value, oversized_value) = (100_i64, 200_i64, 400_i64);
+        let small_mem = 1 + small_value;
+        let large_mem = 1 + large_value;
+        let cache = ApplyCache::new(2 * small_mem);
+        let set = |key: &str, value: &Arc<&'static str>, memory: i64| {
+            assert!(cache.set_shared(key.as_bytes(), Arc::clone(value), memory).unwrap(), "{key}");
+        };
+        let get = |key: &str| cache.get(key.as_bytes());
+        let size = || cache.lock().size();
+
+        set("a", &small, small_value);
+        set("a", &small, small_value);
+        assert_eq!(size(), 1);
+        assert_eq!(cache.get_mem_tracker().bytes_consumed(), small_mem);
+        set("b", &small, small_value);
+        set("a", &small, small_value);
+        assert_eq!(size(), 2);
+        assert_eq!(cache.get_mem_tracker().bytes_consumed(), 2 * small_mem);
+        // Replacing a makes it most recently used without evicting b.
+        set("c", &small, small_value);
+        assert!(get("b").is_none());
+        assert!(Arc::ptr_eq(&get("a").unwrap(), &small));
+        assert!(Arc::ptr_eq(&get("c").unwrap(), &small));
+
+        // Growing a needs to evict c, but must first release a's old charge.
+        set("a", &large, large_value);
+        assert!(get("c").is_none());
+        assert!(Arc::ptr_eq(&get("a").unwrap(), &large));
+        assert_eq!(cache.get_mem_tracker().bytes_consumed(), large_mem);
+        set("a", &small, small_value);
+        assert_eq!(cache.get_mem_tracker().bytes_consumed(), small_mem);
+        set("b", &small, small_value);
+
+        // A rejected replacement preserves both the old entry and LRU order.
+        let keys: Vec<Vec<u8>> = cache.lock().keys().into_iter().cloned().collect();
+        assert!(!cache.set_shared(b"a".as_slice(), Arc::clone(&oversized), oversized_value).unwrap());
+        let after: Vec<Vec<u8>> = cache.lock().keys().into_iter().cloned().collect();
+        assert_eq!(keys, after);
+        assert_eq!(cache.get_mem_tracker().bytes_consumed(), 2 * small_mem);
+        assert!(Arc::ptr_eq(&get("a").unwrap(), &small));
+        assert!(Arc::ptr_eq(&get("b").unwrap(), &small));
     }
 }

@@ -60,10 +60,6 @@ pub trait OptimizeContext:
 {
     /// Go `SessionVars.Location()` as the expression resolver reads it.
     fn session_zone(&self) -> tidb_datatype::SessionTimeZone;
-    /// Go `SessionVars.RUV2Metrics` of the statement being planned.
-    fn ruv2_metrics(&self) -> Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
-        None
-    }
     /// Go `!SessionVars.UseDynamicPartitionPrune()`.
     fn static_partition_prune(&self) -> bool;
     /// Go `SessionVars.EnableStableResultMode`.
@@ -80,6 +76,8 @@ pub trait OptimizeContext:
     fn opt_prefix_index_single_scan(&self) -> bool;
     /// Go `SessionVars.GetAllowPreferRangeScan()`.
     fn allow_prefer_range_scan(&self) -> bool;
+    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
+    fn only_full_group_by(&self) -> bool;
     /// Go `SessionVars`' inputs to the index-lookup-pushdown support check.
     fn index_lookup_push_down_session(&self) -> tidb_sessionctx::IndexLookupPushDownSession;
     /// Go `SessionVars.IsolationReadEngines`.
@@ -100,6 +98,8 @@ pub trait OptimizeContext:
     fn no_index_merge_hint(&self) -> bool;
     /// Go `StmtCtx.InExplainStmt`.
     fn in_explain_stmt(&self) -> bool;
+    /// Go `StmtCtx.InExplainAnalyzeStmt`.
+    fn in_explain_analyze_stmt(&self) -> bool;
     /// Go `SessionVars.RangeMaxSize`.
     fn range_max_size(&self) -> i64;
     /// Go `SessionVars.RangeMaxCount`.
@@ -316,7 +316,6 @@ pub fn optimize_logical<C: OptimizeContext>(
         advanced_join_hint: ctx.enable_advanced_join_hint(),
         hint_warning_sink: Some(ctx),
         used_stats_recorder: Some(services.used_stats_recorder),
-        ruv2_metrics: ctx.ruv2_metrics(),
         derive_stats_sink: Some(ctx),
         mpp_enforced: optimizer_cost_env.session.mpp_enforced,
         cte_optimizer: Some(services.cte_optimizer),
@@ -562,6 +561,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_tiflash_pre_agg_mode(ctx.tiflash_pre_agg_mode())
     .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
     .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
+    .with_skip_scan_session(optimizer_cost_env.session.enable_skip_scan, ctx.only_full_group_by())
     .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
     .with_range_max_count(ctx.range_max_count())
     // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.
@@ -608,6 +608,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_paging(optimizer_cost_env.session.enable_paging)
     .with_hash_join_concurrency(optimizer_cost_env.session.hash_join_concurrency.max(1.0) as usize)
     .with_in_restricted_sql(ctx.in_restricted_sql())
+    .with_plain_explain(ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt())
     .with_use_hash_join_v2(optimizer_cost_env.session.use_hash_join_v2)
     .with_disable_hash_join(!ctx.enable_hash_join())
     .with_apply_cache_capacity(ctx.apply_cache_capacity())
@@ -618,6 +619,10 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_index_join_row_count_upper_bound(
         ctx.optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_44855, false),
+    )
+    .with_index_join_access_rows_floor(
+        ctx.optimizer_fix_control()
+            .get_bool_with_default(tidb_fixcontrol::FIX_44855, true),
     )
     .with_column_ids(column_ids);
     dispatch.expr_pushdown_blacklist = ctx.expr_pushdown_blacklist().clone();

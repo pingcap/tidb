@@ -109,7 +109,33 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         ));
                     }
                 }
-                vec![self.update_table_path(table)?]
+                // Go `buildDelete`'s single-table arm: a view, then a
+                // sequence, then `CheckMViewUpdatable`, by the name written.
+                let (database, name) = self.update_table_path(table)?;
+                let written = table.name.last().map_or("", String::as_str);
+                if self.source.try_find_view(&database, &name)?.is_some() {
+                    return Err(PlanError::internal(format!(
+                        "delete view {written} is not supported now"
+                    )));
+                }
+                if self.source.find_sequence(&database, &name).is_some() {
+                    return Err(PlanError::internal(format!(
+                        "delete sequence {written} is not supported now"
+                    )));
+                }
+                if let Some(info) = self
+                    .source
+                    .try_find_table(&database, &name)?
+                    .and_then(|meta| meta.table_info.as_ref())
+                {
+                    crate::util::check_mview_updatable(
+                        &crate::util::MViewSessionVars::of(self.ctx),
+                        &info.read(),
+                        written,
+                        "DELETE",
+                    )?;
+                }
+                vec![(database, name)]
             }
         };
         let mut visits: Vec<VisitInfo> = Vec::new();

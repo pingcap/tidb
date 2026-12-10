@@ -17,7 +17,7 @@ use super::global_controller::{
     new_resource_group_controller, with_degraded_ru_settings, ResourceControlCreateOption,
     ResourceGroupRuntimeState, ResourceGroupsController, DEFAULT_RESOURCE_GROUP_NAME,
 };
-use super::group_controller::{new_group_cost_controller, new_request_source_metrics_state};
+use super::group_controller::new_group_cost_controller;
 use super::model::AccessLocationType;
 use super::test_support::{
     closed_channel, eventually, new_mock_resource_group_provider, ru_group,
@@ -610,7 +610,6 @@ fn source_go_resource_group_controller_global_controller_test_TestGetResourceGro
             Arc::new(default_ru_config()),
             closed_channel(),
             closed_channel(),
-            Some(new_request_source_metrics_state(&group.name)),
         )
         .unwrap();
 

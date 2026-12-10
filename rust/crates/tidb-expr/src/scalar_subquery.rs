@@ -147,6 +147,18 @@ impl ScalarSubQueryExpr {
         &self.hashcode
     }
 
+    /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
+    /// requiring `&mut self` or cloning the subquery.
+    pub fn write_hash_code(&self, out: &mut Vec<u8>) {
+        if !self.hashcode.is_empty() {
+            out.extend_from_slice(&self.hashcode);
+            return;
+        }
+        out.reserve(9);
+        out.push(SCALAR_SUB_Q_FLAG);
+        encode_int(out, self.scalar_subquery_col_id);
+    }
+
     /// Go `ScalarSubQueryExpr.MemoryUsage`: the embedded constant once
     /// evaluated, nothing before.
     #[must_use]

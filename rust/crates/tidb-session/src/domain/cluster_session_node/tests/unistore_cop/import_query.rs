@@ -54,7 +54,16 @@ fn test_capture_query_source() {
 
     // "source tables"
     exec_all(&mut tk, &["create table query_other(i int)", "begin"]);
-    let captured = capture(&mut tk, "(select i from query_src union all select i from query_other)").unwrap();
+    // The planned statement's resource group (Go sets `StmtCtx.ResourceGroupName`
+    // to rg1 before the capture) is the one the worker runs in.
+    let sql = "import into unused_target from (select i from query_src union all select i from query_other)";
+    let captured = tk
+        .with_committed_snapshot(|tk| {
+            let ctx = tk.plan_import_query_for_test(sql).unwrap().with_resource_group_name("rg1");
+            tk.capture_query_source(sql, &ctx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(captured.session_states.as_ref().unwrap().resource_group_name, "rg1");
     let tables = source_tables(&tk, &captured);
     assert_eq!(tables.keys().cloned().collect::<Vec<_>>(), ["test.query_other", "test.query_src"]);
     exec_all(&mut tk, &["rollback"]);
@@ -88,6 +97,15 @@ fn test_capture_query_source() {
     let mut stale_tk = session(&stack, 2);
     let err = capture(&mut stale_tk, "select i from query_src as of timestamp now(6)").unwrap_err();
     assert!(err.contains("stale reads in IMPORT INTO FROM SELECT"), "{err}");
+
+    // "memory system tables"
+    let mut se = session(&stack, 3);
+    exec_all(&mut se, &["begin"]);
+    for query in ["select table_name from information_schema.tables", "select id from information_schema.cluster_processlist"] {
+        let err = capture(&mut se, query).unwrap_err();
+        assert!(err.contains("virtual source tables in IMPORT INTO FROM SELECT"), "{query}: {err}");
+    }
+    exec_all(&mut se, &["rollback"]);
 
     // "views and cached tables"
     exec_all(&mut tk, &[
@@ -174,9 +192,9 @@ fn capture_import_query(tk: &mut Session, sql: &str) -> QuerySource {
 
 /// Go `runImportQuery`: runs the captured query in `se`, and returns its
 /// rows.
-fn run_import_query(se: &mut Session, q: &QuerySource, sql: &str) -> Vec<String> {
+fn run_import_query(se: &mut Session, q: &QuerySource, sql: &str, column_cnt: usize) -> Vec<String> {
     let (tx, rx) = crossbeam_channel::unbounded::<QueryChunk>();
-    se.run_import_query(&tidb_gocontext::Context::background(), q, sql, IMPORT_QUERY_MEM_QUOTA, &tx).unwrap();
+    se.run_import_query(&tidb_gocontext::Context::background(), q, sql, column_cnt, IMPORT_QUERY_MEM_QUOTA, &tx).unwrap();
     drop(tx);
     rx.into_iter()
         .flat_map(|chunk| displayed(chunk.rows))
@@ -235,18 +253,52 @@ fn test_import_query_plan_execution() {
         let sql_text = format!("import into unused_target from ({sql}) with thread=1");
         let captured = capture_import_query(&mut tk, &sql_text);
         exec_all(&mut tk, &["rollback"]);
-        let mut expected: Vec<String> = q(&mut tk, sql)
+        let rows = q(&mut tk, sql);
+        let column_cnt = rows[0].len();
+        let mut expected: Vec<String> = rows
             .into_iter()
             .map(|row| format!("[{}]", row.join(" ")))
             .collect();
         let mut worker = stack.factory.open_session(session_context(10)).expect("session opens");
-        let mut got = run_import_query(&mut worker, &captured, &sql_text);
+        let mut got = run_import_query(&mut worker, &captured, &sql_text, column_cnt);
         expected.sort();
         got.sort();
         assert_eq!(expected, got, "{sql_mode}/{sql}");
         assert_eq!(quota.lock().unwrap().pop(), Some(IMPORT_QUERY_MEM_QUOTA), "{sql}");
     }
     exec_all(&mut tk, &["set sql_mode=default"]);
+
+    // "checks column count before execution"
+    exec_all(&mut tk, &["begin"]);
+    let captured = capture_import_query(&mut tk, "import into unused_target from select i from query_src");
+    exec_all(&mut tk, &["rollback"]);
+    for empty in [false, true] {
+        for projection in ["i", "i, g, v"] {
+            let sql = format!(
+                "import into unused_target from (select {projection} from query_src{})",
+                if empty { " where 1=0" } else { "" }
+            );
+            let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
+            let mut worker = stack.factory.open_session(session_context(16)).expect("session opens");
+            let error = worker
+                .run_import_query(&tidb_gocontext::Context::background(), &captured, &sql, 2, IMPORT_QUERY_MEM_QUOTA, &tx)
+                .unwrap_err();
+            assert!(format!("{error:?}").contains("but the target expects 2"), "{sql}: {error:?}");
+            assert!(rx.is_empty(), "mismatched queries must not emit chunks");
+        }
+    }
+
+    // "empty results emit no chunks"
+    let sql = "import into unused_target from (select i from query_src where 1=0)";
+    exec_all(&mut tk, &["begin"]);
+    let captured = capture_import_query(&mut tk, sql);
+    exec_all(&mut tk, &["rollback"]);
+    let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
+    let mut worker = stack.factory.open_session(session_context(17)).expect("session opens");
+    worker
+        .run_import_query(&tidb_gocontext::Context::background(), &captured, sql, 1, IMPORT_QUERY_MEM_QUOTA, &tx)
+        .unwrap();
+    assert!(rx.is_empty());
 
     // "mv maintenance follows the submitter"
     let sql = "import into unused_target from select i from query_src";
@@ -258,7 +310,7 @@ fn test_import_query_plan_execution() {
         tk.vars.in_mview_maintenance = false;
         assert_eq!(captured.in_mview_maintenance, in_maintenance);
         let mut worker = stack.factory.open_session(session_context(11)).expect("session opens");
-        run_import_query(&mut worker, &captured, sql);
+        run_import_query(&mut worker, &captured, sql, 1);
         assert_eq!(worker.vars.in_mview_maintenance, in_maintenance);
     }
 
@@ -268,7 +320,7 @@ fn test_import_query_plan_execution() {
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback", "set @@timestamp = default"]);
     let mut worker = stack.factory.open_session(session_context(12)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql), ["[1000000000]"]);
+    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[1000000000]"]);
     // The submitter's transaction does not carry over to the worker.
     assert!(!worker.in_transaction());
     assert!(worker.is_autocommit());
@@ -281,7 +333,7 @@ fn test_import_query_plan_execution() {
     assert!(!states.system_vars["timestamp"].is_empty());
     states.system_vars.insert("timestamp".to_owned(), "1000000000".to_owned());
     let mut worker = stack.factory.open_session(session_context(13)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql), ["[1000000000]"]);
+    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[1000000000]"]);
 
     // "source tables at read ts"
     exec_all(&mut tk, &["begin"]);
@@ -291,16 +343,16 @@ fn test_import_query_plan_execution() {
     assert_ne!(captured.schema_version, 0);
     exec_all(&mut tk, &["insert into query_src values (9,90,9)", "rename table query_src to query_renamed"]);
     let mut worker = stack.factory.open_session(session_context(14)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql), ["[7]"]);
+    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[7]"]);
     // Retrying the persisted query must keep the same snapshot.
-    assert_eq!(run_import_query(&mut worker, &captured, sql), ["[7]"]);
+    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[7]"]);
     // Uncorrelated subqueries execute during optimization.
     exec_all(&mut tk, &["begin"]);
     let sql = "import into unused_target from select (select count(*) from query_renamed)";
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback"]);
     let mut worker = stack.factory.open_session(session_context(15)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql), ["[8]"]);
+    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[8]"]);
 }
 
 const QUERY_STEP_TASK_ID: i64 = 1;
@@ -411,6 +463,15 @@ fn test_import_query_step() {
     assert_eq!(output.sorted_data_meta.as_ref().unwrap().total_kv_cnt, 2);
     // The step only encodes and sorts, it does not ingest.
     assert_eq!(q(&mut tk, "select count(*) from query_dst"), [["0"]]);
+    step.cleanup(&ctx).unwrap();
+
+    // "explicit input fields": two input fields map to a three-column table.
+    let sql = "import into query_dst(g, s) from (select g, sum(v) from query_src group by g) with thread=2";
+    let (step, sort_store, _dir) = new_query_step_executor(&stack, &mut tk, sql);
+    let mut subtask = new_query_subtask(sort_store.as_ref(), 7);
+    step.run_subtask(&ctx, &mut subtask).unwrap();
+    let output = query_step_output(sort_store.as_ref(), &subtask);
+    assert_eq!(output.sorted_data_meta.as_ref().unwrap().total_kv_cnt, 2);
     step.cleanup(&ctx).unwrap();
 
     // "query failure": the SELECT fails only when the worker runs it, after

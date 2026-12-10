@@ -55,6 +55,11 @@ impl MdlRelatedTableSink for ConnectionMdlSink {
         self.registry.table_use(self.connection_id, table_id)
     }
 
+    fn record_skipped(&self, table_id: i64, read_only: bool) {
+        self.registry
+            .record_skipped_mdl(self.connection_id, table_id, read_only);
+    }
+
     fn record_unresolved(&self) {
         // Go's related-table map contains only concrete table IDs. View
         // dependencies are expanded by the session before this callback;
@@ -82,4 +87,7 @@ pub trait MdlRelatedTableSink: Send + Sync {
     /// unknown name or a virtual object); the gate may conservatively retain
     /// the unresolved marker.
     fn record_unresolved(&self);
+    /// Go `SessionVars.RecordSkippedMDL` (fd418040e3b): the statement skipped
+    /// MDL on `table_id`, which the commit then validates by schema delta.
+    fn record_skipped(&self, _table_id: i64, _read_only: bool) {}
 }

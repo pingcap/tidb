@@ -454,6 +454,23 @@ impl AggMerger for MinMaxMerger {
                 }
             }
 
+            // Go master (c347025e200) `minMaxStringMerger`: for collations
+            // other than binary, equal extrema may have different bytes. A
+            // matching removal can delete the chosen old or added
+            // representation even with positive net counts, so recompute to
+            // find a surviving representation.
+            if matches!(kind, MinMaxKind::String(_)) && self.ret_tp.collation_name() != "binary" {
+                if decision == MinMaxDecision::UseOld
+                    && old_exists
+                    && remove_exists
+                    && compare_removed_old(row_idx, row_idx) == Ordering::Equal
+                {
+                    decision = MinMaxDecision::Recompute;
+                } else if decision == MinMaxDecision::UseAdded && same_extremum_value {
+                    decision = MinMaxDecision::Recompute;
+                }
+            }
+
             match decision {
                 MinMaxDecision::UseOld if old_exists => result_col.append_cell_n_times(&old_col, row_idx, 1),
                 MinMaxDecision::UseOld => result_col.append_null(),

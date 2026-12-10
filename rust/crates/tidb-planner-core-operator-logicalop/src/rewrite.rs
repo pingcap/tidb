@@ -289,6 +289,7 @@ fn build_join_equality(
 fn update_join_equal_conditions(
     ctx: &RuleContext<'_>,
     join: &mut super::LogicalJoin,
+    is_apply: bool,
 ) -> Result<(), PlanError> {
     let [left_schema, right_schema] = join
         .base
@@ -336,49 +337,56 @@ fn update_join_equal_conditions(
         adjust_key_form(ctx, join, extracted, false)?;
     }
 
-    // Step 2: when step1 is finished, then we can determine whether we need
-    // to extract NA-EQ from OtherCondition to NAEQConditions. when there are
-    // still no EqualConditions, let's try to be a NAAJ.
-    // todo: by now, when there is already a normal EQ condition, just keep
-    // NA-EQ as other-condition filters above it. eg: select * from stu where
-    // stu.name not in (select name from exam where exam.stu_id = stu.id).
-    // combination of <stu.name NAEQ exam.name> and <exam.stu_id EQ stu.id>
-    // for join key is little complicated for now.
-    let can_be_naaj = matches!(
-        join.join_type,
-        LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
-    ) && join.equal_conditions.is_empty();
-    if can_be_naaj && ctx.enable_null_aware_anti_join {
-        let mut na_extracted = Vec::new();
-        let mut other_cond = Vec::with_capacity(join.other_conditions.len());
-        for condition in std::mem::take(&mut join.other_conditions) {
-            let is_eq_from_in = matches!(&condition, Expression::ScalarFunction(function)
-                if function.func_name.lowercase() == "eq")
-                && super::join::is_eq_cond_from_in(&condition);
-            if is_eq_from_in {
-                // Here must be a EQCondFromIn.
-                let Expression::ScalarFunction(function) = &condition else {
-                    unreachable!("is_eq_from_in only matches a ScalarFunction");
-                };
-                if let [left, right] = function.args.as_slice() {
-                    if expr_from_schema(left, &left_schema)
-                        && expr_from_schema(right, &right_schema)
-                    {
-                        na_extracted.push((left.clone(), right.clone()));
-                    } else if expr_from_schema(left, &right_schema)
-                        && expr_from_schema(right, &left_schema)
-                    {
-                        na_extracted.push((right.clone(), left.clone()));
-                    }
-                }
-                continue;
-            }
-            other_cond.push(condition);
-        }
-        join.other_conditions = other_cond;
-        // Here is for cases like: select (a+1, b*3) not in (select a,b from t2) from t1.
-        adjust_key_form(ctx, join, na_extracted, true)?;
+    // step2: if no normal EqualConditions were extracted, try to extract IN
+    // equalities from OtherConditions into NAEQConditions for null-aware semi
+    // joins (e510c50c933).
+    //
+    // Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply
+    // evaluates each outer row directly and moves any NA keys back into other
+    // conditions anyway.
+    if is_apply && join.join_type == LogicalJoinType::LeftOuterSemi {
+        return Ok(());
     }
+    // If regular EqualConditions (e.g. a correlation predicate) already
+    // supply hash keys, leave IN comparisons in OtherConditions instead of
+    // mixing normal and NA keys.
+    let can_use_na_keys = matches!(
+        join.join_type,
+        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
+    );
+    if !can_use_na_keys || !join.equal_conditions.is_empty() || !ctx.enable_null_aware_anti_join {
+        return Ok(());
+    }
+    // All IN equalities must move into NAEQConditions together: null-aware
+    // joins evaluate remaining OtherConditions as subquery WHERE filters, so
+    // splitting a multi-column IN across NAEQConditions and OtherConditions
+    // would break three-valued IN semantics.
+    let mut na_extracted = Vec::with_capacity(join.other_conditions.len());
+    let mut other_cond = Vec::with_capacity(join.other_conditions.len());
+    for condition in &join.other_conditions {
+        if !super::join::is_eq_cond_from_in(condition) {
+            other_cond.push(condition.clone());
+            continue;
+        }
+        let Expression::ScalarFunction(function) = condition else {
+            unreachable!("an EQ condition from IN is a scalar function");
+        };
+        let [mut left, mut right] = [function.args[0].clone(), function.args[1].clone()];
+        if !expr_from_schema(&left, &left_schema) || !expr_from_schema(&right, &right_schema) {
+            std::mem::swap(&mut left, &mut right);
+            if !expr_from_schema(&left, &left_schema) || !expr_from_schema(&right, &right_schema) {
+                // Decorrelation can turn l.b IN (SELECT r.b + l.a FROM r)
+                // into an equality whose right operand needs both children.
+                return Ok(());
+            }
+        }
+        if is_mutable_effects_expr(&left) || is_mutable_effects_expr(&right) {
+            return Ok(());
+        }
+        na_extracted.push((left, right));
+    }
+    join.other_conditions = other_cond;
+    adjust_key_form(ctx, join, na_extracted, true)?;
     Ok(())
 }
 
@@ -481,11 +489,11 @@ fn update_join_equal_conditions_in_plan(
 ) -> Result<bool, PlanError> {
     match plan {
         LogicalPlan::Join(join) => {
-            update_join_equal_conditions(ctx, join)?;
+            update_join_equal_conditions(ctx, join, false)?;
             Ok(true)
         }
         LogicalPlan::Apply(apply) => {
-            update_join_equal_conditions(ctx, &mut apply.join)?;
+            update_join_equal_conditions(ctx, &mut apply.join, true)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -1242,6 +1250,9 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             LogicalPlan::DataSource(op) => {
                 op.prune_columns_local(&parent_used_cols, &mut own_schema);
                 set_own_schema(node, own_schema);
+                if let LogicalPlan::DataSource(op) = &mut *node {
+                    op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
+                }
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
@@ -1720,11 +1731,14 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     !matches!(child, LogicalPlan::TableDual(_))
                         && child.schema().is_none_or(Schema::is_empty)
                 });
+                // Go `slices.ContainsFunc(p.Exprs, HasAssignSetVarFunc)`: only
+                // an assignment of a computed value pins the TopN above; a
+                // plain `@v := col` lets it through.
                 if child_has_no_columns
                     || op
                         .exprs
                         .iter()
-                        .any(tidb_expr::evaluator::has_get_set_var_func)
+                        .any(tidb_expr::expr_util::predicates::has_assign_set_var_func)
                 {
                     self.stash.push(PendingTopN::Reattach(incoming));
                     return Descend::Children(vec![None; child_count]);
@@ -2250,43 +2264,10 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                 let outer_len = child_schemas
                     .first()
                     .map_or(0, |schema| schema.columns.len());
-                // Go `LogicalApply.DeriveStats`, the keyless correlated LATERAL
-                // branch: the inner profile is the whole inner plan's rows, not a
-                // per-outer-row count, so it is divided by the NDV of the outer
-                // columns the inner references before multiplying by the left
-                // rows. (Go's TODO notes this under-estimates a LIMIT-bounded
-                // inner; that is the behavior to match.)
-                let keyless_correlated_count = if op.is_lateral
-                    && matches!(
-                        op.join.join_type,
-                        LogicalJoinType::Inner | LogicalJoinType::LeftOuter
-                    )
-                    && !op.needs_lateral_row_count_estimate()
-                    && !op.cor_cols.is_empty()
-                {
-                    match (child_stats.first(), child_stats.get(1)) {
-                        (Some(left), Some(right)) => {
-                            let outer_columns: Vec<i64> = op
-                                .cor_cols
-                                .iter()
-                                .map(|cor| cor.column.unique_id)
-                                .collect();
-                            let (outer_ndv, _) =
-                                tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                                    &outer_columns,
-                                    left,
-                                    self.env.group_ndv_skew_ratio,
-                                );
-                            Some(left.row_count() * right.row_count() / outer_ndv.max(1.0))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let lateral_row_count = if keyless_correlated_count.is_some() {
-                    keyless_correlated_count
-                } else if op.needs_lateral_row_count_estimate() {
+                // Go `LogicalApply.DeriveStats` (c0e41374901): a keyed LATERAL
+                // estimates the full join; a keyless one is the product of the
+                // two sides (`derive_stats` with `None`), correlated or not.
+                let lateral_row_count = if op.needs_lateral_row_count_estimate() {
                     match (child_stats.first(), child_stats.get(1)) {
                         (Some(left), Some(right)) => {
                             let (left_keys, right_keys, _, _) = op.join.get_join_keys();

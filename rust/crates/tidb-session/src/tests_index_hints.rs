@@ -1723,3 +1723,59 @@ fn test_hint_table_name_without_db_name() {
     assert_eq!(warnings(&mut session), Vec::<Vec<String>>::new());
     session.run(&format!("drop global binding for {binding_query}")).unwrap();
 }
+
+/// Go `executor/index_lookup_pushdown`'s historical-read row: under
+/// `tidb_snapshot` the INDEX_LOOKUP_PUSHDOWN hint is inapplicable because of
+/// a historical read, not a stale read -- Go's check reads
+/// `TxnCtx.IsStaleness`, which a `tidb_snapshot` transaction leaves false.
+#[test]
+fn index_lookup_pushdown_under_tidb_snapshot_is_a_historical_read() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t1 (a int, b int, c int, index i(a, b))",
+        "insert ignore into mysql.tidb VALUES ('tikv_gc_safe_point', '20240131-00:00:00.000 +0800', 'mock for index lookup push down test')",
+        "do sleep(0.1)",
+        "set @@tidb_snapshot=(now(6) - interval 0.05 second)",
+        "explain select /*+ index_lookup_pushdown(t1, i) */ * from t1",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    assert_eq!(
+        reported(&session),
+        vec![(
+            "Warning",
+            1815,
+            "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, historical read is not supported".to_owned()
+        )]
+    );
+}
+
+/// Go `executor/index_lookup_pushdown`'s plan-cache rows: a cached
+/// INDEX_LOOKUP_PUSHDOWN plan is reused with new parameters. Go rebuilds
+/// only `IndexPlans[0]`, the build-side index scan; the pushed-down probe
+/// `TableRowIDScan` keeps its ranges.
+#[test]
+fn index_lookup_pushdown_plan_is_reused_from_the_plan_cache() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t1(id int primary key, a varchar(32), b int, c int, index i(a, b))",
+        "insert into t1 values (1, '9a', 10, 100), (2, '8b', 20, 200), (3, '7c', 30, 300), (4, '6d', 40, 400), (5, '5e', 50, 500), (6, '4f', 60, 600), (7, '3g', 70, 700), (8, '2h', 80, 800), (9, '1i', 90, 900), (10, '0j', 100, 1000)",
+        "prepare stmt from 'select /*+ index_lookup_pushdown(t1, i) */ * from t1 where a > ? and c > ?'",
+        "set @x1 = '1j'",
+        "set @x2 = '5e'",
+        "set @y1 = 100",
+        "set @y2 = 200",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    let ids = |session: &mut Session, sql: &str| {
+        let mut ids: Vec<String> = row_text(session.run(sql)).into_iter().map(|row| row[0].clone()).collect();
+        ids.sort_by_key(|id| id.parse::<i64>().unwrap());
+        ids
+    };
+    assert_eq!(ids(&mut session, "execute stmt using @x1, @y1"), ["2", "3", "4", "5", "6", "7", "8"]);
+    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [["0"]]);
+    assert_eq!(ids(&mut session, "execute stmt using @x2, @y2"), ["3", "4"]);
+    assert_eq!(reported(&session), Vec::new());
+    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [["1"]]);
+}

@@ -258,13 +258,15 @@ impl ResultEncoder {
     /// the Go implementation logs the conversion error and still returns the
     /// replacement bytes, so this API preserves that behavior.
     pub fn encode_meta(&self, src: &[u8]) -> Result<Vec<u8>, ResultEncoderError> {
+        Ok(self.encode_meta_cow(src)?.into_owned())
+    }
+
+    /// Encodes metadata bytes, borrowing `src` when they pass through unchanged.
+    pub fn encode_meta_cow<'a>(&self, src: &'a [u8]) -> Result<Cow<'a, [u8]>, ResultEncoderError> {
         let charset = self.result_charset.unwrap_or(ResultCharset::Binary);
         Ok(match charset.encoding() {
-            Encoding::Binary => src.to_vec(),
-            encoding => encoding
-                .transform(src, TransformOp::ENCODE_REPLACE)
-                .into_parts()
-                .0,
+            Encoding::Binary => Cow::Borrowed(src),
+            encoding => encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0,
         })
     }
 

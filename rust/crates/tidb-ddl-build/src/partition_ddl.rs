@@ -1099,8 +1099,18 @@ fn assign_partition_storage_classes(
         .copied()
         .chain(definitions.iter())
         .collect::<Vec<_>>();
-    let classes =
-        crate::storage_class::build_storage_class_for_partitions(&settings, kind, &combined, ctx)?;
+    let expr = table
+        .meta
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().expr.clone())
+        .unwrap_or_default();
+    let classes = crate::storage_class::build_storage_class_for_partitions(
+        &settings,
+        crate::storage_class::StorageClassPartitionKey { kind, expr: &expr },
+        &combined,
+        ctx,
+    )?;
     for (definition, class) in definitions
         .iter_mut()
         .zip(classes.into_iter().skip(preceding.len()))
@@ -1401,6 +1411,7 @@ pub fn reorganize_partitions(
         if let Some(classes) = crate::storage_class::partition_storage_classes(
             &table.meta.engine_attribute,
             &spec,
+            &info.expr,
             &built,
             ctx,
         )? {
@@ -1552,6 +1563,7 @@ pub fn alter_table_partitioning(
         crate::storage_class::rebuild_storage_class_for_partitions(
             &table.meta.engine_attribute,
             &spec,
+            &info.expr,
             &mut built,
             ctx,
         )?;
@@ -1592,6 +1604,11 @@ pub fn alter_table_partitioning(
             definitions.trim_start_matches('\n').to_owned(),
         )
     });
+    // Go master (74567244061): the rules can mean something new under the
+    // new partition key.
+    let mut new_meta = table.meta.clone_like_go();
+    new_meta.partition = Some(tidb_model::GoShared::new(info.clone()));
+    crate::storage_class_interval::check_storage_class_rules_for_new_partition_key(table.meta, &new_meta)?;
     Ok(PartitionReorgPlan {
         source_ids,
         interval_rewrite,

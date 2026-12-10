@@ -40,6 +40,7 @@ fn show_restored_create_database(vars: &StmtContext, db: &DBInfo, br_comment: &s
         db.name.original().to_owned(),
         charset,
         placement.as_deref(),
+        db.read_only,
         true,
         vars.sql_mode().ansi_quotes,
     );

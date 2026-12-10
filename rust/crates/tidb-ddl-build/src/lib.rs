@@ -32,6 +32,7 @@ pub mod check_constraint;
 pub mod constraint_names;
 pub mod split_region;
 pub mod storage_class;
+pub mod storage_class_interval;
 pub mod modify_column_change;
 pub mod modify_column_type;
 pub mod partition_interval;
@@ -225,6 +226,21 @@ pub fn check_too_long_identifier(name: &str) -> Result<(), MysqlError> {
     Ok(())
 }
 
+/// Go `checkTTLJobInterval` (5da082e132b): a Starter deployment only runs
+/// TTL jobs at the Starter default interval.
+pub fn check_ttl_job_interval(job_interval: &str) -> Result<(), MysqlError> {
+    if !tidb_config_deploymode::is_starter() {
+        return Ok(());
+    }
+    if job_interval != tidb_model::STARTER_DEFAULT_TTL_JOB_INTERVAL {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_TTL_JOB_INTERVAL_IN_STARTER
+                .fast_gen_by_args(&[tidb_model::STARTER_DEFAULT_TTL_JOB_INTERVAL.into()]),
+        ));
+    }
+    Ok(())
+}
+
 /// Go `handleTableOptions`' TTL block: the `TTLInfo` a table's options
 /// describe, or `None` when none of them is a `TTL` definition.
 ///
@@ -235,6 +251,11 @@ pub fn check_too_long_identifier(name: &str) -> Result<(), MysqlError> {
 pub fn ttl_info_from_options(
     options: &[tidb_ast::TableOption],
 ) -> Result<Option<tidb_model::TTLInfo>, MysqlError> {
+    let default_job_interval = if tidb_config_deploymode::is_starter() {
+        tidb_model::STARTER_DEFAULT_TTL_JOB_INTERVAL
+    } else {
+        tidb_model::DEFAULT_TTL_JOB_INTERVAL
+    };
     let mut info: Option<tidb_model::TTLInfo> = None;
     for option in options {
         if let tidb_ast::TableOption::Ttl {
@@ -265,7 +286,7 @@ pub fn ttl_info_from_options(
                 ),
                 interval_time_unit,
                 enable: true,
-                job_interval: tidb_model::DEFAULT_TTL_JOB_INTERVAL.to_owned(),
+                job_interval: default_job_interval.to_owned(),
             });
         }
     }
@@ -276,6 +297,7 @@ pub fn ttl_info_from_options(
         match option {
             tidb_ast::TableOption::TtlEnable(enabled) => built.enable = *enabled,
             tidb_ast::TableOption::TtlJobInterval(interval) => {
+                check_ttl_job_interval(interval)?;
                 built.job_interval = interval.clone();
             }
             _ => {}

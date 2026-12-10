@@ -328,6 +328,9 @@ impl ProbeContext<'_> {
 
 /// Go `baseJoinProbe`: everything one probe worker keeps across chunks.
 pub struct BaseJoinProbe {
+    /// Go's embedded `joinRowCounter`: key-matched candidates probed since
+    /// the worker last drained it (Go publishes the worker's total at Close).
+    joined_rows: tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats,
     /// Go `workID`.
     work_id: usize,
     /// Go `currentChunk`. Owned here; Go holds a borrowed pointer into the
@@ -411,6 +414,17 @@ impl BaseJoinProbe {
     /// Go `ResetProbeCollision`.
     pub const fn reset_probe_collision(&mut self) {
         self.probe_collision = 0;
+    }
+
+    /// Go `joinRowCounter.addJoinedRow`: one key-matched candidate pair.
+    pub fn add_joined_row(&mut self) {
+        self.joined_rows.add_rows(1);
+    }
+
+    /// The candidate pairs counted since the last call, handed to the
+    /// worker's `joinRowCounter`.
+    pub fn take_joined_rows(&mut self) -> i64 {
+        std::mem::take(&mut self.joined_rows).rows
     }
 
     /// Records one hash collision, i.e. a bucket hit whose key did not match.
@@ -985,6 +999,9 @@ impl BaseJoinProbe {
                         hash_tag_value,
                     );
                 if is_key_matched_mode::<INTEGER_KEY, VARIABLE_KEY>(key, row, ctx.meta) {
+                    // Go `innerJoinProbe.Probe`'s deferred
+                    // `addJoinedRows(initialRemainCap - remainCap)`.
+                    self.joined_rows.add_rows(1);
                     self.cached_build_rows[self.next_cached_build_row_index] = MatchedRowInfo {
                         probe_row_index: probe_row,
                         build_row_start: address,
@@ -1738,6 +1755,7 @@ pub fn new_join_probe(
         build_column_destinations(ctx, right_as_build_side);
 
     BaseJoinProbe {
+        joined_rows: tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default(),
         work_id,
         current_chunk: None,
         restored_chunk: None,

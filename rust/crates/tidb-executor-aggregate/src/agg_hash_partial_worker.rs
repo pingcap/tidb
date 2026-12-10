@@ -52,7 +52,11 @@ pub(crate) struct PartialWorkerSpillState {
     /// Go `partialResultsMapMem`.
     pub(crate) partial_results_map_mem: i64,
     is_spill_prepared: bool,
-    tmp_chks_for_spill: Vec<Chunk>,
+    /// Go `tmpChkForSpill`: one chunk reused across partitions.
+    tmp_chk_for_spill: Option<Chunk>,
+    /// Go `partitionedKeysBuf`: each partition's groups (Go keeps the keys
+    /// and looks the results up; the moved entries are the same groups).
+    partitioned_keys_buf: Vec<Vec<(GoString, Vec<PartialResult>)>>,
     serialize_helpers: SerializeHelper,
     /// Go `spilledChunksIO`.
     pub(crate) spilled_chunks_io: Vec<DataInDiskByChunks>,
@@ -64,7 +68,8 @@ impl PartialWorkerSpillState {
             partial_results_map,
             partial_results_map_mem: 0,
             is_spill_prepared: false,
-            tmp_chks_for_spill: Vec::new(),
+            tmp_chk_for_spill: None,
+            partitioned_keys_buf: Vec::new(),
             serialize_helpers: SerializeHelper::new(),
             spilled_chunks_io: Vec::new(),
         }
@@ -76,8 +81,9 @@ impl PartialWorkerSpillState {
             return;
         }
         let disk_tracker = spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        self.tmp_chk_for_spill = Some(spill_helper.get_new_spill_chunk());
+        self.partitioned_keys_buf = (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect();
         for _ in 0..SPILLED_PARTITION_NUM {
-            self.tmp_chks_for_spill.push(spill_helper.get_new_spill_chunk());
             let io = DataInDiskByChunks::new(spill_helper.spill_chunk_field_types.clone(), "", Arc::clone(&spill_helper.storage));
             if let Some(disk_tracker) = &disk_tracker {
                 io.disk_tracker().attach_to(disk_tracker);
@@ -105,32 +111,61 @@ impl PartialWorkerSpillState {
 
     fn spill_data_to_disk_impl(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper) -> Result<(), ExecError> {
         self.prepare_for_spill(spill_helper);
+        let result = self.spill_partitions(agg_funcs);
+        // Go's deferred cleanup of `partitionedKeysBuf`.
+        for keys in &mut self.partitioned_keys_buf {
+            keys.clear();
+        }
+        result
+    }
+
+    /// Go `spillDataToDiskImpl`'s loop: each mapper's groups bucketed by
+    /// partition (`murmur3(key) % 256`), then one partition at a time
+    /// through the shared tmp chunk, which is spilled when full or past
+    /// [`SPILL_CHUNK_SIZE_THRESHOLD`] and flushed before the next partition.
+    fn spill_partitions(&mut self, agg_funcs: &[Box<dyn AggFunc>]) -> Result<(), ExecError> {
         let to_exec = |error: tidb_chunk::chunk_in_disk::DiskError| ExecError::internal(error.to_string());
         let maps = std::mem::take(&mut self.partial_results_map);
+        let tmp_chk = self.tmp_chk_for_spill.as_mut().expect("prepared for spill");
         for map in maps {
-            for (key, mut partial_results) in map.into_iter() {
+            for (key, partial_results) in map.into_iter() {
                 let partition_num = tidb_murmur3::sum32(key.as_bytes()) as usize % SPILLED_PARTITION_NUM;
-                // Spill the tmp chunk when it is full.
-                if self.tmp_chks_for_spill[partition_num].is_full() {
-                    self.spilled_chunks_io[partition_num].add(&self.tmp_chks_for_spill[partition_num]).map_err(to_exec)?;
-                    self.tmp_chks_for_spill[partition_num].reset();
-                }
-                // Serialize each function's partial result, then the key.
-                for (i, agg_func) in agg_funcs.iter().enumerate() {
-                    agg_func.serialize_partial_result(&mut partial_results[i], &mut self.tmp_chks_for_spill[partition_num], &mut self.serialize_helpers);
-                }
-                self.tmp_chks_for_spill[partition_num].append_bytes(agg_funcs.len(), key.as_bytes());
+                self.partitioned_keys_buf[partition_num].push((key, partial_results));
             }
-        }
-        // Go `spillRemainingDataToDisk`.
-        for i in 0..SPILLED_PARTITION_NUM {
-            if self.tmp_chks_for_spill[i].num_rows() > 0 {
-                self.spilled_chunks_io[i].add(&self.tmp_chks_for_spill[i]).map_err(to_exec)?;
-                self.tmp_chks_for_spill[i].reset();
+            for (partition_num, keys) in self.partitioned_keys_buf.iter_mut().enumerate() {
+                for (key, mut partial_results) in keys.drain(..) {
+                    // Serialize agg meta data to the tmp chunk.
+                    for (i, agg_func) in agg_funcs.iter().enumerate() {
+                        agg_func.serialize_partial_result(&mut partial_results[i], tmp_chk, &mut self.serialize_helpers);
+                    }
+                    // Append key.
+                    tmp_chk.append_bytes(agg_funcs.len(), key.as_bytes());
+                    // Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
+                    if check_chunk_spill(tmp_chk) {
+                        self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                        tmp_chk.reset();
+                    }
+                }
+                // Go `spillRemainingDataToDisk`: flush before reusing the tmp
+                // chunk for another partition.
+                if tmp_chk.num_rows() > 0 {
+                    self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                    tmp_chk.reset();
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Go `SpillChunkSizeThreshold`: the threshold that a chunk needs to be
+/// spilled.
+pub const SPILL_CHUNK_SIZE_THRESHOLD: i64 = 1024 * 1024;
+
+/// Go `CheckChunkSpill`: whether this spill chunk needs to be spilled.
+#[must_use]
+pub fn check_chunk_spill(chk: &Chunk) -> bool {
+    chk.num_rows() > 0 && (chk.used_memory_usage() >= SPILL_CHUNK_SIZE_THRESHOLD || chk.is_full())
 }
 
 /// Go `HashAggPartialWorker`.
@@ -314,44 +349,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         self.base.update_worker_time(start);
     }
 
-    /// Go `getPartialResultsOfEachRow`: each row's group, allocating a new
-    /// group's results in its final worker's mapper.
-    fn get_partial_results_of_each_row(&mut self, state: &mut PartialWorkerSpillState, final_concurrency: usize) -> Result<Vec<(usize, GoString)>, ExecError> {
-        let num_rows = self.group_key_buf.len();
-        let mut all_mem_delta = 0;
-        let mut located = Vec::with_capacity(num_rows);
-        for i in 0..num_rows {
-            let key = self.group_key_buf.key(i);
-            let final_worker_idx = tidb_murmur3::sum32(key) as usize % final_concurrency;
-            let key = GoString::from(key.to_vec());
-            let mapper = &mut state.partial_results_map[final_worker_idx];
-            if mapper.contains_key(&key) {
-                located.push((final_worker_idx, key));
-                continue;
-            }
-            // The first time this group key appears: create its results.
-            let mut partial_results: Vec<PartialResult> = Vec::with_capacity(self.partial_result_num_in_row);
-            for af in self.base.agg_funcs.iter() {
-                let (partial_result, mem_delta) = af.alloc_partial_result();
-                partial_results.push(partial_result);
-                all_mem_delta += mem_delta;
-            }
-            all_mem_delta += self.partial_result_num_in_row as i64 * 8;
-            let key_len = key.len() as i64;
-            let delta = mapper.set(key.clone(), partial_results);
-            all_mem_delta += key_len;
-            if delta > 0 {
-                state.partial_results_map_mem += delta;
-                self.base.mem_tracker.consume(delta)?;
-            }
-            located.push((final_worker_idx, key));
-        }
-        state.partial_results_map_mem += all_mem_delta;
-        self.base.mem_tracker.consume(all_mem_delta)?;
-        Ok(located)
-    }
-
-    /// Go `updatePartialResult`.
+    /// Go `updatePartialResult` fused with `getPartialResultsOfEachRow`:
+    /// probes each row's group by borrowed `&[u8]` key (allocating `GoString`
+    /// once on miss instead of per row plus `located` Vec) and updates its
+    /// partial results in the same lookup.
     fn update_partial_result(&mut self, chk: &Chunk) -> Result<(), ExecError> {
         let mem_size = get_group_key_mem_usage(&self.group_key_buf);
         let result = get_group_key(&*self.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
@@ -360,19 +361,67 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         result?;
 
         let state = Arc::clone(&self.state);
-        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state_guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
         let final_concurrency = state.partial_results_map.len();
-        let located = self.get_partial_results_of_each_row(&mut state, final_concurrency)?;
-        let mut all_mem_delta = 0;
-        for (i, (final_worker_idx, key)) in located.iter().enumerate() {
+        let num_rows = self.group_key_buf.len();
+        let mut new_groups_mem_delta = 0i64;
+        let mut update_mem_delta = 0i64;
+        for i in 0..num_rows {
+            let key_bytes = self.group_key_buf.key(i);
+            let final_worker_idx = tidb_murmur3::sum32(key_bytes) as usize % final_concurrency;
+            let mapper = &mut state.partial_results_map[final_worker_idx];
+            let mut alloc_delta = 0i64;
+            let (partial_results, map_delta, inserted) = mapper.get_or_insert_with_borrowed(
+                key_bytes,
+                || GoString::from(key_bytes.to_vec()),
+                || {
+                    let mut results: Vec<PartialResult> =
+                        Vec::with_capacity(self.partial_result_num_in_row);
+                    for af in self.base.agg_funcs.iter() {
+                        let (partial_result, mem_delta) = af.alloc_partial_result();
+                        results.push(partial_result);
+                        alloc_delta += mem_delta;
+                    }
+                    results
+                },
+            );
+            if inserted {
+                new_groups_mem_delta +=
+                    alloc_delta + self.partial_result_num_in_row as i64 * 8 + key_bytes.len() as i64;
+                if map_delta > 0 {
+                    state.partial_results_map_mem += map_delta;
+                    if let Err(err) = self.base.mem_tracker.consume(map_delta) {
+                        if new_groups_mem_delta != 0 {
+                            state.partial_results_map_mem += new_groups_mem_delta;
+                            let _ = self.base.mem_tracker.consume(new_groups_mem_delta);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
             let rows = [chk.get_row(i)];
-            let partial_results = state.partial_results_map[*final_worker_idx].get_mut(key).expect("the group was just located");
             for (af, partial_result) in self.base.agg_funcs.iter().zip(partial_results.iter_mut()) {
-                all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
+                match af.update_partial_result(&*self.ctx, &rows, partial_result) {
+                    Ok(delta) => update_mem_delta += delta,
+                    Err(err) => {
+                        // Mirror Go two-phase accounting: newly allocated groups
+                        // already reside in state.partial_results_map and must
+                        // be tracked even when a row update fails mid-chunk.
+                        if new_groups_mem_delta != 0 {
+                            state.partial_results_map_mem += new_groups_mem_delta;
+                            let _ = self.base.mem_tracker.consume(new_groups_mem_delta);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
-        self.base.mem_tracker.consume(all_mem_delta)?;
-        state.partial_results_map_mem += all_mem_delta;
+        let all_mem_delta = new_groups_mem_delta + update_mem_delta;
+        if all_mem_delta != 0 {
+            state.partial_results_map_mem += all_mem_delta;
+            self.base.mem_tracker.consume(all_mem_delta)?;
+        }
         Ok(())
     }
 

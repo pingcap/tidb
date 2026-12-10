@@ -179,7 +179,9 @@ impl ProbeStage {
                 close.clone(),
                 scan.clone(),
             );
-            let worker = worker.with_stats(stage.stats.clone());
+            let worker = worker
+                .with_stats(stage.stats.clone())
+                .with_joined_rows(build.ctx.joined_rows.clone().map(|slots| (slots, id)));
             stage.inputs.push(ports.input);
             stage.recycles.push(ports.recycle);
             if !restored && !skip_probe {
@@ -208,7 +210,7 @@ impl ProbeStage {
                 .expect("probe worker pool installed")
                 .clone();
             worker_pool
-                .submit(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+                .submit(move || {
                     let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                         run(id, worker, &memory);
                         Ok(())
@@ -219,7 +221,7 @@ impl ProbeStage {
                             send(errors, ProbeWorkerEvent::Error { worker_id: id, error }) -> _ => {},
                         }
                     }
-                }))
+                })
                 .map_err(|_| ExecError::internal("hash join probe worker pool stopped"))?;
         }
         if skip_probe || restored {
@@ -258,7 +260,7 @@ impl ProbeStage {
             requests: Some(requests_tx),
             completion: completion_rx,
         });
-        tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || fetcher.run(held)))
+        tidb_goruntime::goroutine::go(move || fetcher.run(held))
             .map_err(|error| ExecError::internal(format!("hash join probe fetcher creation failure: {error}")))?;
         Ok(stage)
     }

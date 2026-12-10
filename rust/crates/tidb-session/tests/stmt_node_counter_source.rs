@@ -54,3 +54,17 @@ fn a_query_whose_planning_fails_is_not_counted() {
     tk.must_query("select a from stmt_count_plan_t");
     assert_eq!(count("Select") - select, 1.0);
 }
+
+/// Go `ExecStmt.handleNoDelay`: `EXPLAIN ANALYZE ALTER TABLE` runs its
+/// `DDLExec` inside the EXPLAIN statement, so only the EXPLAIN is compiled
+/// and counted (Go master testkit probe: `type=ExplainAnalyzeSQL +1`).
+#[test]
+fn explain_analyze_of_a_ddl_counts_one_statement() {
+    let mut tk = TestKit::new();
+    tk.must_exec("create table stmt_count_ddl_t (a int)");
+    let (alter, explain) = (count("AlterTable"), count("ExplainAnalyzeSQL"));
+    tk.must_query("explain analyze alter table stmt_count_ddl_t add column b int");
+    assert_eq!(count("AlterTable") - alter, 0.0);
+    assert_eq!(count("ExplainAnalyzeSQL") - explain, 1.0);
+    tk.must_query("select b from stmt_count_ddl_t");
+}

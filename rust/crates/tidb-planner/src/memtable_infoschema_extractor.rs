@@ -102,6 +102,43 @@ const BASE_TABLE_SCHEMA: &str = "base_table_schema";
 const BASE_TABLE_NAME: &str = "base_table_name";
 const BASE_TABLE_ID: &str = "base_table_id";
 
+/// Go master `InfoSchemaDDLExtractor.Extract`'s job ID bound (5f929142dfb):
+/// the largest `job_id >= <integer constant>`, avoiding coercions that could
+/// round the bound up and exclude SQL matches.
+fn extract_min_job_id(schema: &Schema, names: &[FieldName], predicates: &[Expression]) -> i64 {
+    let job_id_cols = ExtractHelper::find_column(schema, names, "job_id");
+    let mut min_job_id = 0_i64;
+    for predicate in predicates {
+        let Expression::ScalarFunction(function) = predicate else {
+            continue;
+        };
+        if function.func_name.lowercase() != "ge" {
+            continue;
+        }
+        let (Some(Expression::Column(column)), Some(Expression::Constant(bound))) =
+            (function.args.first(), function.args.get(1))
+        else {
+            continue;
+        };
+        if !job_id_cols.contains_key(&column.unique_id)
+            || bound.deferred_expr.is_some()
+            || bound.param_marker.is_some()
+        {
+            continue;
+        }
+        match bound.value {
+            Datum::Int(value) => min_job_id = min_job_id.max(value),
+            Datum::UInt(value) => {
+                if let Ok(value) = i64::try_from(value) {
+                    min_job_id = min_job_id.max(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    min_job_id
+}
+
 /// Go `patternMatchable`: the name columns a `LIKE` is turned into a regexp
 /// for.
 const PATTERN_MATCHABLE: &[&str] = &[
@@ -123,6 +160,19 @@ const PATTERN_MATCHABLE: &[&str] = &[
 ];
 
 impl InfoSchemaExtractorKind {
+    /// Go `extractableColumns.tableID` and `.partitionID`, as each
+    /// `NewInfoSchema*Extractor` sets them.
+    const fn id_columns(self) -> (Option<&'static str>, Option<&'static str>) {
+        match self {
+            Self::Tables => (Some(TIDB_TABLE_ID), None),
+            Self::Partitions => (None, Some(TIDB_PARTITION_ID)),
+            Self::TiDBCheckConstraints | Self::TiDBTableMViewDependencies => (Some(TABLE_ID), None),
+            Self::TiDBMViews => (Some(MVIEW_ID), None),
+            Self::TiDBMLogs => (Some(MLOG_ID), None),
+            _ => (None, None),
+        }
+    }
+
     /// Go `colNames`, as each `NewInfoSchema*Extractor` sets it.
     const fn col_names(self) -> &'static [&'static str] {
         match self {
@@ -167,6 +217,9 @@ pub struct InfoSchemaBaseExtractor {
     pub like_patterns: BTreeMap<String, Vec<String>>,
     /// Go `colNames`.
     col_names: &'static [&'static str],
+    /// Go `InfoSchemaDDLExtractor.MinJobID` (5f929142dfb): bounds descending
+    /// history iteration. Zero means no bound.
+    pub min_job_id: i64,
 }
 
 impl InfoSchemaBaseExtractor {
@@ -181,6 +234,7 @@ impl InfoSchemaBaseExtractor {
             cols_regexp: BTreeMap::new(),
             like_patterns: BTreeMap::new(),
             col_names: kind.col_names(),
+            min_job_id: 0,
         }
     }
 
@@ -195,11 +249,20 @@ impl InfoSchemaBaseExtractor {
         predicates: Vec<Expression>,
     ) -> Vec<Expression> {
         let original = (self.kind == InfoSchemaExtractorKind::Ddl).then(|| predicates.clone());
+        if self.kind == InfoSchemaExtractorKind::Ddl {
+            self.min_job_id = extract_min_job_id(schema, names, &predicates);
+        }
         self.col_predicates.clear();
         self.like_patterns.clear();
         self.cols_regexp.clear();
+        let all_predicates = predicates.clone();
         let mut remained = predicates;
+        // Go master (c4994b2578d): the name predicates the case-insensitive
+        // lookup consumed.
+        let mut name_predicates: Vec<Expression> = Vec::new();
+        let (table_id, partition_id) = self.kind.id_columns();
         for col_name in self.col_names {
+            let before_extraction = remained.clone();
             let (rest, skip_request, values) = self
                 .helper
                 .extract_col(schema, names, remained, col_name, true);
@@ -207,6 +270,13 @@ impl InfoSchemaBaseExtractor {
             self.skip_request = skip_request;
             if skip_request {
                 break;
+            }
+            if Some(*col_name) != table_id && Some(*col_name) != partition_id {
+                for predicate in before_extraction {
+                    if !remained.iter().any(|kept| kept.equal(&predicate)) {
+                        name_predicates.push(predicate);
+                    }
+                }
             }
             if !values.is_empty() {
                 self.col_predicates.insert((*col_name).to_owned(), values);
@@ -251,12 +321,36 @@ impl InfoSchemaBaseExtractor {
                 self.cols_regexp.insert((*col_name).to_owned(), regs);
             }
         }
+        if !self.skip_request {
+            // Case-insensitive name lookup only selects candidates. Restore
+            // its predicates after pattern extraction so they retain their
+            // original SQL collation semantics. Numeric ID predicates are
+            // already enforced exactly by the extractor.
+            for predicate in all_predicates {
+                if name_predicates.iter().any(|name| name.equal(&predicate)) {
+                    remained.push(predicate);
+                }
+            }
+        }
         original.unwrap_or(remained)
     }
 
     /// Go `InfoSchemaBaseExtractor.ExplainInfo`.
     #[must_use]
     pub fn explain_info(&self) -> String {
+        let mut info = self.base_explain_info();
+        // Go master `InfoSchemaDDLExtractor.ExplainInfo` (5f929142dfb).
+        if self.kind == InfoSchemaExtractorKind::Ddl && self.min_job_id > 0 {
+            if !info.is_empty() {
+                info.push_str(", ");
+            }
+            info.push_str(&format!("min_job_id:{}", self.min_job_id));
+        }
+        info
+    }
+
+    /// Go `InfoSchemaBaseExtractor.ExplainInfo`.
+    fn base_explain_info(&self) -> String {
         if self.skip_request {
             return "skip_request:true".to_owned();
         }

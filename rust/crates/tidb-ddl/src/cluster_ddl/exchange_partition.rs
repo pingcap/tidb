@@ -39,6 +39,22 @@ pub(crate) fn exchange_table_partition_job(
     let (standalone_db_id, standalone) =
         locate_table(&catalog, standalone_schema, standalone_table)?;
     let standalone = standalone.read();
+    // Go: Classic also uses reserved IDs for DDL system tables.
+    let standalone_schema_name = standalone_schema.go_to_lower();
+    if tidb_metadef::is_reserved_id(standalone.id)
+        || tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+            &standalone_schema_name,
+            standalone.name.lowercase(),
+        )
+    {
+        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
+            format!(
+                "Exchange partition on system table '{standalone_schema_name}.{}'",
+                standalone.name.lowercase()
+            )
+            .into(),
+        ])));
+    }
     check_exchange_tables(&partitioned, &standalone)?;
     let partition_name = partition.go_to_lower();
     // Go `tables.FindPartitionByName`.
@@ -480,6 +496,9 @@ pub(super) fn on_exchange_table_partition(
         exchanged
     };
     standalone.id = original_partition_id;
+    // Go master `updateMaskingPolicyTableID` (ff28966df44): the standalone
+    // table's policies follow it to its new id.
+    super::masking_policy::update_masking_policy_table_id(txn, original_standalone_id, standalone.id)?;
     standalone.exchange_partition_info = None;
     {
         // Go: `DropTableOrView` of the standalone table under its old id,

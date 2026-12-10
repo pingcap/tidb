@@ -183,7 +183,7 @@ fn finish_stats_handler(
 /// `if !intest.InTest`); a test delivers the events to it itself
 /// ([`build_notifier_for_test`]).
 pub fn build_notifier(factory: &Arc<Domain>, stats_lease: Duration) -> Arc<DdlNotifier> {
-    build_notifier_with(factory, stats_lease, !tidb_intest::IN_TEST)
+    build_notifier_with(factory, stats_lease, !tidb_intest::in_test())
 }
 
 /// The notifier a test runs until the statistics handle has handled every

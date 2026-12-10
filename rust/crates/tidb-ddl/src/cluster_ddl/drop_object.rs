@@ -364,6 +364,13 @@ pub fn drop_schema<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[name.into()]),
         )));
     };
+    let lower_name = database.read().name.lowercase().to_owned();
+    if tidb_ddl_build::ddl_executor::is_system_schema_in_next_gen(&lower_name) {
+        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+            &tidb_dbterror::ERR_FORBIDDEN_DDL
+                .fast_gen_by_args(&[format!("Drop '{lower_name}' database").into()]),
+        )));
+    }
     // Go `DropSchema`: `checkDatabaseHasForeignKeyReferred`.
     check_database_has_foreign_key_referred(
         &catalog,

@@ -132,7 +132,6 @@ pub mod rule_fts_resolve_index;
 pub mod rule_generate_column_substitute;
 pub mod rule_join_elimination;
 pub mod rule_join_reorder;
-pub mod rule_outer_to_inner_join;
 pub mod rule_projection_elimination;
 pub mod rule_push_down_sequence;
 pub mod rule_resolve_expand;
@@ -189,8 +188,6 @@ pub enum RuleId {
     ConstantPropagationSolver,
     /// Go `FullTextIndexResolverWhere`.
     FullTextIndexResolverWhere,
-    /// Go `ConvertOuterToInnerJoin`.
-    ConvertOuterToInnerJoin,
     /// Go `PPDSolver`.
     PpdSolver,
     /// Go `rule.JoinKeyTypeCastRewriter`.
@@ -263,7 +260,6 @@ impl RuleId {
             Self::MaxMinEliminator => "max_min_eliminate",
             Self::ConstantPropagationSolver => "constant_propagation",
             Self::FullTextIndexResolverWhere => "fts_resolve_index_where",
-            Self::ConvertOuterToInnerJoin => "convert_outer_to_inner_join",
             Self::PpdSolver => "predicate_push_down",
             Self::JoinKeyTypeCastRewriter => "join_key_type_cast",
             Self::OuterJoinEliminator => "outer_join_eliminate",
@@ -354,9 +350,6 @@ impl RuleId {
             Self::SkewDistinctAggRewriter => {
                 Some(&rule_aggregation_skew_rewrite::SkewDistinctAggRewriter)
             }
-            Self::ConvertOuterToInnerJoin => {
-                Some(&rule_outer_to_inner_join::ConvertOuterToInnerJoin)
-            }
             Self::OuterJoinEliminator => Some(&rule_join_elimination::OuterJoinEliminator),
             Self::DecorrelateSolver => Some(&rule_decorrelate::DecorrelateSolver),
             Self::CorrelateSolver => Some(&rule_correlate::CorrelateSolver),
@@ -377,7 +370,7 @@ impl RuleId {
 }
 
 /// Go `optRuleList` (`optimizer.go:88`). THE ORDER IS SEMANTIC.
-pub const OPT_RULE_LIST: [RuleId; 35] = [
+pub const OPT_RULE_LIST: [RuleId; 34] = [
     RuleId::GcSubstituter,
     RuleId::ColumnPruner,
     RuleId::ResultReorder,
@@ -390,7 +383,6 @@ pub const OPT_RULE_LIST: [RuleId; 35] = [
     RuleId::MaxMinEliminator,
     RuleId::ConstantPropagationSolver,
     RuleId::FullTextIndexResolverWhere,
-    RuleId::ConvertOuterToInnerJoin,
     RuleId::PpdSolver,
     RuleId::JoinKeyTypeCastRewriter,
     RuleId::OuterJoinEliminator,
@@ -417,7 +409,7 @@ pub const OPT_RULE_LIST: [RuleId; 35] = [
 
 /// Go `optRuleFlags` (`optimizer.go:126`), INDEX-ALIGNED with
 /// [`OPT_RULE_LIST`].
-pub const OPT_RULE_FLAGS: [u64; 35] = [
+pub const OPT_RULE_FLAGS: [u64; 34] = [
     flags::GC_SUBSTITUTE,
     flags::PRUNE_COLUMNS,
     flags::STABILIZE_RESULTS,
@@ -430,7 +422,6 @@ pub const OPT_RULE_FLAGS: [u64; 35] = [
     flags::MAX_MIN_ELIMINATE,
     flags::CONSTANT_PROPAGATION,
     flags::FULL_TEXT_INDEX_RESOLVE_WHERE,
-    flags::CONVERT_OUTER_TO_INNER_JOIN,
     flags::PREDICATE_PUSH_DOWN,
     flags::JOIN_KEY_TYPE_CAST,
     flags::ELIMINATE_OUTER_JOIN,
@@ -461,10 +452,10 @@ pub const OPT_RULE_FLAGS: [u64; 35] = [
 /// is moved out of norm phase for cascades." Today they are the same list, and
 /// aliasing rather than copying is what keeps them the same when Go changes
 /// only one.
-pub const NORMALIZE_RULE_LIST: [RuleId; 35] = OPT_RULE_LIST;
+pub const NORMALIZE_RULE_LIST: [RuleId; 34] = OPT_RULE_LIST;
 
 /// Go `normalizeRuleFlags = optRuleFlags` (`optimizer.go:84`).
-pub const NORMALIZE_RULE_FLAGS: [u64; 35] = OPT_RULE_FLAGS;
+pub const NORMALIZE_RULE_FLAGS: [u64; 34] = OPT_RULE_FLAGS;
 
 /// Go `optInteractionRuleList` (`optimizer.go:169`).
 ///
@@ -531,8 +522,8 @@ fn run_rule_list(
     ctx: &RuleContext<'_>,
     flag: u64,
     mut plan: LogicalPlan,
-    rules: &[RuleId; 35],
-    rule_flags: &[u64; 35],
+    rules: &[RuleId; 34],
+    rule_flags: &[u64; 34],
     interactions: bool,
 ) -> Result<OptimizeOutcome, (LogicalPlan, PlanError)> {
     let mut applied = Vec::new();

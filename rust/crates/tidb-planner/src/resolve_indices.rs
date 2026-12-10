@@ -690,7 +690,8 @@ impl ResolveIndicesItself for PhysicalPlan {
             | Self::Show(_)
             | Self::ShowDDLJobs(_)
             | Self::UnionAll(_)
-            | Self::Sequence(_) => {}
+            | Self::Sequence(_)
+            | Self::CalcFoundRows(_) => {}
         }
         Ok(())
     }

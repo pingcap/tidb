@@ -251,21 +251,239 @@ enum TxnIsolationLevelOneShotState {
     Use,
 }
 
+#[derive(Clone, Debug)]
+enum LastTxnInfoValue {
+    Ready(String),
+    Started(u64),
+    Committed {
+        txn_scope: std::borrow::Cow<'static, str>,
+        start_ts: u64,
+        commit_ts: u64,
+        txn_commit_mode: &'static str,
+        async_commit_fallback: bool,
+        one_pc_fallback: bool,
+        err_msg: Option<String>,
+        pipelined: bool,
+        flush_wait_ms: i64,
+    },
+}
+
+impl Default for LastTxnInfoValue {
+    fn default() -> Self {
+        Self::Ready(String::new())
+    }
+}
+
 /// Go `SessionVars.LastTxnInfo`: one string the session and its
 /// transaction's `kv.CommitHook` closure both reach.
 #[derive(Clone, Debug, Default)]
-pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<String>>);
+pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<LastTxnInfoValue>>);
 
 impl LastTxnInfo {
     /// The current value.
     #[must_use]
     pub fn get(&self) -> String {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            LastTxnInfoValue::Ready(s) => s.clone(),
+            LastTxnInfoValue::Started(start_ts) => format!(
+                r#"{{"txn_scope":"global","start_ts":{start_ts},"commit_ts":0,"txn_commit_mode":"","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}}"#
+            ),
+            LastTxnInfoValue::Committed {
+                txn_scope,
+                start_ts,
+                commit_ts,
+                txn_commit_mode,
+                async_commit_fallback,
+                one_pc_fallback,
+                err_msg,
+                pipelined,
+                flush_wait_ms,
+            } => {
+                if err_msg.as_deref().is_none_or(str::is_empty)
+                    && !txn_scope.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                    && !txn_commit_mode.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                {
+                    use std::fmt::Write as _;
+                    let mut out = String::with_capacity(192);
+                    let _ = write!(
+                        out,
+                        r#"{{"txn_scope":"{}","start_ts":{},"commit_ts":{},"txn_commit_mode":"{}","async_commit_fallback":{},"one_pc_fallback":{},"pipelined":{},"flush_wait_ms":{}}}"#,
+                        txn_scope,
+                        start_ts,
+                        commit_ts,
+                        txn_commit_mode,
+                        async_commit_fallback,
+                        one_pc_fallback,
+                        pipelined,
+                        flush_wait_ms,
+                    );
+                    out
+                } else {
+                    use std::fmt::Write as _;
+                    let scope_json = serde_json::to_string(txn_scope.as_ref())
+                        .expect("LastTxnInfo txn_scope marshals");
+                    let mode_json = serde_json::to_string(*txn_commit_mode)
+                        .expect("LastTxnInfo txn_commit_mode marshals");
+                    let mut out = String::with_capacity(224);
+                    let _ = write!(
+                        out,
+                        r#"{{"txn_scope":{},"start_ts":{},"commit_ts":{},"txn_commit_mode":{},"async_commit_fallback":{},"one_pc_fallback":{}"#,
+                        scope_json,
+                        start_ts,
+                        commit_ts,
+                        mode_json,
+                        async_commit_fallback,
+                        one_pc_fallback,
+                    );
+                    if let Some(err) = err_msg.as_deref().filter(|s| !s.is_empty()) {
+                        let err_json =
+                            serde_json::to_string(err).expect("LastTxnInfo error marshals");
+                        let _ = write!(out, r#","error":{}"#, err_json);
+                    }
+                    let _ = write!(
+                        out,
+                        r#","pipelined":{},"flush_wait_ms":{}}}"#,
+                        pipelined, flush_wait_ms,
+                    );
+                    out
+                }
+            }
+        }
     }
 
     /// `sessVars.LastTxnInfo = info`.
     pub fn set(&self, info: String) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = info;
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Ready(info);
+    }
+
+    /// Lazily records `setLastTxnInfoBeforeTxnEnd` without eager JSON allocation.
+    pub fn set_started(&self, start_ts: u64) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Started(start_ts);
+    }
+
+    /// Lazily records a committed transaction's `TxnInfo` without eager JSON formatting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_committed(
+        &self,
+        txn_scope: std::borrow::Cow<'static, str>,
+        start_ts: u64,
+        commit_ts: u64,
+        txn_commit_mode: &'static str,
+        async_commit_fallback: bool,
+        one_pc_fallback: bool,
+        err_msg: Option<String>,
+        pipelined: bool,
+        flush_wait_ms: i64,
+    ) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            LastTxnInfoValue::Committed {
+                txn_scope,
+                start_ts,
+                commit_ts,
+                txn_commit_mode,
+                async_commit_fallback,
+                one_pc_fallback,
+                err_msg,
+                pipelined,
+                flush_wait_ms,
+            };
+    }
+}
+
+/// Lazy representation of Go `SessionVars.PrevStmt` (`fmt.Stringer`),
+/// avoiding per-statement SQL + parameter formatting unless actually read
+/// (by slow log or error reporting).
+#[derive(Debug, Default)]
+pub struct PrevStmtText {
+    present: bool,
+    text: String,
+    redact_mode: String,
+    params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
+    render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
+    rendered: std::sync::OnceLock<String>,
+}
+
+impl Clone for PrevStmtText {
+    fn clone(&self) -> Self {
+        let rendered = std::sync::OnceLock::new();
+        if let Some(val) = self.rendered.get() {
+            let _ = rendered.set(val.clone());
+        }
+        Self {
+            present: self.present,
+            text: self.text.clone(),
+            redact_mode: self.redact_mode.clone(),
+            params: self.params.clone(),
+            render: self.render,
+            rendered,
+        }
+    }
+}
+
+impl PrevStmtText {
+    /// Stores an already-formatted previous statement text (or clears it).
+    pub fn set_ready(&mut self, value: Option<String>) {
+        self.rendered = std::sync::OnceLock::new();
+        self.params = None;
+        self.render = None;
+        self.redact_mode.clear();
+        match value {
+            Some(s) => {
+                self.text = s;
+                self.present = true;
+            }
+            None => {
+                self.text.clear();
+                self.present = false;
+            }
+        }
+    }
+
+    /// Stores an already-formatted previous statement text, reusing the internal buffer in place.
+    pub fn set_ready_str(&mut self, text: &str) {
+        self.rendered = std::sync::OnceLock::new();
+        self.params = None;
+        self.render = None;
+        self.redact_mode.clear();
+        self.text.clear();
+        self.text.push_str(text);
+        self.present = true;
+    }
+
+    /// Stores raw inputs for lazy rendering, reusing internal `String` buffers in place.
+    pub fn set_lazy(
+        &mut self,
+        text: &str,
+        redact_mode: &str,
+        params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
+        render: fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String,
+    ) {
+        self.present = true;
+        self.text.clear();
+        self.text.push_str(text);
+        self.redact_mode.clear();
+        self.redact_mode.push_str(redact_mode);
+        self.params = params;
+        self.render = Some(render);
+        self.rendered = std::sync::OnceLock::new();
+    }
+
+    /// Returns the rendered previous statement text, formatting lazily on first read.
+    #[must_use]
+    pub fn as_deref(&self) -> Option<&str> {
+        if !self.present {
+            return None;
+        }
+        if let Some(render) = self.render {
+            let rendered = self
+                .rendered
+                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
+            Some(rendered.as_str())
+        } else {
+            Some(self.text.as_str())
+        }
     }
 }
 
@@ -369,6 +587,9 @@ pub struct SessionVars {
     /// Go's typed `SessionVars.EnableRedactLog`, written by both the
     /// `SetSession` and the `SetGlobal` hook of `tidb_redact_log`.
     enable_redact_log: String,
+    /// Go `SessionVars.SlowTxnThreshold`, in milliseconds, maintained by the
+    /// `tidb_slow_txn_log_threshold` `SetSession` hook.
+    slow_txn_threshold: u64,
     /// Go's typed `SessionVars.TiFlashMaxBytesBeforeExternalJoin`, maintained
     /// by the corresponding TiFlash threshold `SetSession` hook.
     ti_flash_max_bytes_before_ext_join: i64,
@@ -466,6 +687,9 @@ pub struct SessionVars {
     /// `SET`, which some variables' `Validation` refuses more of than a
     /// programmatic `SetSystemVar` (`max_allowed_packet`'s SESSION scope).
     pub stmt_type_is_set: bool,
+    /// The running statement is a `DO`, which Rust evaluates as a projection
+    /// query but Go's `ResetContextOfStmt` puts in its `default` branch.
+    pub stmt_type_is_do: bool,
     /// Go `SessionVars.SysErrorCount`.
     pub sys_error_count: usize,
     /// Go `SessionVars.User` in its two spellings: the matched grant
@@ -522,7 +746,7 @@ pub struct SessionVars {
     /// Go `SessionVars.PrevStmt`: the previous statement's loggable text
     /// (`GetTextToLog(false)`), which a slow `COMMIT` prints as `Prev_stmt`.
     /// (Go `SessionVars.PrevStmt`.)
-    pub prev_stmt_text: Option<String>,
+    pub prev_stmt_text: PrevStmtText,
     /// Go `SessionVars.FoundInPlanCache`: whether the statement RUNNING now
     /// found its plan in the cache. Reset for every statement.
     /// (Go `SessionVars.FoundInPlanCache`.)
@@ -687,6 +911,8 @@ pub struct SessionVars {
     pub(crate) set_allow_in_subq_to_join_and_agg: bool,
     /// Go `SessionVars.EnableNoDecorrelateInSelect`, maintained by `tidb_opt_enable_no_decorrelate_in_select`'s `SetSession`.
     pub(crate) enable_no_decorrelate_in_select: bool,
+    /// Go `SessionVars.enableSkipScan`, maintained by `tidb_opt_enable_skip_scan`'s `SetSession`.
+    pub(crate) enable_skip_scan: bool,
     /// Go `SessionVars.EnableSkewDistinctAgg`, maintained by `tidb_opt_skew_distinct_agg`'s `SetSession`.
     pub(crate) enable_skew_distinct_agg: bool,
     /// Go `SessionVars.EnableAdvancedJoinReorder`, maintained by `tidb_opt_enable_advanced_join_reorder`'s `SetSession`.
@@ -777,6 +1003,26 @@ pub struct SessionVars {
     pub(crate) mem_arbitrator_wait_averse: Option<bool>,
     /// Go `SessionVars.MemArbitrator.QueryReserved`, maintained by `tidb_mem_arbitrator_query_reserved`'s `SetSession`.
     pub(crate) mem_arbitrator_query_reserved: i64,
+    /// Go `SessionVars.cachedStmtCtx` (`pkg/sessionctx/variable/session.go:1548`):
+    /// per-session 2-slot `StmtContext` reuse cache owned by the session.
+    cached_stmt_ctx: CachedStmtCtxCell,
+}
+
+/// Type-erased holder for Go `SessionVars.cachedStmtCtx` so `tidb-variable`
+/// owns the per-session slot without depending on `tidb-sessionctx`.
+#[derive(Default)]
+struct CachedStmtCtxCell(std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>);
+
+impl Clone for CachedStmtCtxCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for CachedStmtCtxCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedStmtCtxCell").finish_non_exhaustive()
+    }
 }
 
 /// Go `GetSessionOrGlobalSystemVar`'s lazy population of `s.systems` for a
@@ -878,6 +1124,7 @@ impl Default for SessionVars {
             current_tso: CurrentTso::default(),
             rng: Arc::new(tidb_mathutil::MysqlRng::new_with_time()),
             stmt_type_is_set: false,
+            stmt_type_is_do: false,
             sys_error_count: 0,
             current_user: None,
             auth_plugin: String::new(),
@@ -894,7 +1141,7 @@ impl Default for SessionVars {
             prev_row_count: 0,
             last_found_rows: 0,
             current_db_changed: false,
-            prev_stmt_text: None,
+            prev_stmt_text: PrevStmtText::default(),
             found_in_plan_cache: false,
             prev_found_in_plan_cache: false,
             pre_use_chunk_alloc: tidb_vardef::defaults::DEF_TIDB_USE_ALLOC,
@@ -952,6 +1199,7 @@ impl Default for SessionVars {
             explain_non_evaled_sub_query: crate::vars_typed::registry_explain_non_evaled_sub_query(),
             set_allow_in_subq_to_join_and_agg: crate::vars_typed::registry_set_allow_in_subq_to_join_and_agg(),
             enable_no_decorrelate_in_select: crate::vars_typed::registry_enable_no_decorrelate_in_select(),
+            enable_skip_scan: tidb_vardef::defaults::DEF_OPT_ENABLE_SKIP_SCAN,
             enable_skew_distinct_agg: crate::vars_typed::registry_enable_skew_distinct_agg(),
             enable_advanced_join_reorder: crate::vars_typed::registry_enable_advanced_join_reorder(),
             constraint_check_in_place: crate::vars_typed::registry_constraint_check_in_place(),
@@ -1022,6 +1270,7 @@ impl Default for SessionVars {
             enable_mview: tidb_vardef::defaults::DEF_TIDB_MVIEW_ENABLE,
             enable_full_outer_join: tidb_vardef::defaults::DEF_TIDB_ENABLE_FULL_OUTER_JOIN,
             enable_redact_log: tidb_vardef::defaults::DEF_TIDB_REDACT_LOG.to_owned(),
+            slow_txn_threshold: tidb_logutil::DEFAULT_SLOW_TXN_THRESHOLD,
             ti_flash_max_bytes_before_ext_join:
                 tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN,
             ti_flash_max_bytes_before_ext_agg:
@@ -1046,6 +1295,7 @@ impl Default for SessionVars {
             common_global_loaded: false,
             first_read_globals: FirstReadGlobals::default(),
             prepared_stmt_entries: 0,
+            cached_stmt_ctx: CachedStmtCtxCell::default(),
         }
     }
 }
@@ -1055,6 +1305,17 @@ impl Default for SessionVars {
 pub static PREPARED_STMT_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 impl SessionVars {
+    /// Returns this session's cached statement-context pool (Go
+    /// `SessionVars.cachedStmtCtx`), initializing it once on first use.
+    pub fn get_or_init_cached_stmt_ctx<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> &T {
+        let cell = self.cached_stmt_ctx.0.get_or_init(|| Arc::new(init()));
+        cell.downcast_ref::<T>()
+            .expect("SessionVars cached_stmt_ctx initialized with mismatched type")
+    }
+
     /// Go `SessionVars.AddPreparedStmt`: one more prepared statement, refused
     /// with `ErrMaxPreparedStmtCountReached` when it would pass the GLOBAL
     /// `max_prepared_stmt_count` (-1: unbounded).
@@ -1154,7 +1415,9 @@ impl SessionVars {
         if *state == pending && !value.is_empty() {
             return value.clone();
         }
-        self.get_system("transaction_isolation").unwrap_or_default()
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new("transaction_isolation");
+        self.system_value_at(IDX.get()).map(Cow::into_owned).unwrap_or_default()
     }
 
     /// The `SET TRANSACTION ISOLATION LEVEL` level Go `IsIsolation` adopts
@@ -1533,6 +1796,21 @@ impl SessionVars {
         &self.enable_redact_log
     }
 
+    /// Go `SessionVars.SlowTxnThreshold`, in milliseconds; 0 disables the
+    /// slow transaction log.
+    #[must_use]
+    pub fn slow_txn_threshold(&self) -> u64 {
+        self.slow_txn_threshold
+    }
+
+    /// Go `TiDBSlowTxnLogThreshold`'s `SetSession`:
+    /// `s.SlowTxnThreshold = TidbOptUint64(val, logutil.DefaultSlowTxnThreshold)`.
+    pub(crate) fn set_session_tidb_slow_txn_log_threshold(&mut self, value: &str) -> Result<(), VarError> {
+        self.slow_txn_threshold =
+            crate::varsutil::tidb_opt_uint64(value, tidb_logutil::DEFAULT_SLOW_TXN_THRESHOLD);
+        Ok(())
+    }
+
     /// Go `TiDBRedactLog`'s `SetGlobal` hook: the session that sets the
     /// GLOBAL value takes it as its own; Go master's refresh observers set it
     /// on their borrowed session (`setMVRefreshObserveRedaction`).
@@ -1555,8 +1833,11 @@ impl SessionVars {
         let charset_connection = self.system_value_at(CONNECTION.get()).unwrap_or_default();
         tidb_parser::ParserConfig {
             enable_window_function: self.enable_window_function,
-            enable_strict_double_type_check: self
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK)
+            enable_strict_double_type_check: {
+                static IDX: crate::sysvar::StaticSysVarIndex =
+                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK);
+                self.system_value_at(IDX.get())
+            }
                 .map_or(
                     tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
                     |value| value.eq_ignore_ascii_case("ON") || value == "1",
@@ -1571,10 +1852,19 @@ impl SessionVars {
     /// what a parser the server makes for itself -- a stored view body's,
     /// `BuildDataSourceFromView` -- reads with.
     pub fn build_parser_switches(&self) -> tidb_parser::ParserConfig {
-        let config = self.build_parser_config();
+        static STRICT_DOUBLE: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+            );
+        let enable_strict_double_type_check = self
+            .system_value_at(STRICT_DOUBLE.get())
+            .map_or(
+                tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+                |value| value.eq_ignore_ascii_case("ON") || value == "1",
+            );
         tidb_parser::ParserConfig {
-            enable_window_function: config.enable_window_function,
-            enable_strict_double_type_check: config.enable_strict_double_type_check,
+            enable_window_function: self.enable_window_function,
+            enable_strict_double_type_check,
             ..tidb_parser::ParserConfig::default()
         }
     }
@@ -1616,9 +1906,12 @@ impl SessionVars {
     pub fn use_low_resolution_tso(&self) -> bool {
         !self.restricted_sql
             && self.connection_id.is_some_and(|id| id > 0)
-            && self
-                .get_system(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            && {
+                static IDX: crate::sysvar::StaticSysVarIndex =
+                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO);
+                self.system_value_at(IDX.get())
+                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            }
     }
 
     #[must_use]
@@ -1630,7 +1923,9 @@ impl SessionVars {
     /// the table rather than cached: only a failed autocommit commit asks.
     #[must_use]
     pub fn batch_insert(&self) -> bool {
-        self.get_system(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT)
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT);
+        self.system_value_at(IDX.get())
             .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
             .unwrap_or(tidb_vardef::defaults::DEF_BATCH_INSERT)
     }
@@ -1640,7 +1935,9 @@ impl SessionVars {
     /// rather than cached: only a cursor-mode `COM_STMT_EXECUTE` asks.
     #[must_use]
     pub fn enable_lazy_cursor_fetch(&self) -> bool {
-        self.get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH)
+        static IDX: crate::sysvar::StaticSysVarIndex =
+            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH);
+        self.system_value_at(IDX.get())
             .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_LAZY_CURSOR_FETCH)
     }
@@ -1747,6 +2044,16 @@ impl SessionVars {
         }
     }
 
+    /// Reads a boolean system variable by pre-resolved registry index without hashing its name.
+    pub fn system_bool_at(&self, index: usize, default: bool) -> bool {
+        match self.system_value_at(index) {
+            Ok(value) => ["ON", "1", "TRUE", "YES"]
+                .iter()
+                .any(|on| value.eq_ignore_ascii_case(on)),
+            Err(_) => default,
+        }
+    }
+
     /// [`Self::system_value`] for a caller that already holds the variable's
     /// registry index (see [`crate::sysvar::StaticSysVarIndex`]), which skips
     /// only the name-to-index hash probe. Every other step, and the error a
@@ -1827,11 +2134,31 @@ impl SessionVars {
     /// `tidb_enable_noop_variables` switch.
     #[must_use]
     pub fn enable_noop_variables(&self) -> bool {
-        self.get_global(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES)
-            .map_or(
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES,
-                |value| value.eq_ignore_ascii_case("ON"),
-            )
+        self.globals().enable_noop_variables()
+    }
+
+    /// Go's typed `tidb_enable_instance_plan_cache` global switch.
+    #[must_use]
+    pub fn enable_instance_plan_cache(&self) -> bool {
+        self.globals().enable_instance_plan_cache()
+    }
+
+    /// Go's typed `tidb_enable_slow_log` instance switch.
+    #[must_use]
+    pub fn enable_slow_log(&self) -> bool {
+        self.globals().enable_slow_log()
+    }
+
+    /// Go's typed `tidb_slow_log_threshold` instance setting (milliseconds).
+    #[must_use]
+    pub fn slow_log_threshold(&self) -> i64 {
+        self.globals().slow_log_threshold()
+    }
+
+    /// Go's typed `vardef.QueryLogMaxLen` (`tidb_query_log_max_len`).
+    #[must_use]
+    pub fn query_log_max_len(&self) -> i32 {
+        self.globals().query_log_max_len()
     }
 
     pub fn get_system(&self, name: &str) -> Result<String, VarError> {
@@ -1891,6 +2218,49 @@ impl SessionVars {
             Some(timestamp) => (timestamp.clone(), timestamp != tidb_vardef::defaults::DEF_TIMESTAMP),
             None => (String::new(), false),
         })
+    }
+
+    /// Go `getSnapshotTSState` (f137844d4ff): the effective snapshot, which
+    /// can differ from the cached string after a `time_zone` change or a
+    /// `tx_read_ts`; the client's spelling is kept while it still denotes it.
+    pub(crate) fn get_snapshot_ts_state(&self) -> Result<(String, bool), VarError> {
+        if self.snapshot_ts == 0 {
+            return Ok((String::new(), false));
+        }
+        if let Some(value) = self.systems.get("tidb_snapshot") {
+            if parse_read_timestamp(value, &self.time_zone, true).is_ok_and(|ts| ts == self.snapshot_ts) {
+                return Ok((value.clone(), true));
+            }
+        }
+        Ok((self.snapshot_ts.to_string(), true))
+    }
+
+    /// Go `getTxnReadTSState`: a pending read timestamp as a datetime in the
+    /// session zone (a consumed or snapshot-cleared one is not replayed); one
+    /// the zone cannot represent exactly (a DST rollback) refuses migration.
+    pub(crate) fn get_txn_read_ts_state(&self) -> Result<(String, bool), VarError> {
+        let ts = self.txn_read_ts;
+        if ts == 0 {
+            return Ok((String::new(), false));
+        }
+        let physical_ms = tikv_client::oracle::extract_physical(ts);
+        let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(physical_ms).unwrap_or_default();
+        let local = match &self.time_zone {
+            tidb_datatype::SessionTimeZone::Local => utc.with_timezone(&chrono::Local).naive_local(),
+            tidb_datatype::SessionTimeZone::Fixed { offset_secs, .. } => {
+                (utc + chrono::Duration::seconds(i64::from(*offset_secs))).naive_utc()
+            }
+            tidb_datatype::SessionTimeZone::Named(zone) => utc.with_timezone(zone).naive_local(),
+        };
+        let value = local.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let restored = parse_read_timestamp(&value, &self.time_zone, true)?;
+        if restored != ts {
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
+                    .gen_with_stack_by_args(&["tx_read_ts cannot be represented in the session time zone".into()]),
+            ));
+        }
+        Ok((value, true))
     }
 
     /// Go `last_insert_id` / `identity`'s `GetStateValue`: never migrated.
@@ -2029,6 +2399,14 @@ impl SessionVars {
     /// GLOBAL publication.
     pub fn check_mb4_value_in_utf8(&self) -> bool {
         self.globals().check_mb4_value_in_utf8()
+    }
+
+    /// Go `tidb_enable_collect_execution_info` instance switch.
+    #[must_use]
+    pub fn enable_collect_execution_info(&self) -> bool {
+        tidb_config::config_tree::config::with_global_config(|cfg| {
+            cfg.instance.enable_collect_execution_info.load()
+        })
     }
 
     /// Go's process-wide `vardef.EnableCheckConstraint` switch, typed once per
@@ -2384,7 +2762,7 @@ pub fn global_system_variable_initial_value(def: &SysVarDef) -> String {
         tidb_vardef::global_sysvar_initial::GlobalSysvarEnvironment {
             store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
                 == tidb_config::store::STORE_TYPE_TIKV,
-            in_test: tidb_intest::IN_TEST,
+            in_test: tidb_intest::in_test(),
             // Go `kerneltype.IsNextGen()`: a nextgen cluster bootstraps
             // fair locking OFF (TiDB X's storage engine refuses lock-with-
             // conflict) and the STRICT assertion level.
@@ -2904,6 +3282,16 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `TiDBGCMaxWaitTime`'s `SetGlobal`:
+    /// `vardef.GCMaxWaitTime.Store(TidbOptInt64(val, DefTiDBGCMaxWaitTime))`.
+    pub(crate) fn set_global_tidb_gc_max_wait_time(&mut self, value: &str) -> Result<(), VarError> {
+        tidb_vardef::GC_MAX_WAIT_TIME.store(
+            crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_GC_MAX_WAIT_TIME),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(())
+    }
+
     /// Go `TiDBRedactLog`'s `SetGlobal`: `s.EnableRedactLog = val`.
     pub(crate) fn set_global_tidb_redact_log(&mut self, value: &str) -> Result<(), VarError> {
         self.set_enable_redact_log(value.to_owned());
@@ -2990,5 +3378,47 @@ mod initial_value_tests {
         let next_gen = tidb_config_kerneltype::is_next_gen();
         assert_eq!(initial("tidb_pessimistic_txn_fair_locking"), if next_gen { "OFF" } else { "ON" });
         assert_eq!(initial("tidb_txn_assertion_level"), if next_gen { "STRICT" } else { "FAST" });
+    }
+}
+
+#[cfg(test)]
+mod last_txn_info_lazy_tests {
+    use super::LastTxnInfo;
+    use std::borrow::Cow;
+
+    #[test]
+    fn test_last_txn_info_lazy_committed_json_parity() {
+        let info = LastTxnInfo::default();
+        info.set_committed(
+            Cow::Borrowed("global"),
+            100,
+            105,
+            "1pc",
+            false,
+            false,
+            None,
+            false,
+            0,
+        );
+        assert_eq!(
+            info.get(),
+            r#"{"txn_scope":"global","start_ts":100,"commit_ts":105,"txn_commit_mode":"1pc","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}"#
+        );
+
+        info.set_committed(
+            Cow::Owned(r#"dc"1\a"#.to_owned()),
+            200,
+            0,
+            "async_commit",
+            true,
+            false,
+            Some(r#"write "conflict""#.to_owned()),
+            true,
+            12,
+        );
+        assert_eq!(
+            info.get(),
+            r#"{"txn_scope":"dc\"1\\a","start_ts":200,"commit_ts":0,"txn_commit_mode":"async_commit","async_commit_fallback":true,"one_pc_fallback":false,"error":"write \"conflict\"","pipelined":true,"flush_wait_ms":12}"#
+        );
     }
 }

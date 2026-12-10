@@ -166,9 +166,6 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
     // Go `writeChunks` and `writeResultSet`'s flush, before `rs.Close()`
     // finishes the statement and writes its slow log.
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
-    if let Ok(outcome) = &result {
-        source.add_result_chunk_cells(result_chunk_cells(outcome.rows_written, column_count));
-    }
     let finish_result = match &result {
         Err(error) if !error.finish_attempted => source.finish(),
         _ => Ok(()),
@@ -200,9 +197,6 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
     let pulled = timed.pulled();
     let column_count = timed.column_count();
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
-    if let Ok(outcome) = &result {
-        source.add_result_chunk_cells(result_chunk_cells(outcome.rows_written, column_count));
-    }
     let finish_result = match &result {
         Err(error) if !error.finish_attempted => source.finish(),
         _ => Ok(()),
@@ -218,13 +212,6 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
         }),
         (Ok(outcome), Ok(()), Ok(())) => Ok(outcome),
     }
-}
-
-/// Go `writeChunks`: `int64(totalRows) * int64(columnCount)`.
-fn result_chunk_cells(rows: impl TryInto<i64>, columns: usize) -> i64 {
-    rows.try_into()
-        .unwrap_or(i64::MAX)
-        .saturating_mul(i64::try_from(columns).unwrap_or(i64::MAX))
 }
 
 struct BinaryTrackedError {
@@ -260,26 +247,24 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         crate::resultset_writer::apply_statement_status(&status, &mut options);
     }
-    let mut stream = BinaryResultSetStream::new(columns.clone(), options)
+    let mut stream = BinaryResultSetStream::new(columns, options)
         .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     if chunk.is_some() {
         stream
             .validate_chunk_types(source.field_types())
             .map_err(|error| binary_failure(error.to_string(), sink, false))?;
     }
-    let metadata_packets = stream
-        .metadata_packets()
-        .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-    let metadata_refs = metadata_packets
-        .iter()
-        .map(Vec::as_slice)
-        .collect::<Vec<_>>();
-    write_binary_payloads(sink, &metadata_refs, false)?;
+    // Go `writeColumnInfo` + `writeChunks`: reuse one scratch buffer across
+    // column headers, rows, and terminal EOF while the connection sink owns
+    // packet coalescing.
+    let mut payload = Vec::with_capacity(1024);
+    stream
+        .write_metadata_into(&mut payload, |frame| {
+            write_binary_payload(sink, frame, false)
+        })
+        .map_err(|error| binary_failure(error.to_string(), sink, false))??;
 
     let mut rows_written = 0;
-    // Go writeChunks reuses its row buffer; the connection's packet writer
-    // owns coalescing, so neither a row queue nor a lookahead batch is needed.
-    let mut payload = Vec::new();
     loop {
         if let Some(chunk) = &mut chunk {
             if chunk.num_rows() == 0 {
@@ -289,7 +274,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
                 stream
                     .row_packet_chunk_into(chunk.get_row(index), &mut payload)
                     .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-                write_binary_payloads(sink, &[&payload], false)?;
+                write_binary_payload(sink, &payload, false)?;
                 rows_written += 1;
             }
             source
@@ -301,10 +286,11 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             break;
         }
         for row in batch {
-            if row.len() != columns.len() {
+            let expected_cols = stream.columns().len();
+            if row.len() != expected_cols {
                 return Err(binary_failure(
                     crate::prepared_statement::PreparedStatementError::RowColumnCount {
-                        expected: columns.len(),
+                        expected: expected_cols,
                         actual: row.len(),
                     }
                     .to_string(),
@@ -318,7 +304,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             // raw bytes.
             let cells = row
                 .into_iter()
-                .zip(&columns)
+                .zip(stream.columns())
                 .enumerate()
                 .map(|(column, (datum, metadata))| {
                     datum_to_binary_cell(datum, metadata.type_code).ok_or_else(|| {
@@ -333,7 +319,7 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             stream
                 .row_packet_owned_into(cells, &mut payload)
                 .map_err(|error| binary_failure(error.to_string(), sink, false))?;
-            write_binary_payloads(sink, &[&payload], false)?;
+            write_binary_payload(sink, &payload, false)?;
             rows_written += 1;
         }
         batch = source
@@ -347,10 +333,10 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         stream.update_statement_status(|options| crate::resultset_writer::apply_statement_status(&status, options));
     }
-    let terminal = stream
-        .finish_packet()
+    stream
+        .finish_packet_into(&mut payload)
         .map_err(|error| binary_failure(error.to_string(), sink, true))?;
-    write_binary_payloads(sink, &[&terminal], true)?;
+    write_binary_payload(sink, &payload, true)?;
     flush_binary_payload(sink, true)?;
     Ok(ResultSetWriteOutcome {
         rows_written,
@@ -373,12 +359,12 @@ fn binary_failure<W: ResultSetSink>(
     }
 }
 
-fn write_binary_payloads<W: ResultSetSink>(
+fn write_binary_payload<W: ResultSetSink>(
     sink: &mut W,
-    payloads: &[&[u8]],
+    payload: &[u8],
     finish_attempted: bool,
 ) -> Result<(), BinaryTrackedError> {
-    sink.write_payloads(payloads)
+    sink.write_payload(payload)
         .map_err(|error| BinaryTrackedError {
             error: ResultSetWriteError {
                 cause: error.message.into(),
@@ -636,7 +622,6 @@ mod tests {
         inner: crate::pipeline_session::MaterializedResultSetSource,
         pull_delay: std::time::Duration,
         write_sql_resp: Option<std::time::Duration>,
-        result_chunk_cells: Option<i64>,
     }
 
     impl tidb_session::domain::resultset_source::ResultSetSource for ReportingSource {
@@ -659,16 +644,12 @@ mod tests {
         fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
             assert!(self.write_sql_resp.replace(duration).is_none());
         }
-        fn add_result_chunk_cells(&mut self, cells: i64) {
-            assert!(self.result_chunk_cells.replace(cells).is_none());
-        }
     }
 
     /// Go `writeChunks`: `WriteSQLRespDuration` is the writer's own time
-    /// (column info, rows, the terminal packet), not `rs.Next`'s, and
-    /// `AddResultChunkCells` gets the written rows times the columns.
+    /// (column info, rows, the terminal packet), not `rs.Next`'s.
     #[test]
-    fn writer_reports_write_time_without_pulls_and_result_cells() {
+    fn writer_reports_write_time_without_pulls() {
         let columns = crate::pipeline_session::select_fields(&[
             (
                 "a".to_owned(),
@@ -687,7 +668,6 @@ mod tests {
             inner: crate::pipeline_session::MaterializedResultSetSource::new(columns, rows),
             pull_delay,
             write_sql_resp: None,
-            result_chunk_cells: None,
         };
         let started = std::time::Instant::now();
         let response = super::write_connection_result_set(
@@ -698,7 +678,6 @@ mod tests {
         .unwrap();
         let total = started.elapsed();
         assert_eq!(response.outcome.rows_written, 3);
-        assert_eq!(source.result_chunk_cells, Some(6));
         let write = source.write_sql_resp.expect("the writer reported its time");
         // Two pulls of 3 rows in batches of 2, plus the empty pull, slept.
         assert!(write > std::time::Duration::ZERO, "{write:?}");

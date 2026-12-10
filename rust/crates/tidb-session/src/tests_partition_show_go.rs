@@ -201,17 +201,15 @@ fn show_statements_follow_go() {
         row_text(session.run("show variables like 'AUTHENTICATION_LDAP_SASL_BIND_ROOT_PWD'")),
         vec![vec!["authentication_ldap_sasl_bind_root_pwd", "******"]]
     );
-    // Go `fetchShowPrivileges`' static table goes from Proxy straight to
-    // References; it lists no OPERATE VIEW row.
-    let privileges: Vec<String> = row_text(session.run("show privileges"))
-        .into_iter()
-        .map(|row| row[0].clone())
-        .collect();
-    let proxy = privileges.iter().position(|name| name == "Proxy").unwrap();
-    assert_eq!(privileges[proxy + 1], "References");
-    assert!(!privileges
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("Operate view")));
+    // Go master's `fetchShowPrivileges` static table lists OPERATE VIEW
+    // between Proxy and References.
+    let privileges: Vec<Vec<String>> = row_text(session.run("show privileges"));
+    let proxy = privileges.iter().position(|row| row[0] == "Proxy").unwrap();
+    assert_eq!(
+        privileges[proxy + 1],
+        ["Operate view", "Tables", "To execute materialized view and materialized view log maintenance operations"]
+    );
+    assert_eq!(privileges[proxy + 2][0], "References");
 }
 
 /// Go TestPartitionInNonUTF8Charset: a partition bound is evaluated under the

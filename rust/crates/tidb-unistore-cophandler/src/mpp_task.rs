@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -136,6 +136,9 @@ pub struct MppTaskHandler {
     /// When a connect request comes, it names the server task (source) and
     /// the client task (target); the tunnel is found by the client task.
     tunnel_set: Mutex<HashMap<i64, Arc<ExchangerTunnel>>>,
+    /// Signalled when a tunnel registers, so a connect request waiting for
+    /// it wakes at once rather than at its next one-second try.
+    tunnel_registered: Condvar,
     /// Go `Meta`.
     pub meta: mpp::TaskMeta,
     /// Go `RPCClient`.
@@ -152,6 +155,7 @@ impl MppTaskHandler {
     pub fn new(meta: mpp::TaskMeta, rpc_client: Arc<dyn MppRpcClient>) -> Self {
         Self {
             tunnel_set: Mutex::new(HashMap::new()),
+            tunnel_registered: Condvar::new(),
             meta,
             rpc_client,
             status: AtomicI32::new(0),
@@ -160,7 +164,9 @@ impl MppTaskHandler {
     }
 
     /// Go `HandleEstablishConn`: the tunnel to the receiver, once the task
-    /// registered it (ten tries, a second apart).
+    /// registered it (ten tries, a second apart). Each try's one-second wait
+    /// ends early when a tunnel registers; Go's goroutine registers before
+    /// the connect request usually arrives, a Rust task thread usually after.
     ///
     /// # Errors
     /// The gather ids mismatch, or no tunnel to the receiver appeared.
@@ -170,7 +176,14 @@ impl MppTaskHandler {
             match self.get_and_active_tunnel(req) {
                 Ok(tunnel) => return Ok(tunnel),
                 Err(err) if err.code == MPP_ERR_MPP_GATHER_ID_MISMATCH => return Err(err.msg),
-                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                Err(_) => {
+                    let tunnel_set = self.tunnel_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let target = meta.task_id;
+                    let _ = self
+                        .tunnel_registered
+                        .wait_timeout_while(tunnel_set, Duration::from_secs(1), |set| !set.contains_key(&target))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
             }
         }
         Err(format!(
@@ -194,6 +207,7 @@ impl MppTaskHandler {
             return Err(format!("task id {task_id} has been registered"));
         }
         tunnel_set.insert(task_id, tunnel);
+        self.tunnel_registered.notify_all();
         Ok(())
     }
 
@@ -219,5 +233,50 @@ impl MppTaskHandler {
             msg: "task not found, please wait for a while".to_owned(),
             ..mpp::Error::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoRpc;
+
+    impl MppRpcClient for NoRpc {
+        fn establish_mpp_conn(
+            &self,
+            _addr: &str,
+            _req: mpp::EstablishMppConnectionRequest,
+        ) -> Result<Vec<mpp::MppDataPacket>, String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    fn task(task_id: i64) -> mpp::TaskMeta {
+        mpp::TaskMeta { task_id, gather_id: 7, ..mpp::TaskMeta::default() }
+    }
+
+    /// A connect request that arrives before the sender registered its
+    /// tunnel gets it as soon as it registers, not at the next try a second
+    /// later (every MPP query of the unistore tests waited that second).
+    #[test]
+    fn establish_conn_wakes_when_the_tunnel_registers() {
+        let handler = Arc::new(MppTaskHandler::new(task(1), Arc::new(NoRpc)));
+        let registrar = Arc::clone(&handler);
+        let register = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            registrar.register_tunnel(Arc::new(ExchangerTunnel::new(task(1), task(2)))).unwrap();
+        });
+        let req = mpp::EstablishMppConnectionRequest {
+            sender_meta: Some(task(1)),
+            receiver_meta: Some(task(2)),
+            ..mpp::EstablishMppConnectionRequest::default()
+        };
+        let start = std::time::Instant::now();
+        let tunnel = handler.handle_establish_conn(&req).unwrap();
+        let waited = start.elapsed();
+        register.join().unwrap();
+        assert_eq!(tunnel.target_task.task_id, 2);
+        assert!(waited < Duration::from_millis(700), "waited {waited:?} for a tunnel registered after 100 ms");
     }
 }

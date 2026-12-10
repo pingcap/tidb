@@ -15,14 +15,16 @@
 //! Go `br/pkg/registry`: `mysql.tidb_restore_registry`, where restores
 //! register so concurrent ones neither restore the same tables nor reuse a
 //! paused task's timestamp by accident. Restore name routing (`--rename`)
-//! is a `br` CLI option; its routed rows are refused rather than evaluated.
-//! The PiTR-only operations (`OperationAfterWaitIDs`,
+//! is a `br` CLI option, so SQL `RESTORE` registers no routes, but it
+//! checks its tables against the routed targets `br` registered. The
+//! PiTR-only operations (`OperationAfterWaitIDs`,
 //! `GlobalOperationAfterSetResettingStatus`, `FindAndDeleteMatchingTask`)
 //! are not ported.
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tidb_ast::CiString;
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
@@ -32,7 +34,8 @@ use tidb_sqlescape::SqlArg;
 use crate::errors::{self, Result, ERR_INVALID_ARGUMENT, ERR_TABLES_ALREADY_EXISTED};
 use crate::glue::{Domain, Glue, Session};
 use crate::metautil;
-use crate::utils::filter::match_table;
+use crate::restore::nameroute;
+use crate::utils::filter::{match_schema, match_table};
 
 pub mod heartbeat;
 
@@ -47,6 +50,18 @@ pub const FILTER_SEPARATOR: &str = "\u{1F}";
 /// Go `StaleTaskThresholdMinutes`.
 pub const STALE_TASK_THRESHOLD_MINUTES: u32 = 5;
 
+/// Go `lookupRegistrationSQLTemplate`.
+const LOOKUP_REGISTRATION_SQL: &str = "
+		SELECT id, status FROM mysql.tidb_restore_registry
+		WHERE filter_hash = SHA2(%?, 256)
+		AND route_hash = %?
+		AND start_ts = %?
+		AND restored_ts = %?
+		AND upstream_cluster_id = %?
+		AND with_sys_table = %?
+		AND cmd = %?
+		ORDER BY id DESC
+		FOR UPDATE";
 /// Go `legacyLookupRegistrationSQLTemplate`.
 const LEGACY_LOOKUP_REGISTRATION_SQL: &str = "
 		SELECT id, status FROM mysql.tidb_restore_registry
@@ -89,6 +104,14 @@ const LEGACY_SELECT_REGISTRATIONS_BY_MAX_ID_SQL: &str = "
 		FROM mysql.tidb_restore_registry
 		WHERE id < %?
 		ORDER BY id ASC";
+/// Go `createNewTaskSQLTemplate`.
+const CREATE_NEW_TASK_SQL: &str = "
+		INSERT INTO mysql.tidb_restore_registry
+		(filter_strings, filter_hash, source_filter_strings, route_strings, route_hash,
+		 start_ts, restored_ts, upstream_cluster_id,
+		 with_sys_table, status, cmd, task_start_time, last_heartbeat_time)
+		VALUES (%?, SHA2(%?, 256), %?, %?, %?, %?, %?, %?, %?, 'running', %?, FROM_UNIXTIME(%?),
+		 FROM_UNIXTIME(%?))";
 /// Go `legacyCreateNewTaskSQLTemplate`.
 const LEGACY_CREATE_NEW_TASK_SQL: &str = "
 		INSERT INTO mysql.tidb_restore_registry
@@ -100,6 +123,17 @@ const SELECT_TASK_HEARTBEAT_SQL: &str = "
 		SELECT CAST(UNIX_TIMESTAMP(last_heartbeat_time) AS UNSIGNED INTEGER)
 		FROM mysql.tidb_restore_registry
 		WHERE id = %?";
+/// Go `selectConflictingTaskSQLTemplate`.
+const SELECT_CONFLICTING_TASK_SQL: &str = "
+		SELECT id, restored_ts, status, CAST(UNIX_TIMESTAMP(last_heartbeat_time) AS UNSIGNED INTEGER) FROM mysql.tidb_restore_registry
+		WHERE filter_hash = SHA2(%?, 256)
+		AND route_hash = %?
+		AND start_ts = %?
+		AND upstream_cluster_id = %?
+		AND with_sys_table = %?
+		AND cmd = %?
+		ORDER BY id DESC
+		LIMIT 1";
 /// Go `legacySelectConflictingTaskSQLTemplate`.
 const LEGACY_SELECT_CONFLICTING_TASK_SQL: &str = "
 		SELECT id, restored_ts, status, CAST(UNIX_TIMESTAMP(last_heartbeat_time) AS UNSIGNED INTEGER) FROM mysql.tidb_restore_registry
@@ -118,6 +152,12 @@ const TRANSITION_STALE_TASK_TO_PAUSED_SQL: &str = "
 		UPDATE mysql.tidb_restore_registry
 		SET status = 'paused'
 		WHERE id = %? AND status IN ('running', 'resetting') AND last_heartbeat_time = FROM_UNIXTIME(%?)";
+
+/// Go `legacyRoutedFilterStrings`: old BR binaries do not understand
+/// routes. Routed rows expose a wildcard filter to them so their conflict
+/// scan fails conservatively instead of missing a target namespace
+/// occupied by a rename restore.
+const LEGACY_ROUTED_FILTER_STRINGS: &str = "*.*";
 
 /// Go `restoreRegistryRouteIndexColumns`: `(name, prefix length)`, -1 for
 /// the whole column.
@@ -196,6 +236,90 @@ fn registration_filter_hash_input(info: &RegistrationInfo) -> String {
     } else {
         info.filter_hash_input.clone()
     }
+}
+
+/// Go `normalizeRegistrationRoutes`: canonical routes and their hash.
+fn normalize_registration_routes(info: &mut RegistrationInfo) -> Result<()> {
+    if info.route_strings.is_empty() {
+        if !info.route_hash.is_empty() {
+            return Err(errors::annotatef(
+                &ERR_INVALID_ARGUMENT,
+                "restore route hash is set without route rules",
+            ));
+        }
+        return Ok(());
+    }
+    let router = nameroute::parse(&info.route_strings)
+        .map_err(|e| errors::annotate(e, "invalid restore routes in registry identity"))?;
+    info.route_strings = router.canonical_rules();
+    let expected_hash = hex::encode(router.fingerprint());
+    if !info.route_hash.is_empty() && info.route_hash != expected_hash {
+        return Err(errors::annotatef(
+            &ERR_INVALID_ARGUMENT,
+            format!(
+                "restore route hash {} does not match route rules",
+                tidb_go_strconv::quote_bytes(info.route_hash.as_bytes())
+            ),
+        ));
+    }
+    info.route_hash = expected_hash;
+    Ok(())
+}
+
+/// Go `marshalRouteStrings`.
+fn marshal_route_strings(routes: &[String]) -> String {
+    if routes.is_empty() {
+        return String::new();
+    }
+    let encoded: Vec<String> = routes
+        .iter()
+        .map(|r| crate::checkpoint::gojson::string(r))
+        .collect();
+    format!("[{}]", encoded.join(","))
+}
+
+/// Go `unmarshalRouteStrings`.
+fn unmarshal_route_strings(encoded: &str) -> Result<Vec<String>> {
+    if encoded.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(encoded).map_err(|e| {
+        errors::annotate(errors::errorf(e.to_string()), "failed to decode restore routes")
+    })
+}
+
+/// Go's lookup of `ResumeOrCreateRegistration` and
+/// `FindAndDeleteMatchingTask`: the routed template, or the legacy one
+/// without routes.
+fn lookup_registration<'a>(
+    info: &'a RegistrationInfo,
+    filter_hash_input: &'a str,
+) -> (&'static str, Vec<SqlArg<'a>>) {
+    if info.route_strings.is_empty() {
+        return (
+            LEGACY_LOOKUP_REGISTRATION_SQL,
+            vec![
+                str_arg(filter_hash_input),
+                SqlArg::Unsigned(info.start_ts),
+                SqlArg::Unsigned(info.restored_ts),
+                SqlArg::Unsigned(info.upstream_cluster_id),
+                SqlArg::Bool(info.with_sys_table),
+                str_arg(&info.cmd),
+            ],
+        );
+    }
+    (
+        LOOKUP_REGISTRATION_SQL,
+        vec![
+            str_arg(filter_hash_input),
+            str_arg(&info.route_hash),
+            SqlArg::Unsigned(info.start_ts),
+            SqlArg::Unsigned(info.restored_ts),
+            SqlArg::Unsigned(info.upstream_cluster_id),
+            SqlArg::Bool(info.with_sys_table),
+            str_arg(&info.cmd),
+        ],
+    )
 }
 
 fn now_unix() -> i64 {
@@ -353,22 +477,15 @@ impl Registry {
         }
     }
 
-    /// Go `normalizeRegistrationRoutes` and `checkRouteColumnCompatibility`
-    /// for the routes BRIE never sets.
-    fn check_routes(info: &RegistrationInfo) -> Result<()> {
-        if info.route_strings.is_empty() {
-            if !info.route_hash.is_empty() {
-                return Err(errors::annotatef(
-                    &ERR_INVALID_ARGUMENT,
-                    "restore route hash is set without route rules",
-                ));
-            }
-            return Ok(());
+    /// Go `checkRouteColumnCompatibility`.
+    fn check_route_column_compatibility(&self, info: &RegistrationInfo) -> Result<()> {
+        if !info.route_strings.is_empty() && !self.route_schema_ready {
+            return Err(errors::annotatef(
+                &ERR_INVALID_ARGUMENT,
+                "restore rename requires a target TiDB whose mysql.tidb_restore_registry route schema is ready",
+            ));
         }
-        Err(errors::annotatef(
-            &ERR_INVALID_ARGUMENT,
-            "restore name routing is not supported by this TiDB",
-        ))
+        Ok(())
     }
 
     /// Go `ResumeOrCreateRegistration`: a paused registration with the same
@@ -383,7 +500,8 @@ impl Registry {
         mut info: RegistrationInfo,
         is_restored_ts_user_specified: bool,
     ) -> Result<(u64, u64)> {
-        Self::check_routes(&info)?;
+        normalize_registration_routes(&mut info)?;
+        self.check_route_column_compatibility(&info)?;
         let resolved_restore_ts =
             self.resolve_restore_ts(ctx, &info, is_restored_ts_user_specified)?;
         if resolved_restore_ts != info.restored_ts {
@@ -397,12 +515,17 @@ impl Registry {
             info.restored_ts = resolved_restore_ts;
         }
         let filter_strings = info.filter_strings.join(FILTER_SEPARATOR);
+        let route_strings = marshal_route_strings(&info.route_strings);
         let filter_hash_input = registration_filter_hash_input(&info);
         tidb_log::info(
             "attempting to resume or create registration",
             &[
                 Field::new("filter_strings", Value::Str(filter_strings.clone())),
                 Field::new("filter_hash_input", Value::Str(filter_hash_input.clone())),
+                Field::new(
+                    "route_strings",
+                    Value::Str(format!("{:?}", info.route_strings)),
+                ),
                 Field::new("start_ts", Value::U64(info.start_ts)),
                 Field::new("restored_ts", Value::U64(info.restored_ts)),
                 Field::new("upstream_cluster_id", Value::U64(info.upstream_cluster_id)),
@@ -415,19 +538,9 @@ impl Registry {
             ],
         );
         let task_id = self.execute_in_transaction(ctx, |se| {
+            let (lookup_sql, lookup_args) = lookup_registration(&info, &filter_hash_input);
             let rows = se
-                .exec_restricted_sql(
-                    ctx,
-                    LEGACY_LOOKUP_REGISTRATION_SQL,
-                    &[
-                        str_arg(&filter_hash_input),
-                        SqlArg::Unsigned(info.start_ts),
-                        SqlArg::Unsigned(info.restored_ts),
-                        SqlArg::Unsigned(info.upstream_cluster_id),
-                        SqlArg::Bool(info.with_sys_table),
-                        str_arg(&info.cmd),
-                    ],
-                )
+                .exec_restricted_sql(ctx, lookup_sql, &lookup_args)
                 .map_err(|e| errors::annotate(e, "failed to look up existing task"))?;
             if let Some(row) = rows.first() {
                 let existing = datum_u64(&row[0]);
@@ -473,21 +586,41 @@ impl Registry {
                 ));
             }
             let now = now_unix();
-            se.exec_restricted_sql(
-                ctx,
-                LEGACY_CREATE_NEW_TASK_SQL,
-                &[
-                    str_arg(&filter_strings),
-                    str_arg(&filter_hash_input),
-                    SqlArg::Unsigned(info.start_ts),
-                    SqlArg::Unsigned(info.restored_ts),
-                    SqlArg::Unsigned(info.upstream_cluster_id),
-                    SqlArg::Bool(info.with_sys_table),
-                    str_arg(&info.cmd),
-                    SqlArg::Signed(now),
-                    SqlArg::Signed(now),
-                ],
-            )
+            let (insert_sql, insert_args) = if info.route_strings.is_empty() {
+                (
+                    LEGACY_CREATE_NEW_TASK_SQL,
+                    vec![
+                        str_arg(&filter_strings),
+                        str_arg(&filter_hash_input),
+                        SqlArg::Unsigned(info.start_ts),
+                        SqlArg::Unsigned(info.restored_ts),
+                        SqlArg::Unsigned(info.upstream_cluster_id),
+                        SqlArg::Bool(info.with_sys_table),
+                        str_arg(&info.cmd),
+                        SqlArg::Signed(now),
+                        SqlArg::Signed(now),
+                    ],
+                )
+            } else {
+                (
+                    CREATE_NEW_TASK_SQL,
+                    vec![
+                        str_arg(LEGACY_ROUTED_FILTER_STRINGS),
+                        str_arg(&filter_hash_input),
+                        str_arg(&filter_strings),
+                        str_arg(&route_strings),
+                        str_arg(&info.route_hash),
+                        SqlArg::Unsigned(info.start_ts),
+                        SqlArg::Unsigned(info.restored_ts),
+                        SqlArg::Unsigned(info.upstream_cluster_id),
+                        SqlArg::Bool(info.with_sys_table),
+                        str_arg(&info.cmd),
+                        SqlArg::Signed(now),
+                        SqlArg::Signed(now),
+                    ],
+                )
+            };
+            se.exec_restricted_sql(ctx, insert_sql, &insert_args)
             .map_err(|e| errors::annotate(e, "failed to create new registration"))?;
             let last = se
                 .exec_restricted_sql(ctx, "SELECT LAST_INSERT_ID()", &[])
@@ -646,36 +779,31 @@ impl Registry {
                 if !source.is_empty() {
                     filter_strings = source;
                 }
-                let encoded = datum_string(&row[3]);
-                if !encoded.is_empty() {
-                    route_strings = serde_json::from_str(&encoded).map_err(|e| {
-                        errors::annotate(
-                            errors::annotate(
-                                errors::errorf(e.to_string()),
-                                "failed to decode restore routes",
-                            ),
-                            format!("invalid routes in restore registration {id}"),
-                        )
-                    })?;
-                }
+                route_strings = unmarshal_route_strings(&datum_string(&row[3])).map_err(|e| {
+                    errors::annotate(e, format!("invalid routes in restore registration {id}"))
+                })?;
                 route_hash = datum_string(&row[4]);
                 offset = 3;
             }
+            let mut info = RegistrationInfo {
+                filter_strings: filter_strings
+                    .split(FILTER_SEPARATOR)
+                    .map(str::to_owned)
+                    .collect(),
+                route_strings,
+                route_hash,
+                filter_hash_input: String::new(),
+                start_ts: datum_u64(&row[2 + offset]),
+                restored_ts: datum_u64(&row[3 + offset]),
+                upstream_cluster_id: datum_u64(&row[4 + offset]),
+                with_sys_table: row[5 + offset].get_int64() != 0,
+                cmd: datum_string(&row[7 + offset]),
+            };
+            normalize_registration_routes(&mut info).map_err(|e| {
+                errors::annotate(e, format!("invalid routes in restore registration {id}"))
+            })?;
             out.push(RegistrationInfoWithID {
-                info: RegistrationInfo {
-                    filter_strings: filter_strings
-                        .split(FILTER_SEPARATOR)
-                        .map(str::to_owned)
-                        .collect(),
-                    route_strings,
-                    route_hash,
-                    filter_hash_input: String::new(),
-                    start_ts: datum_u64(&row[2 + offset]),
-                    restored_ts: datum_u64(&row[3 + offset]),
-                    upstream_cluster_id: datum_u64(&row[4 + offset]),
-                    with_sys_table: row[5 + offset].get_int64() != 0,
-                    cmd: datum_string(&row[7 + offset]),
-                },
+                info,
                 restore_id: id,
             });
         }
@@ -683,7 +811,7 @@ impl Registry {
     }
 
     /// Go `CheckTablesWithRegisteredTasks` for a snapshot restore (no PiTR
-    /// tracker, no routes): no table is being restored by an earlier task.
+    /// tracker): no table is being restored by an earlier task.
     ///
     /// # Errors
     /// [`ERR_TABLES_ALREADY_EXISTED`] for a conflict, or the query fails.
@@ -694,6 +822,30 @@ impl Registry {
         dbs: &[metautil::Database],
         tables: &[metautil::Table],
     ) -> Result<()> {
+        self.check_tables_with_registered_tasks_and_routes(
+            ctx,
+            restore_id,
+            dbs,
+            tables,
+            &[] as &[String],
+        )
+    }
+
+    /// Go `CheckTablesWithRegisteredTasksAndRoutes` for a snapshot restore
+    /// (no PiTR tracker): conflicts in the effective target namespace after
+    /// applying the current and registered restore routes.
+    ///
+    /// # Errors
+    /// [`ERR_TABLES_ALREADY_EXISTED`] or `ErrDatabasesAlreadyExisted` for a
+    /// conflict, invalid routes, or the query fails.
+    pub fn check_tables_with_registered_tasks_and_routes<S: AsRef<str>>(
+        &self,
+        ctx: &Context,
+        restore_id: u64,
+        dbs: &[metautil::Database],
+        tables: &[metautil::Table],
+        current_routes: &[S],
+    ) -> Result<()> {
         let registrations = self
             .get_registrations_by_max_id(ctx, restore_id)
             .map_err(|e| errors::annotate(e, "failed to query existing registrations"))?;
@@ -701,10 +853,12 @@ impl Registry {
             tidb_log::info("found zero existing registered tasks", &[]);
             return Ok(());
         }
+        let current_router = nameroute::parse(current_routes)
+            .map_err(|e| errors::annotate(e, "invalid current restore routes"))?;
         for reg in &registrations {
             let filters: Vec<&str> = reg.info.filter_strings.iter().map(String::as_str).collect();
             let f = match tidb_table_filter::parse(&filters) {
-                Ok(f) => tidb_table_filter::case_insensitive(f),
+                Ok(f) => f,
                 Err(err) => {
                     tidb_log::warn(
                         "failed to parse filter strings from registration",
@@ -719,16 +873,22 @@ impl Registry {
                     continue;
                 }
             };
-            if !reg.info.route_strings.is_empty() {
-                return Err(errors::annotatef(
-                    &ERR_INVALID_ARGUMENT,
-                    format!(
-                        "restore registration {} uses name routing, which this TiDB cannot check",
-                        reg.restore_id
-                    ),
-                ));
-            }
-            check_for_table_conflicts(dbs, tables, reg, f.as_ref(), restore_id)?;
+            let registered_router = nameroute::parse(&reg.info.route_strings).map_err(|e| {
+                errors::annotate(
+                    e,
+                    format!("invalid routes in restore registration {}", reg.restore_id),
+                )
+            })?;
+            let f = tidb_table_filter::case_insensitive(f);
+            check_for_table_conflicts(
+                dbs,
+                tables,
+                reg,
+                f.as_ref(),
+                &current_router,
+                &registered_router,
+                restore_id,
+            )?;
         }
         tidb_log::info(
             "no conflicts found with existing restore tasks",
@@ -771,18 +931,33 @@ impl Registry {
         info: &RegistrationInfo,
         user_specified: bool,
     ) -> Result<u64> {
-        let rows = self
-            .rows(
-                ctx,
+        let filter_hash_input = registration_filter_hash_input(info);
+        let (check_sql, check_args) = if info.route_strings.is_empty() {
+            (
                 LEGACY_SELECT_CONFLICTING_TASK_SQL,
-                &[
-                    str_arg(&registration_filter_hash_input(info)),
+                vec![
+                    str_arg(&filter_hash_input),
                     SqlArg::Unsigned(info.start_ts),
                     SqlArg::Unsigned(info.upstream_cluster_id),
                     SqlArg::Bool(info.with_sys_table),
                     str_arg(&info.cmd),
                 ],
             )
+        } else {
+            (
+                SELECT_CONFLICTING_TASK_SQL,
+                vec![
+                    str_arg(&filter_hash_input),
+                    str_arg(&info.route_hash),
+                    SqlArg::Unsigned(info.start_ts),
+                    SqlArg::Unsigned(info.upstream_cluster_id),
+                    SqlArg::Bool(info.with_sys_table),
+                    str_arg(&info.cmd),
+                ],
+            )
+        };
+        let rows = self
+            .rows(ctx, check_sql, &check_args)
             .map_err(|e| {
                 errors::annotate(e, "failed to check for existing tasks with same parameters")
             })?;
@@ -947,62 +1122,166 @@ impl Drop for Registry {
     }
 }
 
-/// Go `checkForTableConflicts` for a snapshot restore without routes: a
-/// table the registered task's filter matches is being restored by it. An
-/// earlier PiTR task also claims the databases.
+/// Go `checkForTableConflicts` for a snapshot restore (no PiTR tracker):
+/// a target the registered task claims is being restored by it. An earlier
+/// PiTR task also claims the target databases, and an explicit schema rule
+/// of the current restore owns its target schema.
 fn check_for_table_conflicts(
     dbs: &[metautil::Database],
     tables: &[metautil::Table],
     reg: &RegistrationInfoWithID,
     f: &dyn tidb_table_filter::Filter,
+    current_router: &nameroute::Router,
+    registered_router: &nameroute::Router,
     cur_restore_id: u64,
 ) -> Result<()> {
     let info = &reg.info;
+    let handle_table_conflict = |db: &str, name: &str| {
+        tidb_log::warn(
+            "table already covered by another restore task",
+            &[
+                Field::new("existing_restore_id", Value::U64(reg.restore_id)),
+                Field::new("current_restore_id", Value::U64(cur_restore_id)),
+                Field::new("database", Value::Str(db.into())),
+                Field::new("table", Value::Str(name.into())),
+                Field::new("cmd", Value::Str(info.cmd.clone())),
+            ],
+        );
+        errors::annotatef(
+            &ERR_TABLES_ALREADY_EXISTED,
+            format!(
+                "table {db}.{name} cannot be restored by current task with ID {cur_restore_id} because it is already being restored by task (restoreId: {}, time range: {}->{}, cmd: {})",
+                reg.restore_id, info.start_ts, info.restored_ts, info.cmd
+            ),
+        )
+    };
+    let handle_schema_conflict = |name: &str| {
+        tidb_log::warn(
+            "schema already covered by another restore task",
+            &[
+                Field::new("existing_restore_id", Value::U64(reg.restore_id)),
+                Field::new("current_restore_id", Value::U64(cur_restore_id)),
+                Field::new("database", Value::Str(name.into())),
+            ],
+        );
+        errors::annotatef(
+            &errors::ERR_DATABASES_ALREADY_EXISTED,
+            format!(
+                "database {name} cannot be restored concurrently by current task with ID {cur_restore_id} because it is already being restored by task (restoreId: {}, time range: {}->{}, cmd: {})",
+                reg.restore_id, info.start_ts, info.restored_ts, info.cmd
+            ),
+        )
+    };
+
+    let mut checked_target_schemas = std::collections::HashSet::new();
+    let mut check_schema = |name: &CiString| -> Result<()> {
+        if checked_target_schemas.contains(name.lowercase()) {
+            return Ok(());
+        }
+        if registration_claims_target(
+            registered_router,
+            f,
+            name.original(),
+            "",
+            info.with_sys_table,
+        ) {
+            return Err(handle_schema_conflict(name.original()));
+        }
+        checked_target_schemas.insert(name.lowercase().to_owned());
+        Ok(())
+    };
+    // An explicit schema rule owns its target even when every selected
+    // table is overridden to another schema, or the schema is empty.
+    let no_table = CiString::default();
+    for db in dbs {
+        let (target, _, routed) = current_router.route(&db.info.name, &no_table);
+        if routed {
+            check_schema(&target)?;
+        }
+    }
+
+    // For an existing point restore task, database conflicts with the
+    // snapshot restore count too.
     if info.cmd == "Point Restore" {
         for db in dbs {
-            let name = db.info.name.original();
-            if crate::utils::filter::match_schema(f, name, info.with_sys_table) {
-                tidb_log::warn(
-                    "schema already covered by another restore task",
-                    &[
-                        Field::new("existing_restore_id", Value::U64(reg.restore_id)),
-                        Field::new("current_restore_id", Value::U64(cur_restore_id)),
-                        Field::new("database", Value::Str(name.into())),
-                    ],
-                );
-                return Err(errors::annotatef(
-                    &errors::ERR_DATABASES_ALREADY_EXISTED,
-                    format!(
-                        "database {name} cannot be restored concurrently by current task with ID {cur_restore_id} because it is already being restored by task (restoreId: {}, time range: {}->{}, cmd: {})",
-                        reg.restore_id, info.start_ts, info.restored_ts, info.cmd
-                    ),
-                ));
-            }
+            let (target_db, _, _) = current_router.route(&db.info.name, &no_table);
+            check_schema(&target_db)?;
         }
     }
     for table in tables {
-        let (db, name) = (table.db.name.original(), table.info().name.original());
-        if match_table(f, db, name, info.with_sys_table) {
-            tidb_log::warn(
-                "table already covered by another restore task",
-                &[
-                    Field::new("existing_restore_id", Value::U64(reg.restore_id)),
-                    Field::new("current_restore_id", Value::U64(cur_restore_id)),
-                    Field::new("database", Value::Str(db.into())),
-                    Field::new("table", Value::Str(name.into())),
-                    Field::new("cmd", Value::Str(info.cmd.clone())),
-                ],
-            );
-            return Err(errors::annotatef(
-                &ERR_TABLES_ALREADY_EXISTED,
-                format!(
-                    "table {db}.{name} cannot be restored by current task with ID {cur_restore_id} because it is already being restored by task (restoreId: {}, time range: {}->{}, cmd: {})",
-                    reg.restore_id, info.start_ts, info.restored_ts, info.cmd
-                ),
+        let (target_db, target_table, _) = current_router.route(&table.db.name, &table.info().name);
+        if registration_claims_target(
+            registered_router,
+            f,
+            target_db.original(),
+            target_table.original(),
+            info.with_sys_table,
+        ) {
+            return Err(handle_table_conflict(
+                target_db.original(),
+                target_table.original(),
             ));
         }
     }
     Ok(())
+}
+
+/// Go `registrationClaimsTarget`: whether a registered task, through its
+/// filter and routes, restores into the target schema (`target_table`
+/// empty) or table.
+fn registration_claims_target(
+    router: &nameroute::Router,
+    f: &dyn tidb_table_filter::Filter,
+    target_db: &str,
+    target_table: &str,
+    with_sys_table: bool,
+) -> bool {
+    let target_db_name = CiString::from_utf8(target_db);
+    let target_table_name = CiString::from_utf8(target_table);
+    let target_matches = |source_db: &CiString, source_table: &CiString| {
+        let (routed_db, routed_table, _) = router.route(source_db, source_table);
+        routed_db.lowercase() == target_db_name.lowercase()
+            && routed_table.lowercase() == target_table_name.lowercase()
+    };
+
+    for rule in router.rules() {
+        if rule.source.is_table() {
+            if rule.target.schema.lowercase() == target_db_name.lowercase()
+                && (target_table.is_empty()
+                    || rule.target.table.lowercase() == target_table_name.lowercase())
+                && match_table(
+                    f,
+                    rule.source.schema.original(),
+                    rule.source.table.original(),
+                    with_sys_table,
+                )
+            {
+                return true;
+            }
+            continue;
+        }
+        if target_table.is_empty() {
+            if rule.target.schema.lowercase() == target_db_name.lowercase()
+                && match_schema(f, rule.source.schema.original(), with_sys_table)
+            {
+                return true;
+            }
+            continue;
+        }
+        if target_matches(&rule.source.schema, &target_table_name)
+            && match_table(f, rule.source.schema.original(), target_table, with_sys_table)
+        {
+            return true;
+        }
+    }
+
+    if !target_matches(&target_db_name, &target_table_name) {
+        return false;
+    }
+    if target_table.is_empty() {
+        return match_schema(f, target_db, with_sys_table);
+    }
+    match_table(f, target_db, target_table, with_sys_table)
 }
 
 #[cfg(test)]

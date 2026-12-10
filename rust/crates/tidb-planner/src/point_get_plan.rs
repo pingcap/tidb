@@ -307,6 +307,9 @@ fn build_fast_point_physical_plan(
             .optimizer_fix_control()
             .get_bool_with_default(tidb_fixcontrol::FIX_52592, false)
         || select.into_outfile.is_some()
+        // Go `TryFastPlan`: SQL_CALC_FOUND_ROWS must reach PlanBuilder to
+        // build the count branch (`shouldCalcFoundRows`).
+        || (select.calc_found_rows && !ctx.ignore_calc_found_rows())
         // Go `tryPointGetPlan` accepts a locking read and `getLockWaitTime`
         // sets `Lock` only when `PessimisticLockEligible` (autocommit off, or
         // a transaction open): an autocommit `FOR UPDATE` is a plain
@@ -374,6 +377,17 @@ fn build_fast_point_physical_plan(
             return Ok(None);
         }
     }
+    // Go `tryPointGetPlan` ("Do not handle generated columns. Only handle
+    // tables that all columns are public.") and `tryWhereIn2BatchPointGet`
+    // decline a table with any generated or non-public column -- an
+    // expression index's hidden column included; the ordinary planner builds
+    // its point read.
+    if table.meta().read().columns.iter_deref().any(|column| {
+        let column = column.read();
+        column.is_generated() || column.state != tidb_model::SchemaState::PUBLIC
+    }) {
+        return Ok(None);
+    }
     let mut scope = single_table_scope(
         visible,
         table_ref.alias.is_none().then(|| database.to_owned()),
@@ -417,17 +431,18 @@ fn build_fast_point_physical_plan(
         });
     }
     if let Some(mut batch) = batch {
+        // Go `tryWhereIn2BatchPointGet`: "Skip the optimization with
+        // partition selection", global index or not.
+        if !table_ref.partitions.is_empty() {
+            return Ok(None);
+        }
         // Go `newBatchPointGetPlan` keeps a partitioned table's global unique
-        // index: each entry records its row's partition, which the reader
-        // checks against the PARTITION clause (`matchPartitionNames`).
+        // index: each entry records its row's partition.
         let global_index = batch
             .index
             .as_ref()
             .and_then(|(id, _)| table.plan_indexes().find(|index| index.read().id == *id))
             .is_some_and(|index| index.read().global);
-        if !global_index && !table_ref.partitions.is_empty() {
-            return Ok(None);
-        }
         let partition_ids = if global_index {
             None
         } else if let Some(partition) = table.partition() {
@@ -530,11 +545,7 @@ fn build_fast_point_physical_plan(
                 unsigned_handle: table.unsigned_pk_handle(),
                 ranges,
                 partition_ids,
-                partition_names: if global_index {
-                    table_ref.partitions.clone()
-                } else {
-                    Vec::new()
-                },
+                partition_names: Vec::new(),
                 range_rebuild: batch
                     .constants
                     .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants),
@@ -651,7 +662,7 @@ fn build_fast_point_physical_plan(
                 || (routed_int_handle && table.partition().is_some()))
             .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                 names: table_ref.partitions.clone(),
-                physical_table_id: None,
+                partition_idx: None,
             }),
             index_id: point.index_id,
             access_cols: None,
@@ -2227,4 +2238,42 @@ pub fn handed_point_plan(ctx: &tidb_sessionctx::StmtContext, kind: PointPlanKind
     ctx.point_plan_val()
         .and_then(|value| value.downcast_ref::<PointPlanVal>())
         .filter(|value| value.kind == kind)
+}
+
+/// Go `getHashOrKeyPartitionColumnName`: the single column a HASH (whose
+/// expression is a bare column) or KEY (on one column) partitioning names;
+/// `None` for any other table.
+#[must_use]
+pub fn get_hash_or_key_partition_column_name(table: &tidb_model::TableInfo) -> Option<String> {
+    let pi = table.partition.as_ref()?.read();
+    if pi.partition_type == tidb_ast::PartitionType::KEY {
+        // "used to judge whether the key partition contains only one field"
+        return pi.columns.with_visible(|columns| match columns {
+            [column] => Some(column.original().to_owned()),
+            _ => None,
+        });
+    }
+    if pi.partition_type != tidb_ast::PartitionType::HASH {
+        return None;
+    }
+    match tidb_model::generated_expr::parse_expression(&pi.expr).ok()? {
+        tidb_ast::Expr::Column(name) => name.last().cloned(),
+        _ => None,
+    }
+}
+
+/// Go `convertToPointGet`'s partition guard (`find_best_task.go`): on a
+/// partitioned table several ranges become a batch point get only under
+/// static pruning ("partition table with dynamic prune not support
+/// batchPointGet") and a HASH/KEY partitioning on one column (what
+/// `BatchPointGetExec`'s `getPhysID` can route).
+#[must_use]
+pub fn partitioned_batch_point_get_allowed(
+    table: &tidb_model::TableInfo,
+    ranges: usize,
+    dynamic_prune: bool,
+) -> bool {
+    table.partition.is_none()
+        || ranges <= 1
+        || (!dynamic_prune && get_hash_or_key_partition_column_name(table).is_some())
 }

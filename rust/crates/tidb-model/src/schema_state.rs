@@ -44,6 +44,9 @@ impl SchemaState {
     /// Only global transactions may operate on the element
     /// (Go `StateGlobalTxnOnly`).
     pub const GLOBAL_TXN_ONLY: SchemaState = SchemaState(7);
+    /// The database is pending to be read-only
+    /// (Go `StatePendingReadOnly`, bf712cf67f6).
+    pub const PENDING_READ_ONLY: SchemaState = SchemaState(8);
 }
 
 // Go's `SchemaState` is a `byte` with no `MarshalJSON`, so `encoding/json`
@@ -72,6 +75,7 @@ impl std::fmt::Display for SchemaState {
             SchemaState::PUBLIC => "public",
             SchemaState::REPLICA_ONLY => "replica only",
             SchemaState::GLOBAL_TXN_ONLY => "global txn only",
+            SchemaState::PENDING_READ_ONLY => "pending read only",
             // StateNone and any unknown value.
             _ => "none",
         })
@@ -99,6 +103,7 @@ mod tests {
         assert_eq!(SchemaState::PUBLIC.to_string(), "public");
         assert_eq!(SchemaState::REPLICA_ONLY.to_string(), "replica only");
         assert_eq!(SchemaState::GLOBAL_TXN_ONLY.to_string(), "global txn only");
+        assert_eq!(SchemaState::PENDING_READ_ONLY.to_string(), "pending read only");
         assert_eq!(SchemaState(200).to_string(), "none");
         assert_eq!(SchemaState(255).to_string(), "none");
         assert_eq!(SchemaState::default(), SchemaState::NONE);

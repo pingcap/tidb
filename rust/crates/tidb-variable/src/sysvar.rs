@@ -95,6 +95,25 @@ const REMOVED_SYS_VARS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The built-in variables Go marks `IsSensitive` (`noop.go`'s `init_slave`,
+/// `newEmbeddingAPIKeySysVar` and `sysvar.go`). Sorted for the binary search
+/// in [`SysVarDef::is_sensitive`].
+const SENSITIVE_SYS_VARS: &[&str] = &[
+    "authentication_ldap_sasl_bind_root_pwd",
+    "authentication_ldap_simple_bind_root_pwd",
+    "init_connect",
+    "init_slave",
+    "tidb_config",
+    "tidb_exp_embed_cohere_api_key",
+    "tidb_exp_embed_gemini_api_key",
+    "tidb_exp_embed_huggingface_api_key",
+    "tidb_exp_embed_jina_ai_api_key",
+    "tidb_exp_embed_nvidia_nim_api_key",
+    "tidb_exp_embed_openai_api_key",
+    "tidb_trace_event",
+    "validate_password.dictionary",
+];
+
 /// Every name in Go's `noopSysVars` (`pkg/sessionctx/variable/noop.go`),
 /// which `init` registers with `IsNoop = true`. Sorted for the binary search
 /// in [`SysVarDef::is_noop`].
@@ -762,6 +781,13 @@ impl SysVarDef {
         .join(",")
     }
 
+    /// Go `SysVar.IsSensitive` (dc52119f4a5): a non-empty value diagnostics
+    /// must mask; SQL getters are unchanged.
+    #[must_use]
+    pub fn is_sensitive(&self) -> bool {
+        SENSITIVE_SYS_VARS.binary_search(&self.name).is_ok()
+    }
+
     /// Go `SysVar.IsNoop`: compatibility-only variables retain their value in
     /// the global registry but skip the initial session copy.
     #[must_use]
@@ -995,15 +1021,49 @@ impl StaticSysVarIndex {
 /// The registry's names are unique (the sortedness test rejects duplicates),
 /// so a hash table keyed by the entry's own name answers exactly what the old
 /// binary search answered -- just without the per-probe comparisons.
-fn sys_var_index() -> &'static std::collections::HashMap<&'static str, usize> {
-    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> =
-        std::sync::OnceLock::new();
+#[derive(Default)]
+struct SysVarFnvHasher(u64);
+
+impl std::hash::Hasher for SysVarFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Default)]
+struct SysVarBuildHasher;
+
+impl std::hash::BuildHasher for SysVarBuildHasher {
+    type Hasher = SysVarFnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SysVarFnvHasher(0xcbf29ce484222325)
+    }
+}
+
+fn sys_var_index() -> &'static std::collections::HashMap<&'static str, usize, SysVarBuildHasher> {
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, usize, SysVarBuildHasher>,
+    > = std::sync::OnceLock::new();
     INDEX.get_or_init(|| {
-        SYS_VARS
-            .iter()
-            .enumerate()
-            .map(|(index, definition)| (definition.name, index))
-            .collect()
+        let mut map = std::collections::HashMap::with_capacity_and_hasher(
+            SYS_VARS.len() * 2,
+            SysVarBuildHasher,
+        );
+        for (index, definition) in SYS_VARS.iter().enumerate() {
+            map.insert(definition.name, index);
+        }
+        map
     })
 }
 
@@ -1684,9 +1744,15 @@ impl SysVarDef {
 /// to load correctly until these are set, so session-state decode orders them
 /// first. The generated catalog does not carry the flag, so the source's three
 /// carriers are pinned here.
-pub const DEPENDED_SYSVARS: [&str; 3] = [
+pub const DEPENDED_SYSVARS: [&str; 8] = [
     tidb_vardef::tidb_vars::TIDB_ENABLE_LOCAL_TXN,
+    // tx_read_ts is restored as a datetime in this timezone.
+    "time_zone",
+    "character_set_database",
+    "character_set_connection",
+    "character_set_server",
     tidb_vardef::tidb_vars::TIDB_ALLOW_MPP_EXECUTION,
+    "tidb_skip_isolation_level_check",
     tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_FUNCS,
 ];
 
@@ -1846,6 +1912,34 @@ mod variable_core_tests {
         assert!(index("tidb_enforce_mpp") > index("tidb_allow_mpp"));
         assert!(ordered.contains(&"unknown".to_owned()));
         assert_eq!(ordered.len(), names.len());
+
+        // f137844d4ff: the time zone before tx_read_ts, the isolation check
+        // before the isolation levels, each charset before its collation.
+        let names = [
+            "tx_read_ts",
+            "transaction_isolation",
+            "tx_isolation",
+            "collation_connection",
+            "collation_database",
+            "collation_server",
+            "time_zone",
+            "tidb_skip_isolation_level_check",
+            "character_set_connection",
+            "character_set_database",
+            "character_set_server",
+        ];
+        let ordered = order_by_dependency(&names);
+        let index = |name: &str| ordered.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(index("time_zone") < index("tx_read_ts"));
+        assert!(index("tidb_skip_isolation_level_check") < index("tx_isolation"));
+        assert!(index("tidb_skip_isolation_level_check") < index("transaction_isolation"));
+        for (charset, collation) in [
+            ("character_set_connection", "collation_connection"),
+            ("character_set_database", "collation_database"),
+            ("character_set_server", "collation_server"),
+        ] {
+            assert!(index(charset) < index(collation), "{charset}");
+        }
     }
 }
 
@@ -1944,6 +2038,17 @@ mod tests {
         let sv = get_sys_var("max_execution_time").unwrap();
         assert_eq!(sv.validate("-10").unwrap().value, "0");
         assert_eq!(sv.validate("99999").unwrap().value, "99999");
+    }
+
+    /// Go master `TestVarsutil`'s bb80c86a127 case: a GLOBAL | SESSION
+    /// boolean, OFF by default, SET_VAR-hint updatable.
+    #[test]
+    fn tikv_short_circuit_expression() {
+        let sv = get_sys_var("tidb_enable_tikv_short_circuit_expression").unwrap();
+        assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
+        assert_eq!(sv.var_type, TypeFlag::Bool);
+        assert_eq!(sv.value, "OFF");
+        assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_enable_tikv_short_circuit_expression"));
     }
 
     /// Go `TestDMLMaxExecutionTime` (b82bed1eca2).
@@ -2821,6 +2926,9 @@ mod tests {
     /// ordinary optimizer/session variables remain active.
     #[test]
     fn noop_metadata_matches_go() {
+        assert!(SENSITIVE_SYS_VARS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(get_sys_var("init_connect").unwrap().is_sensitive());
+        assert!(!get_sys_var("autocommit").unwrap().is_sensitive());
         assert!(get_sys_var("tx_read_only").unwrap().is_noop());
         assert!(get_sys_var("read_only").unwrap().is_noop());
         assert!(get_sys_var("innodb_fast_shutdown").unwrap().is_noop());

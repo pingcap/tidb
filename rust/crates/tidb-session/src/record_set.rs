@@ -77,13 +77,17 @@ impl tidb_executor::record_set::RecordSetSession for Session {
         Session::finish_statement_state(self, result);
     }
 
+    fn set_found_rows(&mut self, rows: u64) {
+        self.stmt_ctx_shared.set_found_rows(rows);
+        if !self.stmt_ctx_shared.preserve_found_rows() {
+            self.vars.last_found_rows = rows;
+        }
+    }
+
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         Session::add_write_sql_resp_duration(self, duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        Session::add_result_chunk_cells(self, cells);
-    }
 
     fn observe_execute_duration(seconds: f64, internal: bool) {
         tidb_metrics::session::observe_execute_duration(seconds, internal);

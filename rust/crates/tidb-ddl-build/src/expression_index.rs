@@ -265,6 +265,9 @@ struct AdmissibilityScan {
     illegal_func: bool,
     /// Go `hasAggFunc`: an aggregate or `GROUPING()`. Reported as 1111.
     agg_func: bool,
+    /// Go `hasMatchAgainst` (2cceb0728ea): reported with the illegal
+    /// functions, as 3763 for a column with no other illegal function.
+    match_against: bool,
     /// Go `hasRowVal`: a row value. Reported as 3764 or 3800.
     row_val: bool,
     /// Go `hasWindowFunc`. Reported as 3593.
@@ -458,13 +461,13 @@ impl AdmissibilityScan {
             // Neither is a `FuncCallExpr` to Go's walk. A generated column
             // leaves them to the expression builder.
             Expr::ParamMarker { .. } | Expr::Default(_) if self.gen_type == GenType::Column => {}
-            Expr::MatchAgainst { against, .. } if self.gen_type == GenType::Column => {
-                self.walk(against);
-            }
+            // Go `*ast.MatchAgainst` (2cceb0728ea): not allowed, its
+            // children unvisited.
+            Expr::MatchAgainst { .. } => self.match_against = true,
             // Every remaining form is DECLINED rather than guessed at. Go
             // reaches some of them outside the function check and ACCEPTS
-            // them -- `MATCH ... AGAINST` and `DEFAULT(a)` are both captured
-            // as accepted -- so this is a wrong-REFUSE, the safe direction:
+            // them -- `DEFAULT(a)` is captured as accepted -- so this is a
+            // wrong-REFUSE, the safe direction:
             // it can only turn an index this tier would have to evaluate
             // into an error, never build one whose stored keys disagree with
             // the rows they index.
@@ -532,8 +535,12 @@ impl AdmissibilityScan {
     /// Go `checkIllegalFn4Generated`'s report order. Changing it changes
     /// which error a statement that trips several flags reports.
     fn verdict(self, name: &str) -> Result<(), MysqlError> {
-        if self.illegal_func {
+        if self.illegal_func || self.match_against {
             return Err(match self.gen_type {
+                GenType::Column if !self.illegal_func => tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_GENERATED_COLUMN_NAMED_FUNCTION_IS_NOT_ALLOWED
+                        .gen_with_stack_by_args(&[name.to_owned().into(), "match".into()]),
+                ),
                 GenType::Column => tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
                         .gen_with_stack_by_args(&[name.to_owned().into()]),
@@ -636,6 +643,7 @@ pub fn build_hidden_column_info(
         zone,
         b'\\',
         tidb_mysql::DefaultCharset,
+        0,
     )
 }
 
@@ -654,12 +662,16 @@ pub fn build_hidden_columns_with_like_default_escape(
     zone: &tidb_datatype::SessionTimeZone,
     like_default_escape: u8,
     connection_charset: &str,
+    default_week_format: i64,
 ) -> Result<Vec<(usize, HiddenIndexColumn)>, MysqlError> {
     let mut built = Vec::new();
     for (position, part) in parts.iter().enumerate() {
         let IndexPart::Expr { expr, .. } = part else {
             continue;
         };
+        // Go `BuildHiddenColumnInfo` (3189a0ef128): the session's WEEK mode
+        // is captured in the hidden column.
+        let expr = &*crate::generated_column::normalize_generated_column_week_mode(default_week_format, expr);
         let name = format!("{HIDDEN_COLUMN_PREFIX}_{index_name}_{position}");
         // Go `precheckBuildHiddenColumnInfo`: the generated name is subject
         // to the ordinary identifier length limit, reported against the

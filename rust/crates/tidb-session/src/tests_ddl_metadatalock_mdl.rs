@@ -22,6 +22,7 @@ use crate::testkit::TestKit;
 /// Go `TestMDLUpdateEtcdFail`.
 #[test]
 fn test_mdl_update_etcd_fail() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t(a int);");

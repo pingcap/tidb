@@ -46,6 +46,14 @@ pub trait ResourceGroupsController: Send + Sync {
         name: &str,
     ) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String>;
 
+    /// Fast check whether the named resource group has runaway settings configured,
+    /// avoiding cloning the full `ResourceGroup` protobuf on every statement.
+    fn has_runaway_settings(&self, name: &str) -> Result<bool, String> {
+        Ok(self
+            .get_resource_group(name)?
+            .is_some_and(|group| group.runaway_settings.is_some()))
+    }
+
     /// Go `GetConfig`: the RU model the controller charges by.
     fn get_config(&self) -> std::sync::Arc<tikv_client::pd_resource_group::controller::RUConfig>;
 }

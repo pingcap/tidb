@@ -201,7 +201,7 @@ fn removed_variable_check_full_6_0_config_matches_source() {
 fn removed_variable_check_passes_on_example_config() {
     let conf = new_config();
     conf.removed_variable_check(include_str!(
-        "../../../../pkg/config/config.toml.example"
+        "../testdata/config.toml.example"
     ))
     .unwrap();
 }

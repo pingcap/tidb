@@ -1204,6 +1204,28 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_opt_enable_skip_scan`'s `SetSession` (`SetEnableSkipScan`).
+    pub(crate) fn set_session_enable_skip_scan(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_skip_scan = value.eq_ignore_ascii_case("on") || value == "1";
+        Ok(())
+    }
+
+    /// Go `SessionVars.EnableSkipScan`, read without recording it as
+    /// relevant (a statement snapshot; the planner records it when Go's
+    /// `GetEnableSkipScan` reads it).
+    #[must_use]
+    pub const fn enable_skip_scan_unrecorded(&self) -> bool {
+        self.enable_skip_scan
+    }
+
+    /// Go `SessionVars.GetEnableSkipScan`: whether skip index scan is
+    /// enabled, recorded as relevant to the plan.
+    #[must_use]
+    pub fn enable_skip_scan(&self) -> bool {
+        crate::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        self.enable_skip_scan
+    }
+
     /// Go `SessionVars.EnableNoDecorrelateInSelect` (`tidb_opt_enable_no_decorrelate_in_select`).
     #[must_use]
     pub const fn enable_no_decorrelate_in_select(&self) -> bool {

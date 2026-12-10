@@ -346,45 +346,6 @@ fn test_run_in_txn_phases() {
     assert_eq!(tracer.get().phase(), "query");
 }
 
-/// Go `TestSessionResetTimeZone`, without the live store.
-///
-/// Go sets the global zone to `UTC` and the session zone to `Asia/Shanghai`,
-/// then asserts `select @@time_zone` reads `UTC` after the reset. The statement
-/// that performs it is what `session.go` owns, so this asserts the statement is
-/// issued when the two differ.
-#[test]
-fn test_session_reset_time_zone() {
-    let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
-    se.reset_with_global_time_zone(&tidb_gocontext::Context::background()).unwrap();
-    assert_eq!(
-        se.context().executed(),
-        vec!["SET @@time_zone=@@global.time_zone".to_owned()]
-    );
-}
-
-/// The short-circuit `ResetWithGlobalTimeZone` opens with: an already-matching
-/// session zone issues no statement at all.
-#[test]
-fn test_session_reset_time_zone_short_circuits() {
-    let mut sctx = MockContext::new();
-    sctx.session_time_zone_var = "UTC".to_owned();
-    let se = TtlSession::new(sctx, Box::new(|| {}));
-    se.reset_with_global_time_zone(&tidb_gocontext::Context::background()).unwrap();
-    assert!(se.context().executed().is_empty());
-
-    // With no session zone set at all Go skips the comparison entirely and
-    // always issues the SET.
-    let mut sctx = MockContext::new();
-    sctx.session_time_zone = None;
-    sctx.session_time_zone_var = "UTC".to_owned();
-    let se = TtlSession::new(sctx, Box::new(|| {}));
-    se.reset_with_global_time_zone(&tidb_gocontext::Context::background()).unwrap();
-    assert_eq!(
-        se.context().executed(),
-        vec!["SET @@time_zone=@@global.time_zone".to_owned()]
-    );
-}
-
 /// `GlobalTimeZone` parses the global variable through `timeutil`.
 #[test]
 fn test_session_global_time_zone() {

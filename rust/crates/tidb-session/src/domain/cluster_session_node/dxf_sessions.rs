@@ -87,6 +87,7 @@ pub(crate) fn run_import_query_on_worker(
     sctx: &dyn tidb_dxf_storage::SessionContext,
     q: &tidb_executor_importer::query_source::QuerySource,
     import_sql: &str,
+    column_cnt: usize,
     mem_quota: i64,
     output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> std::result::Result<(), tidb_dxf_importinto::Error> {
@@ -97,7 +98,7 @@ pub(crate) fn run_import_query_on_worker(
         .ok_or_else(|| error("the import query needs a system session of this node".to_owned()))?;
     let mut result = None;
     sctx.with_session(|conn| {
-        result = Some(conn.session.run_import_query(ctx, q, import_sql, mem_quota, output));
+        result = Some(conn.session.run_import_query(ctx, q, import_sql, column_cnt, mem_quota, output));
         Ok(())
     })
     .map_err(|e| error(e.to_string()))?;

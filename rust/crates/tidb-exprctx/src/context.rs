@@ -19,7 +19,7 @@
 //! the seam is the dependency-leaf [`tidb_datatype::Datum`].
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tidb_datatype::Datum;
 
@@ -39,6 +39,9 @@ pub struct AlternativeLogicalPlanSignals {
     pub prefer_correlate: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanSemiJoinRewrite`.
     pub semi_join_rewrite: AtomicBool,
+    /// Go `StmtCtx.AlternativeLogicalPlanGreedyOutputRows`, an
+    /// [`AlternativeRoundState`] value.
+    pub greedy_output_rows: AtomicU8,
     /// Go `StmtCtx.AlternativeLogicalPlanMixedStorageEngines`.
     pub mixed_storage_engines: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanMissingTiFlashPath`.
@@ -53,6 +56,35 @@ pub struct AlternativeLogicalPlanSignals {
     pub predicate_match: AtomicBool,
     /// Go `PlanBuilder.MarkNonViableFTSMatch` / `HasNonViableFTSMatch`.
     pub non_viable_fts_match: AtomicBool,
+}
+
+/// Go `stmtctx.AlternativeRoundState`: the state of an alternative logical
+/// plan round that the first round arms and that changes how the plan is
+/// built while it runs.
+pub struct AlternativeRoundState;
+
+impl AlternativeRoundState {
+    /// Go `AlternativeRoundNone`: the first round did not arm the round.
+    pub const NONE: u8 = 0;
+    /// Go `AlternativeRoundEligible`: the first round armed the round, so it
+    /// runs after the first round.
+    pub const ELIGIBLE: u8 = 1;
+    /// Go `AlternativeRoundActive`: the round is building its plan.
+    pub const ACTIVE: u8 = 2;
+}
+
+impl AlternativeLogicalPlanSignals {
+    /// Go `StatementContext.MarkAlternativeLogicalPlanGreedyOutputRows`:
+    /// records that the current build found a greedy join group for the
+    /// greedy-output-rows round. An active round stays active.
+    pub fn mark_greedy_output_rows(&self) {
+        let _ = self.greedy_output_rows.compare_exchange(
+            AlternativeRoundState::NONE,
+            AlternativeRoundState::ELIGIBLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 pub use tidb_variable::vars::CurrentTso;
@@ -348,6 +380,9 @@ pub enum JsonError {
     /// `ErrJSONDocumentTooDeep` (3157): a built document nests past Go's
     /// `maxJSONDepth` (100), which `CreateBinaryJSONWithCheck` refuses.
     DocumentTooDeep,
+    /// `ErrJSONObjectKeyTooLong` (8129): an object key longer than
+    /// `math.MaxUint16` bytes, which Go's binary encoders refuse.
+    ObjectKeyTooLong,
 }
 
 /// Go `errctx.Level`: what a statement does with an error group it can also

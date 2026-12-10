@@ -29,6 +29,9 @@
 use tidb_jemalloc as _;
 
 
+mod advertised_status;
+mod global_variables_handler;
+mod user_admin_handler;
 mod cluster_stack;
 mod brie_node;
 mod log_backup;
@@ -42,6 +45,8 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_session::domain::cluster_session_node;
 pub(crate) use tidb_session::domain::configured_user_store;
 mod client_socket;
+mod buffered_read_conn;
+mod packet_read_loop;
 pub mod binary_params;
 pub mod prepared_statement;
 pub mod error_packet;
@@ -229,6 +234,7 @@ fn setup_log() -> Result<(), RunConfiguredNodeError> {
     );
     log_config.config.disable_error_verbose = log.disable_error_verbose;
     log_config.config.timeout = log.timeout;
+    log_config.config.timeout_action = log.timeout_action.clone();
     // `keyspace.WrapZapcoreWithKeyspace`: entries carry `keyspaceName` only
     // when a keyspace is configured. A multi-keyspace node serves several
     // keyspaces, so its process-wide records carry none; a connection's or
@@ -306,6 +312,8 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     let _statement_observation_cleanup = start_statement_observation();
     tidb_metrics::client_go_metrics::init_dashboard_series();
     if config.store_kind == node_config::StoreKind::Unistore {
+        // Go `createStoreDDLOwnerMgrAndDomain`: `kv.StandAloneTiDB = true`.
+        tidb_kv::set_standalone_tidb(true);
         // Go: `session.RegisterStore("unistore", mockstore.EmbedUnistoreDriver{})`
         // -- the same node code over the embedded store, no PD dialed.
         return unistore_run::run_unistore_cluster_session(

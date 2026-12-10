@@ -61,6 +61,7 @@ pub fn new_lock_ctx(
     lock_ctx.killed = kv.killed.clone();
     lock_ctx.lock_expired = kv.lock_expired.clone();
     lock_ctx.in_share_mode = in_shared_mode;
+    lock_ctx.allow_shared_lock_upgrade = kv.allow_shared_lock_upgrade;
     lock_ctx.max_execution_deadline = kv.max_execution_deadline;
     if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
         lock_ctx.resource_group_tagger = Some(Arc::new(
@@ -242,6 +243,22 @@ impl Executor for SelectLockExec {
 mod tests {
     use super::*;
     use crate::{ExecutorMeta, LimitExec};
+
+    /// Go master `TestNewLockCtxPropagatesSharedLockUpgrade` (94eb995357f).
+    #[test]
+    fn new_lock_ctx_propagates_shared_lock_upgrade() {
+        let cell = tidb_kv::StatementKvContextCell::default();
+        cell.publish(tidb_kv::StatementKvContext {
+            allow_shared_lock_upgrade: true,
+            ..tidb_kv::StatementKvContext::default()
+        });
+        let lock_ctx = new_lock_ctx(9527, Some(&cell), tidb_kv::transaction::LockWaitTime::default(), true);
+        assert!(lock_ctx.in_share_mode);
+        assert!(lock_ctx.allow_shared_lock_upgrade);
+        assert_eq!(lock_ctx.for_update_ts, 9527);
+        let lock_ctx = new_lock_ctx(1, None, tidb_kv::transaction::LockWaitTime::default(), false);
+        assert!(!lock_ctx.allow_shared_lock_upgrade);
+    }
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
 
@@ -369,4 +386,30 @@ mod tests {
             assert!(selected.take().is_empty());
         }
     }
+}
+
+/// Go `checkMaxExecutionTimeExceeded` (`executor/select.go`, b82bed1eca2):
+/// once the statement's deadline (`getMaxExecutionDeadline`: the process
+/// info's start before `Compile` plus `max_execution_time`) has passed, a
+/// pending kill answers first, then `ErrMaxExecTimeExceeded`.
+pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Result<(), crate::DriverError> {
+    let Some(deadline) = ctx
+        .statement_kv_context()
+        .and_then(|cell| cell.get().max_execution_deadline)
+    else {
+        return Ok(());
+    };
+    if std::time::SystemTime::now() < deadline {
+        return Ok(());
+    }
+    let memory = ctx.statement_memory();
+    let killer = memory.sql_killer();
+    if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal {
+        if let Some(error) = killer.handle_signal() {
+            return Err(crate::DriverError::from(error));
+        }
+    }
+    Err(crate::DriverError::from(
+        tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
+    ))
 }

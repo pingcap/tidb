@@ -111,6 +111,12 @@ impl CopResponseSink for StatementCopStats {
         };
         self.exec_details
             .merge_cop_exec_details(Some(&details), fetch_duration);
+        self.exec_details
+            .merge_read_pool_task_details(sample.read_pool_task_details.as_ref());
+    }
+
+    fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+        self.exec_details.merge_read_pool_task_details(details);
     }
 }
 
@@ -189,20 +195,13 @@ fn record_copr_cache_hit_telemetry(stats: &tidb_distsql::select_result_stats::Se
     }
 }
 
-/// Go `kv.StoreType` of the select result, as the runtime-stats kind.
-fn runtime_store_type(store_type: tidb_kv::StoreType) -> tidb_kv::store_type::StoreType {
-    if store_type == tidb_kv::StoreType::TiFlash {
-        tidb_kv::store_type::StoreType::TiFlash
-    } else if store_type == tidb_kv::StoreType::TiDb {
-        tidb_kv::store_type::StoreType::TiDb
-    } else if store_type == tidb_kv::StoreType::TiKv {
-        tidb_kv::store_type::StoreType::TiKv
-    } else {
-        tidb_kv::store_type::StoreType::Unspecified
-    }
-}
-
 impl CopResponseSink for RuntimeStatsCollSink {
+    fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+        if let Some(inner) = &self.inner {
+            inner.merge_read_pool_task_details(details);
+        }
+    }
+
     fn record_cop_response(
         &self,
         stream: u64,
@@ -260,7 +259,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 record_copr_cache_hit_telemetry(stats);
             }
         }
-        let store_type = runtime_store_type(metadata.store_type);
+        let store_type = metadata.store_type.runtime_store_type();
         let plan_ids = &metadata.cop_plan_ids;
         let record_root = |summary| {
             if let Some(&root_plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) {
@@ -269,6 +268,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
                     store_type,
                     sample.scan_detail.as_ref(),
                     sample.time_detail,
+                    sample.read_pool_task_details.as_ref(),
                     summary,
                 );
             }
@@ -283,6 +283,14 @@ impl CopResponseSink for RuntimeStatsCollSink {
             .iter()
             .find(|summary| valid(summary))
             .is_some_and(|summary| summary.executor_id.is_some());
+        let cop_plan_ids: Vec<i64> = plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
+        if metadata.store_type == tidb_kv::StoreType::TiKv {
+            // Every consumed TiKV response is expected to carry one execution
+            // summary for each cop plan id. Record that expectation before
+            // validating the returned summaries, so missing ones stay
+            // explicit.
+            self.coll.record_expected_cop_response_summaries(&cop_plan_ids);
+        }
         if metadata.store_type == tidb_kv::StoreType::TiKv {
             if execution_summaries.is_empty() {
                 // The response contributes no operator rows, but its
@@ -291,6 +299,14 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 return;
             }
             if execution_summaries.len() != plan_ids.len() || !execution_summaries.iter().all(valid) {
+                self.coll.invalidate_cop_response_summaries(&cop_plan_ids);
+                tidb_log::warn(
+                    "invalid cop task execution summaries",
+                    &[
+                        tidb_log::Field::new("expected", tidb_log::Value::I64(plan_ids.len() as i64)),
+                        tidb_log::Field::new("received", tidb_log::Value::I64(execution_summaries.len() as i64)),
+                    ],
+                );
                 return;
             }
         } else if !has_executor && execution_summaries.len() != plan_ids.len() {
@@ -459,6 +475,60 @@ mod runtime_stats_coll_sink_tests {
             &[summary(1, 1)],
         );
         assert!(coll.get_cop_stats(8).is_none());
+    }
+
+    /// Go `TestUpdateCopRuntimeStats`' summary evidence: every consumed TiKV
+    /// response expects one summary per cop plan, recorded before the
+    /// summaries are validated; a response with none leaves the plan
+    /// incomplete while earlier rows stay usable, and a truncated vector
+    /// poisons every plan slot.
+    #[test]
+    fn cop_responses_record_checked_summary_evidence() {
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let sink = RuntimeStatsCollSink::new(Arc::clone(&coll), None);
+        let one_plan = metadata(vec![1234], 1234);
+        let with_size = |processed_keys_size| ResponseRuntimeStats {
+            callee_address: "callee".to_owned(),
+            scan_detail: Some(tikv_client::util::ScanDetail {
+                processed_keys_size,
+                ..tikv_client::util::ScanDetail::default()
+            }),
+            ..ResponseRuntimeStats::default()
+        };
+        sink.record_cop_response(1, &one_plan, &with_size(0), Duration::ZERO, &[summary(1, 1)]);
+        let snapshot = coll.get_cop_rows_snapshot(1234);
+        assert!(snapshot.complete());
+        assert_eq!(snapshot.rows, 1);
+
+        // multiple responses
+        sink.record_cop_response(1, &one_plan, &with_size(2), Duration::ZERO, &[summary(2, 1)]);
+        let snapshot = coll.get_cop_rows_snapshot(1234);
+        assert!(snapshot.complete());
+        assert_eq!(snapshot.rows, 3);
+        assert_eq!(snapshot.observed_summaries, 2);
+
+        // A consumed response with no summary stays marked incomplete while
+        // rows from the two valid responses stay usable.
+        sink.record_cop_response(1, &one_plan, &with_size(3), Duration::ZERO, &[]);
+        let snapshot = coll.get_cop_rows_snapshot(1234);
+        assert!(!snapshot.complete());
+        assert!(snapshot.observed());
+        assert_eq!(snapshot.rows, 3);
+        assert_eq!(snapshot.observed_summaries, 2);
+        assert_eq!(snapshot.expected_summaries, 3);
+        assert_eq!(coll.get_cop_scan_detail(1234).unwrap().processed_keys_size, 5);
+
+        // A non-empty, truncated vector is contradictory rather than a
+        // missing response: it poisons every plan slot even after an earlier
+        // valid response.
+        let two_plans = metadata(vec![1234, 1235], 1234);
+        sink.record_cop_response(2, &two_plans, &with_size(0), Duration::ZERO, &[summary(1, 1), summary(2, 1)]);
+        sink.record_cop_response(2, &two_plans, &with_size(0), Duration::ZERO, &[summary(1, 1)]);
+        for plan_id in [1234, 1235] {
+            let snapshot = coll.get_cop_rows_snapshot(plan_id);
+            assert!(snapshot.invalid, "{plan_id}");
+            assert!(!snapshot.observed(), "{plan_id}");
+        }
     }
 
     /// Go `selectResult.closeImpl`: the select result's stats are registered

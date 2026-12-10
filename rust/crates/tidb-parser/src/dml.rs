@@ -24,7 +24,7 @@ use tidb_ast::{
 use crate::{prec, select::parse_hint_comment, PResult, Parser};
 use tidb_lexer::TokenKind;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_call(&mut self) -> PResult<tidb_ast::CallStmt> {
         self.expect_kw("CALL")?;
         // Directly preserve `admin_query_parser.go::parseCallStmt` instead
@@ -34,10 +34,10 @@ impl Parser {
         // token after `.` without validating its class.
         let first = self.bump();
         let first_name = match first.kind {
-            TokenKind::Ident => first.text,
-            TokenKind::Keyword if !crate::is_reserved(&first.text) => first.text,
+            TokenKind::Ident => first.text.into_owned(),
+            TokenKind::Keyword if !crate::is_reserved(&first.text) => first.text.into_owned(),
             TokenKind::Str => self.decode_string(&first.text),
-            TokenKind::UserVar if first.text.starts_with("@@") => first.text,
+            TokenKind::UserVar if first.text.starts_with("@@") => first.text.into_owned(),
             TokenKind::UserVar => self.decode_at_name(&first.text),
             _ => return Err(self.err_here("expected procedure name after CALL")),
         };
@@ -50,9 +50,11 @@ impl Parser {
             let procedure = self.bump();
             name.push(match procedure.kind {
                 TokenKind::Str => self.decode_string(&procedure.text),
-                TokenKind::UserVar if procedure.text.starts_with("@@") => procedure.text,
+                TokenKind::UserVar if procedure.text.starts_with("@@") => {
+                    procedure.text.into_owned()
+                }
                 TokenKind::UserVar => self.decode_at_name(&procedure.text),
-                _ => procedure.text,
+                _ => procedure.text.into_owned(),
             });
         }
         let mut args = Vec::new();

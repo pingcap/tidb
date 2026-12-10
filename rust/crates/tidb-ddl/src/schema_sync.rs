@@ -76,6 +76,10 @@ struct ConnPins {
     version: i64,
     /// Go `GetRelatedTableForMDL`: table id -> version at first use.
     tables: HashMap<i64, i64>,
+    /// Go `TransactionContext.skippedMDLTables` (fd418040e3b): table IDs
+    /// whose MDL lock the transaction skipped -> whether a read-only access
+    /// skipped it.
+    skipped: HashMap<i64, bool>,
 }
 
 impl SchemaPinRegistry {
@@ -118,6 +122,30 @@ impl SchemaPinRegistry {
         if let Some(entry) = pins.get_mut(&connection_id) {
             entry.tables.entry(table_id).or_insert(version);
         }
+    }
+
+    /// Go `SessionVars.RecordSkippedMDL` (fd418040e3b): the connection's live
+    /// transaction skipped MDL on `table_id`; a read-only skip is sticky.
+    pub fn record_skipped_mdl(&self, connection_id: u64, table_id: i64, read_only: bool) {
+        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
+        if let Some(entry) = pins.get_mut(&connection_id) {
+            let skipped = entry.skipped.entry(table_id).or_insert(false);
+            *skipped = *skipped || read_only;
+        }
+    }
+
+    /// Go `GetSkippedMDLTableIDs` with each ID's read-only marker
+    /// (`HasReadOnlySkippedMDL`): the tables the connection's live
+    /// transaction skipped MDL on.
+    #[must_use]
+    pub fn skipped_mdl_tables(&self, connection_id: u64) -> Vec<(i64, bool)> {
+        let pins = self.pins.lock().expect("schema pin registry poisoned");
+        let mut skipped: Vec<(i64, bool)> = pins
+            .get(&connection_id)
+            .map(|entry| entry.skipped.iter().map(|(id, read_only)| (*id, *read_only)).collect())
+            .unwrap_or_default();
+        skipped.sort_unstable();
+        skipped
     }
 
     /// Go `RemoveLockDDLJobs`'s per-session test, over every live
@@ -546,9 +574,17 @@ fn run_ack_loop(
                 last_reload_pass,
             ) {
                 let min_job_id = min_job_id_refresher.get_curr_min_job_id();
-                match refresh_mdl_check_table_info_on(sessions, &catalog.get_latest(), min_job_id) {
+                let latest = catalog.get_latest();
+                match refresh_mdl_check_table_info_on(sessions, &latest, min_job_id) {
                     Ok(mut jobs) => {
-                        jobs.retain(|job| !tidb_infoschema_issyncer::cross_ks::skip_mdl_check(catalog.is_cross_ks(), &job.table_ids));
+                        jobs.retain(|job| {
+                            !tidb_infoschema_issyncer::cross_ks::skip_mdl_check(
+                                catalog.is_cross_ks(),
+                                &job.table_ids,
+                                &latest,
+                                catalog.is_legacy_next_gen(),
+                            )
+                        });
                         scanned_version = Some(loaded);
                         last_reload_pass = Some(reload_pass);
                         retry_mdl_scan = false;
@@ -617,12 +653,19 @@ fn run_ack_loop(
             last_reload_pass = None;
         }
 
-        // A sleep in small slices so a shutdown never waits a whole tick.
-        let mut remaining = tick;
-        while !stop.load(Ordering::SeqCst) && !remaining.is_zero() {
-            let slice = remaining.min(Duration::from_millis(50));
-            std::thread::sleep(slice);
-            remaining = remaining.saturating_sub(slice);
+        // Go `MDLCheckLoop`: the next tick or the reload loop's
+        // `mdlCheckCh`, whichever comes first, so a schema version a reload
+        // just loaded is acknowledged at once. Waits in slices so a shutdown
+        // never waits a whole tick.
+        let deadline = Instant::now() + tick;
+        while !stop.load(Ordering::SeqCst) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if reload_waker.wait_for_reload_pass(remaining.min(Duration::from_millis(50))) {
+                break;
+            }
         }
     }
 }
@@ -1080,6 +1123,120 @@ mod tests {
             vec![(0, 5)],
             "an old MDL row must not overwrite the loaded self version"
         );
+    }
+
+    /// Go `MDLCheckLoop` waits on `<-s.mdlCheckCh` beside its ticker, and
+    /// `SyncLoop` sends on it after every reload pass: a schema version a
+    /// reload loaded is acknowledged at once, not at the next tick. Here the
+    /// tick is 30 s, so only that wakeup can report the new version in time.
+    #[test]
+    fn a_reload_pass_wakes_the_ack_loop_before_its_tick() {
+        if crate::isolate_process_globals() {
+            return;
+        }
+        use tidb_schemaver::{AllServerInfo, Context, DoneCh, GlobalVerRx, SyncSummary};
+        struct Reporter {
+            inner: tidb_schemaver::mem_syncer::MemSyncer,
+            reports: Mutex<Vec<(i64, i64)>>,
+        }
+        impl SchemaVersionSyncer for Reporter {
+            fn init(&self, ctx: &Context) -> Result<(), String> {
+                self.inner.init(ctx)
+            }
+            fn update_self_version(&self, _: &Context, job: i64, version: i64) -> Result<(), String> {
+                self.reports.lock().unwrap().push((job, version));
+                Ok(())
+            }
+            fn done(&self) -> DoneCh {
+                self.inner.done()
+            }
+            fn owner_update_global_version(&self, _: &Context, _: i64) -> Result<(), String> {
+                unreachable!()
+            }
+            fn global_version_ch(&self) -> GlobalVerRx {
+                unreachable!()
+            }
+            fn watch_global_schema_ver(&self, _: &Context) {
+                unreachable!()
+            }
+            fn restart(&self, _: &Context) -> Result<(), String> {
+                unreachable!()
+            }
+            fn wait_version_synced(&self, _: &Context, _: i64, _: i64, _: bool) -> Result<SyncSummary, String> {
+                unreachable!()
+            }
+            fn sync_job_schema_ver_loop(&self, _: &Context) {
+                unreachable!()
+            }
+            fn set_server_info_syncer(&self, _: AllServerInfo) {
+                unreachable!()
+            }
+            fn close(&self) {}
+        }
+        let (_pd, opener) = crate::embedded_store::in_process_write_stack().unwrap();
+        let timeout = Duration::from_secs(5);
+        tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
+        tidb_vardef::set_enable_mdl(false);
+        let mut loaded =
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let sessions = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
+            opener.clone(),
+            timeout,
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        loaded.set_schema_meta_version(5);
+        let mut next = loaded.clone();
+        next.set_schema_meta_version(6);
+        let catalog = Arc::new(InfoCache::new(loaded));
+        let reloader = Syncer::spawn(
+            catalog.clone(),
+            Duration::from_secs(3600),
+            Box::new(|_| Ok(CatalogReloadPass::Unchanged)),
+        )
+        .unwrap();
+        let reporter = Arc::new(Reporter { inner: Default::default(), reports: Mutex::new(Vec::new()) });
+        let context = Context::background();
+        reporter.init(&context).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ack = {
+            let (catalog, reporter, stop) = (catalog.clone(), Arc::clone(&reporter), Arc::clone(&stop));
+            let (waker, stats) = (reloader.waker(), reloader.stats_source());
+            std::thread::spawn(move || {
+                run_ack_loop(
+                    &catalog,
+                    &SchemaPinRegistry::default(),
+                    &MinJobIdRefresher::new(),
+                    reporter.as_ref(),
+                    &Context::background(),
+                    &SchemaValidator::new(Duration::from_secs(45)),
+                    &waker,
+                    &stats,
+                    sessions.as_ref(),
+                    Duration::from_secs(30),
+                    &stop,
+                );
+            })
+        };
+        let reported = |version: i64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if reporter.reports.lock().unwrap().contains(&(0, version)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        assert!(reported(5), "the first pass reports the loaded version");
+        catalog.upsert(next);
+        reloader.waker().nudge();
+        let acknowledged = reported(6);
+        stop.store(true, Ordering::SeqCst);
+        ack.join().unwrap();
+        assert!(acknowledged, "the reload pass did not wake the ack loop: {:?}", reporter.reports.lock().unwrap());
     }
 
     fn job(job_id: i64, version: i64, table_ids: &[i64]) -> MdlJob {

@@ -206,6 +206,10 @@ pub(crate) fn run_cluster_session_node_with_spill(
             registry.set_tls(tls.clone(), tls.variables());
             node = node.with_router(Arc::clone(registry) as Arc<dyn crate::keyspace_registry::ConnectionRouter<_>>);
         }
+        let local_id = server_info
+            .as_ref()
+            .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
+            .unwrap_or_default();
         let _status_server = start_cluster_status(
             &config,
             node.tracker(),
@@ -232,6 +236,15 @@ pub(crate) fn run_cluster_session_node_with_spill(
             auto_id.clone(),
         )
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        // Go `Server.Run`: the warning-only advertised status endpoint check,
+        // cancelled when the run ends.
+        let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {
+            status_port: _status_server.as_ref().map(|server| server.local_addr().port()),
+            advertise_address: &config.advertise_address,
+            local_id: &local_id,
+            report_status: config.report_status,
+            security: &config.cluster_security,
+        });
         let address = node.local_addr().map_err(|error| {
             tidb_session::domain::real_tikv_node::emit_connections_startup_failure(&error);
             RunConfiguredNodeError::Node(Box::new(error))

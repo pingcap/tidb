@@ -1033,37 +1033,36 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                 LogicalPlan::Join(join) if check_valid_join(&join) && ctx.allow_agg_push_down => {
                     push_down_over_join(ctx, agg, join)?
                 }
-                LogicalPlan::Projection(projection) => {
+                child => {
                     let mut agg = agg;
-                    match cross_projection(ctx, &mut agg, projection)? {
-                        CrossOutcome::Crossed(new_child) => {
-                            agg.base.set_children(vec![new_child]);
+                    // Go: "When the origin plan tree is
+                    // `Aggregation->Projection->Union All->X`, we need to merge
+                    // 'Aggregation' and 'Projection' first. And then push the new
+                    // 'Aggregation' below the 'Union All'" -- the union check
+                    // runs on whatever child the projection merge leaves.
+                    let child = match child {
+                        LogicalPlan::Projection(projection) => {
+                            match cross_projection(ctx, &mut agg, projection)? {
+                                CrossOutcome::Crossed(new_child) => new_child,
+                                CrossOutcome::Kept(projection) => LogicalPlan::Projection(projection),
+                            }
                         }
-                        CrossOutcome::Kept(projection) => {
-                            agg.base
-                                .set_children(vec![LogicalPlan::Projection(projection)]);
+                        other => other,
+                    };
+                    let child = match child {
+                        LogicalPlan::UnionAll(union) if ctx.allow_agg_push_down => {
+                            let (union, _) = try_agg_push_down_for_union(ctx, &mut agg, union)?;
+                            LogicalPlan::UnionAll(union)
                         }
-                    }
-                    LogicalPlan::Aggregation(agg)
-                }
-                LogicalPlan::UnionAll(union) if ctx.allow_agg_push_down => {
-                    let mut agg = agg;
-                    let (union, _) = try_agg_push_down_for_union(ctx, &mut agg, union)?;
-                    agg.base.set_children(vec![LogicalPlan::UnionAll(union)]);
-                    LogicalPlan::Aggregation(agg)
-                }
-                LogicalPlan::PartitionUnionAll(mut partition_union) => {
-                    let mut agg = agg;
-                    let (union, _) =
-                        try_agg_push_down_for_union(ctx, &mut agg, partition_union.union_all)?;
-                    partition_union.union_all = union;
-                    agg.base
-                        .set_children(vec![LogicalPlan::PartitionUnionAll(partition_union)]);
-                    LogicalPlan::Aggregation(agg)
-                }
-                other => {
-                    let mut agg = agg;
-                    agg.base.set_children(vec![other]);
+                        LogicalPlan::PartitionUnionAll(mut partition_union) => {
+                            let (union, _) =
+                                try_agg_push_down_for_union(ctx, &mut agg, partition_union.union_all)?;
+                            partition_union.union_all = union;
+                            LogicalPlan::PartitionUnionAll(partition_union)
+                        }
+                        other => other,
+                    };
+                    agg.base.set_children(vec![child]);
                     LogicalPlan::Aggregation(agg)
                 }
             };

@@ -97,6 +97,10 @@ fn gen_region_error_resp(
 /// store serves it.
 pub type UnistoreRPCClientSendHook = Arc<dyn Fn(&dyn Request) + Send + Sync>;
 
+/// Go `UnistoreRPCClientResponseHook`: a test's look at (and amendment of)
+/// a completed local response, with the request that produced it.
+pub type UnistoreRPCClientResponseHook = Arc<dyn Fn(&dyn Request, &mut dyn Any) + Send + Sync>;
+
 /// Go `mockstore.WithClientHijacker`'s wrapping `tikv.Client.SendRequest(ctx,
 /// addr, req, timeout)`: `Some(response)` answers the request in the store's
 /// place; `None` sends it on to the wrapped client (`c.Client.SendRequest`).
@@ -112,6 +116,7 @@ pub struct RpcClient {
     addr: String,
     closed: Arc<AtomicBool>,
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
+    response_hook: Arc<Mutex<Option<UnistoreRPCClientResponseHook>>>,
     client_hijacker: Arc<Mutex<Option<UnistoreClientHijacker>>>,
 }
 
@@ -165,6 +170,7 @@ impl RpcClient {
             addr: String::new(),
             closed: Arc::new(AtomicBool::new(false)),
             send_hook: Arc::new(Mutex::new(None)),
+            response_hook: Arc::new(Mutex::new(None)),
             client_hijacker: Arc::new(Mutex::new(None)),
         }
     }
@@ -182,6 +188,23 @@ impl RpcClient {
         }
         *self
             .send_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Go's tests' pair `failpoint.Enable(".../unistoreRPCClientResponseHook")`
+    /// and `UnistoreRPCClientResponseHook.Store(&hook)`: every client sharing
+    /// this store hands each served response to `hook`; `None` removes it
+    /// and disables the failpoint.
+    pub fn set_response_hook(&self, hook: Option<UnistoreRPCClientResponseHook>) {
+        const RESPONSE_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook";
+        if hook.is_some() {
+            tidb_failpoint::enable(RESPONSE_HOOK, "return(true)").expect("the response hook failpoint enables");
+        } else {
+            tidb_failpoint::disable(RESPONSE_HOOK);
+        }
+        *self
+            .response_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
@@ -477,10 +500,35 @@ impl tikv_client::tikv::Client for RpcClient {
                 tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
             }
         }
+        // Go `select { case <-ctx.Done(): return nil, ctx.Err() }`: the
+        // sender's request scope (its backoffer's ctx).
+        if let Some(error) = tikv_client::async_util::rpc_cancellation().and_then(|ctx| ctx.err()) {
+            return Err(error);
+        }
         if self.closed.load(Ordering::Acquire) {
             // Go answers `context.Canceled`, which stops the backoff.
             return Err(Error::ContextCanceled);
         }
+        let mut response = self.serve(req).await?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook").is_some_and(|val| val.bool()) {
+            let hook = self
+                .response_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(req, response.as_mut());
+            }
+        }
+        Ok(response)
+    }
+}
+
+impl RpcClient {
+    /// Go `RPCClient.SendRequest`'s request switch: the store's response to
+    /// `req`, before the response hook sees it.
+    async fn serve(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
+        use tikv_client::proto::errorpb;
         let store_id = self
             .cluster
             .get_store_id_by_addr(&self.addr)

@@ -126,6 +126,8 @@ pub struct CachedPath<'a> {
     pub table_filters: &'a [Expression],
     pub is_dnf_cond: bool,
     pub min_access_conds_for_dnf_cond: i64,
+    /// Go `AccessPath.IsCommonHandlePath`.
+    pub is_common_handle_path: bool,
 }
 
 /// Go `Selectivity`'s `filledPaths`, keyed as its `id2Paths`: each possible
@@ -209,6 +211,9 @@ pub fn selectivity(
     extracted.dedup_by_key(|column| column.id);
 
     let mut nodes: Vec<StatsNode> = Vec::new();
+    // The base columns that `virtual_column_stats_nodes` has handled: true
+    // when its nodes cover the conditions on the virtual columns over them.
+    let mut covered_bases: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
     for column in &extracted {
         // For an expression index only the index statistics are used.
         if column.is_hidden && column.virtual_expr.is_some() {
@@ -224,6 +229,19 @@ pub fn selectivity(
             .as_ref()
             .is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::Json)
         {
+            continue;
+        }
+        // Go master e55756b2312: conditions on a virtual generated column
+        // without statistics are estimated from its base column's.
+        let (virtual_nodes, handled) = crate::virtual_column::virtual_column_stats_nodes(
+            ctx,
+            coll,
+            column,
+            &remained,
+            &mut covered_bases,
+        );
+        if handled {
+            nodes.extend(virtual_nodes);
             continue;
         }
         if !coll.has_column(column.unique_id) {
@@ -288,20 +306,49 @@ pub fn selectivity(
         // Go `findPrefixOfIndexByCol`: a possible path decides by its own
         // `IdxCols`; an index without one by `Idx2ColUniqueIDs`.
         let filled_path = filled_paths.and_then(|paths| paths.get(&index_id));
-        let index_columns = match filled_path {
+        // Go master 781f73cb132: "The table path is filled after this
+        // estimate. Rebuild its ranges using only full-length leading
+        // columns: truncated bounds cannot be compared with the full values
+        // in column statistics."
+        let rebuild_common_handle =
+            filled_path.is_some_and(|path| path.is_common_handle_path && path.idx_cols.is_empty());
+        let filled_path = if rebuild_common_handle { None } else { filled_path };
+        let mut index_columns = match filled_path {
             Some(path) => find_prefix_of_index_by_col(&extracted, path.idx_cols),
             None => find_prefix_of_index(&extracted, coll.index_columns(index_id)),
         };
         if index_columns.is_empty() {
             continue;
         }
+        // Go: "Without usable primary-key statistics, keep the existing
+        // column estimate instead of introducing a pseudo index estimate
+        // here."
+        if rebuild_common_handle
+            && (coll.pseudo
+                || coll
+                    .index_histogram(index_id)
+                    .is_none_or(|index| crate::read(&index).total_row_count() == 0.0))
+        {
+            continue;
+        }
         let declared = info.map_or(index_columns.len(), Vec::len);
-        let mut lengths: Vec<i64> = (0..index_columns.len().min(declared))
-            .map(|position| {
-                info.and_then(|lengths| lengths.get(position).copied())
-                    .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH)
-            })
-            .collect();
+        let mut lengths: Vec<i64> = Vec::with_capacity(index_columns.len());
+        for position in 0..index_columns.len().min(declared) {
+            let mut length = info
+                .and_then(|lengths| lengths.get(position).copied())
+                .unwrap_or(tidb_ranger::checker::UNSPECIFIED_LENGTH);
+            if rebuild_common_handle {
+                length = index_column_length(length, &index_columns[position]);
+                if length != tidb_ranger::checker::UNSPECIFIED_LENGTH {
+                    index_columns.truncate(position);
+                    break;
+                }
+            }
+            lengths.push(length);
+        }
+        if index_columns.is_empty() {
+            continue;
+        }
         // Go master 70cff7d9f66: the found columns can outnumber the index's
         // own, because the key stores the handle after the index columns --
         // one column for an int handle, possibly several for a clustered
@@ -546,12 +593,11 @@ pub fn selectivity(
         if !not_covered_constants.is_empty() || !not_covered_dnf.is_empty() || not_covered_other {
             min_selectivity = min_selectivity.min(ctx.options.selectivity_factor);
         }
-        if !not_covered_str_match.is_empty() {
-            min_selectivity = min_selectivity.min(ctx.options.get_str_match_default_selectivity());
+        for (_, condition) in &not_covered_str_match {
+            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, false));
         }
-        if !not_covered_negate_str_match.is_empty() {
-            min_selectivity =
-                min_selectivity.min(ctx.options.get_negate_str_match_default_selectivity());
+        for (_, condition) in &not_covered_negate_str_match {
+            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, true));
         }
         ret *= min_selectivity;
         tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR);
@@ -578,7 +624,7 @@ fn is_col_eq_cor_col(expr: &Expression) -> Option<&Column> {
 
 /// Go `colStats.IsHandle`: the table's single integer handle (`PKIsHandle`
 /// and the column's `PriKeyFlag`, as the loader and `PseudoTable` set it).
-fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
+pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
     coll.column(column.unique_id).is_some_and(|stats| stats.is_handle)
 }
 
@@ -713,6 +759,16 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
         .enumerate()
         .filter(|(_, expr)| tidb_expr::expr_util::predicates::contains(access, expr))
         .fold(0, |mask, (offset, _)| mask | (1 << offset))
+}
+
+/// Go `planutil.IndexColumnLength`: the prefix length for range building; an
+/// explicit length covering the entire column is an unspecified length.
+fn index_column_length(length: i64, column: &Column) -> i64 {
+    let full = column.ret_type.as_ref().map(|ty| i64::from(ty.flen()));
+    if length != tidb_ranger::checker::UNSPECIFIED_LENGTH && Some(length) == full {
+        return tidb_ranger::checker::UNSPECIFIED_LENGTH;
+    }
+    length
 }
 
 /// Go `findPrefixOfIndex`: the index's leading columns that appear among
@@ -942,15 +998,23 @@ pub fn get_selectivity_by_filter(
     let Some(field_type) = column.ret_type.as_ref() else {
         return Ok(None);
     };
+    // For a "new collation" string column the stats hold sort keys, so the
+    // expression cannot be evaluated on them. A LIKE can still be matched
+    // against the keys directly.
+    let mut key_matcher = None;
     if field_type.is_string()
         && tidb_datatype::new_collation_enabled()
         && !tidb_datatype::is_bin_collation(field_type.collation_name())
     {
-        return Ok(None);
+        key_matcher = new_sort_key_like_matcher(ctx, filter, column);
+        if key_matcher.is_none() {
+            return Ok(None);
+        }
     }
     let Some(available) = find_available_stats_for_col(coll, column.unique_id) else {
         return Ok(None);
     };
+    let is_index = matches!(available, AvailableStats::Index(_));
     let guard = available.read();
     let stats = guard.stats();
     // Only stats version 2 guarantees TopN + histogram + NULL covers all.
@@ -978,11 +1042,27 @@ pub fn get_selectivity_by_filter(
     if let Some(topn) = stats.topn {
         for entry in topn.entries() {
             let (_, value) = tidb_codec::decode_one(&entry.encoded)?;
-            if keeps(&value)? {
+            let selected = match &key_matcher {
+                Some(matcher) => matcher.is_match(value.go_bytes()),
+                None => keeps(&value)?,
+            };
+            if selected {
                 topn_selected += entry.count;
             }
         }
     }
+    // The bounds of an index histogram are encoded index keys, like the TopN
+    // values.
+    let bound_keeps = |bound: &tidb_datatype::Datum| -> Result<bool, EstimationError> {
+        let Some(matcher) = &key_matcher else {
+            return keeps(bound);
+        };
+        if is_index {
+            let (_, value) = tidb_codec::decode_one(bound.go_bytes())?;
+            return Ok(matcher.is_match(value.go_bytes()));
+        }
+        Ok(matcher.is_match(bound.go_bytes()))
+    };
     let topn_selectivity = topn_selected as f64 / total;
 
     let mut hist_selectivity = 0.0;
@@ -993,10 +1073,10 @@ pub fn get_selectivity_by_filter(
         let mut lower_bound_matches = 0_i64;
         for bucket in buckets {
             repeat_total += bucket.repeat;
-            if keeps(&bucket.lower_bound)? {
+            if bound_keeps(&bucket.lower_bound)? {
                 lower_bound_matches += 1;
             }
-            if keeps(&bucket.upper_bound)? {
+            if bound_keeps(&bucket.upper_bound)? {
                 repeat_selected += bucket.repeat;
             }
         }
@@ -1013,12 +1093,156 @@ pub fn get_selectivity_by_filter(
             * (hist_total / total);
     }
 
+    if key_matcher.is_some() {
+        // Neither LIKE nor NOT LIKE is true for NULL.
+        return Ok(Some(topn_selectivity + hist_selectivity));
+    }
     // An error here does not fail the estimate; it only zeroes the NULL part.
     let null_selectivity = match keeps(&tidb_datatype::Datum::Null) {
         Ok(true) => null_count as f64 / total,
         _ => 0.0,
     };
     Ok(Some(topn_selectivity + hist_selectivity + null_selectivity))
+}
+
+/// Go `sortKeyLikeMatcher`: `col [NOT] LIKE 'pattern'` evaluated on the sort
+/// keys kept in the stats of a string column with a non-binary collation.
+struct SortKeyLikeMatcher {
+    pattern: tidb_datatype::sort_key_pattern::SortKeyPattern,
+    negate: bool,
+}
+
+impl SortKeyLikeMatcher {
+    /// Go `match`.
+    fn is_match(&self, key: &[u8]) -> bool {
+        self.pattern.do_match(key) != self.negate
+    }
+}
+
+/// Go `newSortKeyLikeMatcher`: `None` unless `filter` is `col [NOT] LIKE
+/// const [ESCAPE const]` compared under col's own collation, and that
+/// collation supports matching on sort keys.
+fn new_sort_key_like_matcher(
+    ctx: &SelectivityContext<'_>,
+    filter: &Expression,
+    column: &Column,
+) -> Option<SortKeyLikeMatcher> {
+    let mut function: &ScalarFunction = match filter {
+        Expression::ScalarFunction(function) => function,
+        _ => return None,
+    };
+    let mut negate = false;
+    if function.func_name.lowercase() == "not" {
+        negate = true;
+        let Some(Expression::ScalarFunction(inner)) = function.args.first() else {
+            return None;
+        };
+        function = inner;
+    }
+    // Not ILIKE: it lower-cases ASCII letters and then compares under the
+    // binary collation, so 'é' does not match '%e%' although both have the
+    // same general_ci weight.
+    if function.func_name.lowercase() != "like" || function.args.len() != 3 {
+        return None;
+    }
+    match &function.args[0] {
+        Expression::Column(arg) if arg.unique_id == column.unique_id => {}
+        _ => return None,
+    }
+    let column_collation = column.ret_type.as_ref()?.collation_name();
+    if function.collation.charset_and_collation().1 != column_collation {
+        return None;
+    }
+    let (pattern, escape) = const_like_pattern(ctx, function)?;
+    let mut sort_key_pattern = tidb_datatype::sort_key_pattern::new_sort_key_pattern(column_collation)?;
+    sort_key_pattern.compile(&pattern, escape);
+    Some(SortKeyLikeMatcher { pattern: sort_key_pattern, negate })
+}
+
+/// Go `constLikePattern`: the pattern and escape character of a LIKE or
+/// ILIKE whose pattern and escape arguments are non-NULL constants.
+fn const_like_pattern(ctx: &SelectivityContext<'_>, like: &ScalarFunction) -> Option<(String, u8)> {
+    let [_, pattern_arg @ Expression::Constant(_), escape_arg @ Expression::Constant(_)] = like.args.as_slice() else {
+        return None;
+    };
+    let pattern = ctx.evaluate.eval(pattern_arg).ok()?;
+    if pattern.is_null() {
+        return None;
+    }
+    let escape = ctx.evaluate.eval(escape_arg).ok()?;
+    if escape.is_null() {
+        return None;
+    }
+    let escape = escape.to_i64().ok()?.value;
+    Some((String::from_utf8_lossy(pattern.go_bytes()).into_owned(), escape as u8))
+}
+
+/// Go `likeExtraCharSelectivity`: applied for every literal character after
+/// the first.
+const LIKE_EXTRA_CHAR_SELECTIVITY: f64 = 0.3;
+/// Go `likeAnyCharSelectivity`: applied for every `_`.
+const LIKE_ANY_CHAR_SELECTIVITY: f64 = 0.9;
+
+/// Go `likePatternSelectivity`: a guess from the pattern alone, for patterns
+/// that cannot be checked against statistics. An empty pattern uses the
+/// default string match selectivity, a non-empty one without a literal
+/// character (`%`) filters nothing, one literal character gets the general
+/// default, and every further literal makes a match less likely. Where the
+/// `%` wildcards are does not change the guess.
+fn like_pattern_selectivity(pattern: &str, escape: u8) -> f64 {
+    if pattern.is_empty() {
+        // Without statistics, retain the default selectivity for empty
+        // strings.
+        return 0.1;
+    }
+    let (_, pat_types) = tidb_stringutil::compile_pattern_inner(pattern, escape);
+    let mut selectivity = 1.0;
+    let mut seen_literal = false;
+    for pat_type in pat_types {
+        match pat_type {
+            tidb_stringutil::PatternType::Match => {
+                selectivity *= if seen_literal {
+                    LIKE_EXTRA_CHAR_SELECTIVITY
+                } else {
+                    tidb_vardef::defaults::DEF_OPT_SELECTIVITY_FACTOR
+                };
+                seen_literal = true;
+            }
+            tidb_stringutil::PatternType::One => selectivity *= LIKE_ANY_CHAR_SELECTIVITY,
+            tidb_stringutil::PatternType::Any => {}
+        }
+    }
+    selectivity
+}
+
+/// Go `strMatchDefaultSelectivity`: the selectivity of a string matching
+/// condition statistics could not estimate. `condition` is the condition,
+/// or `NOT(condition)` when `negate`. With TopN-assisted estimation enabled,
+/// a LIKE with a constant pattern is guessed from the pattern; everything
+/// else gets the session default.
+fn str_match_default_selectivity(ctx: &SelectivityContext<'_>, condition: &Expression, negate: bool) -> f64 {
+    if ctx.options.enable_eval_top_n_estimation_for_str_match() {
+        let like = match condition {
+            Expression::ScalarFunction(function) if negate => function
+                .args
+                .first()
+                .map(tidb_expr::expr_util::predicates::get_expr_inside_is_truth),
+            other => Some(other),
+        };
+        if let Some(Expression::ScalarFunction(like)) = like {
+            if matches!(like.func_name.lowercase(), "like" | "ilike") {
+                if let Some((pattern, escape)) = const_like_pattern(ctx, like) {
+                    let selectivity = like_pattern_selectivity(&pattern, escape);
+                    return if negate { 1.0 - selectivity } else { selectivity };
+                }
+            }
+        }
+    }
+    if negate {
+        ctx.options.get_negate_str_match_default_selectivity()
+    } else {
+        ctx.options.get_str_match_default_selectivity()
+    }
 }
 
 /// The statistics object `findAvailableStatsForCol` settles on.
@@ -1066,6 +1290,12 @@ impl AvailableStatsGuard<'_> {
     }
 }
 
+/// Go `findAvailableStatsForCol(...)` returning the column's own statistics
+/// (`isIndex == false`), as `canEstimateFromBaseColumn` asks.
+pub(crate) fn find_available_column_stats(coll: &HistColl, unique_id: i64) -> bool {
+    matches!(find_available_stats_for_col(coll, unique_id), Some(AvailableStats::Column(_)))
+}
+
 /// Go `findAvailableStatsForCol`: the column's own fully loaded statistics,
 /// else a fully loaded single-column, non-prefix index on it.
 fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<AvailableStats> {
@@ -1096,7 +1326,7 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
 /// `filter` with the column `unique_id` replaced by `value`: Go evaluates the
 /// filter over a one-column chunk holding the value; a constant of the
 /// column's type is the same input to every builtin.
-fn substitute_column(
+pub(crate) fn substitute_column(
     filter: &Expression,
     unique_id: i64,
     value: &tidb_datatype::Datum,

@@ -22,7 +22,7 @@
 #[path = "executor.rs"]
 pub mod executor;
 #[path = "executor_masking.rs"]
-mod executor_masking;
+pub(crate) mod executor_masking;
 #[path = "executor_mview.rs"]
 pub(crate) mod executor_mview;
 pub use executor::ExecutorStore;
@@ -875,6 +875,22 @@ use tidb_ddl_util::DDL_OWNER_KEY;
 const ADDING_DDL_JOB_NOTIFY_KEY: &[u8] = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes();
 const DDL_SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Go `WaitTimeWhenErrorOccurred` (job_worker.go): how long a job waits
+/// before retrying a step that failed, in nanoseconds.
+static WAIT_TIME_WHEN_ERROR_OCCURRED: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(1_000_000_000);
+
+/// Go `GetWaitTimeWhenErrorOccurred`.
+#[must_use]
+pub fn get_wait_time_when_error_occurred() -> Duration {
+    Duration::from_nanos(WAIT_TIME_WHEN_ERROR_OCCURRED.load(Ordering::Relaxed).max(0).unsigned_abs())
+}
+
+/// Go `SetWaitTimeWhenErrorOccurred`.
+pub fn set_wait_time_when_error_occurred(dur: Duration) {
+    WAIT_TIME_WHEN_ERROR_OCCURRED.store(i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX), Ordering::Relaxed);
+}
+
 /// Go `generalWorkerCnt`.
 const GENERAL_WORKER_CNT: usize = 10;
 /// Go `reorgWorkerCnt`.
@@ -1113,6 +1129,10 @@ where
     start_mode: crate::StartMode,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
+    /// storage class interval recalculator submits through; bound before the
+    /// node campaigns.
+    submitter: std::sync::OnceLock<crate::job_submitter::JobSubmitter>,
 }
 
 impl<S> PersistedDdlScheduler<S>
@@ -1192,11 +1212,33 @@ where
         auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
         start_mode: crate::StartMode,
         schema_ver: Arc<crate::SchemaVersionManager>,
+        submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
         must_reload_schemas(schema_sync.as_ref(), &stopped, DDL_SCHEDULER_INTERVAL);
         if stop.load(Ordering::Acquire) {
             return;
         }
+        // Go `jobScheduler.start`: the storage class interval recalculator
+        // runs once this owner has loaded the current schema snapshot
+        // (`markStorageClassTransitionReady`). Unlike the transition poller,
+        // recalculation only submits DDL jobs, so it runs in both kernels.
+        let (recalc_ctx, recalc_cancel) = GoContext::with_cancel(&server_state_context);
+        let recalculator = submitter.zip(schema_sync.info_cache()).map(|(submitter, info_cache)| {
+            let mut recalculator = crate::storage_class_interval_recalc::StorageClassIntervalRecalculator::new(
+                info_cache,
+                submitter,
+                Arc::clone(&ddl_job_done_ch_map),
+                Arc::clone(&opener),
+                timeout,
+                server_state_context.clone(),
+            );
+            let recalc_ctx = recalc_ctx.clone();
+            std::thread::Builder::new()
+                .name("ddl-storage-class-interval-recalc".to_owned())
+                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                .spawn(move || recalculator.run(&recalc_ctx))
+                .expect("spawning the storage class interval recalculator")
+        });
         Self::refresh_server_state(server_state.as_ref(), &server_state_context, owner.as_ref());
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
@@ -1367,7 +1409,7 @@ where
                                         }
                                         true
                                     }
-                                    Ok(PersistedDdlJobOutcome::Paused) => false,
+                                    Ok(PersistedDdlJobOutcome::Paused | PersistedDdlJobOutcome::Rescheduled) => false,
                                     Err(error) => {
                                         tidb_ddl_logutil::ddl_logger().info(
                                             "transit one job step and wait sync failed",
@@ -1449,9 +1491,14 @@ where
         if let Some((pool, sess_ctx)) = se {
             pool.put(sess_ctx);
         }
-        // Go `jobScheduler.close`: `s.wg.Wait()` for the job workers.
+        // Go `jobScheduler.close`: `s.cancel(...)` and `s.wg.Wait()` for the
+        // job workers and the recalculator.
+        recalc_cancel.cancel();
         for worker in job_workers {
             let _ = worker.join();
+        }
+        if let Some(recalculator) = recalculator {
+            let _ = recalculator.join();
         }
     }
 }
@@ -1522,6 +1569,7 @@ where
                 let auto_ids = Arc::clone(&self.auto_ids);
                 let start_mode = self.start_mode;
                 let schema_ver = Arc::clone(&self.schema_ver);
+                let submitter = self.submitter.get().cloned();
                 let owner = self
                     .owner
                     .lock()
@@ -1550,6 +1598,7 @@ where
                         auto_ids,
                         start_mode,
                         schema_ver,
+                        submitter,
                     )
                 }
             })
@@ -1806,7 +1855,16 @@ where
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::new(
                 tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout),
             ))),
+            submitter: std::sync::OnceLock::new(),
         });
+        let submitter = crate::job_submitter::JobSubmitter::start(
+            Arc::clone(&scheduler.opener),
+            Arc::clone(&scheduler.session_pool),
+            scheduler.timeout,
+            Arc::clone(&scheduler.ddl_job_done_ch_map),
+            Arc::clone(&scheduler.server_state),
+        );
+        let _ = scheduler.submitter.set(submitter.clone());
         let owner: Arc<dyn tidb_owner::Manager> = match (global_owner.as_ref(), notifier.as_ref()) {
             (Some(manager), _) => manager.owner_manager(),
             (None, Some(etcd)) => Arc::new(tidb_owner::OwnerManager::new(
@@ -1853,12 +1911,7 @@ where
             timeout,
             notifier,
             schema_sync,
-            submitter: crate::job_submitter::JobSubmitter::start(
-                Arc::clone(&scheduler.opener),
-                Arc::clone(&scheduler.session_pool),
-                scheduler.timeout,
-                Arc::clone(&scheduler.ddl_job_done_ch_map),
-            ),
+            submitter,
             scheduler,
             owner,
             owner_is_global: global_owner.is_some(),
@@ -2208,8 +2261,8 @@ mod schema_sync_tests {
         }
         impl DdlSchemaSync for StopAtBarrier<'_> {
             fn owner_id(&self) -> &str { self.inner.owner_id() }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
-                let result = self.inner.wait_version_synced(id, version);
+            fn wait_version_synced(&self, id: i64, version: i64, check_assumed_server: bool) -> Result<(), String> {
+                let result = self.inner.wait_version_synced(id, version, check_assumed_server);
                 if let Err(error) = &result { *self.stopped.lock().unwrap() = Some(error.clone()); }
                 result
             }
@@ -2387,7 +2440,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "non-mdl-owner"
             }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.0.lock().unwrap().push((id, version));
                 if self.1.load(Ordering::Relaxed) {
                     Err("pending schema version".into())
@@ -2618,7 +2671,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "replacement-owner"
             }
-            fn wait_version_synced(&self, id: i64, version: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, id: i64, version: i64, _: bool) -> Result<(), String> {
                 self.waits.lock().unwrap().push((id, version));
                 if self.fail.load(Ordering::Relaxed) {
                     Err("schema acknowledgement unavailable".into())
@@ -3240,6 +3293,9 @@ mod schema_sync_tests {
         // Without a racing control command, the very same error checkpoint
         // drives ordinary rollback and history, even with the retry limit 0.
         set_limit(0);
+        // Go master 2098c6222d2: a rolling-back job's error sleeps before the
+        // next step, as a non-rollbackable roll-forward does.
+        let waits = std::sync::atomic::AtomicUsize::new(0);
         let result = run_persisted_ddl_job(
             opener.clone(),
             700,
@@ -3249,8 +3305,12 @@ mod schema_sync_tests {
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
-            &|_| panic!("this job must not wait after an action error"),
+            &|_| {
+                waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
         );
+        assert_eq!(waits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Finished);
         let history = load_history_persisted_ddl_job(opener.clone(), 700, timeout)
             .unwrap()
@@ -3294,7 +3354,9 @@ mod schema_sync_tests {
             &test_backfiller(&opener),
             &barrier,
             &|| Ok(()),
-            &|_| panic!("CHECK failure is not retryable"),
+            // Go master 2098c6222d2: the rolling-back job's error sleeps
+            // after the commit, before the schema sync.
+            &|_| Ok(()),
         );
         assert!(matches!(result, Err(ClusterDdlError::SchemaSync(_))));
         assert!(load_history_persisted_ddl_job(opener.clone(), 704, timeout)
@@ -3540,7 +3602,7 @@ mod schema_sync_tests {
             fn owner_id(&self) -> &str {
                 "owner"
             }
-            fn wait_version_synced(&self, _: i64, _: i64) -> Result<(), String> {
+            fn wait_version_synced(&self, _: i64, _: i64, _: bool) -> Result<(), String> {
                 Ok(())
             }
             fn clean_job_versions(&self, _: i64) -> Result<(), String> {
@@ -3731,15 +3793,39 @@ where
         Some(Arc::clone(&self.catalog))
     }
 
-    fn wait_version_synced(&self, ddl_job_id: i64, version: i64) -> Result<(), String> {
+    fn wait_version_synced(
+        &self,
+        ddl_job_id: i64,
+        version: i64,
+        check_assumed_server: bool,
+    ) -> Result<(), String> {
         self.reload_catalog()?;
         let Some(syncer) = self.schema_version_syncer.as_ref() else {
             return Ok(());
         };
         let (context, _cancel) =
             tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
+        // Go `updateGlobalVersionAndWaitSynced`: `OwnerUpdateGlobalVersion`
+        // before the wait. With etcd that write is the notifier's
+        // (`notify_schema_version`); the in-memory syncer announces to this
+        // node's own reload loop, whose pass wakes the MDL check that
+        // acknowledges the version.
+        if self.notifier.is_none() {
+            if let Err(error) = syncer.owner_update_global_version(&context, version) {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "update latest schema version failed",
+                    &[
+                        tidb_log::Field::new("ver", tidb_log::Value::I64(version)),
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                    ],
+                );
+                if tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+                    return Err(error);
+                }
+            }
+        }
         syncer
-            .wait_version_synced(&context, ddl_job_id, version, false)
+            .wait_version_synced(&context, ddl_job_id, version, check_assumed_server)
             .map(|_summary| ())
     }
 
@@ -4249,7 +4335,26 @@ where
 /// (`appendMultiChangeWarningsToOwnerCtx`). A job's own `Warning` never
 /// reaches the client.
 fn synced_job_warnings(job: &tidb_model::Job) -> Vec<tidb_context::SqlWarn> {
-    let mut warnings = reorg_meta_warnings(job);
+    let mut warnings = Vec::new();
+    // Go (bf712cf67f6): a read-only change that published no version left
+    // the database as it was.
+    if job.type_ == tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+        if let Some(binlog) = &job.binlog_info {
+            let binlog = binlog.read();
+            if let (0, Some(database)) = (binlog.schema_version, &binlog.db_info) {
+                let database = database.read();
+                warnings.push(tidb_context::SqlWarn::new(
+                    tidb_context::WarningLevel::Note,
+                    tidb_context::WarnErr::Message(format!(
+                        "database {} is already in the {} state",
+                        database.name.original(),
+                        if database.read_only { "read-only" } else { "read-write" }
+                    )),
+                ));
+            }
+        }
+    }
+    warnings.extend(reorg_meta_warnings(job));
     if job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE {
         if let Some(info) = &job.multi_schema_info {
             for sub in info.read().sub_jobs.iter_deref() {
@@ -4794,14 +4899,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     combined = Some(match combined {
                         None => batch,
                         Some(mut combined) => {
-                            // Every index walks the same rows. A partition
-                            // reorganization counts each index's entries, as
-                            // Go builds its indexes one element at a time.
-                            combined.added = if reorg.partition_phase.is_some() {
-                                combined.added + batch.added
-                            } else {
-                                combined.added.max(batch.added)
-                            };
+                            // Every index walks the same rows.
                             combined.locks.extend(batch.locks);
                             combined
                         }
@@ -4810,6 +4908,15 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 let mut batch = combined.unwrap_or_default();
                 batch.locks.sort();
                 batch.locks.dedup();
+                // Go 455bee4611b: the job's progress counts the rows scanned
+                // (`scanCount / len(indexes)`), so a partial index whose
+                // predicate excludes rows still reports them; a partition
+                // reorganization builds one element at a time.
+                batch.added = if reorg.partition_phase.is_some() {
+                    batch.scanned * reorg.index_ids.len() as u64
+                } else {
+                    batch.scanned
+                };
                 Ok(AddIndexReorgAnswer::Batch(batch))
             }
             AddIndexReorgWork::CleanUpGlobalIndex {

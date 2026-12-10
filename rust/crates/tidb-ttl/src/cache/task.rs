@@ -42,7 +42,8 @@ pub const SELECT_FROM_TTL_TASK: &str = "SELECT LOW_PRIORITY
 \tstatus,
 \tstatus_update_time,
 \tstate,
-\tcreated_time FROM mysql.tidb_ttl_task";
+\tcreated_time,
+\tscan_index_id FROM mysql.tidb_ttl_task";
 
 /// Go's unexported `insertIntoTTLTask`.
 pub const INSERT_INTO_TTL_TASK: &str = "INSERT LOW_PRIORITY INTO mysql.tidb_ttl_task SET
@@ -52,7 +53,8 @@ pub const INSERT_INTO_TTL_TASK: &str = "INSERT LOW_PRIORITY INTO mysql.tidb_ttl_
 \tscan_range_start = %?,
 \tscan_range_end = %?,
 \texpire_time = %?,
-\tcreated_time = %?";
+\tcreated_time = %?,
+\tscan_index_id = %?";
 
 /// One element of Go's `[]any` statement-argument slice.
 ///
@@ -72,6 +74,8 @@ pub enum SqlArg {
     /// reachable from this crate (see the package header), so the caller
     /// supplies the value the executor would bind.
     Time(Time),
+    /// A Go `nil` argument.
+    Null,
 }
 
 /// Go `SelectFromTTLTaskWithJobID`.
@@ -110,7 +114,7 @@ pub fn peek_waiting_ttl_task(hb_expire_date_time: &str) -> (String, Vec<SqlArg>)
 ///
 /// The bounds are encoded with the same memcomparable key codec and session
 /// time zone as Go's `codec.EncodeKey(loc, []byte{}, scanRange...)`.
-#[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn insert_into_ttl_task(
     time_zone: &SessionTimeZone,
     job_id: &str,
@@ -120,6 +124,33 @@ pub fn insert_into_ttl_task(
     scan_range_end: &[Datum],
     expire_time: Time,
     created_time: Time,
+) -> Result<(&'static str, Vec<SqlArg>)> {
+    insert_into_ttl_task_with_scan_index_id(
+        time_zone,
+        job_id,
+        table_id,
+        scan_id,
+        scan_range_start,
+        scan_range_end,
+        expire_time,
+        created_time,
+        None,
+    )
+}
+
+/// Go `InsertIntoTTLTaskWithScanIndexID` (c5c97d97a64): a TTL task with the
+/// index its scan uses, NULL for a primary-key scan.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_into_ttl_task_with_scan_index_id(
+    time_zone: &SessionTimeZone,
+    job_id: &str,
+    table_id: i64,
+    scan_id: i32,
+    scan_range_start: &[Datum],
+    scan_range_end: &[Datum],
+    expire_time: Time,
+    created_time: Time,
+    scan_index_id: Option<i64>,
 ) -> Result<(&'static str, Vec<SqlArg>)> {
     let encoded_range_start = tidb_codec::encode_key_in_timezone(time_zone, scan_range_start)
         .map_err(|err| super::error(err.to_string()))?;
@@ -135,6 +166,7 @@ pub fn insert_into_ttl_task(
             SqlArg::Bytes(encoded_range_end),
             SqlArg::Time(expire_time),
             SqlArg::Time(created_time),
+            scan_index_id.map_or(SqlArg::Null, SqlArg::Int),
         ],
     ))
 }
@@ -211,6 +243,9 @@ pub struct TTLTask {
     pub state: Option<TTLTaskState>,
     /// Go `CreatedTime`.
     pub created_time: Option<Time>,
+    /// Go `ScanIndexID` (c5c97d97a64): the index of an index scan, `None`
+    /// for a primary-key scan.
+    pub scan_index_id: Option<i64>,
 }
 
 /// Go `RowToTTLTask`.
@@ -278,6 +313,10 @@ pub fn row_to_ttl_task<R: ResultRow>(row: &R) -> Result<TTLTask> {
     }
 
     task.created_time = Some(row.get_time(12));
+
+    if !row.is_null(13) {
+        task.scan_index_id = Some(row.get_int64(13));
+    }
 
     Ok(task)
 }

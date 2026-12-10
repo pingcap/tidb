@@ -44,6 +44,7 @@ fn check_partition_column_meta(tk: &mut TestKit, table: &str, column: &str, expe
 /// (`use index(idx_c)`) and admin-check clean.
 #[test]
 fn modify_column_partitioned_list_and_key_keeps_index_reads() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // "list columns" subtest (:258-:272).
@@ -72,6 +73,7 @@ fn modify_column_partitioned_list_and_key_keeps_index_reads() {
 /// `modify_column.go:1483`).
 #[test]
 fn modify_column_key_partition_allowlist_success_and_rejects() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // --- success cases ---
@@ -168,6 +170,7 @@ fn modify_column_key_partition_allowlist_success_and_rejects() {
 /// `modify_column.go:1696`), and refuse everything else with 8200.
 #[test]
 fn modify_column_range_list_columns_allowlist() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // "range columns int widening" :530-:542.
@@ -225,6 +228,7 @@ fn modify_column_range_list_columns_allowlist() {
 /// not in `isAllowedPartitionColumnFlagChange` (`modify_column.go:1504`).
 #[test]
 fn modify_column_partition_column_nullability() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // "range columns not null to null allowed" :630-:645.
@@ -276,6 +280,7 @@ fn modify_column_partition_column_nullability() {
 /// behavioral insert-probes Go uses.
 #[test]
 fn modify_column_partition_column_default_comment() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // "range columns comment only" :718-:728.
@@ -357,6 +362,7 @@ fn modify_column_partition_column_default_comment() {
 /// tail are the gap port below.
 #[test]
 fn modify_column_expression_allowlist_success_and_rejects() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // "hash no-func int widening" :876-:891.
@@ -414,6 +420,7 @@ fn modify_column_expression_allowlist_success_and_rejects() {
 /// rolls back and leaves no reorg handle, changing or removing object.
 #[test]
 fn test_modify_column_partitioned_table_rollback_cleanup() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
     let mut tk = TestKit::new();

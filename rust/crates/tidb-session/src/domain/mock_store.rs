@@ -125,6 +125,19 @@ impl MockStoreDomain {
         Self::boot(config, users, 0)
     }
 
+    /// Go `testkit.CreateMockStoreAndDomainWithSchemaLease(t, lease)`:
+    /// [`Self::create`] booted with `lease` as its schema lease.
+    pub fn create_with_schema_lease(lease: std::time::Duration) -> Result<Arc<Self>, String> {
+        let mut config = testkit_config()?;
+        config.global_config.lease = format!("{}ms", lease.as_millis());
+        config.schema_lease = lease;
+        let users = Arc::new(
+            ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+                .map_err(|error| format!("configured user store: {error:?}"))?,
+        );
+        Self::boot(config, users, 0)
+    }
+
     /// Go `CreateMockStore(t, mockstore.WithMockTiFlash(nodes))`: [`Self::create`]
     /// over a store whose PD also lists `nodes` TiFlash stores.
     pub fn create_with_mock_tiflash(nodes: usize) -> Result<Arc<Self>, String> {
@@ -159,7 +172,7 @@ impl MockStoreDomain {
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
         let stack =
-            unistore_cluster_session_stack_from(&config, &users, None, None, Some(&image), mock_tiflash)
+            unistore_cluster_session_stack_from(&config, &users, None, None, image.as_deref(), mock_tiflash)
             .map_err(|error| format!("unistore stack: {error:?}"))?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
@@ -237,12 +250,18 @@ pub fn set_stats_lease_for_test(lease: Option<std::time::Duration>) {
 /// using it disabled ("we figure out why the test image does not accelerate
 /// out unit tests", `mockstore.go`); here the bootstrap is the larger part
 /// of a store's boot, so the image is used.
-fn bootstrap_image(
+///
+/// `None` on a thread that overrides the bootstrap layout: its stores
+/// bootstrap that layout themselves.
+pub(crate) fn bootstrap_image(
     security: &tidb_pd_client::ClusterSecurity,
-) -> Result<Arc<BootstrapImage>, String> {
+) -> Result<Option<Arc<BootstrapImage>>, String> {
     static IMAGE: OnceLock<Arc<BootstrapImage>> = OnceLock::new();
+    if crate::bootstrap_publish::layout_overridden_on_this_thread() {
+        return Ok(None);
+    }
     if let Some(image) = IMAGE.get() {
-        return Ok(Arc::clone(image));
+        return Ok(Some(Arc::clone(image)));
     }
     let path = bootstrap_image_path();
     let image = match path
@@ -264,7 +283,7 @@ fn bootstrap_image(
             image
         }
     };
-    Ok(Arc::clone(IMAGE.get_or_init(|| Arc::new(image))))
+    Ok(Some(Arc::clone(IMAGE.get_or_init(|| Arc::new(image)))))
 }
 
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary
@@ -422,6 +441,13 @@ impl NodeConn {
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
         self.mock_store().stack.rpc.set_send_hook(hook);
+    }
+
+    /// Go `UnistoreRPCClientResponseHook` with its failpoint on the node's
+    /// embedded store (`None` removes the hook).
+    #[cfg(test)]
+    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+        self.mock_store().stack.rpc.set_response_hook(hook);
     }
 
     /// An adapter over `set_client_hijacker`: Go `mockstore.WithClientHijacker` on the node's embedded store

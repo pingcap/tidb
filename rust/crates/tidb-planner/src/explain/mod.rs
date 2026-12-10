@@ -105,6 +105,8 @@ pub enum ExplainFormat {
     PlanCache,
     /// Text tree output without row estimates.
     PlanTree,
+    /// Go `ExplainFormatRU`: per-operator RU of `EXPLAIN ANALYZE`.
+    Ru,
 }
 
 impl ExplainFormat {
@@ -124,6 +126,7 @@ impl ExplainFormat {
             "cost_trace" => Ok(Self::CostTrace),
             "plan_cache" => Ok(Self::PlanCache),
             "plan_tree" => Ok(Self::PlanTree),
+            "ru" => Ok(Self::Ru),
             _ => Err(ExplainError::UnsupportedFormat {
                 format: value.to_owned(),
                 analyze: false,
@@ -147,6 +150,7 @@ impl ExplainFormat {
             Self::CostTrace => "cost_trace",
             Self::PlanCache => "plan_cache",
             Self::PlanTree => "plan_tree",
+            Self::Ru => "ru",
         }
     }
 }
@@ -444,6 +448,9 @@ impl Explain {
             (ExplainFormat::Hint, _) => vec!["hint"],
             (ExplainFormat::Binary, _) => vec!["binary plan"],
             (ExplainFormat::TidbJson, _) => vec!["TiDB_JSON"],
+            // Go: `TODO: Populate RU-specific columns after per-operator RU
+            // attribution is available.`
+            (ExplainFormat::Ru, _) => crate::common_plans::EXPLAIN_RU_FIELD_NAMES.to_vec(),
             (ExplainFormat::Json, _) => {
                 return Err(ExplainError::UnsupportedFormat {
                     format: self.format.as_str().to_owned(),

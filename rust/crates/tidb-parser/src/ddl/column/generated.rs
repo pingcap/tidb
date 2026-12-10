@@ -25,27 +25,27 @@ use tidb_ast::ColumnOption;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses Go's `parseGeneratedColumnBody` envelope after its outer
     /// `AS`/`GENERATED ALWAYS AS` dispatch. The VIRTUAL default is represented
     /// as `stored: false`, exactly as Go's `ColumnOption.Stored` default.
     pub(super) fn parse_generated_or_mariadb_row_option(&mut self) -> PResult<ColumnOption> {
         if self.is_kw("GENERATED") {
-            self.bump();
+            self.advance();
             self.expect_kw("ALWAYS")?;
             self.expect_kw("AS")?;
         } else {
-            self.bump();
+            self.advance();
         }
 
         if self.enable_mariadb && self.is_kw("ROW") {
-            self.bump();
+            self.advance();
             if self.is_kw("START") {
-                self.bump();
+                self.advance();
                 return Ok(ColumnOption::MariaDbRowStart);
             }
             if self.is_kw("END") {
-                self.bump();
+                self.advance();
                 return Ok(ColumnOption::MariaDbRowEnd);
             }
             return Err(self.err_here("expected START or END after AS ROW"));
@@ -65,11 +65,11 @@ impl Parser {
         };
         self.expect_op(")")?;
         let stored = if self.is_kw("STORED") {
-            self.bump();
+            self.advance();
             true
         } else {
             if self.is_kw("VIRTUAL") {
-                self.bump();
+                self.advance();
             }
             false
         };

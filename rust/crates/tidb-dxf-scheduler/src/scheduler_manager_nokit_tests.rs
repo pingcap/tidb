@@ -37,7 +37,7 @@ use crate::scheduler::plain;
 use crate::{clear_scheduler_factory, register_scheduler_factory, BaseScheduler, Extension, Scheduler, TaskManager};
 
 fn new_manager(ctx: &Context, task_mgr: Arc<MockTaskManager>) -> Arc<Manager> {
-    Manager::new(ctx, task_mgr as Arc<dyn TaskManager>, "1", NODE_RESOURCE_FOR_TEST.clone(), Arc::new(MockServerInfo::new(&[])))
+    Manager::new(ctx, None, task_mgr as Arc<dyn TaskManager>, "1", NODE_RESOURCE_FOR_TEST.clone(), Arc::new(MockServerInfo::new(&[])))
 }
 
 fn task(id: i64, tp: &TaskType) -> Task {
@@ -637,134 +637,108 @@ fn test_fast_respond_no_need_resource_task_when_schedulers_reach_limit() {
     restore();
 }
 
-/// Go `mock.MockExpiredFileCleaner`: records its calls and returns `err`,
-/// running `before` first.
-struct ExpiredCleaner {
-    calls: Mutex<Vec<String>>,
-    err: Option<Error>,
-    before: Option<Box<dyn Fn() + Send + Sync>>,
-}
+/// Go `daemonFunc`.
+struct DaemonFn<F>(F);
 
-impl ExpiredCleaner {
-    fn new(err: Option<Error>) -> Arc<Self> {
-        Arc::new(Self { calls: Mutex::new(Vec::new()), err, before: None })
+impl<F: FnMut(&Context) + Send> crate::Daemon for DaemonFn<F> {
+    fn run(&mut self, ctx: &Context) {
+        (self.0)(ctx);
     }
 }
 
-impl Cleaner for ExpiredCleaner {
-    fn clean(&self, _: &Context, _: &mut Task) -> Result<(), Error> {
-        Ok(())
-    }
-    fn as_expired_file_cleaner(&self) -> Option<&dyn crate::ExpiredFileCleaner> {
-        Some(self)
-    }
+/// Go `isolateDaemons`: the registered daemons are restored on drop.
+struct IsolatedDaemons(std::collections::BTreeMap<String, crate::DaemonFactory>);
+
+fn isolate_daemons() -> IsolatedDaemons {
+    let mut factories = crate::daemon::DAEMON_FACTORIES.write().unwrap();
+    IsolatedDaemons(std::mem::take(&mut *factories))
 }
 
-impl crate::ExpiredFileCleaner for ExpiredCleaner {
-    fn clean_expired_files(
-        &self,
-        _: &Context,
-        _: &dyn tidb_dxf_storage::TaskCleanupInfoGetter,
-        uri: &str,
-    ) -> Result<(), Error> {
-        if let Some(f) = &self.before {
-            f();
-        }
-        self.calls.lock().unwrap().push(uri.to_owned());
-        self.err.clone().map_or(Ok(()), Err)
+impl Drop for IsolatedDaemons {
+    fn drop(&mut self) {
+        *crate::daemon::DAEMON_FACTORIES.write().unwrap() = std::mem::take(&mut self.0);
     }
 }
 
-fn set_cloud_storage_uri(uri: &str) {
-    *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = uri.to_owned();
-}
-
-/// Go `TestRunExpiredFileClean/runs capable cleaners`: a cleaner without
-/// expired-file cleanup is not called.
+/// Go `TestDaemons`: a new daemon of every enabled factory per ownership
+/// term, a blocked daemon not delaying another, and every daemon stopped
+/// with the manager.
 #[test]
-fn run_expired_file_clean_runs_capable_cleaners() {
-    clear_cleaner_factory();
-    set_cloud_storage_uri("s3://bucket");
-    let mgr = new_manager(&Context::background(), Arc::new(MockTaskManager::default()));
-    let cleaner = ExpiredCleaner::new(None);
-    let plain_cleaner = Arc::new(BatchCleanerCallRecorder::default());
-    let c = Arc::clone(&cleaner);
-    register_cleaner_factory(IMPORT_INTO, Arc::new(move || Arc::clone(&c) as Arc<dyn Cleaner>));
-    let p = Arc::clone(&plain_cleaner);
-    register_cleaner_factory(TASK_TYPE_EXAMPLE, Arc::new(move || Arc::clone(&p) as Arc<dyn Cleaner>));
-    mgr.run_expired_file_clean();
-    assert_eq!(*cleaner.calls.lock().unwrap(), ["s3://bucket/dxf/"]);
-    assert!(plain_cleaner.calls.lock().unwrap().is_empty());
-    clear_cleaner_factory();
-}
-
-/// Go `TestRunExpiredFileClean/errors are isolated and retried`: a failed
-/// cleaner does not stop the others, and each failure is counted.
-#[test]
-fn run_expired_file_clean_isolates_errors() {
-    clear_cleaner_factory();
-    set_cloud_storage_uri("s3://bucket");
-    let mgr = new_manager(&Context::background(), Arc::new(MockTaskManager::default()));
-    let failed = ExpiredCleaner::new(Some(plain("cleanup failed")));
-    let succeeded = ExpiredCleaner::new(None);
-    let (f, s) = (Arc::clone(&failed), Arc::clone(&succeeded));
-    register_cleaner_factory(IMPORT_INTO, Arc::new(move || Arc::clone(&f) as Arc<dyn Cleaner>));
-    register_cleaner_factory(TASK_TYPE_EXAMPLE, Arc::new(move || Arc::clone(&s) as Arc<dyn Cleaner>));
-    let counter = tidb_dxf_dxfmetric::SCHEDULE_EVENT_COUNTER
-        .with_label_values(&["-", tidb_dxf_dxfmetric::EVENT_EXPIRED_FILE_CLEANUP_FAILED]);
-    let before = counter.get();
-    mgr.run_expired_file_clean();
-    mgr.run_expired_file_clean();
-    assert_eq!(counter.get(), before + 2.0);
-    assert_eq!(failed.calls.lock().unwrap().len(), 2);
-    assert_eq!(succeeded.calls.lock().unwrap().len(), 2);
-    clear_cleaner_factory();
-}
-
-/// Go `TestRunExpiredFileClean/empty URI skips factories`.
-#[test]
-fn run_expired_file_clean_skips_without_uri() {
-    clear_cleaner_factory();
-    set_cloud_storage_uri("");
-    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let c = Arc::clone(&called);
-    register_cleaner_factory(
-        IMPORT_INTO,
-        Arc::new(move || {
-            c.store(true, std::sync::atomic::Ordering::SeqCst);
-            ExpiredCleaner::new(None) as Arc<dyn Cleaner>
+fn test_daemons() {
+    let _isolated = isolate_daemons();
+    let (slow_tx, slow_started) = crossbeam_channel::bounded::<()>(1);
+    let (ticks_tx, ticks) = crossbeam_channel::bounded::<()>(4);
+    let created = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let counted = Arc::clone(&created);
+    crate::register_daemon(
+        "slow",
+        Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let slow_tx = slow_tx.clone();
+            Some(Box::new(DaemonFn(move |ctx: &Context| {
+                slow_tx.send(()).unwrap();
+                let _ = ctx.done().recv();
+            })) as Box<dyn crate::Daemon>)
         }),
     );
-    new_manager(&Context::background(), Arc::new(MockTaskManager::default())).run_expired_file_clean();
-    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
-    clear_cleaner_factory();
+    let counted = Arc::clone(&created);
+    crate::register_daemon(
+        "periodic",
+        Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ticks_tx = ticks_tx.clone();
+            Some(Box::new(DaemonFn(move |ctx: &Context| {
+                crate::run_periodic(ctx, Duration::from_millis(10), |_| {
+                    let _ = ticks_tx.try_send(());
+                });
+            })) as Box<dyn crate::Daemon>)
+        }),
+    );
+    crate::register_daemon("disabled", Arc::new(|_| None));
+    for _ in 0..2 {
+        let mgr = new_manager(&Context::background(), Arc::new(MockTaskManager::default()));
+        mgr.start_daemons();
+        slow_started.recv_timeout(Duration::from_secs(5)).expect("slow daemon did not start");
+        for _ in 0..2 {
+            ticks.recv_timeout(Duration::from_secs(5)).expect("blocked daemon prevented periodic work");
+        }
+        // Go: cancel, `waitManagerLoops`, `Stop`; `stop` cancels and joins.
+        mgr.stop();
+        while ticks.try_recv().is_ok() {}
+    }
+    assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
-/// Go `TestRunExpiredFileClean/manager cancellation stops the current
-/// sweep regardless of cleaner error`.
+/// Go `TestOrphanDataDaemon`: next-gen only; it measures right away, and
+/// a stopped owner stops publishing the orphan data size.
 #[test]
-fn run_expired_file_clean_stops_on_cancel() {
-    clear_cleaner_factory();
-    set_cloud_storage_uri("s3://bucket");
-    let mgr = new_manager(&Context::background(), Arc::new(MockTaskManager::default()));
-    let m = Arc::clone(&mgr);
-    let cleaner = Arc::new(ExpiredCleaner {
-        calls: Mutex::new(Vec::new()),
-        err: Some(plain("storage cancellation error")),
-        before: Some(Box::new(move || m.cancel())),
-    });
-    let constructor_calls = Arc::new(Mutex::new(0));
-    for tp in [IMPORT_INTO, TASK_TYPE_EXAMPLE] {
-        let (c, n) = (Arc::clone(&cleaner), Arc::clone(&constructor_calls));
-        register_cleaner_factory(
-            tp,
-            Arc::new(move || {
-                *n.lock().unwrap() += 1;
-                Arc::clone(&c) as Arc<dyn Cleaner>
-            }),
-        );
-    }
-    mgr.run_expired_file_clean();
-    assert_eq!(*constructor_calls.lock().unwrap(), 1);
-    clear_cleaner_factory();
+fn test_orphan_data_daemon() {
+    let param = crate::DaemonParam { store: None, task_manager: None, logger: tidb_logutil::bg_logger() };
+    assert_eq!(crate::orphan_data_daemon::new_orphan_data_daemon(param).is_some(), tidb_config_kerneltype::is_next_gen());
+
+    let _isolated = isolate_daemons();
+    let original_uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone();
+    *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = "s3://bucket".to_owned();
+    let task_mgr = Arc::new(MockTaskManager::default());
+    let (started_tx, started) = crossbeam_channel::bounded::<()>(1);
+    task_mgr.expect(
+        "GetActiveTaskCountsByKeyspace",
+        Box::new(move || {
+            started_tx.send(()).unwrap();
+            // Tasks awaiting normal cleanup must prevent orphan deletion too.
+            Ok(tidb_dxf_storage::ActiveTaskSummary { total: 1, ..Default::default() })
+        }) as Box<dyn FnOnce() -> tidb_dxf_storage::Result<tidb_dxf_storage::ActiveTaskSummary> + Send>,
+    );
+    crate::register_daemon(
+        "orphan-data-cleaner",
+        Arc::new(|param| Some(Box::new(crate::orphan_data_daemon::OrphanDataDaemon { param }) as Box<dyn crate::Daemon>)),
+    );
+    let mgr = new_manager(&Context::background(), Arc::clone(&task_mgr));
+    tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.with_label_values::<&str>(&[]).set(42.0);
+    mgr.start_daemons();
+    started.recv_timeout(Duration::from_secs(5)).expect("orphan data daemon did not run immediately");
+    mgr.stop();
+    use prometheus::core::Collector;
+    assert!(tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.collect().iter().all(|family| family.get_metric().is_empty()));
+    *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = original_uri;
 }

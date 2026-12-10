@@ -63,7 +63,7 @@ fn masking_policy_statements_check_and_store_like_go() {
         ),
         (
             "create masking policy p on t(c) as b enable",
-            "8275|masking policy expression can only reference the target column 'c'",
+            "8275|Masking policy expression must only reference column 'c'",
         ),
         (
             "create masking policy p on t(nosuch) as c enable",
@@ -87,7 +87,9 @@ fn masking_policy_statements_check_and_store_like_go() {
         ),
         (
             "alter table t add masking policy p3 on (b) as mask_full(b) restrict on (insert_into_select, ctas) disable",
-            "1305|FUNCTION test.mask_full does not exist",
+            // Go master 83866d9bd59: MASK_FULL exists and refuses an INT
+            // that is not a YEAR.
+            "1210|Incorrect arguments to mask_full",
         ),
     ] {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
@@ -96,27 +98,27 @@ fn masking_policy_statements_check_and_store_like_go() {
     for (sql, want) in [
         (
             "create masking policy p on t(c) as c enable",
-            "1105|masking policy p already exists",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create masking policy if not exists p on t(b) as b enable",
-            "1105|masking policy p already exists on another column",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create masking policy p2 on t(c) as c enable",
-            "1105|masking policy already exists on column c",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "create or replace masking policy p on t(b) as b",
-            "1105|masking policy p already exists on another column",
+            "8268|Masking policy 'p' already exists",
         ),
         (
             "alter table t enable masking policy nosuch",
-            "1105|masking policy nosuch doesn't exist",
+            "8269|Unknown masking policy 'nosuch'",
         ),
         (
             "alter table t drop masking policy nosuch",
-            "1105|masking policy nosuch doesn't exist",
+            "8269|Unknown masking policy 'nosuch'",
         ),
     ] {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
@@ -125,7 +127,7 @@ fn masking_policy_statements_check_and_store_like_go() {
     run(&mut session, "create masking policy if not exists p on t(c) as c enable");
     assert_eq!(
         text(&mut session, "show warnings"),
-        ["Note|1105|masking policy p already exists"]
+        ["Note|8268|Masking policy 'p' already exists"]
     );
     run(&mut session, "alter table t add masking policy p3 on (b) as b disable");
     let policies = "select policy_id, policy_name, db_name, table_name, column_name, column_id, \
@@ -142,7 +144,7 @@ fn masking_policy_statements_check_and_store_like_go() {
     );
     assert_eq!(
         refused(&mut session, "alter table t modify masking policy p set expression = b"),
-        "8275|masking policy expression can only reference the target column 'c'"
+        "8275|Masking policy expression must only reference column 'c'"
     );
     run(&mut session, "alter table t modify masking policy p3 set restrict on none");
     run(
@@ -186,7 +188,13 @@ fn masking_policy_statements_check_and_store_like_go() {
         );
     }
     run(&mut session, "alter table t rename column c to c_new");
-    run(&mut session, "alter table t modify column c_new varchar(30)");
+    // Go master `isMaskedColumnTypeLengthOrPrecisionChanged`: only a
+    // same-shape MODIFY reaches the job.
+    assert_eq!(
+        refused(&mut session, "alter table t modify column c_new varchar(30)"),
+        "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
+    );
+    run(&mut session, "alter table t modify column c_new varchar(20) not null");
     assert_eq!(
         text(
             &mut session,
@@ -248,48 +256,45 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     run(&mut session, "create database d2");
     run(&mut session, "rename table h2 to d2.h3");
     assert_eq!(text(&mut session, names), ["p1|d2|h3"]);
+    // Go master (ff28966df44, probed with a testkit test 2026-12-07): a
+    // masked column keeps its type, length and precision; a same-shape
+    // MODIFY and a rename follow the column, and the cache answers for the
+    // policy after each job.
     let columns = "select policy_name, column_name, expression from mysql.tidb_masking_policy";
-    run(&mut session, "alter table d2.h3 modify column a char(5)");
+    let forbidden =
+        "8200|Unsupported modify column: masked column type/length/precision change is forbidden";
+    assert_eq!(refused(&mut session, "alter table d2.h3 modify column a char(5)"), forbidden);
     assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
-    run(
-        &mut session,
-        "alter table d2.h3 change column a a2 varchar(20)",
+    run(&mut session, "alter table d2.h3 modify column a varchar(10) not null");
+    assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
+    assert_eq!(
+        refused(&mut session, "alter table d2.h3 change column a a2 varchar(20)"),
+        forbidden
     );
+    run(&mut session, "alter table d2.h3 change column a a2 varchar(10)");
     assert_eq!(text(&mut session, columns), ["p1|a2|UPPER(`a2`)"]);
-    run(&mut session, "alter table d2.h3 change column a2 a3 int");
-    assert_eq!(text(&mut session, columns), ["p1|a3|UPPER(`a3`)"]);
-    // The reorganization gave the column a new ID and the policy's row
-    // follows it. Go's infoschema keeps the policy it cached under the old
-    // column ID past this job and answers "masking policy p1 doesn't exist"
-    // here although its row is the one above (Go TestMaskingPolicyDDLHooksCache).
+    assert_eq!(refused(&mut session, "alter table d2.h3 change column a2 a3 int"), forbidden);
     assert_eq!(
         text(
             &mut session,
-            "select column_id = (select max(column_id) from mysql.tidb_masking_policy)              from mysql.tidb_masking_policy"
+            "select policy_name, column_name, expression, column_id from mysql.tidb_masking_policy"
         ),
-        ["1"]
+        ["p1|a2|UPPER(`a2`)|1"]
     );
+    run(&mut session, "alter table d2.h3 enable masking policy p1");
     assert_eq!(
-        text(
-            &mut session,
-            "select column_id from mysql.tidb_masking_policy"
-        ),
-        ["4"]
-    );
-    assert_eq!(
-        refused(&mut session, "alter table d2.h3 enable masking policy p1"),
-        "1105|masking policy p1 doesn't exist"
-    );
-    assert_eq!(
-        refused(&mut session, "create masking policy p1 on d2.h3(a3) as a3"),
-        "8268|masking policy already exists"
+        refused(&mut session, "create masking policy p1 on d2.h3(a2) as a2"),
+        "8268|Masking policy 'p1' already exists"
     );
     let count = "select count(*) from mysql.tidb_masking_policy";
     assert_eq!(text(&mut session, count), ["1"]);
+    run(&mut session, "alter table d2.h3 drop masking policy p1");
+    assert_eq!(text(&mut session, count), ["0"]);
     assert_eq!(
         refused(&mut session, "alter table d2.h3 drop masking policy p1"),
-        "1105|masking policy p1 doesn't exist"
+        "8269|Unknown masking policy 'p1'"
     );
+    run(&mut session, "create masking policy p1 on d2.h3(a2) as a2");
     assert_eq!(text(&mut session, count), ["1"]);
     run(&mut session, "drop table d2.h3");
     assert_eq!(text(&mut session, count), ["0"]);
@@ -299,71 +304,100 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     assert_eq!(text(&mut session, count), ["0"]);
 }
 
-/// Go `TestMaskingPolicyReorganizingColumn`, captured with the disposable
-/// `zzprobe/d01` testkit probe on 2026-11-14: the system row moves from
-/// column 1 to 2, but the schema snapshot still returns column 1's policy.
+/// Go `TestMaskingPolicyModifyColumnGuard`: a masked column refuses a
+/// type, length or precision change and keeps its definition.
 #[test]
-fn test_masking_policy_reorganizing_column() {
+fn test_masking_policy_modify_column_guard() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2140)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
-    for (change, column) in [
-        ("modify column c varchar(10)", "c"),
-        ("change column c d varchar(10)", "d"),
+    run(&mut session, "drop table if exists t_guard");
+    run(&mut session, "create table t_guard(c varchar(20), d datetime(3))");
+    run(&mut session, "create masking policy p_guard_c on t_guard(c) as c enable");
+    run(&mut session, "create masking policy p_guard_d on t_guard(d) as d enable");
+    for sql in [
+        "alter table t_guard modify column c varchar(64)",
+        "alter table t_guard modify column d datetime(6)",
     ] {
-        run(&mut session, "drop table if exists t");
-        run(&mut session, "create table t(c int)");
-        run(&mut session, "insert into t values (12)");
-        run(&mut session, "create masking policy p on t(c) as c");
-        run(&mut session, &format!("alter table t {change}"));
         assert_eq!(
-            text(
-                &mut session,
-                "select policy_name,column_name,column_id from mysql.tidb_masking_policy"
-            ),
-            [format!("p|{column}|2")]
-        );
-        assert_eq!(
-            refused(&mut session, "alter table t disable masking policy p"),
-            "1105|masking policy p doesn't exist"
+            refused(&mut session, sql),
+            "8200|Unsupported modify column: masked column type/length/precision change is forbidden",
+            "{sql}"
         );
     }
+    assert_eq!(
+        text(&mut session, "select column_type from information_schema.columns where table_name='t_guard' order by ordinal_position"),
+        ["varchar(20)", "datetime(3)"]
+    );
+    // A precision-only change is refused too; a same-shape one is not
+    // (gorun-master).
+    run(&mut session, "create table t_g(e decimal(10,2))");
+    run(&mut session, "create masking policy pe on t_g(e) as e");
+    assert_eq!(
+        refused(&mut session, "alter table t_g modify column e decimal(10,3)"),
+        "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
+    );
+    run(&mut session, "alter table t_g modify column e decimal(10,2) not null");
+    // The submitter refuses: no MODIFY COLUMN job was queued (Go
+    // `GetModifiableColumnJob`'s check; probed with gorun-master).
+    assert_eq!(
+        text(&mut session, "select job_type, state from information_schema.ddl_jobs where table_name='t_guard' order by job_id"),
+        ["create table|synced", "create masking policy|synced", "create masking policy|synced"]
+    );
 }
 
-/// Go `TestMaskingPolicyReorganizingColumnV1` (zzprobe/d01): changing the
-/// schema cache setting selects V1, whose table diff resets the lazy cache.
+/// Go `TestMaskingPolicyCreatedBeforeQueuedModifyColumnRuns`: a job built
+/// while the column was unmasked reaches the owner after the policy exists
+/// and is cancelled by the owner's own check. (Go also reads the column
+/// masked; query-time masking is not ported yet.)
 #[test]
-fn test_masking_policy_reorganizing_column_v1() {
-    use std::sync::atomic::Ordering;
-    struct RestoreSchemaCache(u64);
-    impl Drop for RestoreSchemaCache {
-        fn drop(&mut self) {
-            tidb_vardef::SCHEMA_CACHE_SIZE.store(self.0, Ordering::SeqCst);
-        }
-    }
-    let _restore = RestoreSchemaCache(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::SeqCst));
-    let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(2143)).unwrap();
-    run(&mut session, "set global tidb_schema_cache_size=0");
-    run(&mut session, "create database if not exists test");
-    run(&mut session, "use test");
-    for alter in [
-        "modify column c varchar(10)",
-        "change column c d varchar(10)",
-    ] {
-        run(&mut session, "drop table if exists t");
-        run(&mut session, "create table t(c int)");
-        run(&mut session, "insert into t values(12)");
-        run(&mut session, "create masking policy p on t(c) as c");
-        run(&mut session, &format!("alter table t {alter}"));
-        run(&mut session, "alter table t disable masking policy p");
-        assert_eq!(
-            text(
-                &mut session,
-                "select column_id,status from mysql.tidb_masking_policy"
-            ),
-            ["2|DISABLED"]
+fn test_masking_policy_created_before_queued_modify_column_runs() {
+    use std::sync::Mutex;
+    for (n, sql) in [
+        "alter table t_queued_modify modify column c varchar(64)",
+        "alter table t_queued_modify modify column c varchar(8)",
+        "alter table t_queued_modify change column c d varchar(64)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (stack, _users) = cop_backed_stack();
+        let mut tk = testkit(&stack, 2150 + n as u64 * 2);
+        tk.must_exec("use test");
+        tk.must_exec("create table t_queued_modify(c varchar(20))");
+        tk.must_exec("insert into t_queued_modify values ('secret')");
+        let mut other = testkit(&stack, 2151 + n as u64 * 2);
+        other.must_exec("use test");
+        let (prepared_tx, prepared) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let (prepared_tx, release) = (Mutex::new(prepared_tx), Mutex::new(release));
+        let _hold = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob",
+            move |_| {
+                prepared_tx.lock().unwrap().send(()).unwrap();
+                let _ = release.lock().unwrap().recv();
+            },
         );
+        let done = std::thread::spawn(move || {
+            other
+                .exec_to_err(sql)
+                .unwrap_or_else(|| panic!("{sql} must fail"))
+                .error_string()
+        });
+        prepared.recv_timeout(std::time::Duration::from_secs(30)).expect("the job is built");
+        tk.must_exec("create masking policy p on t_queued_modify(c) as mask_full(c)");
+        release_tx.send(()).unwrap();
+        let error = done.join().unwrap();
+        assert!(
+            error.contains("masked column type/length/precision change is forbidden"),
+            "{sql}: {error}"
+        );
+        tk.must_query(
+            "select column_name, column_type from information_schema.columns \
+             where table_schema='test' and table_name='t_queued_modify'",
+        )
+        .check(["c varchar(20)"]);
+        tk.must_exec("admin check table t_queued_modify");
     }
 }

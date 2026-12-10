@@ -366,6 +366,69 @@ mod session_vars {
         assert_eq!(vars.generation(), generation);
     }
 
+    /// Go `TestSessionStatesSystemVar`'s read-timestamp subtests
+    /// (f137844d4ff): the effective snapshot and pending read timestamp
+    /// survive a migration into a session of another time zone.
+    #[test]
+    fn session_states_read_timestamps() {
+        // snapshot readback
+        let mut vars = session_vars();
+        vars.set_system("time_zone", "+08:00".to_owned()).unwrap();
+        let snapshot = "2020-01-02 03:04:05.123456";
+        vars.set_system("tidb_snapshot", snapshot.to_owned()).unwrap();
+        assert_eq!(
+            vars.get_session_states_system_var("tidb_snapshot").unwrap(),
+            (snapshot.to_owned(), true)
+        );
+
+        // ambiguous read timestamp: the second 01:30 of the DST rollback.
+        let mut vars = session_vars();
+        vars.set_system("time_zone", "+00:00".to_owned()).unwrap();
+        vars.set_system("tx_read_ts", "2020-11-01 06:30:00".to_owned()).unwrap();
+        vars.set_system("time_zone", "America/New_York".to_owned()).unwrap();
+        let error = vars.get_session_states_system_var("tx_read_ts").unwrap_err();
+        assert!(error.to_string().contains("tx_read_ts cannot be represented"), "{error}");
+
+        for (name, sets) in [
+            ("snapshot timezone changed", &[("tidb_snapshot", "2020-01-02 03:04:05.123456"), ("time_zone", "+00:00")][..]),
+            ("numeric snapshot", &[("tidb_snapshot", "420000000000000123")][..]),
+            ("read timestamp timezone changed", &[("tx_read_ts", "2020-01-02 03:04:05.123456"), ("time_zone", "+00:00")][..]),
+        ] {
+            let mut source = session_vars();
+            source.set_system("time_zone", "+08:00".to_owned()).unwrap();
+            for (variable, value) in sets {
+                source.set_system(variable, (*value).to_owned()).unwrap();
+            }
+            let mut states = std::collections::BTreeMap::new();
+            for variable in ["time_zone", "tidb_snapshot", "tx_read_ts"] {
+                let (value, keep) = source.get_session_states_system_var(variable).unwrap();
+                if keep {
+                    states.insert(variable, value);
+                }
+            }
+            if source.snapshot_ts() != 0 {
+                assert_eq!(states.get("tidb_snapshot"), Some(&source.snapshot_ts().to_string()), "{name}");
+            } else {
+                assert!(!states.contains_key("tidb_snapshot"), "{name}");
+            }
+            if source.txn_read_ts() == 0 {
+                assert!(!states.contains_key("tx_read_ts"), "{name}");
+            }
+            // Reversed, tx_read_ts comes before time_zone: only the
+            // dependency order restores it in the source's zone.
+            let names: Vec<&str> = states.keys().rev().copied().collect();
+            for _ in 0..20 {
+                let mut dest = session_vars();
+                dest.set_system("time_zone", "-07:00".to_owned()).unwrap();
+                for variable in tidb_variable::sysvar::order_by_dependency(&names) {
+                    dest.set_system(&variable, states[variable.as_str()].clone()).unwrap();
+                }
+                assert_eq!(dest.snapshot_ts(), source.snapshot_ts(), "{name}");
+                assert_eq!(dest.txn_read_ts(), source.txn_read_ts(), "{name}");
+            }
+        }
+    }
+
     /// Go `TestSessionStatesSystemVar`: only explicitly cached session values
     /// are serialized; timestamp's default and the insert-ID hooks are not.
     #[test]
@@ -976,7 +1039,11 @@ mod session_vars {
         assert!(tidb_redact::need_redact());
         assert_eq!(tidb_redact::value("secret"), "?");
 
+        // The default is ON (Go master 47dc1214658).
         globals.reset("tidb_redact_log").unwrap();
+        assert!(tidb_redact::need_redact());
+        vars.set_global("tidb_redact_log", "OFF".to_owned())
+            .unwrap();
         assert!(!tidb_redact::need_redact());
 
         let scratch =

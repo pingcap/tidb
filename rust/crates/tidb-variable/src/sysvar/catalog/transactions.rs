@@ -651,7 +651,7 @@ pub(super) static ENTRIES: [SysVarDef; 48] = [
         set_global: None,
         get_session: None,
         get_global: None,
-        get_state_value: None,
+        get_state_value: Some(crate::vars::SessionVars::get_snapshot_ts_state),
     },
     SysVarDef {
         name: "tidb_tso_client_batch_max_wait_time",
@@ -927,7 +927,7 @@ pub(super) static ENTRIES: [SysVarDef; 48] = [
         set_global: None,
         get_session: None,
         get_global: None,
-        get_state_value: None,
+        get_state_value: Some(crate::vars::SessionVars::get_txn_read_ts_state),
     },
     SysVarDef {
         name: "unique_checks",

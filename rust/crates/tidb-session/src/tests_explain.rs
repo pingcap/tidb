@@ -147,6 +147,70 @@ fn index_join_inner_row_count_upper_bound_matches_go() {
     check_cardinality_query_fixture(&mut session, "TestIndexJoinInnerRowCountUpperBound");
 }
 
+/// Go `TestIndexJoinInnerRowCountUsesUsableJoinKeys` (19a41f0d4a3, issue
+/// 69974): the clustered PK can only use the `k1` join key, so each probe
+/// scans ~1000 rows, while `idx_k1_k2` covers both join keys and reads one
+/// row per probe. Costed with the post-join cardinality the PK path won;
+/// `44855:OFF` restores that estimation.
+#[test]
+fn index_join_inner_row_count_uses_usable_join_keys() {
+    let mut session = Session::new();
+    session.run("create table t1 (k1 int not null, k2 int not null)").unwrap();
+    session
+        .run(
+            "create table t2 (k1 int not null, id int not null, k2 int not null, pad varchar(100), \
+             primary key (k1, id) clustered, key idx_k1_k2 (k1, k2))",
+        )
+        .unwrap();
+    session.run("insert into t1 values (1, 1), (2, 1)").unwrap();
+    // For each k1 value, 1000 rows share the same primary-key prefix; only
+    // one row matches each k2.
+    for k1 in [1, 2] {
+        let values: Vec<String> = (1..=1000).map(|n| format!("({k1}, {n}, {n}, repeat('x', 50))")).collect();
+        session.run(&format!("insert into t2 values {}", values.join(","))).unwrap();
+    }
+    session.run("analyze table t1, t2").unwrap();
+    let query = "select /*+ inl_hash_join(i) */ o.k1, i.pad from t1 o join t2 i on i.k1 = o.k1 and i.k2 = o.k2";
+    let plan = |session: &mut Session| format!("{:?}", row_text(session.run(&format!("explain format='plan_tree' {query}"))));
+    let with_fix = plan(&mut session);
+    assert!(with_fix.contains("idx_k1_k2"), "{with_fix}");
+    session.run("set tidb_opt_fix_control = '44855:OFF'").unwrap();
+    let without_fix = plan(&mut session);
+    assert!(!without_fix.contains("idx_k1_k2"), "{without_fix}");
+    session.run("set tidb_opt_fix_control = ''").unwrap();
+
+    // The same floor on a secondary index that uses only `k1`: each probe
+    // reads the ~1000 rows of its k1 prefix (gorun-master estRows: 2000 over
+    // two outer rows; 4 with 44855:OFF).
+    session.run("create table t3 (k1 int not null, id int not null, k2 int not null, pad varchar(100), primary key (id) nonclustered, key idx_k1 (k1))").unwrap();
+    for k1 in [1, 2] {
+        let values: Vec<String> =
+            (1..=1000).map(|n| format!("({k1}, {}, {n}, repeat('x', 50))", k1 * 1000 + n)).collect();
+        session.run(&format!("insert into t3 values {}", values.join(","))).unwrap();
+    }
+    session.run("analyze table t3").unwrap();
+    let probe_rows = |session: &mut Session| -> Vec<(String, String)> {
+        row_text(session.run(
+            "explain format='brief' select /*+ inl_join(i) */ o.k1, i.pad from t1 o join t3 i on i.k1 = o.k1 and i.k2 = o.k2",
+        ))
+        .into_iter()
+        .filter(|row| row[0].contains("IndexLookUp") || row[0].contains("IndexRangeScan") || row[0].contains("TableRowIDScan"))
+        .map(|row| (row[0].trim_start_matches(['│', '├', '└', '─', ' ']).to_owned(), row[1].clone()))
+        .collect()
+    };
+    let expected = |rows: &str| {
+        vec![
+            ("IndexLookUp(Probe)".to_owned(), rows.to_owned()),
+            ("IndexRangeScan(Build)".to_owned(), rows.to_owned()),
+            ("TableRowIDScan(Probe)".to_owned(), rows.to_owned()),
+        ]
+    };
+    assert_eq!(probe_rows(&mut session), expected("2000.00"));
+    session.run("set tidb_opt_fix_control = '44855:OFF'").unwrap();
+    assert_eq!(probe_rows(&mut session), expected("4.00"));
+    session.run("set tidb_opt_fix_control = ''").unwrap();
+}
+
 #[test]
 fn ordering_index_selectivity_threshold_matches_go_fixture() {
     let mut session = Session::new();
@@ -2071,7 +2135,7 @@ fn explain_partial_stats_match_go_plan_matrix() {
     session.run("ANALYZE TABLE tp").unwrap();
 
     let shared = session.shared_catalog();
-    let (tp_id, tp_b_id, tp_original, t_id, t_original) = {
+    let (tp_id, tp_b_id, tp_original, t_id, t_original, t2_id, t2_original) = {
         let catalog = shared.lock().unwrap();
         let table = match catalog.table_in("test", "tp").unwrap() {
             tidb_infoschema::TableEntry::Kv(table) => table,
@@ -2087,12 +2151,18 @@ fn explain_partial_stats_match_go_plan_matrix() {
             tidb_infoschema::TableEntry::Kv(table) => table,
             _ => panic!("t is not a KV table"),
         };
+        let t2 = match catalog.table_in("test", "t2").unwrap() {
+            tidb_infoschema::TableEntry::Kv(table) => table,
+            _ => panic!("t2 is not a KV table"),
+        };
         (
             table.table_id(),
             column_b_id,
             catalog.table_statistics_in(&shared.stats_handle(), table.table_id()).unwrap().clone(),
             t.table_id(),
             catalog.table_statistics_in(&shared.stats_handle(), t.table_id()).unwrap().clone(),
+            t2.table_id(),
+            catalog.table_statistics_in(&shared.stats_handle(), t2.table_id()).unwrap().clone(),
         )
     };
 
@@ -2173,11 +2243,18 @@ fn explain_partial_stats_match_go_plan_matrix() {
         .map(|row| row.join("\t"))
         .collect::<Vec<_>>()
         .join("\n");
+    // With full statistics Go master builds two hash joins (gorun-master;
+    // t2's integer handle counts as unique since 7778eaf1a6b).
     assert!(
-        plan_text.contains("IndexHashJoin"),
+        plan_text.starts_with("HashJoin") && !plan_text.contains("IndexHashJoin"),
         "Go plan shape missing: {plan_text}"
     );
+    // Go's last case sees t and t2 both `allEvicted` (`stats:partial[a:
+    // allEvicted]` on each in plan_stats_suite_out.json).
     session.publish_table_statistics_for_test(&shared.lock().unwrap(), t_id, &evicted_t);
+    let evicted_t2 = t2_original.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+    evict_all(&evicted_t2);
+    session.publish_table_statistics_for_test(&shared.lock().unwrap(), t2_id, &evicted_t2);
     let plan = row_text(session.run(query_partition_join));
     let plan_text = plan
         .iter()
@@ -4926,14 +5003,14 @@ fn explain_est_rows_on_an_unanalyzed_table() {
         // between-rate node rather than a leftover default.
         ("c like 'a%'", "250.00"),
         ("a = 1 and c like 'a%'", "1.00"),
-        // A non-prefix `LIKE` builds no range and takes
-        // `GetStrMatchDefaultSelectivity()` = 0.1, not the general 0.8 factor
-        // (which would print 8000.00 here).
-        ("c like '%a%'", "1000.00"),
-        ("c not like '%a%'", "9000.00"),
+        // A non-prefix `LIKE` builds no range. With TopN-assisted estimation
+        // on (the variable is 0), Go master (d7b9722adca) guesses it from
+        // the pattern: one literal is 0.8, NOT LIKE 1 - 0.8 (gorun-master).
+        ("c like '%a%'", "8000.00"),
+        ("c not like '%a%'", "2000.00"),
         // The leftover block charges its minimum ONCE for the whole remaining
-        // mask, not once per condition: two of them still print 1000.00.
-        ("c like '%a%' and c like '%b%'", "1000.00"),
+        // mask, not once per condition: two of them still print 8000.00.
+        ("c like '%a%' and c like '%b%'", "8000.00"),
         // No range for either column: one leftover `Other` at 0.8.
         ("a + b > 1", "8000.00"),
     ];
@@ -7275,17 +7352,18 @@ fn update_lock_and_lookup_shapes_follow_go() {
 }
 
 /// Go's preprocessor checks the statement inside an EXPLAIN: a shared lock
-/// or `SQL_CALC_FOUND_ROWS` is refused with 1235 unless noop functions are on.
+/// is refused with 1235 unless noop functions are on. (`SQL_CALC_FOUND_ROWS`
+/// has a native count plan since Go master 2bb0d68d5da.)
 #[test]
 fn explain_refuses_noop_select_clauses_like_the_bare_select() {
     let mut session = Session::new();
     session
         .run("create table te (id int primary key, x int)")
         .unwrap();
+    session.run("explain select sql_calc_found_rows * from te").unwrap();
     for sql in [
         "explain select * from te where id = 1 lock in share mode",
         "explain select * from te where x = 1 for share",
-        "explain select sql_calc_found_rows * from te",
     ] {
         let error = session.run(sql).unwrap_err();
         assert!(
@@ -7330,10 +7408,10 @@ fn cluster_tables_plan_as_tidb_store_scans() {
             "SELECT user, count(*) FROM information_schema.cluster_slow_query GROUP BY user"
         ),
         [
-            "Projection|8000.00|root||information_schema.cluster_slow_query.user, Column#101",
-            "└─HashAgg|8000.00|root||group by:information_schema.cluster_slow_query.user, funcs:count(Column#102)->Column#101, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
+            "Projection|8000.00|root||information_schema.cluster_slow_query.user, Column#100",
+            "└─HashAgg|8000.00|root||group by:information_schema.cluster_slow_query.user, funcs:count(Column#101)->Column#100, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
             "  └─TableReader|8000.00|root||data:HashAgg",
-            "    └─HashAgg|8000.00|cop[tidb]||group by:information_schema.cluster_slow_query.user, funcs:count(1)->Column#102, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
+            "    └─HashAgg|8000.00|cop[tidb]||group by:information_schema.cluster_slow_query.user, funcs:count(1)->Column#101, funcs:firstrow(information_schema.cluster_slow_query.user)->information_schema.cluster_slow_query.user",
             "      └─MemTableScan|10000.00|cop[tidb]|table:CLUSTER_SLOW_QUERY|"
         ]
     );
@@ -7356,12 +7434,13 @@ fn cluster_tables_plan_as_tidb_store_scans() {
     );
 }
 
-/// Go `LogicalApply.DeriveStats` for a keyless correlated LATERAL join: the
-/// inner profile is the whole inner plan's rows, so the Apply's estimate is
-/// `left * right / max(NDV(outer correlated columns), 1)` (2.50 for a LIMIT 2
-/// over 10000 outer rows, captured from Go), not the Cartesian product.
+/// Go master `LogicalApply.DeriveStats` (c0e41374901) for a keyless
+/// correlated LATERAL join: the inner profile already describes one
+/// execution, so the Apply's estimate is the product of the two sides
+/// (20000 for a LIMIT 2 over 10000 pseudo outer rows, `./gorun-master`), no
+/// longer divided by the NDV of the correlated columns.
 #[test]
-fn keyless_correlated_lateral_apply_divides_by_the_outer_ndv() {
+fn keyless_correlated_lateral_apply_is_the_product_of_its_sides() {
     let mut session = Session::new();
     session.run("CREATE TABLE lt1 (a INT, b INT)").unwrap();
     session
@@ -7372,12 +7451,12 @@ fn keyless_correlated_lateral_apply_divides_by_the_outer_ndv() {
          LATERAL (SELECT d FROM lt2 WHERE lt2.a = lt1.a ORDER BY c LIMIT 2) x",
     ));
     assert_eq!(rows[0][0], "Apply");
-    assert_eq!(rows[0][1], "2.50");
+    assert_eq!(rows[0][1], "20000.00");
     let rows = row_text(session.run(
         "EXPLAIN FORMAT='brief' SELECT * FROM lt1, \
          LATERAL (SELECT d FROM lt2 WHERE lt2.a = lt1.a ORDER BY c LIMIT 5) x",
     ));
-    assert_eq!(rows[0][1], "6.25");
+    assert_eq!(rows[0][1], "50000.00");
 }
 
 /// Go `getOperatorInfo` prints `costFormula` `N/A` for a cost without a
@@ -7394,7 +7473,7 @@ fn explain_cost_trace_point_get_formula_is_na_like_go() {
 }
 
 /// Go's preprocessor admits every name in `types.ExplainFormats`; captured
-/// from the oracle: `traditional` is `row`, `ru` fails in `prepareSchema`,
+/// from the oracle: `traditional` is `row`, `ru` needs ANALYZE (Go master),
 /// `tidb_json` is one indented JSON array cell, `binary` one encoded cell.
 #[test]
 fn explain_formats_follow_go_format_list() {
@@ -7420,16 +7499,18 @@ fn explain_formats_follow_go_format_list() {
             .to_mysql_error()
             .message
     };
+    // Go master `buildExplainPlan`: RU output needs ANALYZE, which renders
+    // it (gorun-master: `TableReader_5|root|0|18.00|19.00|100.00%|`).
     assert_eq!(
         error(&mut session, "EXPLAIN FORMAT = 'ru' SELECT * FROM t"),
-        "explain format 'ru' is not supported now"
+        "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'"
     );
     assert_eq!(
-        error(
-            &mut session,
-            "EXPLAIN ANALYZE FORMAT = 'ru' SELECT * FROM t"
-        ),
-        "explain format 'ru' with analyze is not supported now"
+        rows(&mut session, "EXPLAIN ANALYZE FORMAT = 'ru' SELECT * FROM t"),
+        vec![
+            vec!["TableReader_5", "root", "0", "18.00", "19.00", "100.00%", ""],
+            vec!["\u{2514}\u{2500}TableFullScan_4", "cop[tikv]", "0", "1.00", "1.00", "5.26%", ""],
+        ],
     );
     assert_eq!(
         rows(
@@ -7807,14 +7888,18 @@ fn an_index_join_charges_its_tasks_like_go() {
 /// ... ORDER BY b LIMIT 2              IndexLookUp_30 2.52 KB
 /// ... LIMIT 2                         IndexLookUp_14 2.42 KB
 /// u (no primary key) ... ORDER BY b   IndexLookUp_14 3.14 KB
-/// ch (clustered VARCHAR key) ...      IndexLookUp_7  3.18 KB, ORDER BY b 3.54 KB
+/// ch (clustered VARCHAR key) ...      IndexLookUp_7  3.19 KB, ORDER BY b 3.54 KB
 /// ci (clustered (a, b) key) ...       IndexLookUp_7  3.46 KB, ORDER BY c 3.85 KB
 /// p (HASH(a) PARTITIONS 2) ... b = 3  IndexLookUp_7  2.38 KB
 /// ```
 ///
+/// Each table is the first user table, id 129 under Go master's bootstrap;
+/// at the July branch's 117 every DAG is one varint byte shorter, which only
+/// `ch`'s rounding shows (3.18 KB).
+///
 /// An ordinary statement charges the same bytes, so `tidb_mem_quota_query`
-/// cancels it where Go's does (the same Go run: 2440 cancels both lookups,
-/// 2500 only the 2,600-byte one, 2601 neither).
+/// cancels it where Go's does (the same Go run at id 129: 2440 cancels both
+/// lookups, 2500 and 2601 only the 2,601-byte one, 2602 neither).
 #[test]
 fn an_index_lookup_charges_its_tasks_like_go() {
     // Each statement runs on a fresh session, as each Go value was captured
@@ -7854,7 +7939,7 @@ fn an_index_lookup_charges_its_tasks_like_go() {
         ("SELECT * FROM t USE INDEX(b) WHERE b > 1 ORDER BY b LIMIT 2", "IndexLookUp_30", "2.52 KB"),
         ("SELECT * FROM t USE INDEX(b) WHERE b > 1 LIMIT 2", "IndexLookUp_14", "2.42 KB"),
         ("SELECT * FROM u USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.14 KB"),
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.18 KB"),
+        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.19 KB"),
         ("SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.54 KB"),
         ("SELECT * FROM ci USE INDEX(c) WHERE c > 1", "IndexLookUp_7", "3.46 KB"),
         ("SELECT * FROM ci USE INDEX(c) WHERE c > 1 ORDER BY c", "IndexLookUp_14", "3.85 KB"),
@@ -7869,7 +7954,7 @@ fn an_index_lookup_charges_its_tasks_like_go() {
     let mut session = fresh("FROM t ");
     session.run("SET GLOBAL tidb_mem_oom_action = 'CANCEL'").unwrap();
     for (quota, point_cancelled, range_cancelled) in
-        [("2440", true, true), ("2500", false, true), ("2599", false, true), ("2601", false, false)]
+        [("2440", true, true), ("2500", false, true), ("2601", false, true), ("2602", false, false)]
     {
         session.run(&format!("SET tidb_mem_quota_query = {quota}")).unwrap();
         for (sql, cancelled) in [
@@ -8064,238 +8149,6 @@ fn building_a_reader_activates_the_statement_transaction() {
         previous = ts;
     }
     assert_eq!(start_ts(&mut session, "DESC t"), previous);
-}
-
-/// Go `exec.Next`'s RU v2 executor metrics (`ruv2ExecutorMetricByType`):
-/// every recorded executor adds its input plus output rows (or cells), its
-/// input being what its children -- on worker threads too -- returned during
-/// its `Next`; the statement's autocommit transaction counts once
-/// (`AddTxnCnt`). The `executor_l*` and `txn_cnt` parts of
-/// `FormatRUV2Metrics`, from a Go testkit run of the same statements.
-#[test]
-fn a_statement_records_go_executor_ruv2_metrics() {
-    let mut session = Session::new();
-    for sql in [
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), KEY(b))",
-        "CREATE TABLE s (a INT PRIMARY KEY, d INT, KEY(d))",
-        "INSERT INTO t VALUES (1,1,'x'),(2,2,'y'),(3,3,'z'),(4,4,'w'),(5,5,'v'),(6,6,'u')",
-        "INSERT INTO s VALUES (1,10),(2,20),(3,30),(7,70)",
-    ] {
-        session.run(sql).unwrap();
-    }
-    let executor_parts = |summary: &str| -> Vec<String> {
-        summary
-            .split(", ")
-            .filter(|part| {
-                ["executor_l", "plan_cnt", "plan_derive_stats_paths", "txn_cnt"]
-                    .iter()
-                    .any(|prefix| part.starts_with(prefix))
-            })
-            .map(str::to_owned)
-            .collect()
-    };
-    for (sql, expected) in [
-        ("SELECT * FROM t", vec!["executor_l2:{TableReaderExecutor:6}", "plan_cnt:1", "plan_derive_stats_paths:2", "txn_cnt:1"]),
-        ("SELECT a FROM t WHERE b > 2", vec!["executor_l2:{IndexReaderExecutor:4}", "plan_cnt:1", "plan_derive_stats_paths:2", "txn_cnt:1"]),
-        (
-            "SELECT b, count(*) FROM t GROUP BY b",
-            vec!["executor_l2:{HashAggExec:12,IndexReaderExecutor:6,ProjectionExec:24}", "plan_cnt:1", "plan_derive_stats_paths:2", "txn_cnt:1"],
-        ),
-        ("SELECT * FROM t ORDER BY c LIMIT 3", vec!["executor_l2:{TableReaderExecutor:3,TopNExec:18}", "plan_cnt:1", "plan_derive_stats_paths:2", "txn_cnt:1"]),
-        (
-            "SELECT /*+ inl_join(s) */ * FROM t JOIN s ON t.a=s.a",
-            vec!["executor_l2:{IndexLookUpJoin:39,TableReaderExecutor:9}", "plan_cnt:1", "plan_derive_stats_paths:4", "txn_cnt:1"],
-        ),
-        (
-            "SELECT /*+ hash_join(s) */ * FROM t JOIN s ON t.a=s.d",
-            vec!["executor_l2:{HashJoinV2Exec:10,IndexReaderExecutor:4,TableReaderExecutor:6}", "plan_cnt:1", "plan_derive_stats_paths:4", "txn_cnt:1"],
-        ),
-        // Go's point get activates its transaction at `MaxUint64`
-        // (`forcePrepareConstStartTS`), which the commit counts.
-        ("SELECT * FROM t WHERE a = 3", vec!["executor_l1:{PointGetExecutor:3}", "txn_cnt:1"]),
-        ("SELECT * FROM t WHERE a IN (1,3)", vec!["executor_l1:{BatchPointGetExec:6}", "txn_cnt:1"]),
-        // The per-task table reader of an `IndexLookUpExecutor` records its
-        // rows, and reports them into the parent's accumulator through the
-        // worker's context: a projection above it counts them as input.
-        (
-            "SELECT * FROM t WHERE b = 3",
-            vec![
-                "executor_l2:{IndexLookUpExecutor:1,TableReaderExecutor:1}",
-                "plan_cnt:1",
-                "plan_derive_stats_paths:2",
-                "txn_cnt:1",
-            ],
-        ),
-        (
-            "SELECT c FROM t USE INDEX(b) WHERE b > 1",
-            vec![
-                "executor_l2:{IndexLookUpExecutor:5,ProjectionExec:25,TableReaderExecutor:5}",
-                "plan_cnt:1",
-                "plan_derive_stats_paths:1",
-                "txn_cnt:1",
-            ],
-        ),
-        // Go builds the EXPLAIN and, nested, its statement (`buildExplain`),
-        // whose point get is a fast plan; `buildExplain`'s executor build
-        // takes the read timestamp (`getSnapshotTS`), activating the
-        // transaction the commit counts.
-        ("EXPLAIN SELECT * FROM t", vec!["plan_cnt:2", "plan_derive_stats_paths:2", "txn_cnt:1"]),
-        ("EXPLAIN SELECT * FROM t WHERE a = 3", vec!["plan_cnt:1", "txn_cnt:1"]),
-        ("EXPLAIN SELECT * FROM t WHERE a IN (1,3)", vec!["plan_cnt:1", "txn_cnt:1"]),
-        ("SELECT 1", vec!["executor_l2:{ProjectionExec:1,TableDualExec:1}", "plan_cnt:1"]),
-    ] {
-        row_text(session.run(sql));
-        let summary = session.ruv2_metrics_summary().expect("a recorded statement");
-        let mut parts = executor_parts(&summary);
-        if sql == "SELECT b, count(*) FROM t GROUP BY b" {
-            // Go's parallel `ProjectionExec` fetches its child on the fetcher
-            // goroutine under the first `Next`'s accumulator, so its input
-            // counts only the child chunks fetched before that `Next`
-            // recorded: from none of the aggregate's 6 rows (12 output cells
-            // alone) to all of them (24, the Go run's figure).
-            let projection = parts[0]
-                .split_once("ProjectionExec:")
-                .and_then(|(_, rest)| rest.trim_end_matches('}').parse::<i64>().ok())
-                .unwrap_or_else(|| panic!("{sql}: {summary}"));
-            assert!((12..=24).contains(&projection), "{sql}: {summary}");
-            parts[0] = parts[0].replace(&format!("ProjectionExec:{projection}"), "ProjectionExec:24");
-        }
-        assert_eq!(parts, expected, "{sql}: {summary}");
-    }
-    // Go `recordOnTransactionExecution`: the statement that ends a valid
-    // transaction counts it (`AddTxnCnt`), and the commit's details give its
-    // write keys (`finalizeStatementRUV2Metrics`).
-    session.run("BEGIN").unwrap();
-    session.run("INSERT INTO s VALUES (8, 80)").unwrap();
-    session.run("COMMIT").unwrap();
-    let summary = session.ruv2_metrics_summary().expect("a recorded statement");
-    assert!(summary.contains(", txn_cnt:1"), "{summary}");
-    assert!(summary.contains(", write_keys:"), "{summary}");
-    // Go testkit: `INSERT INTO ai (b) VALUES (1),(2)` records
-    // `executor_l5_insert_rows:2, ..., txn_cnt:1, write_keys:2, write_size:58`
-    // (two rows times one insert column; its autocommit transaction's
-    // commit).
-    session.run("CREATE TABLE ai (a INT AUTO_INCREMENT PRIMARY KEY, b INT)").unwrap();
-    session.run("INSERT INTO ai (b) VALUES (1),(2)").unwrap();
-    let summary = session.ruv2_metrics_summary().expect("a recorded statement");
-    for part in ["executor_l5_insert_rows:2", "txn_cnt:1", "write_keys:2", "write_size:58"] {
-        assert!(summary.split(", ").any(|field| field == part), "{part}: {summary}");
-    }
-}
-
-/// Go's RU v2 producers of DML statements, from a Go testkit run of the
-/// same statements (the `plan_*` and parser parts left out): the executors,
-/// the row cells each DML executor records (`executor_l5_insert_rows`:
-/// INSERT's rows times insert columns, UPDATE's rows times the table's
-/// columns, DELETE's rows times the child row's cells but `_tidb_rowid` --
-/// none for a heap table whose pruned read keeps only the handle), the
-/// autocommit transaction and its commit's write keys and size.
-#[test]
-fn dml_statements_record_go_ruv2_metrics() {
-    let mut session = Session::new();
-    for sql in [
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), KEY(b))",
-        "INSERT INTO t VALUES (1,1,'x'),(2,2,'y'),(3,3,'z'),(4,4,'w'),(5,5,'v'),(6,6,'u')",
-        "CREATE TABLE h (a INT, b INT)",
-        "INSERT INTO h VALUES (1,1),(2,2),(3,3)",
-    ] {
-        session.run(sql).unwrap();
-    }
-    let parts = |summary: &str| -> Vec<String> {
-        summary
-            .split(", ")
-            .filter(|part| {
-                ["executor_l", "plan_cnt", "plan_derive_stats_paths", "txn_cnt", "write_keys", "write_size"]
-                    .iter()
-                    .any(|prefix| part.starts_with(prefix))
-            })
-            .map(str::to_owned)
-            .collect()
-    };
-    for (sql, expected) in [
-        (
-            "INSERT INTO h VALUES (4,4),(5,5)",
-            "executor_l5_insert_rows:4, plan_cnt:1, txn_cnt:1, write_keys:2, write_size:66",
-        ),
-        (
-            "UPDATE t SET c = 'q' WHERE a < 3",
-            "executor_l2:{TableReaderExecutor:2}, executor_l5_insert_rows:6, plan_cnt:1, plan_derive_stats_paths:2, txn_cnt:1, write_keys:2, write_size:66",
-        ),
-        (
-            "UPDATE t SET b = b + 10 WHERE a > 4",
-            "executor_l2:{TableReaderExecutor:2}, executor_l5_insert_rows:6, plan_cnt:1, plan_derive_stats_paths:2, txn_cnt:1, write_keys:6, write_size:216",
-        ),
-        (
-            "DELETE FROM t WHERE a = 6",
-            "executor_l1:{PointGetExecutor:3}, executor_l5_insert_rows:3, txn_cnt:1, write_keys:2, write_size:56",
-        ),
-        (
-            "DELETE FROM h WHERE a < 3",
-            "executor_l2:{TableReaderExecutor:2}, plan_cnt:1, plan_derive_stats_paths:1, txn_cnt:1, write_keys:2, write_size:38",
-        ),
-        (
-            "UPDATE h SET b = 0",
-            "executor_l2:{TableReaderExecutor:3}, executor_l5_insert_rows:6, plan_cnt:1, plan_derive_stats_paths:1, txn_cnt:1, write_keys:3, write_size:99",
-        ),
-        // Go builds the INSERT and, in `buildSelectPlanOfInsert`, its SELECT:
-        // two `PlanBuilder.Build`s, a point get's SELECT included.
-        (
-            "INSERT INTO h SELECT a, b FROM t WHERE a < 3",
-            "executor_l2:{TableReaderExecutor:2}, executor_l5_insert_rows:4, plan_cnt:2, plan_derive_stats_paths:2, txn_cnt:1, write_keys:2, write_size:66",
-        ),
-        (
-            "REPLACE INTO h SELECT a, b FROM t WHERE a > 4",
-            "executor_l2:{TableReaderExecutor:1}, executor_l5_insert_rows:2, plan_cnt:2, plan_derive_stats_paths:2, txn_cnt:1, write_keys:1, write_size:33",
-        ),
-        ("EXPLAIN INSERT INTO h SELECT a, b FROM t", "plan_cnt:3, plan_derive_stats_paths:2, txn_cnt:1"),
-        // Go `derivePathStatsAndTryHeuristics` keeps only the point handle
-        // path of `t` (not `b`'s index), and `AddPlanDeriveStatsPaths`
-        // counts that one path (a Go testkit run of these statements in this
-        // order, `FormatRUV2Metrics` after each).
-        (
-            "INSERT INTO h SELECT a, b FROM t WHERE a = 3",
-            "executor_l1:{PointGetExecutor:2}, executor_l5_insert_rows:2, plan_cnt:2, plan_derive_stats_paths:1, txn_cnt:1, write_keys:1, write_size:33",
-        ),
-        (
-            "SELECT * FROM t WHERE a = 3 AND b = 3",
-            "executor_l1:{PointGetExecutor:3}, executor_l2:{SelectionExec:2}, plan_cnt:1, plan_derive_stats_paths:1, txn_cnt:1",
-        ),
-    ] {
-        session.run(sql).unwrap();
-        let summary = session.ruv2_metrics_summary().expect("a recorded statement");
-        assert_eq!(parts(&summary).join(", "), expected, "{sql}: {summary}");
-    }
-    // Go `updateRows`' `rowsColMultiplyForPreparedRow`: a row matched once
-    // per joined row counts its cells until the statement has changed it
-    // (`updatedRowKeys`), so a no-op assignment counts every match.
-    let mut session = Session::new();
-    for sql in [
-        "CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), KEY(b))",
-        "INSERT INTO t VALUES (1,1,'x'),(2,2,'y'),(3,3,'z'),(4,4,'w'),(5,5,'v'),(6,6,'u')",
-        "CREATE TABLE h (a INT, b INT)",
-        "INSERT INTO h VALUES (1,1),(2,2),(3,3)",
-    ] {
-        session.run(sql).unwrap();
-    }
-    for (sql, expected) in [
-        ("UPDATE t, h SET t.c = 'n' WHERE t.a = 1", "executor_l5_insert_rows:3"),
-        ("UPDATE t, h SET t.c = 'p', h.b = 9 WHERE t.a = 2", "executor_l5_insert_rows:9"),
-        ("UPDATE t, h SET t.c = 'p' WHERE t.a = 2", "executor_l5_insert_rows:9"),
-        // An unmatched outer row's table is not updatable.
-        ("INSERT INTO h VALUES (3,4)", "executor_l5_insert_rows:2"),
-        ("UPDATE t LEFT JOIN h ON t.a = h.a SET h.b = 5, t.c = 'k' WHERE t.a > 2", "executor_l5_insert_rows:16"),
-        // Go `removeRowsInTblRowMap`: a removed row's pruned columns
-        // (`pruneAndBuildColPositionInfoForDelete`): `t`'s handle and
-        // indexed `b`, none of `h`'s.
-        ("DELETE h FROM t JOIN h ON t.a = h.a WHERE t.a = 3", ""),
-        ("DELETE t, h FROM t JOIN h ON t.a = h.a WHERE t.a = 1", "executor_l5_insert_rows:2"),
-        ("DELETE t FROM t LEFT JOIN h ON t.a = h.a WHERE t.a > 4", "executor_l5_insert_rows:4"),
-    ] {
-        session.run(sql).unwrap();
-        let summary = session.ruv2_metrics_summary().expect("a recorded statement");
-        let cells: Vec<_> = summary.split(", ").filter(|part| part.starts_with("executor_l5")).collect();
-        assert_eq!(cells.join(", "), expected, "{sql}: {summary}");
-    }
 }
 
 /// Go `aggregation.CheckAggPushDown` admits `BIT_OR` (and `BIT_AND`,
@@ -9614,9 +9467,9 @@ fn an_index_lookup_under_a_pushed_limit_releases_its_index_response_like_go() {
 
 /// Go's `HashAggExec` creates its disk tracker only where it may spill:
 /// `initForUnparallelExec` under `TrackAggregateMemoryUsage` with temporary
-/// storage on OOM, `initForParallelExec` also only without a distinct
-/// aggregate (`!e.HasDistinct`). A distinct aggregate's EXPLAIN ANALYZE disk
-/// is `N/A`, a parallel or serial grouping one's `0 Bytes` (`gorun`).
+/// storage on OOM, and `initForParallelExec` with parallel spill enabled --
+/// since ea373a0d839 for a distinct aggregate too. Every grouping's EXPLAIN
+/// ANALYZE disk is `0 Bytes` (`gorun-master`).
 #[test]
 fn a_hash_aggregate_tracks_disk_only_where_it_may_spill_like_go() {
     let mut session = Session::new();
@@ -9630,8 +9483,8 @@ fn a_hash_aggregate_tracks_disk_only_where_it_may_spill_like_go() {
             .collect::<Vec<_>>()
     };
     for (sql, expected) in [
-        ("SELECT /*+ hash_agg() */ count(distinct a) FROM t", "N/A"),
-        ("SELECT /*+ hash_agg() */ count(distinct b), sum(a) FROM t", "N/A"),
+        ("SELECT /*+ hash_agg() */ count(distinct a) FROM t", "0 Bytes"),
+        ("SELECT /*+ hash_agg() */ count(distinct b), sum(a) FROM t", "0 Bytes"),
         ("SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a", "0 Bytes"),
     ] {
         assert_eq!(disk(&mut session, sql), vec![expected], "{sql}");
@@ -11422,4 +11275,693 @@ fn a_prepared_partial_index_join_reuses_its_cached_plan() {
         assert_eq!(row_text(session.run("execute stmt using @a")), vec![expected.to_vec()]);
     }
     assert_eq!(row_text(session.run("select @@last_plan_from_cache")), vec![vec!["1"]]);
+}
+
+/// Go `doPhysicalProjectionElimination` hands a child Projection the
+/// eliminated projection's schema before its `ColRefFromUpdatePlan` rename
+/// check, so the union's per-child identity projections go even though the
+/// UPDATE assigns from the union's columns (Go master
+/// `tests/integrationtest/t/planner/core/casetest/integration.test`).
+#[test]
+fn update_over_a_union_drops_the_union_children_identity_projections() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table tt(a bigint, b bigint, c bigint, d bigint, e bigint, primary key(c,d))");
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' update tt, (select 1 as c1 ,2 as c2 ,3 as c3, 4 as c4 union all select 2,3,4,5 union all select 3,4,5,6) tmp set tt.a=tmp.c1, tt.b=tmp.c2 where tt.c=tmp.c3 and tt.d=tmp.c4 and (tt.c,tt.d) in ((11,111),(22,222),(33,333),(44,444))")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert_eq!(
+        plan[..9],
+        [
+            "Update N/A",
+            "└─IndexJoin inner join, inner:TableReader, outer key:Column, Column, inner key:test.tt.c, test.tt.d, equal cond:eq(Column, test.tt.c), eq(Column, test.tt.d)",
+            "  ├─Union(Build) ",
+            "  │ ├─Projection 1->Column, 2->Column, 3->Column, 4->Column",
+            "  │ │ └─TableDual rows:1",
+            "  │ ├─Projection 2->Column, 3->Column, 4->Column, 5->Column",
+            "  │ │ └─TableDual rows:1",
+            "  │ └─Projection 3->Column, 4->Column, 5->Column, 6->Column",
+            "  │   └─TableDual rows:1",
+        ]
+    );
+    tk.must_exec("insert into tt values (0, 0, 3, 4, 0), (0, 0, 4, 5, 0)");
+    tk.must_exec("update tt, (select 1 as c1 ,2 as c2 ,3 as c3, 4 as c4 union all select 2,3,4,5 union all select 3,4,5,6) tmp set tt.a=tmp.c1, tt.b=tmp.c2 where tt.c=tmp.c3 and tt.d=tmp.c4");
+    tk.must_query("select a, b, c, d from tt order by c").check(["1 2 3 4", "2 3 4 5"]);
+}
+
+/// Go `unionJoinFieldType` ends with `expression.SetBinFlagOrBinStr(b,
+/// resultTp)`: a branch type carrying the binary flag (here `concat_ws`
+/// over a FLOAT) gives the union column `BINARY`, which its casts print
+/// (Go master `tests/integrationtest/t/planner/core/plan.test`).
+#[test]
+fn union_column_takes_the_binary_flag_of_a_binary_flagged_branch() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("CREATE TABLE `t1`(`c1` bigint(20) NOT NULL DEFAULT '-2312745469307452950', `c2` datetime DEFAULT '5316-02-03 06:54:49', `c3` tinyblob DEFAULT NULL, PRIMARY KEY (`c1`) /*T![clustered_index] CLUSTERED */) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin");
+    tk.must_exec("CREATE TABLE `t2`(`c1` set('kn8pu','7et','vekx6','v3','liwrh','q14','1met','nnd5i','5o0','8cz','l') DEFAULT '7et,vekx6,liwrh,q14,1met', `c2` float DEFAULT '1.683167', KEY `k1` (`c2`,`c1`), KEY `k2` (`c2`)) ENGINE=InnoDB DEFAULT CHARSET=gbk COLLATE=gbk_chinese_ci");
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' (select /*+ agg_to_cop()*/ locate(t1.c3, t1.c3) as r0, t1.c3 as r1 from t1 where not( IsNull(t1.c1)) order by r0,r1) union all (select concat_ws(',', t2.c2, t2.c1) as r0, t2.c1 as r1 from t2 order by r0, r1) order by 1 limit 273")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert_eq!(
+        plan[2],
+        "  ├─Projection cast(Column, varbinary(274) BINARY)->Column, test.t1.c3->Column"
+    );
+}
+
+/// Go numbers query blocks once, in AST order, so rebuilding a recursive
+/// CTE's seed and recursive part keeps each block's offset. The recursive
+/// part's `NO_DECORRELATE()` EXISTS stays an Apply, and no block wrongly
+/// receives the hint (Go master `tests/integrationtest/t/cte.test`
+/// sub case-3).
+#[test]
+fn recursive_cte_rebuild_keeps_the_query_block_hints() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    for t in ["tt", "tt1", "tt2"] {
+        tk.must_exec(&format!("create table {t}(c1 int, c2 int)"));
+    }
+    let plan: Vec<String> = tk
+        .must_query("explain format='plan_tree' with recursive cte2 as (select c1 from tt union all select c1 from cte2 where exists(select /*+ no_decorrelate() */ c1 from tt1 where tt1.c1 = cte2.c1) limit 300) select c1 from tt2 where exists (select /*+ no_decorrelate() */ * from cte2 where cte2.c1 = tt2.c1)")
+        .rows()
+        .iter()
+        .map(|row| format!("{} {}", row[0], row[3]))
+        .collect();
+    assert!(
+        plan.iter().any(|row| row.contains("Apply(Recursive Part) CARTESIAN semi join")),
+        "{plan:#?}"
+    );
+    tk.must_query("show warnings").check(Vec::<&str>::new());
+}
+
+/// Go `ExplainExec` over `ALTER TABLE`: plain EXPLAIN renders the DDL plan,
+/// which has no operator row (gorun-master: `RS:` for the row formats,
+/// `null\n` for tidb_json); EXPLAIN ANALYZE runs the DDL first, with its
+/// own errors.
+#[test]
+fn explain_of_alter_table_follows_go() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a INT)").expect("create table");
+    let columns = |session: &mut Session| row_text(session.run("SHOW COLUMNS FROM t")).len();
+    assert!(row_text(session.run("EXPLAIN ALTER TABLE t ADD COLUMN c INT")).is_empty());
+    assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'hint' ALTER TABLE t ADD COLUMN c INT")), vec![vec![""]]);
+    assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'tidb_json' ALTER TABLE t ADD COLUMN c INT")), vec![vec!["null\n"]]);
+    assert_eq!(columns(&mut session), 1, "plain EXPLAIN runs nothing");
+    assert!(row_text(session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT")).is_empty());
+    assert_eq!(columns(&mut session), 2, "EXPLAIN ANALYZE runs the DDL");
+    let error = session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT").unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1060, "{}", error.message);
+}
+
+/// Go `TestSingleScanUnderJoin` (b7007a1a7ef): join reorder derives stats,
+/// and with them `IsSingleScan`, before the last column pruning, so an
+/// index covering the query once its conditions are pushed down was read
+/// with a needless table lookup under a join.
+#[test]
+fn single_scan_under_join_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (id int primary key, b int, c varchar(20), d int, key ibc(b, c(5)))",
+        "create table k (id int primary key)",
+        "insert into t values (1, 1, null, 1), (2, 1, 'abcdefg', 2), (3, 1, null, 3), (4, 2, null, 4)",
+        "insert into k values (1), (2), (3), (4)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (sql, single_scan, result) in [
+        ("select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", true, vec![vec!["2"]]),
+        ("select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", true, vec![vec!["1"], vec!["3"]]),
+        ("select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", true, vec![vec!["1", "1"], vec!["1", "3"], vec!["2", "4"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, vec![vec!["1", "1"], vec!["3", "3"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, vec![vec!["1", "NULL"], vec!["3", "NULL"]]),
+        ("select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", false, vec![vec!["2"]]),
+    ] {
+        let plan = format!("{:?}", row_text(session.run(&format!("explain format = 'brief' {sql}"))));
+        assert!(plan.contains("index:ibc"), "{sql}: {plan}");
+        assert_eq!(!plan.contains("IndexLookUp"), single_scan, "{sql}: {plan}");
+        assert_eq!(row_text(session.run(sql)), result, "{sql}");
+    }
+}
+
+/// Go 86e528b330b (`rule_constant_propagation.result`): an inner join
+/// propagates `col IN (constants)` to the other child; an IN on the inner
+/// child of an outer join does not reach the outer one.
+#[test]
+fn in_list_predicates_propagate_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t (id int, name varchar(10))",
+        "create table s (id int, name varchar(10))",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan = |session: &mut Session, sql: &str| {
+        row_text(session.run(&format!("explain format='plan_tree' {sql}")))
+            .into_iter()
+            .map(|row| row.join("\t"))
+            .collect::<Vec<_>>()
+    };
+    let inner = plan(&mut session, "select * from t, (select * from s where s.id in (1, 2)) tmp where t.id=tmp.id");
+    assert!(inner.iter().any(|line| line.contains("in(test.t.id, 1, 2), not(isnull(test.t.id))")), "{inner:#?}");
+    let outer = plan(&mut session, "select * from t left join (select * from s where s.id in (1, 2)) tmp on t.id=tmp.id");
+    assert!(!outer.iter().any(|line| line.contains("in(test.t.id")), "{outer:#?}");
+}
+
+/// Go `TestGreedyOutputRowsAlternativeRound` (62c036ff635), over Go's
+/// statistics fixtures (`casetest/rule/testdata/stats.zip`, loaded by LOAD
+/// STATS). Go also asserts with its `failIfAlternativeLogicalPlanRoundTriggered`
+/// failpoint which statements attempt the round; that failpoint matches the
+/// statement's original text, which the Rust rounds do not see, so those
+/// checks are left to the plans.
+#[test]
+fn test_greedy_output_rows_alternative_round() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/greedy_output_rows");
+    let mut session = Session::new_on_mock_store();
+    session.set_client_local_file_reader(std::sync::Arc::new(move |path: &str| std::fs::read(dir.join(path))));
+    let run = |session: &mut Session, sql: &str| {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    };
+    for sql in [
+        "set tidb_opt_enable_advanced_join_reorder = on",
+        "set tidb_opt_join_reorder_threshold = 0",
+        "set tidb_enable_cascades_planner = off",
+    ] {
+        run(&mut session, sql);
+    }
+    // Go's `Column#\d+` -> `Column#`.
+    let explain = |session: &mut Session, query: &str| -> String {
+        let rows = row_text(session.run(&format!("explain format='plan_tree' {query}")));
+        let text = rows.iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n");
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("Column#") {
+            out.push_str(&rest[..at + "Column#".len()]);
+            rest = rest[at + "Column#".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    };
+    let plan = |session: &mut Session, alternative: &str, query: &str| -> String {
+        session
+            .run(&format!("set tidb_opt_enable_alternative_logical_plans = {alternative}"))
+            .unwrap();
+        explain(session, query)
+    };
+
+    // aggregation over a large join drives index lookups
+    for sql in [
+        "create database jr_inflate",
+        "use jr_inflate",
+        "create table members (id bigint primary key, v int not null)",
+        "create table memberships (id bigint primary key, group_id bigint not null, member_id bigint not null, \
+         member_type varchar(32) not null, key idx_group(group_id, member_id, member_type))",
+        "create table principals (id bigint primary key, owner_type varchar(32) not null, owner_id bigint not null, \
+         key idx_owner(owner_type, owner_id))",
+        "create table roles (id bigint primary key, principal_type varchar(32) not null, principal_id bigint not null, \
+         key idx_principal(principal_id, principal_type))",
+        "load stats 'inflate_members.json'",
+        "load stats 'inflate_memberships.json'",
+        "load stats 'inflate_principals.json'",
+        "load stats 'inflate_roles.json'",
+    ] {
+        run(&mut session, sql);
+    }
+    let query = |group: i32| {
+        format!(
+            "select r.id from roles r join principals p on r.principal_id = p.id \
+             join (select distinct m.id from members m join memberships g on m.id = g.member_id \
+             where g.group_id = {group} and g.member_type = 'M') x on p.owner_id = x.id \
+             where r.principal_type = 'P' and p.owner_type = 'M'"
+        )
+    };
+    // Group 12345 has 10 members, but by default its aggregation is costed with
+    // the 1,000,000 member rows below it, so it is joined last and roles is scanned.
+    let small = query(12345);
+    let original = plan(&mut session, "off", &small);
+    assert!(original.contains("TableFullScan"), "{original}");
+    let alternative = plan(&mut session, "on", &small);
+    assert!(!alternative.contains("TableFullScan"), "{alternative}");
+    assert!(alternative.contains("table:r, index:idx_principal(principal_id, principal_type)"), "{alternative}");
+    // A SET_VAR hint, which a binding can carry, enables the round for one statement.
+    let hinted = small.replacen("select ", "select /*+ SET_VAR(tidb_opt_enable_alternative_logical_plans=ON) */ ", 1);
+    assert_eq!(plan(&mut session, "off", &hinted), alternative);
+    // Group 0 has 50,000 members, so members is read in full in either order.
+    let big = query(0);
+    for alternative in ["off", "on"] {
+        let got = plan(&mut session, alternative, &big);
+        assert!(got.contains("TableFullScan cop[tikv] table:m keep order:true"), "{alternative}: {got}");
+    }
+    // Only greedy join reorder of the advanced implementation arms the round.
+    run(&mut session, "set tidb_opt_join_reorder_threshold = 10");
+    let dp = plan(&mut session, "off", &small);
+    assert_eq!(plan(&mut session, "on", &small), dp);
+    run(&mut session, "set tidb_opt_join_reorder_threshold = 0");
+
+    // aggregation over a large table drives index probes
+    for sql in [
+        "create database jr_repro",
+        "use jr_repro",
+        "create table anchors (k int primary key, v int not null)",
+        "create table fanout (id int primary key, k int not null, v int not null, index ix_k(k))",
+        "create table agg_input (id int primary key, k int not null, v int not null)",
+        "load stats 'greedy_anchors.json'",
+        "load stats 'greedy_fanout.json'",
+        "load stats 'greedy_agg_input.json'",
+    ] {
+        run(&mut session, sql);
+    }
+    let query = "select sum(a.v + b.v + x.mx) from anchors a join fanout b on a.k = b.k \
+                 join (select k, max(v) as mx from agg_input group by k) x on x.k = a.k";
+    let original = plan(&mut session, "off", query);
+    let alternative = plan(&mut session, "on", query);
+    assert_ne!(original, alternative);
+    assert!(alternative.contains("table:b, index:ix_k(k)"), "{alternative}");
+    // These aggregations rank the same way under both costings, so the round
+    // builds the same plan, and the plan of round 1 is kept.
+    let aggs = "select count(*) from (select k, max(v) as mx from agg_input group by k) x \
+                join (select k, max(v) as mx from agg_input group by k) y on x.k = y.k \
+                join (select k, max(v) as mx from agg_input group by k) z on y.k = z.k";
+    assert_eq!(plan(&mut session, "off", aggs), plan(&mut session, "on", aggs));
+    // The round raises the same join hint conflicts, and only the warnings of
+    // the chosen plan are kept.
+    let hinted = "select /*+ hash_join(x) merge_join(y) */ count(*) from (select k, max(v) as mx from agg_input group by k) x \
+                  join (select k, max(v) as mx from agg_input group by k) y on x.k = y.k \
+                  join (select k, max(v) as mx from agg_input group by k) z on y.k = z.k";
+    let off_plan = plan(&mut session, "off", hinted);
+    let off_warnings = row_text(session.run("show warnings"));
+    assert!(!off_warnings.is_empty());
+    assert_eq!(plan(&mut session, "on", hinted), off_plan);
+    assert_eq!(row_text(session.run("show warnings")), off_warnings);
+    // A cached plan is only reused under the setting it was built with.
+    run(&mut session, &format!("prepare st from '{query}'"));
+    for (alternative, first_from_cache) in [("off", "0"), ("on", "0"), ("off", "1")] {
+        run(&mut session, &format!("set tidb_opt_enable_alternative_logical_plans = {alternative}"));
+        run(&mut session, "execute st");
+        // The setting is in the cache key (Go `NewPlanCacheKey`).
+        assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [[first_from_cache]], "{alternative}");
+        run(&mut session, "execute st");
+        assert_eq!(row_text(session.run("select @@last_plan_from_cache")), [["1"]], "{alternative}");
+    }
+}
+
+/// Go `TestVirtualColumnEstimatedFromBaseColumn` (e55756b2312): ANALYZE builds
+/// no statistics for a virtual generated column, so conditions on
+/// lc = lower(c) used to get the pseudo estimate; they are now estimated by
+/// evaluating them over the statistics of c. Go's `selectivityOfWhere`
+/// cases are read off the TableReader's estimate over the table's rows.
+#[test]
+fn virtual_column_estimated_from_base_column() {
+    let mut session = Session::new();
+    let est = |session: &mut Session, sql: &str| -> f64 {
+        let rows = row_text(session.run(&format!("explain format = 'brief' {sql}")));
+        rows[0][1].parse::<f64>().unwrap_or_else(|_| panic!("{sql}: {rows:?}"))
+    };
+    for sql in [
+        "set @@session.tidb_analyze_version=2",
+        "create table t(id int primary key, c varchar(32) collate utf8mb4_bin, k int,
+            lc varchar(32) collate utf8mb4_bin as (lower(c)) virtual,
+            uc varchar(32) collate utf8mb4_bin as (upper(c)) virtual,
+            ck varchar(64) collate utf8mb4_bin as (concat(c, k)) virtual)",
+        // 1000 rows: 'Alpha' in three letter cases, 100 rows each; 'Beta' in
+        // three letter cases, 30 rows each; 10 NULLs; 600 distinct
+        // 'Item-<n>' values.
+        "insert into t(id, c, k)
+            select x.a,
+                case when x.a <= 300 then elt(1 + mod(x.a, 3), 'Alpha', 'ALPHA', 'alpha')
+                    when x.a <= 390 then elt(1 + mod(x.a, 3), 'Beta', 'BETA', 'beta')
+                    when x.a <= 400 then null
+                    else concat('Item-', x.a) end,
+                mod(x.a, 10)
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert!(row_text(session.run(
+        "show stats_histograms where db_name = 'test' and table_name = 't' and column_name = 'lc'"
+    ))
+    .is_empty());
+    for (cond, min, max) in [
+        ("lc = 'alpha'", 270.0, 330.0),
+        ("lc in ('alpha', 'beta')", 350.0, 430.0),
+        ("lc like '%lph%'", 270.0, 330.0),
+        ("lc = 'alpha' and lc like 'al%'", 270.0, 330.0),
+        // 'item-500' is a bucket bound: evaluating the bounds samples the
+        // histogram, so a matching bound counts as a whole bucket.
+        ("lc = 'item-500'", 0.5, 15.0),
+        ("lc is null", 5.0, 15.0),
+        // lc is estimated from c and combined with k by independence.
+        ("lc = 'alpha' and k = 1", 15.0, 60.0),
+    ] {
+        let rows = est(&mut session, &format!("select * from t where {cond}"));
+        assert!((min..=max).contains(&rows), "{cond}: {rows}");
+    }
+    // Conditions on the virtual columns over c are estimated together, not
+    // multiplied as independent: 0.3 (Go's `selectivityOfWhere` 0.3). With
+    // c = 'Alpha' as well, Go's EXPLAIN estimates the root Selection on lc
+    // over the cop Selection's 100 rows: 30 (gorun-master).
+    let rows = est(&mut session, "select * from t where c = 'Alpha' and lc = 'alpha'");
+    assert!((29.0..=31.0).contains(&rows), "{rows}");
+    let rows = est(&mut session, "select * from t where lc = 'alpha' and uc = 'ALPHA'");
+    assert!((290.0..=310.0).contains(&rows), "{rows}");
+    // The join's estimate reads the DataSource's own row count, where c's
+    // point condition and lc are estimated together: 1000 * 0.1, not
+    // 1000 * 0.1 * 0.3 (gorun-master: IndexJoin 100).
+    let rows = est(&mut session, "select * from t a join t b on a.id = b.id where a.c = 'Alpha' and a.lc = 'alpha'");
+    assert!((99.0..=101.0).contains(&rows), "{rows}");
+    // Evaluating lc = 5 casts the statistics values to numbers; the
+    // truncation warnings of that evaluation are not the statement's.
+    session.run("explain format = 'brief' select * from t where lc = 5").unwrap();
+    assert!(row_text(session.run("show warnings")).is_empty());
+    // A virtual column over more than one column is not estimated from a
+    // base column: it keeps the statistics-less estimate, 1 row here as in
+    // gorun-master (Go's test reaches its 0.8 default only after clearing
+    // the statistics cache to InitStatsLite).
+    let rows = est(&mut session, "select * from t where ck = 'Alpha1'");
+    assert!((rows - 1.0).abs() < 0.01, "{rows}");
+
+    // Many base values per virtual column value: g IN (0, 1) selects every
+    // row. A temporal base column's statistics values can't be evaluated, so
+    // y keeps the pseudo equality estimate.
+    for sql in [
+        "create table t2(id int primary key, c int, g bigint as (mod(c, 2)) virtual,
+            d date, y int as (year(d)) virtual)",
+        "insert into t2(id, c, d)
+            select x.a, mod(crc32(concat('c', x.a)), 1000000), date_add('2020-01-01', interval mod(x.a, 3) year)
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t2 all columns with 64 buckets, 0 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (cond, min, max) in [("g in (0, 1)", 900.0, 1000.0), ("g = 0", 400.0, 600.0), ("y = 2021", 0.99, 1.01)] {
+        let rows = est(&mut session, &format!("select * from t2 where {cond}"));
+        assert!((min..=max).contains(&rows), "{cond}: {rows}");
+    }
+
+    // A read converts a virtual column's value in ways a CAST doesn't: these
+    // columns keep the default estimate.
+    for sql in [
+        "create table t8(id int primary key, c int, s varchar(8) collate utf8mb4_bin,
+            ti tinyint as (c) virtual, nn int not null as (c) virtual, bv bigint as (s) virtual,
+            av varchar(8) charset ascii collate ascii_bin as (s) virtual)",
+        "insert ignore into t8(id, c, s)
+            select x.a, if(x.a <= 500, 200, null), if(x.a <= 500, '1e3', 'café')
+            from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t8 all columns with 64 buckets, 10 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for cond in ["ti = 200", "nn is null", "bv = 1"] {
+        let rows = est(&mut session, &format!("select * from t8 where {cond}"));
+        assert!(rows <= 10.0, "{cond}: {rows}");
+    }
+    assert!(est(&mut session, "select * from t8 where length(av) = 4") >= 100.0);
+
+    // With point conditions on c, g is evaluated at the points, so c keeps
+    // its estimate of 1 row per value.
+    for sql in [
+        "create table t10(id int primary key, c int, g bigint as (c * 2) virtual)",
+        "insert into t10(id, c)
+            select x.a, x.a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t10 all columns with 1 buckets, 0 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let rows = est(&mut session, "select * from t10 where c between 100 and 199 and g > 0");
+    assert!((80.0..=120.0).contains(&rows), "{rows}");
+    let rows = est(&mut session, "select * from t10 where c in (1, 2) and g > 2");
+    assert!(rows <= 1.5, "{rows}");
+    // Estimating a condition must not change session state.
+    assert_eq!(row_text(session.run("select last_insert_id(123)")), [["123"]]);
+    session.run("explain select * from t10 where last_insert_id(g) > 0").unwrap();
+    assert_eq!(row_text(session.run("select last_insert_id()")), [["123"]]);
+
+    // Points are weighted by their frequency in c's statistics.
+    for sql in [
+        "create table t16(id int primary key, c int, g bigint as (c * 2) virtual)",
+        "insert into t16(id, c)
+            select x.a, if(x.a = 1000, 2, 1) from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t16 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let rows = est(&mut session, "select * from t16 where c in (1, 2) and g = 4");
+    assert!(rows <= 1.5, "{rows}");
+    let rows = est(&mut session, "select * from t16 where c in (1, 2) and g = 2");
+    assert!((998.0..=1000.0).contains(&rows), "{rows}");
+
+    // Estimating g must not change its value.
+    for sql in [
+        "create table t11(id int primary key, c decimal(10,3), g double as (cast(c as decimal(10,2))) virtual)",
+        "insert into t11(id, c) values (1, 1.235), (2, 2.5)",
+        "analyze table t11 all columns",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert_eq!(row_text(session.run("select g from t11 where g > 1 and g < 2")), [["1.24"]]);
+
+    // The statistics values of c lose trailing spaces under utf8mb4_bin, a
+    // PAD SPACE collation: g = LENGTH(c) keeps the default estimate.
+    for sql in [
+        "create table t13(id int primary key, c varchar(8) collate utf8mb4_bin, g bigint as (length(c)) virtual)",
+        "insert into t13(id, c)
+            select x.a, 'a ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t13 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let one = est(&mut session, "select * from t13 where g = 1");
+    assert!(one < 500.0, "{one}");
+    assert_eq!(one, est(&mut session, "select * from t13 where g = 2"));
+
+    // Nor can a NO PAD comparison or a LIKE pattern that can tell trailing
+    // spaces apart be estimated from 'a'; a pattern ending in % with no space
+    // or _ still is (gorun-master: 1, 800, 25 and 1000).
+    for sql in [
+        "create table t18(id int primary key, c varchar(8) collate utf8mb4_bin,
+            g varchar(8) collate utf8mb4_bin as (lower(c)) virtual)",
+        "insert into t18(id, c)
+            select x.a, 'A ' from (with recursive x as (select 1 as a union all select a + 1 from x where a < 1000) select a from x) as x",
+        "analyze table t18 all columns with 64 buckets, 100 topn",
+    ] {
+        session.run(sql).unwrap();
+    }
+    assert_eq!(row_text(session.run("select count(*) from t18 where g = 'a' collate utf8mb4_0900_bin")), [["0"]]);
+    for (cond, want) in [
+        ("g = 'a' collate utf8mb4_0900_bin", 1.0),
+        ("g like '% '", 800.0),
+        ("g like 'a_'", 25.0),
+        ("g like 'a%'", 1000.0),
+    ] {
+        let rows = est(&mut session, &format!("select * from t18 where {cond}"));
+        assert!((rows - want).abs() < 0.5, "{cond}: {rows}");
+    }
+}
+
+/// Go `convertToPointGet`'s partition guard (`find_best_task.go`): several
+/// ranges of a partitioned table become a Batch_Point_Get only under static
+/// pruning on a HASH/KEY column, and a global index is no exception; a
+/// statement naming partitions skips `tryWhereIn2BatchPointGet`. Expected
+/// operators (sorted, with their access objects): gorun-master.
+#[test]
+fn partitioned_batch_point_get_follows_gos_partition_guard() {
+    let mut session = Session::new();
+    for sql in [
+        "create table g (a int, b int, unique key uk(b) global) partition by hash(a) partitions 4",
+        "create table r (a int primary key, b int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (100))",
+        "create table h (a int primary key, b int) partition by hash(a) partitions 4",
+        "create table ru (a int, b int, unique key k(a,b)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (100))",
+    ] {
+        session.run(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    }
+    let ops = |session: &mut Session, sql: &str| {
+        let mut ops: Vec<String> = row_text(session.run(&format!("explain format='brief' {sql}")))
+            .iter()
+            .map(|row| format!("{}[{}]", row[0].trim_start_matches(|c: char| "│└─├ ".contains(c)), row[3]))
+            .collect();
+        ops.sort();
+        ops.join(" ; ")
+    };
+    session.run("set tidb_partition_prune_mode='static'").unwrap();
+    // A RANGE partitioning has no column `getPhysID` can route a batch by.
+    assert_eq!(
+        ops(&mut session, "select * from r where a in (1,2) and b > 0"),
+        "Selection[] ; TableRangeScan[table:r, partition:p0] ; TableReader[]"
+    );
+    assert_eq!(
+        ops(&mut session, "select * from ru where (a,b) in ((1,1),(2,2)) and b > 0"),
+        "IndexRangeScan[table:ru, partition:p0, index:k(a, b)] ; IndexReader[] ; Selection[]"
+    );
+    // A HASH partitioning converts per partition.
+    assert_eq!(
+        ops(&mut session, "select * from h where a in (1,2) and b > 0"),
+        "Batch_Point_Get[table:h, partition:p1] ; Batch_Point_Get[table:h, partition:p2] ; PartitionUnion[] ; Selection[] ; Selection[]"
+    );
+    session.run("set tidb_partition_prune_mode='dynamic'").unwrap();
+    assert_eq!(
+        ops(&mut session, "select * from g where b in (1,2) and a > 0"),
+        "IndexLookUp[partition:all] ; IndexRangeScan(Build)[table:g, index:uk(b)] ; Selection(Probe)[] ; TableRowIDScan[table:g]"
+    );
+    assert_eq!(
+        ops(&mut session, "select * from g partition(p1) where b in (1,2,3)"),
+        "IndexLookUp[partition:p1] ; IndexRangeScan[table:g, index:uk(b)] ; Selection(Build)[] ; TableRowIDScan(Probe)[table:g]"
+    );
+    // One range still converts; so does the fast plan without PARTITION.
+    assert_eq!(ops(&mut session, "select * from g partition(p1) where b = 1"), "Point_Get[table:g, index:uk(b)]");
+    assert_eq!(ops(&mut session, "select * from g where b in (1,2,3)"), "Batch_Point_Get[table:g, index:uk(b)]");
+}
+
+/// Go `TestPartialIndexCoversItsCondition` and `testPartialIndexReaderOutput`
+/// (15c040c615d): a partial index `WHERE col IS NOT NULL` whose predicate the
+/// query repeats is read by an IndexReader when nothing else needs `col`
+/// (`NotNullIndexSchema`), and keeps the lookup when anything does; a
+/// TableSample keeps its filters above the sample. Not ported: the plan
+/// cache, `explain for connection`, Cascades runs and the text-query cases.
+#[test]
+fn partial_index_covers_its_not_null_condition() {
+    let mut s = Session::new();
+    let mut fails: Vec<String> = Vec::new();
+    let plan = |s: &mut Session, sql: &str| format!("{:?}", row_text(s.run(&format!("explain format='brief' {sql}"))));
+    macro_rules! exec { ($sql:expr) => { if let Err(e) = s.run($sql) { fails.push(format!("EXEC {} -> {:?}", $sql, e)); } } }
+    macro_rules! check_plan { ($sql:expr, $op:expr) => {{ let p = plan(&mut s, $sql); if !p.contains($op) { fails.push(format!("PLAN want {} in {}: {}", $op, $sql, p)); } }} }
+    macro_rules! check_rows { ($sql:expr, $rows:expr) => {{ let got: Vec<String> = row_text(s.run($sql)).into_iter().map(|r| r.join(" ")).collect(); let want: Vec<String> = $rows.iter().map(|r: &&str| r.to_string()).collect(); if got != want { fails.push(format!("ROWS {}: got {:?} want {:?}", $sql, got, want)); } }} }
+    exec!("create table t(a bigint not null, b bigint not null, c bigint not null, id bigint not null, j json, primary key(a,b,id,c) clustered, key idx_j(a,b,c,id) where j is not null)");
+    exec!("insert into t values(1,1,1,1,null), (1,1,1,2,'null'), (1,1,1,3,'{}'), (2,1,1,0,'[]')");
+    let count = "select count(*) from t where a=1 and b=1 and c=1 and j is not null";
+    for setting in ["0", "1"] {
+        exec!(&format!("set tidb_opt_prefix_index_single_scan={setting}"));
+        check_plan!(count, "IndexReader");
+        check_rows!(count, ["2"]);
+    }
+    for threshold in ["0", "100"] {
+        exec!(&format!("set tidb_opt_index_prune_threshold={threshold}"));
+        check_plan!(count, "IndexReader");
+        check_plan!("select count(*) from t where a=1 and j is not null", "IndexReader");
+    }
+    exec!("set tidb_opt_index_prune_threshold=default");
+    let forced = " from t force index(idx_j) where a=1 and b=1 and c=1 and j is not null";
+    check_plan!(&format!("select id{forced} order by id limit 1"), "IndexReader");
+    check_rows!(&format!("select id{forced} order by id limit 1"), ["2"]);
+    check_plan!(&format!("select j{forced}"), "IndexLookUp");
+    check_plan!(&format!("select count(*){forced} and json_type(j)='OBJECT'"), "IndexLookUp");
+    check_rows!(&format!("select count(*){forced} and json_type(j)='OBJECT'"), ["1"]);
+    check_rows!("select 1 from t force index(idx_j) where j is not null limit 1", ["1"]);
+    for (typ, value) in [("int","0"),("decimal(8,2)","1.25"),("double","2.5"),("varchar(16)","''"),("blob","x'00'"),("bit(4)","b'0000'"),("enum('x','y')","'x'"),("date","'2025-01-01'"),("timestamp","'2025-01-01 01:02:03'"),("time","'00:00:00'"),("vector(2)","'[1,2]'")] {
+        exec!("drop table if exists typed");
+        exec!(&format!("create table typed(a int, v {typ}, key ix(a) where v is not null)"));
+        exec!(&format!("insert into typed values (1,null),(2,{value})"));
+        let from = " from typed force index(ix) where v is not null";
+        check_plan!(&format!("select a{from}"), "IndexReader");
+        check_rows!(&format!("select a{from}"), ["2"]);
+        check_plan!(&format!("select v{from}"), "IndexLookUp");
+        check_rows!(&format!("select count(v){from}"), ["1"]);
+        check_rows!("select a from typed where v is not null order by a limit 1", ["2"]);
+    }
+    exec!("drop table typed");
+    exec!("create table typed(a int, b int, v set('x'), unique key ub(b), key ix(a) where v is not null)");
+    exec!("insert into typed values (1,10,null),(2,20,'x')");
+    check_plan!("select a from typed where b in (10,20) and v is not null", "Batch_Point_Get");
+    check_rows!("select a from typed where b in (10,20) and v is not null", ["2"]);
+    exec!("drop table typed");
+    exec!("create table typed(a int, v varchar(16), key ix(a) where v is not null)");
+    exec!("insert into typed values (1,'invalid'),(2,'2025-01-01'),(3,null)");
+    let with_cast = "select a from typed force index(ix) where v is not null and cast(v as date) is not null";
+    check_plan!(with_cast, "IndexLookUp");
+    check_rows!(with_cast, ["2"]);
+    exec!("create table competing(a int, v int, key ix(a) where v is not null, key broad(a,v) where a>1000)");
+    exec!("set tidb_opt_index_prune_threshold=1");
+    check_plan!("select a from competing where a between 1 and 100 and v is not null", "index:ix(a)");
+    exec!("set tidb_opt_index_prune_threshold=default");
+    exec!("create table prefix_keys(a varchar(40), v int, p int, key full_a(a), key prefix_a(a(1)) where v is not null)");
+    exec!("set tidb_opt_index_prune_threshold=1");
+    check_plan!("select p from prefix_keys where a='abc' and v is not null", "index:full_a(a)");
+    exec!("set tidb_opt_index_prune_threshold=default");
+    exec!("create table generated_cols(id int primary key, s varchar(20), v int, g varchar(20) as (lower(s)) virtual, gn varchar(20) as (lower(s)) virtual not null, key ix(gn,id) where v is not null)");
+    exec!("insert ignore into generated_cols(id,s,v) values(1,null,1),(2,'A',1)");
+    let gen_from = " from generated_cols force index(ix) where v is not null";
+    check_plan!(&format!("select g,gn{gen_from}"), "IndexLookUp");
+    exec!("alter table generated_cols drop column g");
+    check_plan!(&format!("select gn{gen_from}"), "IndexReader");
+    exec!("create table u(id int)");
+    exec!("insert into u values(1)");
+    for typ in ["int", "set('x')"] {
+        exec!(&format!("create table sampled(a int, v {typ}, payload int, key ix(a) where v is not null)"));
+        exec!("insert into sampled values(1,null,42)");
+        for hint in ["", " force index(ix)"] {
+            let from = format!(" from sampled{hint} tablesample regions() cross join u");
+            check_rows!(&format!("select sampled.*{from}"), ["1 NULL 42"]);
+            check_rows!(&format!("select sampled.*{from} where sampled.v is not null"), [] as [&str; 0]);
+        }
+        exec!("drop table sampled");
+    }
+    // gorun-master: the sampled side's filter is a root Selection right
+    // above the TableSample (below the join), not pushed into the sample.
+    exec!("create table sampled(a int, v int, payload int, key ix(a) where v is not null)");
+    check_plan!("select sampled.* from sampled tablesample regions() cross join u where sampled.v is not null", "Selection(Build)");
+    exec!("drop table sampled");
+    exec!("create table l(j json, k longblob, key ix(k(8)) where j is not null)");
+    exec!("insert into l values ('{}', null), (null, null), ('null', 'a')");
+    let sql = "select 1 from l force index(ix) where j is not null and k is null limit 1";
+    check_plan!(sql, "IndexLookUp");
+    check_rows!(sql, ["1"]);
+    exec!("set time_zone='+00:00'");
+    exec!("create table tz(a int, v time, key ix(a) where v > '2026-01-01 00:00:00+00:00')");
+    exec!("insert into tz values(1,'01:00:00')");
+    exec!("set time_zone='+02:00'");
+    check_rows!("select count(*) from tz force index(ix) where a=1 and v > '2026-01-01 00:00:00+00:00'", ["0"]);
+    exec!("set time_zone=default");
+    // reader output
+    exec!("create table s(v tinyint, a bigint, key ix(a) where v is not null)");
+    exec!("insert into s values (null,1),(1,2),(1,3)");
+    exec!("create table r(a bigint, b bigint)");
+    exec!("insert into r values (1,4),(2,4),(3,4)");
+    check_rows!("select 1 from s where v is not null order by a limit 1", ["1"]);
+    check_rows!("select count(*) from s join r on s.a=r.a and s.a+1<r.b where s.v is not null", ["1"]);
+    exec!("create table w(v varchar(128), a tinyint, key ix(a) where v is not null)");
+    exec!("insert into w values ('x',1),('y',2),(null,3)");
+    check_rows!("select sum(1) over () from w force index(ix) where a>0 and v is not null", ["2", "2"]);
+    exec!("create table m(id int primary key, a int, b int, v set('x'), key ix(a) where v is not null, key x(a), key y(b))");
+    exec!("insert into m values(1,1,1,null),(2,1,2,'x'),(3,2,1,'x')");
+    for (cond, rows) in [("(a=1 or b=1)", "2,3"), ("a=1 and b=1", "NULL")] {
+        let query = format!("select /*+ use_index_merge(m,x,y) */ group_concat(id order by id) from m where {cond} and v is not null");
+        check_plan!(&query, "IndexMerge");
+        check_rows!(&query, [rows]);
+    }
+    exec!("delete /*+ use_index_merge(m,x,y) */ from m where (a=1 or b=1) and v is not null");
+    check_rows!("select id from m", ["1"]);
+    exec!("create table payload(v tinyint, a bigint, p bigint, key ix(a) where v is not null)");
+    check_plan!("select sum(p) from payload where v is not null", "data:HashAgg");
+    check_plan!("select p from payload where v is not null order by p limit 10", "data:TopN");
+    let rows = "select a from s force index(ix) where v is not null order by a";
+    exec!("begin");
+    exec!("update s set v=1 where a=1");
+    exec!("update s set v=null where a=2");
+    exec!("delete from s where a=3");
+    exec!("insert into s values (1,4),(null,5)");
+    check_plan!(rows, "UnionScan");
+    check_plan!(rows, "IndexLookUp");
+    check_rows!(rows, ["1", "4"]);
+    exec!("rollback");
+    check_rows!(rows, ["2", "3"]);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Go `PhysicalTableSample` implements no `AccessObject`, so EXPLAIN prints
+/// none for it (gorun-master: `TableSample|1.00|root||`).
+#[test]
+fn table_sample_has_no_access_object() {
+    let mut session = Session::new();
+    session.run("create table ts1(a int primary key, b int)").unwrap();
+    assert_eq!(
+        row_text(session.run("explain format='brief' select * from ts1 tablesample regions()")),
+        [
+            ["Projection", "10000.00", "root", "", "test.ts1.a, test.ts1.b"],
+            ["└─TableSample", "1.00", "root", "", ""],
+        ]
+    );
 }

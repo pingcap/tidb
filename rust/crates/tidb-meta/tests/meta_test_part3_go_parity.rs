@@ -170,7 +170,11 @@ fn boot_table_version_writes_only_the_next_gen_key() {
         meta.next_gen_boot_table_version().unwrap(),
         NextGenBootTableVersion::BASE
     );
-    assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW.0, 3);
+    // Go master `meta.go`: storage-class transition is 3, materialized view
+    // 4, its refresh-source table 5.
+    assert_eq!(NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0, 3);
+    assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW.0, 4);
+    assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0, 5);
     // Make sure we use the correct key.
     assert_eq!(meta.ddl_table_version().unwrap(), DdlTableVersion::INIT);
 }

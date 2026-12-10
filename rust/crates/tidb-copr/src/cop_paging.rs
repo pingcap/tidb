@@ -191,6 +191,17 @@ impl From<ResponseChannelError> for CopPagingError {
     }
 }
 
+/// A task's response slots. A zero source capacity denotes the non-ordered
+/// shared response path. This task-local seam still needs one rendezvous
+/// slot so a synchronous producer can hand the response to its consumer, and
+/// one more per batched child, whose data comes back with this task's
+/// response (Go sends both into the shared channel).
+fn response_capacity(task: &RegionTaskEnvelope) -> usize {
+    task.response_channel_capacity
+        .max(1)
+        .saturating_add(task.batch_task_list.len())
+}
+
 /// One task's adaptive paging and response-publication state.
 pub struct CopPagingState {
     ranges: KeyRanges,
@@ -294,15 +305,7 @@ impl CopPagingState {
             generation,
             ema,
             responses: ResponseChannel::new(),
-            // A zero source capacity denotes the non-ordered shared response
-            // path. This task-local seam still needs one rendezvous slot so a
-            // synchronous producer can hand the response to its consumer, and
-            // one more per batched child, whose data comes back with this
-            // task's response (Go sends both into the shared channel).
-            response_capacity: task
-                .response_channel_capacity
-                .max(1)
-                .saturating_add(task.batch_task_list.len()),
+            response_capacity: response_capacity(task),
             queued_responses: 0,
             batched_children: Vec::new(),
             mem_tracker,
@@ -310,12 +313,15 @@ impl CopPagingState {
         }
     }
 
+    /// Continues this task's channel with the refreshed `task` a region
+    /// retry built, whose batched children may differ from the failed one's.
     pub(super) fn replace_ranges_for_region_retry(
         &mut self,
-        ranges: KeyRanges,
+        task: &RegionTaskEnvelope,
         paging_size: u64,
     ) {
-        self.ranges = ranges;
+        self.ranges = task.ranges.clone();
+        self.response_capacity = response_capacity(task);
         self.paging_size = paging_size;
         self.complete = false;
     }

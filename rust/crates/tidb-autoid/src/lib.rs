@@ -62,6 +62,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Go `SystemSchemaIDFlag`: the highest id bit marks a memory (system)
+/// schema or table.
+pub const SYSTEM_SCHEMA_ID_FLAG: i64 = 1 << 62;
+
+/// Go `IsMemSchemaID`.
+#[must_use]
+pub const fn is_mem_schema_id(schema_id: i64) -> bool {
+    schema_id & SYSTEM_SCHEMA_ID_FLAG != 0
+}
+
 /// Go `autoid.GetStep()`'s `defaultStep`: how many ids an allocator reserves
 /// from a shared store at once.
 ///

@@ -21,7 +21,6 @@ use tidb_jemalloc as _;
 
 pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
-pub mod ruv2;
 pub mod table_access;
 pub mod index_usage_reporter;
 pub mod predicate_pushdown;
@@ -122,6 +121,14 @@ pub trait Executor: Send {
     /// is not an aggregation and does not forward reports `false`.
     fn agg_tree_input_empty(&self) -> bool {
         self.transparent_child_ref().is_some_and(|child| child.agg_tree_input_empty())
+    }
+
+    /// Go `Executor.FoundRows`: a completed query total, or `None` to use
+    /// returned-row counting. The result set asks only after a successful
+    /// EOF. Go's `BaseExecutorV2` answers `(0, false)`; a wrapper with no Go
+    /// executor of its own answers as the executor it wraps.
+    fn found_rows(&self) -> Option<u64> {
+        self.transparent_child_ref().and_then(|child| child.found_rows())
     }
 
     /// Go `Executor.Detach` with `executor.Detach`'s walk of its children:

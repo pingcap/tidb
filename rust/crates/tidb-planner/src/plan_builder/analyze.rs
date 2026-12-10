@@ -41,6 +41,8 @@ pub enum AnalyzeOptionType {
     NumSamples,
     /// Go `AnalyzeOptSampleRate`: the bits of an `f64`.
     SampleRate,
+    /// Go `AnalyzeOptNDVRate` (f40ad1d845c): the bits of an `f64`.
+    NdvRate,
 }
 
 impl AnalyzeOptionType {
@@ -54,16 +56,18 @@ impl AnalyzeOptionType {
             Self::CmSketchWidth => "CMSKETCH WIDTH",
             Self::NumSamples => "SAMPLES",
             Self::SampleRate => "SAMPLERATE",
+            Self::NdvRate => "NDVRATE",
         }
     }
 
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::NumBuckets,
         Self::NumTopN,
         Self::CmSketchDepth,
         Self::CmSketchWidth,
         Self::NumSamples,
         Self::SampleRate,
+        Self::NdvRate,
     ];
 }
 
@@ -194,6 +198,9 @@ pub struct AnalyzeIndexTask {
 /// Go `Analyze`.
 #[derive(Clone, Debug, Default)]
 pub struct Analyze {
+    /// Go `Plan.ID()`, from `Analyze{}.Init`'s `NewBasePlan`: the root the
+    /// statement's analyze requests record their statistics under.
+    pub id: i32,
     /// Go `ColTasks`.
     pub col_tasks: Vec<AnalyzeColumnsTask>,
     /// Go `IdxTasks`.
@@ -224,6 +231,8 @@ pub struct AnalyzePlanVars {
     pub default_num_buckets: u64,
     /// Go `vardef.AnalyzeDefaultNumTopN`: the session's keyspace's.
     pub default_num_topn: u64,
+    /// Go `vardef.AnalyzeSampledNDVThreshold`: the session's keyspace's.
+    pub analyze_sampled_ndv_threshold: i64,
 }
 
 impl Default for AnalyzePlanVars {
@@ -237,6 +246,8 @@ impl Default for AnalyzePlanVars {
             analyze_column_options: tidb_vardef::tidb_vars::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
             default_num_buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(std::sync::atomic::Ordering::SeqCst),
             default_num_topn: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst),
+            analyze_sampled_ndv_threshold: tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD
+                .load(std::sync::atomic::Ordering::SeqCst),
         }
     }
 }
@@ -252,7 +263,7 @@ fn analyze_option_limit(opt: AnalyzeOptionType) -> u64 {
         AnalyzeOptionType::NumBuckets | AnalyzeOptionType::NumTopN => MAX_ANALYZE_NUM_BUCKETS_TOPN,
         AnalyzeOptionType::CmSketchWidth | AnalyzeOptionType::CmSketchDepth => CMSKETCH_SIZE_LIMIT,
         AnalyzeOptionType::NumSamples => 5_000_000,
-        AnalyzeOptionType::SampleRate => 1f64.to_bits(),
+        AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => 1f64.to_bits(),
     }
 }
 
@@ -274,6 +285,7 @@ pub fn analyze_option_default_with(vars: &AnalyzePlanVars) -> AnalyzeOpts {
         (AnalyzeOptionType::CmSketchDepth, 5),
         (AnalyzeOptionType::NumSamples, 0),
         (AnalyzeOptionType::SampleRate, (-1f64).to_bits()),
+        (AnalyzeOptionType::NdvRate, (-1f64).to_bits()),
     ])
 }
 
@@ -282,10 +294,9 @@ fn errorf(message: String) -> PlanError {
 }
 
 /// Go `handleAnalyzeOptions`: validates the options the statement names.
-/// NDVRATE has no `analyzeOptionLimit`, so its limit is 0.
 fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpts, PlanError> {
     let mut opt_map = AnalyzeOpts::new();
-    let (mut sample_num, mut sample_rate) = (0_u64, 0.0_f64);
+    let (mut sample_num, mut sample_rate, mut ndv_rate) = (0_u64, 0.0_f64, 0.0_f64);
     // Go `datumValue.GetUint64()` of the literal; a decimal literal reads as
     // its integer part's bits, which the limits then refuse.
     let uint64 = |value: &str| value.parse::<u64>().unwrap_or(0);
@@ -297,11 +308,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
             tidb_ast::AnalyzeOptionKind::CmSketchWidth => AnalyzeOptionType::CmSketchWidth,
             tidb_ast::AnalyzeOptionKind::Samples => AnalyzeOptionType::NumSamples,
             tidb_ast::AnalyzeOptionKind::SampleRate => AnalyzeOptionType::SampleRate,
-            tidb_ast::AnalyzeOptionKind::NdvRate => {
-                return Err(errorf(
-                    "Value of analyze option NDVRATE should be positive and not larger than 0".to_owned(),
-                ));
-            }
+            tidb_ast::AnalyzeOptionKind::NdvRate => AnalyzeOptionType::NdvRate,
         };
         match opt_type {
             AnalyzeOptionType::NumTopN => {
@@ -315,7 +322,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
                 }
                 opt_map.insert(opt_type, v);
             }
-            AnalyzeOptionType::SampleRate => {
+            AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => {
                 let f_val = opt.value.parse::<f64>().map_err(|error| errorf(error.to_string()))?;
                 let limit = f64::from_bits(analyze_option_limit(opt_type));
                 if f_val <= 0.0 || f_val > limit {
@@ -324,7 +331,11 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
                         opt_type.as_str()
                     )));
                 }
-                sample_rate = f_val;
+                if opt_type == AnalyzeOptionType::SampleRate {
+                    sample_rate = f_val;
+                } else {
+                    ndv_rate = f_val;
+                }
                 opt_map.insert(opt_type, f_val.to_bits());
             }
             _ => {
@@ -348,6 +359,15 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
             "You can only either set the value of the sample num or set the value of the sample rate. Don't set both of them"
                 .to_owned(),
         ));
+    }
+    // TiKV draws the TopN and histogram rows from the rows selected for NDV.
+    if ndv_rate > 0.0 && ndv_rate < sample_rate {
+        let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+        return Err(errorf(format!(
+            "{} NDVRATE must not be smaller than {} SAMPLERATE, because TopN and histograms sample only the rows selected for NDV",
+            g(ndv_rate),
+            g(sample_rate)
+        )));
     }
     Ok(opt_map)
 }
@@ -527,6 +547,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Require INSERT and SELECT privilege for tables.
         self.require_insert_and_select_priv(analyze.tables.iter());
         let opts = handle_analyze_options(&analyze.options)?;
+        if let Some(bits) = opts.get(&AnalyzeOptionType::NdvRate) {
+            if f64::from_bits(*bits) < 1.0 && vars.analyze_sampled_ndv_threshold == 0 {
+                return Err(errorf(format!(
+                    "sampled NDV is disabled because {} is 0",
+                    tidb_vardef::tidb_vars::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD
+                )));
+            }
+        }
         let filled_opts = fill_analyze_options_with(&opts, &vars);
         let mut tables = Vec::with_capacity(analyze.tables.len());
         for path in &analyze.tables {
@@ -575,7 +603,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         version: i64,
         vars: &AnalyzePlanVars,
     ) -> Result<Analyze, PlanError> {
-        let mut p = Analyze { opts, ..Analyze::default() };
+        // Go `Analyze{Opts: opts}.Init(b.ctx, b.getSelectOffset())`.
+        let mut p = Analyze { id: self.plan_ids.alloc(), opts, ..Analyze::default() };
         let use_persisted_options = vars.persist_analyze_options;
         // Construct tasks for each table.
         for tbl in tables {
@@ -960,7 +989,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let table = tbl.table_info.read().clone();
         cols.data = BTreeSet::new();
         let col_list = match self.session_ctx {
-            Some(session) => session.get_predicate_columns(table.id)?,
+            Some(session) => session.get_predicate_columns(&table)?,
             None => Vec::new(),
         };
         if col_list.is_empty() {
@@ -1234,7 +1263,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Ok((analyze_options, ColumnChoice::Default, Vec::new()));
         };
         let rows = session.exec_restricted_sql(
-            "select sample_num,sample_rate,buckets,topn,column_choice,column_ids from mysql.analyze_options where table_id = %?",
+            "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?",
             &[tidb_sqlescape::SqlArg::Signed(physical_id)],
         )?;
         let Some(row) = rows.first() else {
@@ -1259,6 +1288,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let topn = int64(3);
         if topn >= 0 {
             analyze_options.insert(AnalyzeOptionType::NumTopN, topn as u64);
+        }
+        if let Some(tidb_datatype::Datum::Real(ndv_rate)) = row.get(6) {
+            if *ndv_rate > 0.0 {
+                analyze_options.insert(AnalyzeOptionType::NdvRate, ndv_rate.to_bits());
+            }
         }
         let col_type: &[u8] = match row.get(4) {
             Some(tidb_datatype::Datum::Enum(value, _)) => value.name().as_bytes(),

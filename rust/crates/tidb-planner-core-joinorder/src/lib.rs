@@ -361,15 +361,15 @@ pub struct ConflictDetector {
 
 /// Go `joinorder.CheckConnectionResult`.
 #[derive(Clone, Debug)]
-pub struct CheckConnectionResult {
-    node1: Node,
-    node2: Node,
-    applied_inner_edges: Vec<Edge>,
-    applied_non_inner_edge: Option<Edge>,
+pub struct CheckConnectionResult<'a> {
+    node1: &'a Node,
+    node2: &'a Node,
+    applied_inner_edges: Vec<usize>,
+    applied_non_inner_edge: Option<usize>,
     has_equal_condition: bool,
 }
 
-impl CheckConnectionResult {
+impl CheckConnectionResult<'_> {
     /// Go `Connected`.
     #[must_use]
     pub fn connected(&self) -> bool {
@@ -422,6 +422,7 @@ impl ConflictDetector {
         &mut self,
         group: &JoinGroup,
         context: &RuleContext<'_>,
+        cost_leaf: fn(&LogicalPlan) -> Result<f64, PlanError>,
     ) -> Result<Vec<Node>, PlanError> {
         self.all_inner_join = group.all_inner_join;
         self.group_vertexes.clear();
@@ -440,7 +441,7 @@ impl ConflictDetector {
             );
             result?;
             let vertex = Rc::new(vertex);
-            let cumulative_cost = cumulative_cost_by_children(&vertex)?;
+            let cumulative_cost = cost_leaf(&vertex)?;
             validate_cumulative_cost(cumulative_cost)?;
             vertex_map.insert(
                 vertex.id(),
@@ -746,13 +747,14 @@ impl ConflictDetector {
     fn make_join(
         &self,
         context: &RuleContext<'_>,
-        mut check_result: CheckConnectionResult,
+        check_result: &CheckConnectionResult<'_>,
         vertex_hints: &BTreeMap<i32, JoinMethodHint>,
     ) -> Result<Node, PlanError> {
-        let mut existing_non_inner = if check_result.applied_non_inner_edge.is_some() {
+        let mut existing_non_inner = if let Some(slot) = check_result.applied_non_inner_edge {
             Some(make_non_inner_join(
                 context,
-                &mut check_result,
+                check_result,
+                &self.non_inner_edges[slot],
                 vertex_hints,
             )?)
         } else {
@@ -761,7 +763,8 @@ impl ConflictDetector {
         let plan = if !check_result.applied_inner_edges.is_empty() {
             make_inner_join(
                 context,
-                &mut check_result,
+                check_result,
+                &self.inner_edges,
                 existing_non_inner.take(),
                 vertex_hints,
             )?
@@ -785,10 +788,10 @@ impl ConflictDetector {
             check_result
                 .applied_inner_edges
                 .iter()
-                .map(|edge| edge.index),
+                .map(|&slot| self.inner_edges[slot].index),
         );
-        if let Some(edge) = &check_result.applied_non_inner_edge {
-            used_edges.insert(edge.index);
+        if let Some(slot) = check_result.applied_non_inner_edge {
+            used_edges.insert(self.non_inner_edges[slot].index);
         }
         Ok(Node {
             bit_set: check_result
@@ -802,30 +805,30 @@ impl ConflictDetector {
     }
 
     /// Go `CheckConnection`.
-    pub fn check_connection(
+    pub fn check_connection<'a>(
         &self,
-        node1: &Node,
-        node2: &Node,
-    ) -> Result<CheckConnectionResult, PlanError> {
+        node1: &'a Node,
+        node2: &'a Node,
+    ) -> Result<CheckConnectionResult<'a>, PlanError> {
         let mut result = CheckConnectionResult {
-            node1: node1.clone(),
-            node2: node2.clone(),
+            node1,
+            node2,
             applied_inner_edges: Vec::new(),
             applied_non_inner_edge: None,
             has_equal_condition: false,
         };
-        for edge in &self.inner_edges {
+        for (slot, edge) in self.inner_edges.iter().enumerate() {
             if node1.used_edges.contains(&edge.index) || node2.used_edges.contains(&edge.index) {
                 continue;
             }
             if edge.inner_applicable(node1, node2) {
                 result.has_equal_condition |= !edge.equal_conditions.is_empty();
-                result.applied_inner_edges.push(edge.clone());
+                result.applied_inner_edges.push(slot);
             }
         }
 
         let mut swap_nodes = false;
-        for edge in &self.non_inner_edges {
+        for (slot, edge) in self.non_inner_edges.iter().enumerate() {
             if node1.used_edges.contains(&edge.index) || node2.used_edges.contains(&edge.index) {
                 continue;
             }
@@ -843,7 +846,7 @@ impl ConflictDetector {
                     ));
                 }
                 result.has_equal_condition |= !edge.equal_conditions.is_empty();
-                result.applied_non_inner_edge = Some(edge.clone());
+                result.applied_non_inner_edge = Some(slot);
                 swap_nodes = reverse;
             }
         }
@@ -855,13 +858,13 @@ impl ConflictDetector {
 
     /// Go `TryCreateCartesianCheckResult`.
     #[must_use]
-    pub fn try_create_cartesian_check_result(
+    pub fn try_create_cartesian_check_result<'a>(
         &mut self,
-        left: &Node,
-        right: &Node,
-    ) -> Option<CheckConnectionResult> {
+        left: &'a Node,
+        right: &'a Node,
+    ) -> Option<CheckConnectionResult<'a>> {
         self.all_inner_join.then(|| {
-            let cartesian_edge = self.make_edge(
+            let _ = self.make_edge(
                 tidb_planner_core_base::LogicalJoinType::Inner,
                 &[],
                 left.bit_set.copy(),
@@ -869,10 +872,11 @@ impl ConflictDetector {
                 &[],
                 &[],
             );
+            let slot = self.inner_edges.len() - 1;
             CheckConnectionResult {
-                node1: left.clone(),
-                node2: right.clone(),
-                applied_inner_edges: vec![cartesian_edge],
+                node1: left,
+                node2: right,
+                applied_inner_edges: vec![slot],
                 applied_non_inner_edge: None,
                 has_equal_condition: false,
             }
@@ -1036,22 +1040,16 @@ pub fn new_cartesian_join(
 
 fn make_non_inner_join(
     context: &RuleContext<'_>,
-    check_result: &mut CheckConnectionResult,
+    check_result: &CheckConnectionResult<'_>,
+    edge: &Edge,
     vertex_hints: &BTreeMap<i32, JoinMethodHint>,
 ) -> Result<LogicalJoin, PlanError> {
-    let edge = check_result
-        .applied_non_inner_edge
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| PlanError::internal("missing non-inner edge"))?;
     let (left, right, equal_conditions) = align_equal_conditions(
         context,
-        node_plan(&check_result.node1)?,
-        node_plan(&check_result.node2)?,
+        node_plan(check_result.node1)?,
+        node_plan(check_result.node2)?,
         &edge.equal_conditions,
     )?;
-    check_result.node1.plan = Some(Rc::new(left.clone()));
-    check_result.node2.plan = Some(Rc::new(right.clone()));
     let mut join = new_cartesian_join(context, edge.join_type, left, right)?;
     set_new_join_with_hint(context, &mut join, vertex_hints);
     let join_schema = join
@@ -1079,7 +1077,7 @@ fn make_non_inner_join(
         .schema()
         .cloned()
         .unwrap_or_default();
-    for condition in edge.non_equal_conditions {
+    for condition in edge.non_equal_conditions.iter().cloned() {
         let condition = align_not_null_with_schema(condition, &join_schema);
         if is_mutable_effects_expr(&condition) {
             join.other_conditions.push(condition);
@@ -1098,7 +1096,8 @@ fn make_non_inner_join(
 
 fn make_inner_join(
     context: &RuleContext<'_>,
-    check_result: &mut CheckConnectionResult,
+    check_result: &CheckConnectionResult<'_>,
+    inner_edges: &[Edge],
     existing_join: Option<LogicalJoin>,
     vertex_hints: &BTreeMap<i32, JoinMethodHint>,
 ) -> Result<LogicalPlan, PlanError> {
@@ -1106,7 +1105,8 @@ fn make_inner_join(
         let conditions = check_result
             .applied_inner_edges
             .iter()
-            .flat_map(|edge| {
+            .flat_map(|&slot| {
+                let edge = &inner_edges[slot];
                 edge.equal_conditions
                     .iter()
                     .cloned()
@@ -1125,11 +1125,12 @@ fn make_inner_join(
         return Ok(LogicalPlan::Selection(selection));
     }
 
-    let mut left = node_plan(&check_result.node1)?;
-    let mut right = node_plan(&check_result.node2)?;
+    let mut left = node_plan(check_result.node1)?;
+    let mut right = node_plan(check_result.node2)?;
     let mut equal_conditions = Vec::new();
     let mut other_conditions = Vec::new();
-    for edge in &check_result.applied_inner_edges {
+    for &slot in &check_result.applied_inner_edges {
+        let edge = &inner_edges[slot];
         let (new_left, new_right, aligned) =
             align_equal_conditions(context, left, right, &edge.equal_conditions)?;
         left = new_left;
@@ -1137,12 +1138,10 @@ fn make_inner_join(
         equal_conditions.extend(aligned);
         other_conditions.extend(edge.non_equal_conditions.iter().cloned());
     }
-    check_result.node1.plan = Some(Rc::new(left.clone()));
-    check_result.node2.plan = Some(Rc::new(right.clone()));
     let join_type = check_result
         .applied_inner_edges
         .first()
-        .map(|edge| edge.join_type)
+        .map(|&slot| inner_edges[slot].join_type)
         .ok_or_else(|| PlanError::internal("missing inner edge"))?;
     let mut join = new_cartesian_join(context, join_type, left, right)?;
     set_new_join_with_hint(context, &mut join, vertex_hints);
@@ -1389,10 +1388,19 @@ fn validate_cumulative_cost(cost: f64) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// Go `cumulativeCostByChildren`: the plan's row count plus its children's
-/// cumulative costs.
-pub fn cumulative_cost_by_children(plan: &LogicalPlan) -> Result<f64, PlanError> {
-    let mut cost = plan
+/// Go `LegacyLeafCost`: sums the estimated row counts of a leaf's whole
+/// subtree.
+pub fn legacy_leaf_cost(plan: &LogicalPlan) -> Result<f64, PlanError> {
+    let mut cost = output_rows_leaf_cost(plan)?;
+    for child in plan.children() {
+        cost += legacy_leaf_cost(child)?;
+    }
+    Ok(cost)
+}
+
+/// Go `outputRowsLeafCost`: a leaf's estimated output rows alone.
+fn output_rows_leaf_cost(plan: &LogicalPlan) -> Result<f64, PlanError> {
+    Ok(plan
         .stats_info()
         .ok_or_else(|| {
             PlanError::internal(format!(
@@ -1400,11 +1408,43 @@ pub fn cumulative_cost_by_children(plan: &LogicalPlan) -> Result<f64, PlanError>
                 plan.id()
             ))
         })?
-        .row_count();
-    for child in plan.children() {
-        cost += cumulative_cost_by_children(child)?;
+        .row_count())
+}
+
+/// Go `armGreedyOutputRowsRound` (62c036ff635): makes the greedy-output-rows
+/// alternative round eligible when a group of at least three inputs has an
+/// input costed above its output rows, as `LegacyLeafCost` also counts the
+/// rows below it. Otherwise both costings rank the inputs the same way and
+/// build the same order, and with only two inputs the physical optimizer
+/// already tries both sides of the join.
+fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Result<(), PlanError> {
+    if nodes.len() < 3 {
+        return Ok(());
     }
-    Ok(cost)
+    for node in nodes {
+        let plan = node.plan.as_deref().expect("a join group input has its plan");
+        if node.cumulative_cost > output_rows_leaf_cost(plan)? {
+            tidb_variable::relevant_opt::record_relevant_opt_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            );
+            if context.eval_context.enable_alternative_logical_plans() {
+                if let Some(signals) = context.eval_context.alternative_logical_plan_signals() {
+                    signals.mark_greedy_output_rows();
+                }
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Whether this build is the greedy-output-rows round's (Go
+/// `StmtCtx.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundActive`).
+fn greedy_output_rows_active(context: &RuleContext<'_>) -> bool {
+    context.eval_context.alternative_logical_plan_signals().is_some_and(|signals| {
+        signals.greedy_output_rows.load(std::sync::atomic::Ordering::Acquire)
+            == tidb_exprctx::context::AlternativeRoundState::ACTIVE
+    })
 }
 
 fn apply_cartesian_factor(cost: f64, cartesian_factor: f64) -> Result<f64, PlanError> {
@@ -1429,7 +1469,7 @@ fn check_connection_and_make_join(
     right: &Node,
     vertex_hints: &BTreeMap<i32, JoinMethodHint>,
     allow_no_equal_condition: bool,
-) -> Result<Option<(CheckConnectionResult, Node)>, PlanError> {
+) -> Result<Option<(bool, Node)>, PlanError> {
     let mut result = detector.check_connection(left, right)?;
     if !result.connected() {
         if !allow_no_equal_condition {
@@ -1440,8 +1480,9 @@ fn check_connection_and_make_join(
         };
         result = cartesian;
     }
-    let node = detector.make_join(context, result.clone(), vertex_hints)?;
-    Ok(Some((result, node)))
+    let no_eq_edge = result.no_eq_edge();
+    let node = detector.make_join(context, &result, vertex_hints)?;
+    Ok(Some((no_eq_edge, node)))
 }
 
 fn collect_used_edges(nodes: &[Node]) -> BTreeSet<u64> {
@@ -1466,7 +1507,7 @@ fn greedy_connect_join_nodes(
             let current = nodes[current_index].clone();
             let mut best: Option<(usize, Node)> = None;
             for candidate_index in current_index + 1..nodes.len() {
-                let Some((connection, mut candidate)) = check_connection_and_make_join(
+                let Some((no_eq_edge, mut candidate)) = check_connection_and_make_join(
                     context,
                     detector,
                     &current,
@@ -1477,7 +1518,7 @@ fn greedy_connect_join_nodes(
                 else {
                     continue;
                 };
-                if connection.no_eq_edge() {
+                if no_eq_edge {
                     if !allow_no_equal_condition {
                         continue;
                     }
@@ -1521,7 +1562,7 @@ fn make_join_with_detector(
                 PlanError::internal("failed to construct bushy tree: no valid join edge found")
             })?;
     }
-    detector.make_join(context, connection, vertex_hints)
+    detector.make_join(context, &connection, vertex_hints)
 }
 
 fn make_bushy_tree(
@@ -1702,6 +1743,10 @@ fn optimize_greedy(
     group: &JoinGroup,
 ) -> Result<Option<Node>, PlanError> {
     let (hinted, remaining) = build_join_by_leading_hint(context, detector, &nodes, group)?;
+    // A LEADING hint that leaves at most one other input fixes the order.
+    if !greedy_output_rows_active(context) && (hinted.is_none() || remaining.len() >= 2) {
+        arm_greedy_output_rows_round(context, &nodes)?;
+    }
     if remaining.is_empty() {
         return Ok(hinted);
     }
@@ -1836,30 +1881,33 @@ fn optimize_dp(
         while left > 0 {
             let right = subset ^ left;
             if left <= right {
-                if let (Some(left_plan), Some(right_plan)) = (
-                    best_plans[left as usize].clone(),
-                    best_plans[right as usize].clone(),
+                let joined = if let (Some(left_plan), Some(right_plan)) = (
+                    best_plans[left as usize].as_ref(),
+                    best_plans[right as usize].as_ref(),
                 ) {
-                    if let Some((connection, mut candidate)) = check_connection_and_make_join(
+                    check_connection_and_make_join(
                         context,
                         detector,
-                        &left_plan,
-                        &right_plan,
+                        left_plan,
+                        right_plan,
                         &group.vertex_hints,
                         true,
-                    )? {
-                        if connection.no_eq_edge() {
-                            candidate.cumulative_cost = apply_cartesian_factor(
-                                candidate.cumulative_cost,
-                                context.cartesian_join_order_threshold,
-                            )?;
-                        }
-                        if best_plans[subset as usize]
-                            .as_ref()
-                            .is_none_or(|best| candidate.cumulative_cost < best.cumulative_cost)
-                        {
-                            best_plans[subset as usize] = Some(candidate);
-                        }
+                    )?
+                } else {
+                    None
+                };
+                if let Some((no_eq_edge, mut candidate)) = joined {
+                    if no_eq_edge {
+                        candidate.cumulative_cost = apply_cartesian_factor(
+                            candidate.cumulative_cost,
+                            context.cartesian_join_order_threshold,
+                        )?;
+                    }
+                    if best_plans[subset as usize]
+                        .as_ref()
+                        .is_none_or(|best| candidate.cumulative_cost < best.cumulative_cost)
+                    {
+                        best_plans[subset as usize] = Some(candidate);
                     }
                 }
             }
@@ -1919,10 +1967,17 @@ fn optimize_join_group(
         .ok_or_else(|| PlanError::internal("join group root has no schema"))?;
     let original_names = group.root.output_names().to_vec();
     let mut detector = ConflictDetector::default();
-    let nodes = detector.build(group, context)?;
-    let reordered_node = if i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX)
-        > context.join_reorder_threshold
-    {
+    let greedy = i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX) > context.join_reorder_threshold;
+    // Go `joinOrderGreedy.optimize` costs its inputs by output rows alone in
+    // the greedy-output-rows round; `joinOrderDP.optimize` always by
+    // `LegacyLeafCost`.
+    let cost_leaf = if greedy && greedy_output_rows_active(context) {
+        output_rows_leaf_cost
+    } else {
+        legacy_leaf_cost
+    };
+    let nodes = detector.build(group, context, cost_leaf)?;
+    let reordered_node = if greedy {
         optimize_greedy(context, &mut detector, nodes, group)?
     } else {
         optimize_dp(context, &mut detector, nodes, group)?
@@ -2622,7 +2677,6 @@ mod tests {
             advanced_join_hint: true,
             hint_warning_sink: None,
             used_stats_recorder: None,
-            ruv2_metrics: None,
             derive_stats_sink: None,
             mpp_enforced: false,
             cte_optimizer: None,
@@ -2841,9 +2895,13 @@ mod tests {
             non_inner_edges: vec![outer],
             ..ConflictDetector::default()
         };
-        let result = detector.check_connection(&node(&[1]), &node(&[0])).unwrap();
+        let n1 = node(&[1]);
+        let n0 = node(&[0]);
+        let result = detector.check_connection(&n1, &n0).unwrap();
         assert!(result.connected());
         assert!(result.no_eq_edge());
+        assert!(std::ptr::eq(result.node1, &n0));
+        assert!(std::ptr::eq(result.node2, &n1));
         assert!(result.node1.bit_set.has(0));
         assert!(result.node2.bit_set.has(1));
     }
@@ -2871,11 +2929,15 @@ mod tests {
             all_inner_join: true,
             ..ConflictDetector::default()
         };
+        let n0 = node(&[0]);
+        let n1 = node(&[1]);
         let cartesian = detector
-            .try_create_cartesian_check_result(&node(&[0]), &node(&[1]))
+            .try_create_cartesian_check_result(&n0, &n1)
             .unwrap();
         assert!(cartesian.connected());
         assert!(cartesian.no_eq_edge());
+        assert!(std::ptr::eq(cartesian.node1, &n0));
+        assert!(std::ptr::eq(cartesian.node2, &n1));
         assert!(!detector.has_remaining_edges(&BTreeSet::new()));
 
         let mut detector = ConflictDetector {
@@ -2883,7 +2945,7 @@ mod tests {
             ..ConflictDetector::default()
         };
         assert!(detector
-            .try_create_cartesian_check_result(&node(&[0]), &node(&[1]))
+            .try_create_cartesian_check_result(&n0, &n1)
             .is_none());
     }
 
@@ -2973,7 +3035,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut detector = ConflictDetector::default();
-        let nodes = detector.build(&group, &context).unwrap();
+        let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
         assert_eq!(nodes.len(), 4);
         let dp = optimize_dp(&context, &mut detector, nodes, &group)
             .unwrap()
@@ -3043,7 +3105,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut detector = ConflictDetector::default();
-        let nodes = detector.build(&group, &context).unwrap();
+        let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(detector.inner_edges.len(), 1);
         assert_eq!(detector.non_inner_edges.len(), 0);
@@ -3056,7 +3118,7 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut greedy_detector = ConflictDetector::default();
-        let greedy_nodes = greedy_detector.build(&group, &context).unwrap();
+        let greedy_nodes = greedy_detector.build(&group, &context, legacy_leaf_cost).unwrap();
         let greedy = optimize_greedy(&context, &mut greedy_detector, greedy_nodes, &group)
             .unwrap()
             .unwrap();
@@ -3064,7 +3126,7 @@ mod tests {
         assert_eq!(greedy.used_edges.len(), 1);
 
         let mut dp_detector = ConflictDetector::default();
-        let dp_nodes = dp_detector.build(&group, &context).unwrap();
+        let dp_nodes = dp_detector.build(&group, &context, legacy_leaf_cost).unwrap();
         let dp = optimize_dp(&context, &mut dp_detector, dp_nodes, &group)
             .unwrap()
             .unwrap();
@@ -3073,5 +3135,198 @@ mod tests {
 
         let optimized = optimize(&context, root.as_ref().clone()).unwrap();
         assert!(matches!(optimized, LogicalPlan::Join(_)));
+    }
+
+    fn build_chain_or_star_group(n: usize, star: bool) -> (JoinGroup, LogicalPlan) {
+        use tidb_planner_core_base::LogicalJoinType;
+        let allocator = PlanIdAllocator::new();
+        // Deterministic skewed row counts across tables.
+        let rows_for = |i: usize| -> f64 {
+            match i % 4 {
+                0 => 1_000_000.0 / ((i + 1) as f64),
+                1 => 25.0 * ((i + 1) as f64),
+                2 => 50_000.0 / ((i + 1) as f64),
+                _ => 500.0 * ((i + 1) as f64),
+            }
+        };
+        let mut leaves = Vec::with_capacity(n);
+        for i in 0..n {
+            leaves.push(data_source_plan(&allocator, (i + 1) as i64, rows_for(i)));
+        }
+        let eq_join =
+            |left: &LogicalPlan, right: &LogicalPlan, lcol: i64, rcol: i64| -> LogicalPlan {
+                let mut join_base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
+                join_base.set_children(vec![left.clone(), right.clone()]);
+                let mut schema_cols = left.schema().map(|s| s.columns.clone()).unwrap_or_default();
+                schema_cols.extend(
+                    right
+                        .schema()
+                        .map(|s| s.columns.clone())
+                        .unwrap_or_default(),
+                );
+                join_base.base.set_schema(Some(Schema::new(schema_cols)));
+                let Expression::ScalarFunction(equality) = call(
+                    "eq",
+                    vec![
+                        Expression::Column(column(lcol)),
+                        Expression::Column(column(rcol)),
+                    ],
+                ) else {
+                    unreachable!()
+                };
+                let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
+                join.equal_conditions.push(equality);
+                LogicalPlan::Join(join)
+            };
+        let mut root = leaves[0].clone();
+        for i in 1..n {
+            let lcol = if star { 1 } else { i as i64 };
+            let rcol = (i + 1) as i64;
+            root = eq_join(&root, &leaves[i], lcol, rcol);
+        }
+        let group = JoinGroup {
+            root: Rc::new(root.clone()),
+            vertexes: leaves.into_iter().map(Rc::new).collect(),
+            leading_hints: Vec::new(),
+            has_user_leading_hint: false,
+            vertex_hints: BTreeMap::new(),
+            all_inner_join: true,
+            selection_conditions: BTreeMap::new(),
+        };
+        (group, root)
+    }
+
+    fn collect_plan_signature(plan: &LogicalPlan, out: &mut Vec<(i32, String, Option<i64>)>) {
+        let tid = match plan {
+            LogicalPlan::DataSource(ds) => Some(ds.table_id()),
+            _ => None,
+        };
+        out.push((plan.id(), plan.tp().to_owned(), tid));
+        for child in plan.children() {
+            collect_plan_signature(child, out);
+        }
+    }
+
+    #[test]
+    fn chain_and_star_join_search_preserves_plan_ids_costs_and_leaf_order() {
+        let cases: &[(&str, usize, bool, bool, &[i64], &[i32])] = &[
+            (
+                "chain_4_greedy",
+                4,
+                false,
+                false,
+                &[2, 3, 4, 1],
+                &[5, 3, 1, 2, 3, 4, 1],
+            ),
+            (
+                "star_4_greedy",
+                4,
+                true,
+                false,
+                &[2, 1, 4, 3],
+                &[4, 2, 1, 2, 1, 4, 3],
+            ),
+            (
+                "chain_4_dp",
+                4,
+                false,
+                true,
+                &[1, 2, 3, 4],
+                &[19, 4, 1, 1, 2, 3, 4],
+            ),
+            (
+                "star_4_dp",
+                4,
+                true,
+                true,
+                &[1, 2, 3, 4],
+                &[19, 4, 1, 1, 2, 3, 4],
+            ),
+            (
+                "chain_8_greedy",
+                8,
+                false,
+                false,
+                &[2, 3, 4, 5, 6, 7, 8, 1],
+                &[13, 11, 9, 7, 5, 3, 1, 2, 3, 4, 5, 6, 7, 8, 1],
+            ),
+            (
+                "star_8_greedy",
+                8,
+                true,
+                false,
+                &[2, 1, 6, 4, 8, 7, 3, 5],
+                &[22, 20, 17, 13, 8, 2, 1, 2, 1, 6, 4, 8, 7, 3, 5],
+            ),
+        ];
+        for &(name, n, star, use_dp, expected_leaves, expected_ids) in cases {
+            let (group, _) = build_chain_or_star_group(n, star);
+            let allocator = PlanIdAllocator::new();
+            let context = test_context(&allocator);
+            let mut detector = ConflictDetector::default();
+            let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
+            let res = if use_dp {
+                optimize_dp(&context, &mut detector, nodes, &group)
+                    .unwrap()
+                    .unwrap()
+            } else {
+                optimize_greedy(&context, &mut detector, nodes, &group)
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut sig = Vec::new();
+            collect_plan_signature(res.plan.as_deref().unwrap(), &mut sig);
+            let leaves: Vec<i64> = sig.iter().filter_map(|(_, _, t)| *t).collect();
+            let ids: Vec<i32> = sig.iter().map(|(id, _, _)| *id).collect();
+            assert_eq!(leaves, expected_leaves, "{name} leaf order");
+            assert_eq!(ids, expected_ids, "{name} plan IDs");
+        }
+    }
+
+    #[test]
+    #[ignore = "joinorder micro-benchmark harness"]
+    fn bench_chain_and_star_join_search() {
+        let cases: &[(&str, usize, bool, bool, usize)] = &[
+            ("chain_4_greedy", 4, false, false, 200),
+            ("star_4_greedy", 4, true, false, 200),
+            ("chain_4_dp", 4, false, true, 200),
+            ("star_4_dp", 4, true, true, 200),
+            ("chain_8_greedy", 8, false, false, 100),
+            ("star_8_greedy", 8, true, false, 100),
+            ("chain_8_dp", 8, false, true, 15),
+            ("star_8_dp", 8, true, true, 15),
+            ("chain_12_greedy", 12, false, false, 30),
+            ("star_12_greedy", 12, true, false, 30),
+        ];
+        for &(name, n, star, use_dp, iters) in cases {
+            let (group, _) = build_chain_or_star_group(n, star);
+            let mut last_sig = Vec::new();
+            let mut last_cost = 0.0;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let allocator = PlanIdAllocator::new();
+                let context = test_context(&allocator);
+                let mut detector = ConflictDetector::default();
+                let nodes = detector.build(&group, &context, legacy_leaf_cost).unwrap();
+                let res = if use_dp {
+                    optimize_dp(&context, &mut detector, nodes, &group)
+                        .unwrap()
+                        .unwrap()
+                } else {
+                    optimize_greedy(&context, &mut detector, nodes, &group)
+                        .unwrap()
+                        .unwrap()
+                };
+                last_cost = res.cumulative_cost;
+                last_sig.clear();
+                collect_plan_signature(res.plan.as_deref().unwrap(), &mut last_sig);
+            }
+            let us_per_iter = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            let leaves: Vec<i64> = last_sig.iter().filter_map(|(_, _, t)| *t).collect();
+            let ids: Vec<i32> = last_sig.iter().map(|(id, _, _)| *id).collect();
+            println!(
+                "{name:18} us_per_iter={us_per_iter:9.2} cost={last_cost:14.2} leaves={leaves:?} ids={ids:?}"
+            );
+        }
     }
 }

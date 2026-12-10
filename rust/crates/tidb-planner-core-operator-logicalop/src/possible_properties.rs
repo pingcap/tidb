@@ -133,6 +133,24 @@ impl OwnedRewrite for Prepare {
                 self.mpp_allowed,
             ));
         }
+        // Go `preparePossibleProperties` (15c040c615d): only these
+        // consumers can use a narrower ordinary index reader; pass-through
+        // and positional consumers keep the full child schema.
+        if matches!(
+            node,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Aggregation(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::TopN(_)
+                | LogicalPlan::Limit(_)
+        ) {
+            let parent_schema = node.schema().cloned();
+            for child in node.base_mut().children_mut() {
+                if let LogicalPlan::DataSource(source) = child {
+                    source.partial_index_parent_schema.clone_from(&parent_schema);
+                }
+            }
+        }
         if let LogicalPlan::Selection(selection) = node {
             fixed.extend(equality_fixed_columns(&selection.conditions));
             fixed.sort_unstable();

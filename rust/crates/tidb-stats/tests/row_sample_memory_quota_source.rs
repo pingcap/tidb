@@ -129,6 +129,7 @@ fn source_destroy_releases_only_the_fm_sketch_slice() {
 #[test]
 fn source_row_sample_proto_restores_weights_bytes_and_memory_accounting() {
     let proto = RowSampleCollectorProto {
+        ndv_sample_count: None,
         samples: vec![
             RowSampleProto {
                 row: vec![vec![0], vec![1, 2]],
@@ -235,6 +236,7 @@ fn source_row_samples_to_proto_reads_json_and_vector_backing_bytes() {
 fn source_from_proto_accepts_independent_parallel_field_lengths_and_nil_fm() {
     let collector = RowSampleCollector::from_proto(
         &RowSampleCollectorProto {
+            ndv_sample_count: None,
             null_counts: vec![7],
             total_sizes: vec![],
             fm_sketches: vec![None, Some(FmSketchProto::default())],
@@ -254,6 +256,7 @@ fn source_from_proto_accepts_independent_parallel_field_lengths_and_nil_fm() {
 #[test]
 fn source_row_scan_int64_counters_wrap_at_boundaries() {
     let proto = RowSampleCollectorProto {
+        ndv_sample_count: None,
         samples: Vec::new(),
         null_counts: vec![0, i64::MAX],
         count: i64::MAX,
@@ -299,6 +302,7 @@ fn source_row_scan_int64_counters_wrap_at_boundaries() {
 #[test]
 fn source_destination_policy_controls_cross_policy_merge() {
     let source_proto = RowSampleCollectorProto {
+        ndv_sample_count: None,
         samples: vec![RowSampleProto {
             row: vec![vec![9]],
             weight: 9,
@@ -331,6 +335,7 @@ fn source_destination_policy_controls_cross_policy_merge() {
 
     let source = RowSampleCollector::from_proto(
         &RowSampleCollectorProto {
+            ndv_sample_count: None,
             samples: vec![
                 RowSampleProto {
                     row: vec![vec![1]],
@@ -357,6 +362,7 @@ fn reservoir_merge_fills_before_rejecting_ties() {
     let restore = |rows: &[(u8, i64)]| {
         RowSampleCollector::from_owned_proto(
             RowSampleCollectorProto {
+                ndv_sample_count: None,
                 samples: rows
                     .iter()
                     .map(|&(value, weight)| RowSampleProto {
@@ -429,6 +435,7 @@ fn full_reservoir_materializes_only_admitted_proto_rows() {
 
     let policy = SamplePolicy::Reservoir { max_sample_size: 1 };
     let initial = RowSampleCollectorProto {
+        ndv_sample_count: None,
         samples: vec![RowSampleProto {
             row: vec![vec![5]],
             weight: 5,
@@ -436,6 +443,7 @@ fn full_reservoir_materializes_only_admitted_proto_rows() {
         ..Default::default()
     };
     let incoming = RowSampleCollectorProto {
+        ndv_sample_count: None,
         count: 3,
         samples: vec![
             RowSampleProto {
@@ -464,6 +472,7 @@ fn full_reservoir_materializes_only_admitted_proto_rows() {
 
     let conversions = std::cell::Cell::new(0);
     let lazy = RowSampleCollectorProto {
+        ndv_sample_count: None,
         count: incoming.count,
         null_counts: incoming.null_counts,
         total_sizes: incoming.total_sizes,
@@ -499,6 +508,7 @@ fn source_merge_updates_base_collector_mem_size_by_destination_policy() {
     let make = |weight, payload: usize, policy| {
         RowSampleCollector::from_proto(
             &RowSampleCollectorProto {
+                ndv_sample_count: None,
                 samples: vec![RowSampleProto {
                     row: vec![vec![1; payload]],
                     weight,
@@ -627,4 +637,24 @@ fn source_max_fm_sketch_size_is_applied_to_every_slot() {
         2,
     );
     assert_eq!(collector.fm_sketch_max_sizes(), [Some(2), Some(2), Some(2)]);
+}
+
+/// Go `SubTestSampledNDV`: only a response that carries a sample count was
+/// sampled, even if it sampled no row (c765e5bb969).
+#[test]
+fn source_from_proto_samples_only_with_a_sample_count() {
+    for sampled in [false, true] {
+        let collector = RowSampleCollector::from_proto(
+            &RowSampleCollectorProto {
+                ndv_sample_count: sampled.then_some(0),
+                null_counts: vec![0],
+                total_sizes: vec![0],
+                fm_sketches: vec![Some(FmSketchProto::default())],
+                ..RowSampleCollectorProto::default()
+            },
+            SamplePolicy::Bernoulli { sample_rate: 1.0 },
+            &tracker(),
+        );
+        assert_eq!(collector.fm_sketches()[0].as_ref().unwrap().sampled(), sampled);
+    }
 }

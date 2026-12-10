@@ -88,13 +88,18 @@ pub(crate) fn create_cross_ks_session_over(
             loaded.schema_ts(),
             loaded.skipped_tables().to_vec(),
         ),
-        commit_hooks: Box::new(move |session, schema_version| {
-            Box::new(NodeCommitHooks {
-                bindings: Arc::default(),
-                schema_validator: Some(validator.clone()),
-                schema_version,
-                catalog: session.shared_catalog(),
-            })
+        commit_hooks: Box::new({
+            let schema_pins = target.schema_pins.clone();
+            move |session, schema_version| {
+                Box::new(NodeCommitHooks {
+                    bindings: Arc::default(),
+                    schema_validator: Some(validator.clone()),
+                    schema_version,
+                    catalog: session.shared_catalog(),
+                    schema_pins: Arc::clone(&schema_pins),
+                    connection_id,
+                })
+            }
         }),
         buffer,
         connection_id,

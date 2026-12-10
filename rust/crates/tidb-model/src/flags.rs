@@ -42,3 +42,6 @@ pub const FLAG_IN_SET_OPR_STMT: u64 = 1 << 9;
 pub const FLAG_IN_LOAD_DATA_STMT: u64 = 1 << 10;
 /// This request is a restricted (internal) SQL, e.g. auto-analyze.
 pub const FLAG_IN_RESTRICTED_SQL: u64 = 1 << 11;
+/// Short-circuit expression evaluation in TiKV (Go master
+/// `FlagEnableTiKVShortCircuitExpression`, bb80c86a127).
+pub const FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: u64 = 1 << 12;

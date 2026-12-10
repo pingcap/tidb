@@ -480,24 +480,24 @@ impl StatementLifecycle<'_> {
         }
     }
 
-    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)`: whether the
-    /// transaction's provider asks the connection to retry a statement that
-    /// failed with `code` before any row reached the client.
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
+    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`: whether the
+    /// transaction's provider asks the connection to retry the failed
+    /// statement, or the classification's own error.
+    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
         let in_txn = self.session.in_transaction();
         let transactions = std::sync::Arc::clone(self.txn.transactions());
         let Some(provider) = self.txn.provider_mut() else {
-            return false;
+            return Ok(false);
         };
         let mut cx = SessionTxnContext { session: self.session, transactions: &transactions, in_txn, locking_read: false };
-        matches!(
+        Ok(matches!(
             provider.on_stmt_error_for_next_action(
                 &mut cx,
                 tidb_sessiontxn::StmtErrorHandlePoint::AfterQuery,
-                SqlQueryError::new(code, *b"HY000", ""),
-            ),
-            Ok(tidb_sessiontxn::StmtErrorAction::RetryReady)
-        )
+                error.clone(),
+            )?,
+            tidb_sessiontxn::StmtErrorAction::RetryReady
+        ))
     }
 
     /// Go `OnPessimisticStmtStart` on the session transaction's provider.
@@ -537,6 +537,11 @@ impl StatementLifecycle<'_> {
     fn on_provider_stmt(&mut self, retry: bool, node: Option<&tidb_ast::Stmt>) -> Result<(), SqlQueryError> {
         let in_txn = self.session.in_transaction();
         let transactions = std::sync::Arc::clone(self.txn.transactions());
+        // Go `txnManager.OnStmtStart`'s event, before the provider's.
+        if let Some(node) = node.filter(|_| !retry && self.txn.provider().is_some()) {
+            let sql = String::from_utf8_lossy(node.original_text());
+            self.txn.events_mut().on_stmt_start(&sql, self.session.vars.enable_redact_log());
+        }
         let Some(provider) = self.txn.provider_mut() else {
             return Ok(());
         };
@@ -744,7 +749,7 @@ impl StatementLifecycle<'_> {
             finished
                 .and_then(|()| self.commit_if_session_left_transaction())
                 .and_then(|()| {
-                    self.flush_if_autocommit(statement.read_ts.get())
+                    self.flush_if_autocommit()
                 })
         } else {
             self.txn.buffer().restore(statement.savepoint);
@@ -793,8 +798,8 @@ impl StatementLifecycle<'_> {
 
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
-    pub fn flush_if_autocommit(&mut self, read_ts: Option<u64>) -> Result<(), SqlQueryError> {
-        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref(), read_ts)
+    pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
+        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref())
     }
 
     /// Ends the explicit transaction by publishing its buffer at its own start
@@ -1124,9 +1129,13 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
             .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
     }
 
-    fn finish_stmt(&mut self, read_ts: &Self::ReadTs) -> Result<(), SqlQueryError> {
+    fn finish_stmt(&mut self) -> Result<(), SqlQueryError> {
         if let Some(error) = finish_stmt_error(self.session) {
             return Err(error);
+        }
+        // Go `finishStmt`: `StmtCommit` of a valid transaction.
+        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
+            self.txn.events_mut().on_stmt_commit();
         }
         self.commit_if_session_left_transaction().and_then(|()| {
             // Go `finishStmt` -> `autoCommitAfterStmt`: outside a
@@ -1138,16 +1147,27 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                     tidb_tracing::begin_thread_region_scope("session.doCommitWithRetry"),
                 )
             });
-            self.flush_if_autocommit(read_ts.get())
+            self.flush_if_autocommit()
         })
     }
 
     fn rollback_failed_statement(&mut self, committing: bool, savepoint: BufferCheckpoint) {
         // Go `autoCommitAfterStmt`: a statement that failed outside a
         // transaction is rolled back under `session.RollbackTxn`.
-        let _rollback_txn = (!committing && self.txn.explicit().is_none() && !self.session.in_transaction())
-            .then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
+        // Go `finishStmt`: `StmtRollback` of a valid transaction.
+        if self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some() {
+            self.txn.events_mut().on_stmt_rollback();
+        }
+        let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
+        let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
+        let start_ts = self.session.txn_ctx_start_ts();
         self.txn.rollback_implicit();
+        if rollback_txn {
+            // Go `RollbackTxn`'s `OnTxnEnd`.
+            let vars = self.session.vars();
+            let (threshold, conn) = (vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0));
+            self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+        }
         // Cancel the client's active fair scope. Ordinary locks remain
         // transaction-owned, following Go StmtRollback.
         if self.txn.explicit().is_some() {

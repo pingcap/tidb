@@ -31,8 +31,9 @@ pub(super) struct PreparedOrdinaryPaths<'a> {
     pub empty_range: bool,
 }
 
-/// Go `skylinePruning` over the logically derived paths, which
-/// `derivePathStatsAndTryHeuristics` has already pruned. `None` means this request does not enumerate ordinary paths:
+/// The ordinary (non-merge) candidates of Go's skyline pruning over the
+/// logically derived paths, which `derivePathStatsAndTryHeuristics` has
+/// already pruned. `None` means this request does not enumerate ordinary paths:
 /// an index-join probe prices only the path its rules choose, and a source that
 /// logical derivation never reached (a hand-built planner unit-test source)
 /// keeps every path unpruned.
@@ -124,10 +125,17 @@ pub(super) fn prepare_ordinary_paths<'a>(
                 let single_scan = state.is_single_scan.unwrap_or_else(|| {
                     index_path_is_single_scan(ds, index, ctx.opt_prefix_index_single_scan)
                 });
+                // Go `skylinePruning` (15c040c615d): a partial index whose
+                // `IS NOT NULL` predicate is guaranteed by membership is a
+                // covered, single-scan candidate (`getIndexCandidate`'s
+                // `readerSchema`), and is kept.
+                let reader_schema = ds.not_null_index_schema(state);
+                let single_scan = single_scan || reader_schema.is_some();
                 if state.access_conds.is_empty()
                     && prop.is_sort_item_empty()
                     && !path.forced
                     && !single_scan
+                    && reader_schema.is_none()
                     && partial.is_none()
                 {
                     continue;
@@ -244,7 +252,10 @@ pub(super) struct PreparedDataSourcePaths<'a> {
     pub merge_positions: Vec<usize>,
 }
 
-/// Resolve candidate identities and merge alternatives before converting any path.
+/// Go `skylinePruning`: every path's candidate before converting any path --
+/// a union of alternatives converges (`convergeIndexMergeCandidate`), a
+/// finished merge path matches the property (`getIndexMergeCandidate`), and
+/// the ordinary paths are pruned against each other.
 pub(super) fn prepare_access_paths<'a>(
     ds: &'a DataSource,
     paths: &[&'a AccessPath],
@@ -259,6 +270,7 @@ pub(super) fn prepare_access_paths<'a>(
     // Intersection still cannot provide the required order.
     if matches!(prop.task_tp, TaskType::Root | TaskType::CopMultiRead)
         && prop.index_join_prop.is_none()
+        && prop.skip_scan_info.is_none()
         && !ordinary
             .as_ref()
             .is_some_and(|paths| paths.empty_range)
@@ -276,9 +288,16 @@ pub(super) fn prepare_access_paths<'a>(
                     }
                 } else if !path.partial_index_paths.is_empty() {
                     // Go `isMatchPropForIndexMerge` refuses an order to an
-                    // intersection; a finished union keeps no order here
-                    // either, since its partials scan single element values.
-                    if prop.is_sort_item_empty() {
+                    // intersection; a finished union converges as Go's
+                    // `getIndexMergeCandidate` matches it.
+                    if !path.index_merge_is_intersection {
+                        if let Some(path) =
+                            super::index_merge_union::converge_finished_index_merge_path(ds, path, prop)
+                        {
+                            merges.push(PreparedMerge::Union(path));
+                            merge_positions.push(position);
+                        }
+                    } else if prop.is_sort_item_empty() {
                         merges.push(PreparedMerge::IndexMerge(path));
                         merge_positions.push(position);
                     }

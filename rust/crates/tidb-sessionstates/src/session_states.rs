@@ -106,7 +106,7 @@ pub struct LastDDLInfo {
 
 /// Go `SessionStates.HypoIndexes`: hypothetical indexes by schema, table and
 /// index name.
-pub type HypoIndexMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, IndexInfo>>>;
+pub type HypoIndexMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, tidb_model::HypoIndexInfo>>>;
 
 /// Go `SessionStates.HypoTiFlashReplicas`, a `map[string]map[string]struct{}`.
 pub type HypoTiFlashReplicaMap = BTreeMap<String, BTreeMap<String, Empty>>;

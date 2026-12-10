@@ -182,20 +182,6 @@
       ]
     },
     {
-      "source": "RequestSourceRUCounter",
-      "field": "request_source_ru_counter",
-      "kind": "CounterVec",
-      "name": "resource_manager_client_request_ru_total",
-      "help": "Counter of request RU accounting deltas grouped by resource group and request source. Refund deltas are stored as positive values under direction=refund.",
-      "labels": [
-        "resource_group",
-        "request_source",
-        "type",
-        "direction"
-      ],
-      "buckets": null
-    },
-    {
       "source": "CopReadPrechargeCounter",
       "field": "cop_read_precharge_counter",
       "kind": "CounterVec",
@@ -300,7 +286,6 @@
     "ResourceGroupTokenRequestCounter",
     "LowTokenRequestNotifyCounter",
     "TokenConsumedHistogram",
-    "RequestSourceRUCounter",
     "CopReadPrechargeCounter",
     "CopReadNoPrechargeCounter",
     "PagingPrechargeBytesCounter",
@@ -313,8 +298,6 @@
     "tokenRequestSubsystem": "token_request",
     "resourceGroupNameLabel": "name",
     "newResourceGroupNameLabel": "resource_group",
-    "requestSourceLabel": "request_source",
-    "directionLabel": "direction",
-    "typeLabel": "type"
+    "errType": "type"
   }
 }

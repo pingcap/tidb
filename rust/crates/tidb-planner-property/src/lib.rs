@@ -186,6 +186,17 @@ impl MppPartitionColumn {
         }
     }
 
+    /// Go `IsProjectedUnchanged` (90606ad7e57): the projection outputs this
+    /// key under the same column ID and reads its value directly from the
+    /// input.
+    #[must_use]
+    pub fn is_projected_unchanged(&self, schema: &tidb_expr::schema::Schema, exprs: &[tidb_expr::expression::Expression]) -> bool {
+        usize::try_from(schema.column_index(&self.col))
+            .ok()
+            .and_then(|idx| exprs.get(idx))
+            .is_some_and(|expr| self.col.equal_column(expr))
+    }
+
     /// Go `MPPPartitionColumn.Equal`.
     pub fn equal(&self, other: &Self) -> bool {
         (self.collate_id >= 0 || self.collate_id == other.collate_id)
@@ -300,7 +311,7 @@ impl IndexJoinRuntimeProp {
     pub fn hash_code(&self) -> Vec<u8> {
         let mut code = Vec::new();
         for expression in &self.other_conditions {
-            code.extend_from_slice(expression.clone().hash_code());
+            expression.write_hash_code(&mut code);
         }
         for column in self.outer_join_keys.iter().chain(&self.inner_join_keys) {
             encode_column_id(&mut code, column.unique_id);
@@ -312,6 +323,27 @@ impl IndexJoinRuntimeProp {
     /// Go `IndexJoinRuntimeProp.CloneEssentialFields`.
     pub fn clone_essential_fields(&self) -> Self {
         self.clone()
+    }
+}
+
+/// Go `SkipScanInfo` (5d9691285f3), immutable once the property is built:
+/// the request for an ordered, predicate-free TiKV skip scan whose grouping
+/// key is the property's `sort_items`. With an index on `(a, b, c)`,
+/// `SELECT a, b, MIN(c) FROM t GROUP BY a, b` sorts by `(a, b)` with `c` as
+/// the target column.
+#[derive(Clone, Debug)]
+pub struct SkipScanInfo {
+    /// When present, the index column right after the grouping key.
+    pub target_col: Option<tidb_expr::column::Column>,
+}
+
+impl PartialEq for SkipScanInfo {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.target_col, &other.target_col) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.equals(b),
+            _ => false,
+        }
     }
 }
 
@@ -637,6 +669,10 @@ pub struct PhysicalProperty {
     pub index_join_prop: Option<IndexJoinRuntimeProp>,
     /// Prefix-index partial-order request.
     pub partial_order_info: Option<PartialOrderInfo>,
+    /// Go `SkipScanInfo`: the request for an ordered, predicate-free TiKV
+    /// skip scan; its consumer builds a separate property without it for
+    /// the fallback. Not an essential field: callers copy it explicitly.
+    pub skip_scan_info: Option<SkipScanInfo>,
 }
 
 impl Default for PhysicalProperty {
@@ -659,6 +695,7 @@ impl Default for PhysicalProperty {
             advisory_sort_items: Vec::new(),
             index_join_prop: None,
             partial_order_info: None,
+            skip_scan_info: None,
         }
     }
 }
@@ -701,6 +738,7 @@ impl PhysicalProperty {
             advisory_sort_items: Vec::new(),
             index_join_prop: None,
             partial_order_info: None,
+            skip_scan_info: None,
         }
     }
 
@@ -743,6 +781,8 @@ impl PhysicalProperty {
             advisory_sort_items: self.advisory_sort_items.clone(),
             index_join_prop: None,
             partial_order_info: self.partial_order_info.clone(),
+            // Go: callers opt in to copying SkipScanInfo.
+            skip_scan_info: None,
         }
     }
 
@@ -918,6 +958,19 @@ impl PhysicalProperty {
             tidb_codec::encode_int(&mut code, 0);
         }
         encode_sort_items(&mut code, &self.advisory_sort_items);
+        if let Some(skip) = &self.skip_scan_info {
+            tidb_codec::encode_int(&mut code, 1);
+            tidb_codec::encode_int(&mut code, self.sort_items.len() as i64);
+            match &skip.target_col {
+                None => tidb_codec::encode_int(&mut code, 0),
+                Some(target) => {
+                    tidb_codec::encode_int(&mut code, 1);
+                    encode_column_id(&mut code, target.unique_id);
+                }
+            }
+        } else {
+            tidb_codec::encode_int(&mut code, 0);
+        }
         code
     }
 
@@ -951,6 +1004,11 @@ impl PhysicalProperty {
                 EMPTY_PARTIAL_ORDER_INFO_SIZE
                     + info.sort_items.len() as i64 * tidb_size::SIZE_OF_POINTER
                     + items(&info.sort_items)
+            })
+            + self.skip_scan_info.as_ref().map_or(0, |skip| {
+                // Go `unsafe.Sizeof(SkipScanInfo{})`: one pointer.
+                tidb_size::SIZE_OF_POINTER
+                    + skip.target_col.as_ref().map_or(0, tidb_expr::column::Column::memory_usage)
             })
     }
 
@@ -1291,5 +1349,52 @@ mod required_property_tests {
         ] {
             assert_ne!(changed.hash_code(), base_hash);
         }
+    }
+}
+
+#[cfg(test)]
+mod skip_scan_info_tests {
+    use super::*;
+
+    fn column(unique_id: i64) -> tidb_expr::column::Column {
+        let mut column = tidb_expr::column::Column::default();
+        column.unique_id = unique_id;
+        column
+    }
+
+    /// Go `TestSkipScanCandidateProperties`' property half (5d9691285f3):
+    /// `CloneEssentialFields` drops the request, and the hash code tells
+    /// requests apart by grouping key, its order and direction, and target.
+    #[test]
+    fn skip_scan_info_is_opt_in_and_keys_the_property() {
+        let normal = PhysicalProperty {
+            task_tp: TaskType::CopSingleRead,
+            sort_items: vec![SortItem::new(column(1), false)],
+            ..PhysicalProperty::default()
+        };
+        let mut strict = normal.clone_essential_fields();
+        strict.skip_scan_info = Some(SkipScanInfo { target_col: None });
+        let ordinary_clone = strict.clone_essential_fields();
+        assert!(ordinary_clone.skip_scan_info.is_none());
+        assert_eq!(normal.hash_code(), ordinary_clone.hash_code());
+        assert_ne!(strict.hash_code(), normal.hash_code());
+        let mut other_group = strict.clone();
+        other_group.sort_items = vec![SortItem::new(column(2), false)];
+        assert_ne!(strict.hash_code(), other_group.hash_code());
+        let mut two_column_prefix = strict.clone();
+        two_column_prefix.sort_items = vec![SortItem::new(column(1), false), SortItem::new(column(2), false)];
+        two_column_prefix.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        let mut reversed_prefix = two_column_prefix.clone();
+        reversed_prefix.sort_items.reverse();
+        assert_ne!(two_column_prefix.hash_code(), reversed_prefix.hash_code());
+        let mut with_target = strict.clone();
+        with_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(2)) });
+        let mut other_target = strict.clone();
+        other_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        assert_ne!(strict.hash_code(), with_target.hash_code());
+        assert_ne!(with_target.hash_code(), other_target.hash_code());
+        let mut descending_target = with_target.clone();
+        descending_target.sort_items = vec![SortItem::new(column(1), true)];
+        assert_ne!(with_target.hash_code(), descending_target.hash_code());
     }
 }

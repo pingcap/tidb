@@ -203,16 +203,12 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
     // batch's boundary below carry them onto the wire together) turns a
     // small SELECT into two segments instead of one per packet. Framed sinks
     // keep the identical byte sequence either way.
-    let metadata = stream
-        .metadata_packets()
-        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
-    if !metadata.is_empty() {
-        // A failed metadata write already put packets on the wire: the sink
-        // knows whether bytes escaped, and the answer can no longer be
-        // retried on this connection.
-        sink.write_payloads_owned(metadata)
-            .map_err(|error| payloads_failed(error, sink))?;
-    }
+    let mut metadata_buf = Vec::with_capacity(1024);
+    stream
+        .write_metadata_into(&mut metadata_buf, |frame| {
+            write_payload(sink, frame).map_err(|error| tracked(error, false))
+        })
+        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))??;
 
     // A zero-row answer never enters the row loop below. Its terminal EOF is
     // still owed to the client: skipping the loop left the buffered metadata
@@ -328,12 +324,12 @@ fn write_chunk_result_set<S: ResultSetSource, W: ResultSetSink>(
         apply_statement_status(&status, &mut options);
     }
     let mut stream = ResultSetStream::new(columns, options);
-    let metadata = stream
-        .metadata_packets()
-        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
-    sink.write_payloads_owned(metadata)
-        .map_err(|error| payloads_failed(error, sink))?;
     let mut payload = Vec::with_capacity(1024);
+    stream
+        .write_metadata_into(&mut payload, |frame| {
+            write_payload(sink, frame).map_err(|error| tracked(error, false))
+        })
+        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))??;
     while chunk.num_rows() != 0 {
         for index in 0..chunk.num_rows() {
             let row = chunk.get_row(index);
@@ -359,10 +355,10 @@ fn write_chunk_result_set<S: ResultSetSource, W: ResultSetSink>(
     if let Some(status) = source.statement_status() {
         stream.update_statement_status(|options| apply_statement_status(&status, options));
     }
-    let terminal = stream
-        .finish_packet()
+    stream
+        .finish_packet_into(&mut payload)
         .map_err(|error| tracked_after_pull(error.to_string(), sink, true))?;
-    write_payload(sink, &terminal).map_err(|error| tracked(error, true))?;
+    write_payload(sink, &payload).map_err(|error| tracked(error, true))?;
     flush_sink(sink).map_err(|error| tracked(error, true))?;
     Ok(ResultSetWriteOutcome {
         rows_written: stream.row_count(),

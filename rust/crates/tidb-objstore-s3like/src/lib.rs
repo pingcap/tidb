@@ -19,6 +19,8 @@ pub const HARDCODED_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 pub const WRITE_BUFFER_SIZE: usize = 5 * 1024 * 1024;
 /// Go `KS3SDKProvider`.
 pub const KS3_SDK_PROVIDER: &str = "ks3-sdk";
+/// Go `TOSProvider` (51945ff0b92): the provider name for native Volcengine TOS.
+pub const TOS_PROVIDER: &str = "tos-sdk";
 
 /// Go `S3AccessKey`, the URL query key of the access key.
 pub const S3_ACCESS_KEY: &str = "access-key";
@@ -143,23 +145,23 @@ impl S3BackendOptions {
     pub fn set_force_path_style(&mut self, raw_url: &str) {
         if matches!(self.provider.as_str(), "alibaba" | "netease" | "tencent")
             || self.use_accelerate_endpoint
-            || use_virtual_host_style_for_aws_s3(self, raw_url)
+            || use_virtual_host_style_by_default(self, raw_url)
         {
             self.force_path_style = false;
         }
     }
 }
 
-/// Go `useVirtualHostStyleForAWSS3`. An explicit `force-path-style` in the
-/// URL wins.
-fn use_virtual_host_style_for_aws_s3(opts: &S3BackendOptions, raw_url: &str) -> bool {
+/// Go `useVirtualHostStyleByDefault` (51945ff0b92 adds Volcengine). An
+/// explicit `force-path-style` in the URL wins.
+fn use_virtual_host_style_by_default(opts: &S3BackendOptions, raw_url: &str) -> bool {
     if raw_url.is_empty()
         || raw_url.contains("force-path-style")
         || raw_url.contains("force_path_style")
     {
         return false;
     }
-    opts.provider == "aws" || opts.endpoint.contains(DOMAIN_AWS) || !opts.role_arn.is_empty()
+    opts.provider == "aws" || opts.provider == "volcengine" || opts.endpoint.contains(DOMAIN_AWS) || !opts.role_arn.is_empty()
 }
 
 /// Go `encodeSSEKMSContext`: the user's JSON object of string pairs,

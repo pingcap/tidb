@@ -240,3 +240,106 @@ fn dictionary_encoded_decimal() {
         }
     }
 }
+
+type ObjResult<T> = std::result::Result<T, tidb_objstore::Error>;
+
+/// A memory store counting its range reads (Go `accessStats.Requests.Get`).
+struct CountingStore {
+    inner: tidb_objstore::MemStorage,
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl Storage for CountingStore {
+    fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> ObjResult<()> {
+        self.inner.write_file(ctx, name, data)
+    }
+    fn read_file(&self, ctx: &Context, name: &str) -> ObjResult<Vec<u8>> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.read_file(ctx, name)
+    }
+    fn file_exists(&self, ctx: &Context, name: &str) -> ObjResult<bool> {
+        self.inner.file_exists(ctx, name)
+    }
+    fn delete_file(&self, ctx: &Context, name: &str) -> ObjResult<()> {
+        self.inner.delete_file(ctx, name)
+    }
+    fn open(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&tidb_objstore::storeapi::ReaderOption>,
+    ) -> ObjResult<Box<dyn tidb_objstore::objectio::Reader>> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.open(ctx, path, option)
+    }
+    fn delete_files(&self, ctx: &Context, names: &[String]) -> ObjResult<()> {
+        self.inner.delete_files(ctx, names)
+    }
+    fn walk_dir(
+        &self,
+        ctx: &Context,
+        opt: Option<&tidb_objstore::storeapi::WalkOption>,
+        f: &mut dyn FnMut(&str, i64) -> ObjResult<()>,
+    ) -> ObjResult<()> {
+        self.inner.walk_dir(ctx, opt, f)
+    }
+    fn uri(&self) -> String {
+        self.inner.uri()
+    }
+    fn create(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&tidb_objstore::storeapi::WriterOption>,
+    ) -> ObjResult<Box<dyn tidb_objstore::objectio::Writer>> {
+        self.inner.create(ctx, path, option)
+    }
+    fn rename(&self, ctx: &Context, old: &str, new: &str) -> ObjResult<()> {
+        self.inner.rename(ctx, old, new)
+    }
+    fn presign_file(&self, ctx: &Context, file_name: &str, expire: std::time::Duration) -> ObjResult<String> {
+        self.inner.presign_file(ctx, file_name, expire)
+    }
+}
+
+/// Go `TestParquetParserWholeFileInMemory` (ab79433f43c): a file within
+/// `wholeFileInMemoryThreshold` is read in one request and its row groups
+/// come from that buffer; a larger one, or an unknown size, streams.
+#[test]
+fn parquet_parser_whole_file_in_memory() {
+    assert_eq!(WHOLE_FILE_IN_MEMORY_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed), 32 << 20);
+    assert_eq!(ROW_GROUP_BUFFER_LIMIT, 128 << 20);
+    let rec = include_str!("../testdata/parquet_go.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|rec| rec["case"] == "row_groups")
+        .unwrap();
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+    let want: Vec<Vec<String>> = serde_json::from_value(rec["rows"].clone()).unwrap();
+    let ctx = Context::background();
+    let read_all = |file_size: i64| {
+        let store = Arc::new(CountingStore { inner: tidb_objstore::MemStorage::new(), opens: Default::default() });
+        store.inner.write_file(&ctx, "f.parquet", &data).unwrap();
+        let mut parser = Parser::new(&ctx, store.clone(), "f.parquet", file_size, FileMeta::default()).unwrap();
+        assert!(parser.metadata.num_row_groups() > 1);
+        let preloaded = parser.preloaded;
+        let mut got = Vec::new();
+        while parser.read_row().unwrap() {
+            got.push(parser.last_row().row.iter().map(datum).collect::<Vec<_>>());
+        }
+        assert_eq!(got, want);
+        (preloaded, store.opens.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    let size = data.len() as i64;
+    assert_eq!(read_all(size), (true, 1));
+    let (preloaded, streamed) = read_all(0);
+    assert!(!preloaded && streamed > 1, "{streamed}");
+    // At the threshold the file is still preloaded; one byte under, not.
+    let previous = WHOLE_FILE_IN_MEMORY_THRESHOLD.swap(size as u64, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read_all(size), (true, 1));
+    WHOLE_FILE_IN_MEMORY_THRESHOLD.store(size as u64 - 1, std::sync::atomic::Ordering::Relaxed);
+    let (preloaded, opens) = read_all(size);
+    WHOLE_FILE_IN_MEMORY_THRESHOLD.store(previous, std::sync::atomic::Ordering::Relaxed);
+    assert!(!preloaded && opens > 1, "{opens}");
+}

@@ -367,6 +367,10 @@ pub struct MaskingPolicyArgs {
     /// empty, which `omitempty` never does for a struct; it is always written.
     #[serde(rename = "policy_name", default)]
     pub policy_name: CiString,
+    /// ALTER's changed attribute; zero for jobs written before Go
+    /// introduced it (a full replacement).
+    #[serde(rename = "alter_action", default, skip_serializing_if = "masking_policy_alter_action_is_zero")]
+    pub alter_action: crate::MaskingPolicyAlterAction,
     /// ALTER's and DROP's policy id.
     #[serde(rename = "policy_id", default)]
     pub policy_id: i64,
@@ -388,7 +392,13 @@ impl JobArgs for MaskingPolicyArgs {
                 policy(),
                 ColumnDefaultValue::Bool(value.replace_on_exist).into(),
             ],
-            ActionType::ACTION_ALTER_MASKING_POLICY => vec![policy()],
+            ActionType::ACTION_ALTER_MASKING_POLICY => vec![
+                policy(),
+                typed_value_any(
+                    model_type("MaskingPolicyAlterAction", GoTypeKind::Byte),
+                    value.alter_action,
+                ),
+            ],
             _ => vec![typed_value_any(
                 ast_type("CIStr", GoTypeKind::Struct),
                 value.policy_name.clone(),
@@ -415,6 +425,13 @@ impl JobArgs for MaskingPolicyArgs {
                     let replace = GoField::<bool>::default();
                     decoder.decode(&replace, builtin_type("bool", GoTypeKind::Bool))?;
                     args.replace_on_exist = replace.get();
+                } else {
+                    let action = GoField::<crate::MaskingPolicyAlterAction>::default();
+                    decoder.decode(
+                        &action,
+                        model_type("MaskingPolicyAlterAction", GoTypeKind::Byte),
+                    )?;
+                    args.alter_action = action.get();
                 }
             }
             _ => {
@@ -426,6 +443,10 @@ impl JobArgs for MaskingPolicyArgs {
         decoder.finish(job);
         Ok(Some(GoShared::new(args)))
     }
+}
+
+fn masking_policy_alter_action_is_zero(value: &crate::MaskingPolicyAlterAction) -> bool {
+    value.0 == 0
 }
 
 /// Go `GetMaskingPolicyArgs`.
@@ -530,6 +551,11 @@ pub struct DropSchemaArgs {
         skip_serializing_if = "field_shared_slice_is_empty"
     )]
     pub all_dropped_table_ids: GoField<GoSharedSlice<i64>>,
+    /// Go master `HasAffinityTables` (6cc48a0c639): whether the dropped schema
+    /// had any affinity table; `None` is unknown, such as a job finalized or
+    /// re-encoded by an older TiDB.
+    #[serde(rename = "has_affinity_tables", default, skip_serializing_if = "field_is_default")]
+    pub has_affinity_tables: GoField<Option<bool>>,
 }
 
 impl JobArgs for DropSchemaArgs {
@@ -564,10 +590,14 @@ impl JobArgs for DropSchemaArgs {
 impl FinishedJobArgs for DropSchemaArgs {
     fn get_finished_args_v1(value: Option<&GoShared<Self>>, _job: &Job) -> GoSharedSlice<GoAny> {
         let value = value.expect("nil *DropSchemaArgs receiver").read();
-        GoSharedSlice::from_vec(vec![typed_value_any(
+        let mut args = vec![typed_value_any(
             builtin_type("[]int64", GoTypeKind::Slice),
             value.all_dropped_table_ids.get(),
-        )])
+        )];
+        if let Some(has_affinity_tables) = value.has_affinity_tables.get() {
+            args.push(ColumnDefaultValue::Bool(has_affinity_tables).into());
+        }
+        GoSharedSlice::from_vec(args)
     }
 }
 
@@ -588,6 +618,10 @@ pub fn get_finished_drop_schema_args(
         decoder.decode(
             &value.read().all_dropped_table_ids,
             builtin_type("[]int64", GoTypeKind::Slice),
+        )?;
+        decoder.decode(
+            &value.read().has_affinity_tables,
+            builtin_type("bool", GoTypeKind::Bool).pointer_to(),
         )?;
         decoder.finish(job);
         Ok(Some(value))
@@ -620,6 +654,21 @@ pub struct ModifySchemaArgs {
         skip_serializing_if = "field_shared_pointer_is_none"
     )]
     pub policy_ref: GoField<Option<GoShared<PolicyRefInfo>>>,
+    /// Go `ReadOnly`: the requested read-only state (bf712cf67f6).
+    #[serde(
+        rename = "read_only",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub read_only: GoField<bool>,
+    /// Go `DDLStartTS`: the submitting transaction's start ts, which the
+    /// read-only drain excludes.
+    #[serde(
+        rename = "ddl_start_ts",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub ddl_start_ts: GoField<u64>,
 }
 
 impl JobArgs for ModifySchemaArgs {
@@ -641,6 +690,11 @@ impl JobArgs for ModifySchemaArgs {
                 ColumnDefaultValue::Str(value.to_charset.get()).into(),
                 ColumnDefaultValue::Str(value.to_collate.get()).into(),
             ]);
+        } else if job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+            return GoSharedSlice::from_vec(vec![
+                ColumnDefaultValue::Bool(value.read_only.get()).into(),
+                ColumnDefaultValue::Uint(value.ddl_start_ts.get()).into(),
+            ]);
         }
         GoSharedSlice::from_vec(vec![typed_pointer_any(
             model_type("PolicyRefInfo", GoTypeKind::Struct),
@@ -659,6 +713,12 @@ impl JobArgs for ModifySchemaArgs {
             decoder.decode(
                 &value.read().to_collate,
                 builtin_type("string", GoTypeKind::String),
+            )?;
+        } else if job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
+            decoder.decode(&value.read().read_only, builtin_type("bool", GoTypeKind::Bool))?;
+            decoder.decode(
+                &value.read().ddl_start_ts,
+                builtin_type("uint64", GoTypeKind::Uint64),
             )?;
         } else {
             decoder.decode(
@@ -952,6 +1012,15 @@ pub struct TruncateTableArgs {
         skip_serializing_if = "field_shared_slice_is_empty"
     )]
     pub old_partition_ids: GoField<GoSharedSlice<i64>>,
+    /// Go master `AffinityGroupsPrepared` (727915525b9): TRUNCATE PARTITION
+    /// already created the replacement affinity groups in PD before
+    /// publishing their ids.
+    #[serde(
+        rename = "affinity_groups_prepared",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
+    pub affinity_groups_prepared: GoField<bool>,
     /// Runtime-only policy-bearing new partitions.
     #[serde(skip)]
     pub new_part_ids_with_policy: GoField<GoSharedSlice<i64>>,
@@ -991,7 +1060,7 @@ impl JobArgs for TruncateTableArgs {
                 ),
             ]);
         }
-        GoSharedSlice::from_vec(vec![
+        let mut args = vec![
             typed_value_any(
                 builtin_type("[]int64", GoTypeKind::Slice),
                 value.old_partition_ids.get(),
@@ -1000,7 +1069,11 @@ impl JobArgs for TruncateTableArgs {
                 builtin_type("[]int64", GoTypeKind::Slice),
                 value.new_partition_ids.get(),
             ),
-        ])
+        ];
+        if value.affinity_groups_prepared.get() {
+            args.push(ColumnDefaultValue::Bool(true).into());
+        }
+        GoSharedSlice::from_vec(args)
     }
 
     fn decode_v1(job: &mut Job) -> Result<Option<GoShared<Self>>, serde_json::Error> {
@@ -1027,6 +1100,10 @@ impl JobArgs for TruncateTableArgs {
             decoder.decode(
                 &value.read().new_partition_ids,
                 builtin_type("[]int64", GoTypeKind::Slice),
+            )?;
+            decoder.decode(
+                &value.read().affinity_groups_prepared,
+                builtin_type("bool", GoTypeKind::Bool),
             )?;
         }
         decoder.finish(job);

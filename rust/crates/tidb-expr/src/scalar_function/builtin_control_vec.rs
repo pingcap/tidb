@@ -120,6 +120,21 @@ pub(super) fn eval(
         }
     }
     if coalesce_fixed {
+        if matches!(domain, EvalType::Datetime | EvalType::Timestamp) {
+            // Go `builtinCoalesceTimeSig.vecEvalTime`: every selected cell is
+            // stamped with the result's FSP (`i64s[i].SetFsp(fsp)`), as the
+            // scalar `evalTime` does.
+            let decimal = function.get_static_type().expect("control type").decimal();
+            let fsp = if decimal == tidb_datatype::UNSPECIFIED_LENGTH { 0 } else { decimal };
+            let selected: Vec<bool> = (0..input.num_rows()).map(|row| !result.is_null(row)).collect();
+            result.with_times_mut(|times| {
+                for (time, selected) in times.iter_mut().zip(selected) {
+                    if selected {
+                        let _ = time.set_fsp(fsp);
+                    }
+                }
+            });
+        }
         return Ok(());
     }
     let argument = |index: usize| buffers[index].as_ref().expect("argument buffer").cells();

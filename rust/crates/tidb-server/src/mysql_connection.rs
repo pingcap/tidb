@@ -16,8 +16,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use crate::client_socket::ClientSocket;
+use crate::packet_read_loop::PacketIo;
 use tidb_session::domain::peer_address::PeerAddress;
 use std::sync::Arc;
 use std::time::Instant;
@@ -63,7 +64,7 @@ use crate::mysql_tls::{ClientStream, MysqlServerTls};
 use crate::native_password::generate_handshake_salt;
 use crate::resultset_writer::ResultSetSink;
 use crate::secure_transport::TransportKind;
-use tidb_ast::Stmt;
+use tidb_ast::{DmlStmt, Stmt};
 
 use crate::driver::{QuerySession, QuerySessionFactory};
 use crate::sql_node::{ConnectionCancellation, ConnectionClose, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
@@ -786,6 +787,62 @@ impl<O: ConnectionPacketOutput> ConnectionPacketOutput for ClientErrorRecordingO
 /// go `driver_tidb.go:376` appends every error to StmtCtx. The DML
 /// column-validation path already appends its own warnings, so those codes are
 /// not appended twice (go's INSERT 1264 shows ONE row); a DDL error always is.
+
+/// Go `runStmtWithRetry`'s answer to a failed attempt
+/// (`conn_stmt_retry.go`, 23184f3f3f6).
+enum StmtRetry {
+    /// `StmtActionRetryReady`: re-run with `RetryInfo.Retrying` set.
+    Retry,
+    /// A TiFlash server timeout under `tidb_allow_fallback_to_tikv`: re-run
+    /// without TiFlash, the timeout reported as a warning.
+    TiFlashFallback(SqlQueryError),
+    /// The error the client sees.
+    Answer(SqlQueryError),
+}
+
+/// Go `runStmtWithRetry` after an attempt failed with `error`. Only the
+/// first attempt is classified; the transaction classifies it even when
+/// `safe` (Go `stmtRetrySafe`) is false because output or a file transfer
+/// already happened, and a classification error replaces the statement's.
+fn stmt_retry_after_error<S: QuerySession + ?Sized>(
+    engine: &mut S,
+    error: SqlQueryError,
+    safe: bool,
+    retried: bool,
+) -> StmtRetry {
+    if retried {
+        return StmtRetry::Answer(error);
+    }
+    let retry_ready = match engine.retry_after_query_error(&error) {
+        Ok(retry_ready) => retry_ready,
+        Err(txn_error) => return StmtRetry::Answer(txn_error),
+    };
+    if !safe {
+        StmtRetry::Answer(error)
+    } else if retry_ready {
+        StmtRetry::Retry
+    } else if engine.tiflash_fallback_allowed(error.code) {
+        StmtRetry::TiFlashFallback(error)
+    } else {
+        StmtRetry::Answer(error)
+    }
+}
+
+/// Go `retryInfo.Retrying = true` with its deferred restore: `was` keeps the
+/// value [`end_stmt_retry`] puts back.
+fn begin_stmt_retry<S: QuerySession + ?Sized>(engine: &mut S, was: &mut Option<bool>) {
+    was.get_or_insert(engine.retrying());
+    engine.set_retrying(true);
+}
+
+/// Go `defer func() { retryInfo.Retrying = wasRetrying }()`, plus the
+/// TiFlash engines' restore.
+fn end_stmt_retry<S: QuerySession + ?Sized>(engine: &mut S, was: &mut Option<bool>) {
+    if let Some(was) = was.take() {
+        engine.set_retrying(was);
+    }
+    engine.set_tiflash_fallback(false);
+}
 
 fn record_client_warnings<O: ConnectionPacketOutput + ?Sized, S: QuerySession>(
     output: &O,
@@ -1962,7 +2019,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // (`handleCommonConnectionReset`), on failure the old one stays.
     let change_user_stream = stream_for_watch.try_clone().map_err(MysqlConnectionError::Io)?;
     let change_user = |engine: &mut F::Session,
-                       reader: &mut PacketIoReader<BufReader<ClientStream>>,
+                       reader: &mut PacketIo,
                        output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
                        data: &[u8],
                        events: &mut ConnectionExtensions|
@@ -2115,10 +2172,11 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // has been flushed does Go activate the negotiated command codec. Keep
     // that one transition here, where both read and write directions are
     // still owned together.
-    // Go BufferedReadConn.DefaultReaderSize. Buffer the established command
-    // stream below compression, after TLS upgrade can no longer consume raw bytes.
-    let input = BufReader::with_capacity(16 * 1024, reader.into_inner());
-    let mut reader = PacketIoReader::new(input, compression)?;
+    // Go `onConn`: the handshake is complete, so the connection's reader
+    // starts (`pkt.StartReadLoop`) before the connection is published: it
+    // owns the buffered command stream (below compression, after TLS can no
+    // longer consume raw bytes) and observes the client's end throughout.
+    let mut reader = PacketIo::start(reader.into_inner(), compression).map_err(MysqlConnectionError::Io)?;
     reader.set_max_allowed_packet(runtime.max_allowed_packet);
     let mut output = PacketIoWriter::new(output, compression)?;
     output.set_zstd_level(zstd_level);
@@ -2148,7 +2206,6 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         capabilities,
         framing,
         cancellation,
-        stream_for_watch,
         events,
         reset_session: &reset_session,
         change_user: &change_user,
@@ -2161,18 +2218,16 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     })
 }
 
-/// Go `BufferedReadConn.IsAlive` over the connection's raw socket (TLS
-/// unwrapped, Go `unwrapSyscallConn`): `probeConnAlive`'s non-consuming
-/// peek, which runs from SQLKiller checkpoints on any thread concurrently
-/// with the read loop. Go's `isAlive` kills only on a known-gone peer
-/// (`IsAlive() != 0` is alive).
+/// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
+/// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
+/// on a known-gone peer (`IsAlive() != 0` is alive).
 struct ConnectionAliveProbe {
-    socket: ClientSocket,
+    state: Arc<crate::buffered_read_conn::ReadConnState>,
 }
 
 impl ConnectionAliveProbe {
     fn is_alive(&self) -> bool {
-        self.socket.probe_conn_alive() != 0
+        self.state.is_alive() != 0
     }
 }
 
@@ -2230,7 +2285,7 @@ fn set_sql_killer_connection_alive<S: QuerySession>(
 struct CommandConnection<S: QuerySession> {
     prepared: PreparedStatementRegistry,
     engine: S,
-    reader: PacketIoReader<BufReader<ClientStream>>,
+    reader: PacketIo,
     output: PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
     close: ConnectionClose,
     /// Go `s.clients[cc.connectionID]`, deleted by `clientConn.Close`.
@@ -2241,7 +2296,7 @@ struct CommandConnection<S: QuerySession> {
 /// user's name on success (its error packet or OK already written).
 type ChangeUser<'a, S> = dyn Fn(
         &mut S,
-        &mut PacketIoReader<BufReader<ClientStream>>,
+        &mut PacketIo,
         &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
         &[u8],
         &mut ConnectionExtensions,
@@ -2258,7 +2313,6 @@ struct CommandContext<'a, S: QuerySession> {
     capabilities: u32,
     framing: WireFraming,
     cancellation: ConnectionCancellation,
-    stream_for_watch: ClientSocket,
     conn_info: ConnInfo,
     /// The keyspace the connection was routed to (Go
     /// `keyspace.GetKeyspaceNameBySettings()` for its session).
@@ -2550,7 +2604,6 @@ fn run_connection_commands<S: QuerySession>(
         mut capabilities,
         framing,
         cancellation,
-        stream_for_watch,
         mut conn_info,
         events,
         reset_session,
@@ -2559,7 +2612,7 @@ fn run_connection_commands<S: QuerySession>(
     } = context;
     let protocol_41 = framing.protocol_41;
     let connection_alive = Arc::new(ConnectionAliveProbe {
-        socket: stream_for_watch,
+        state: Arc::clone(reader.state()),
     });
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";
@@ -2590,11 +2643,7 @@ fn run_connection_commands<S: QuerySession>(
         let wait_timeout = engine.wait_timeout();
         let read_timeout = (!wait_timeout.is_zero()).then_some(wait_timeout);
         if applied_read_timeout != Some(read_timeout) {
-            reader
-                .get_ref()
-                .get_ref()
-                .set_read_timeout(read_timeout)
-                .map_err(MysqlConnectionError::Io)?;
+            reader.set_read_timeout(read_timeout);
             applied_read_timeout = Some(read_timeout);
         }
         reader.set_sequence(0);
@@ -2954,6 +3003,14 @@ fn run_connection_commands<S: QuerySession>(
                         // its rows reached the client is re-run once when its
                         // transaction answers `StmtActionRetryReady`.
                         let mut retried = false;
+                        let mut was_retrying = None;
+                        // Go `handleStmt`: `LOAD DATA LOCAL` may request a
+                        // client file stream even when it fails, so no
+                        // attempt of it is repeated (`stmtRetryUnsafe`).
+                        let execute_retry_safe = !matches!(
+                            &stmt,
+                            Stmt::Dml(dml) if matches!(&**dml, DmlStmt::LoadData(load) if load.local)
+                        );
                         let attempt_sequence = sequence;
                         'attempt: loop {
                         sequence = attempt_sequence;
@@ -2965,23 +3022,26 @@ fn run_connection_commands<S: QuerySession>(
                                 // session below.
                                 other => {
                                     if let Err(error) = other.map(drop) {
-                                        if !retried && engine.retry_after_query_error(error.code) {
-                                            retried = true;
-                                            engine.set_retrying(true);
-                                            engine.reopen_statement_boundary(None);
-                                            continue 'attempt;
-                                        }
-                                        // Go: a TiFlash server timeout falls
-                                        // back to TiKV, the error carried as
-                                        // an Error-level warning.
-                                        if !retried && engine.tiflash_fallback_allowed(error.code) {
-                                            retried = true;
-                                            engine.set_tiflash_fallback(true);
-                                            engine.reopen_statement_boundary(Some(&error));
-                                            continue 'attempt;
-                                        }
-                                        engine.set_retrying(false);
-                                        engine.set_tiflash_fallback(false);
+                                        let error = match stmt_retry_after_error(engine, error, execute_retry_safe, retried) {
+                                            StmtRetry::Retry => {
+                                                retried = true;
+                                                begin_stmt_retry(engine, &mut was_retrying);
+                                                engine.reopen_statement_boundary(None);
+                                                continue 'attempt;
+                                            }
+                                            // Go: a TiFlash server timeout
+                                            // falls back to TiKV, the error
+                                            // carried as an Error-level
+                                            // warning.
+                                            StmtRetry::TiFlashFallback(error) => {
+                                                retried = true;
+                                                engine.set_tiflash_fallback(true);
+                                                engine.reopen_statement_boundary(Some(&error));
+                                                continue 'attempt;
+                                            }
+                                            StmtRetry::Answer(error) => error,
+                                        };
+                                        end_stmt_retry(engine, &mut was_retrying);
                                         write_query_error_at(
                                             output,
                                             sequence,
@@ -3002,12 +3062,18 @@ fn run_connection_commands<S: QuerySession>(
                                     }
                                     if let Some(path) = engine.take_local_infile_request() {
                                         if capabilities & CLIENT_LOCAL_FILES == 0 {
-                                            let error = SqlQueryError::from(
-                                                tidb_terror::MysqlError::from_terror(
+                                            let StmtRetry::Answer(error) = stmt_retry_after_error(
+                                                engine,
+                                                SqlQueryError::from(tidb_terror::MysqlError::from_terror(
                                                     &tidb_server_err::servererr_errors::ERR_NOT_ALLOWED_COMMAND
                                                         .gen_with_stack_by_args(&[]),
-                                                ),
-                                            );
+                                                )),
+                                                false,
+                                                retried,
+                                            ) else {
+                                                unreachable!("a file transfer is never re-run");
+                                            };
+                                            end_stmt_retry(engine, &mut was_retrying);
                                             write_query_error_at(
                                                 output,
                                                 sequence,
@@ -3052,6 +3118,12 @@ fn run_connection_commands<S: QuerySession>(
                                         sequence = reader.sequence();
                                         output.set_sequence(sequence);
                                         if let Err(error) = engine.finish_local_infile(&data) {
+                                            let StmtRetry::Answer(error) =
+                                                stmt_retry_after_error(engine, error, false, retried)
+                                            else {
+                                                unreachable!("a file transfer is never re-run");
+                                            };
+                                            end_stmt_retry(engine, &mut was_retrying);
                                             write_query_error_at(
                                                 output,
                                                 sequence,
@@ -3071,10 +3143,9 @@ fn run_connection_commands<S: QuerySession>(
                                             break 'statements;
                                         }
                                     }
-                                    // The re-run is over (Go clears
-                                    // `Retrying` and restores TiFlash).
-                                    engine.set_retrying(false);
-                                    engine.set_tiflash_fallback(false);
+                                    // The re-run is over (Go restores
+                                    // `Retrying` and TiFlash).
+                                    end_stmt_retry(engine, &mut was_retrying);
                                     write_affected_rows_ok_with_info(
                                         output,
                                         sequence,
@@ -3126,32 +3197,33 @@ fn run_connection_commands<S: QuerySession>(
                             }
                             Err(error) if !error.bytes_escaped => {
                                 drop(result);
-                                if error.retryable
-                                    && !retried
-                                    && engine.retry_after_query_error(error.cause.code)
-                                {
-                                    retried = true;
-                                    engine.set_retrying(true);
-                                    engine.reopen_statement_boundary(None);
-                                    continue 'attempt;
-                                }
-                                if error.retryable
-                                    && !retried
-                                    && engine.tiflash_fallback_allowed(error.cause.code)
-                                {
-                                    retried = true;
-                                    engine.set_tiflash_fallback(true);
-                                    engine.reopen_statement_boundary(Some(&SqlQueryError::from(error.cause.clone())));
-                                    continue 'attempt;
-                                }
-                                engine.set_retrying(false);
-                                engine.set_tiflash_fallback(false);
+                                let error = match stmt_retry_after_error(
+                                    engine,
+                                    SqlQueryError::from(error.cause),
+                                    error.retryable,
+                                    retried,
+                                ) {
+                                    StmtRetry::Retry => {
+                                        retried = true;
+                                        begin_stmt_retry(engine, &mut was_retrying);
+                                        engine.reopen_statement_boundary(None);
+                                        continue 'attempt;
+                                    }
+                                    StmtRetry::TiFlashFallback(error) => {
+                                        retried = true;
+                                        engine.set_tiflash_fallback(true);
+                                        engine.reopen_statement_boundary(Some(&error));
+                                        continue 'attempt;
+                                    }
+                                    StmtRetry::Answer(error) => error,
+                                };
+                                end_stmt_retry(engine, &mut was_retrying);
                                 write_error(
                                     output,
                                     1,
-                                    error.cause.code,
-                                    error.cause.state,
-                                        error.cause.message.clone(),
+                                    error.code,
+                                    error.state,
+                                        error.message.clone(),
                                     protocol_41,
                                 )?;
                                     pending_extension = None;
@@ -3160,7 +3232,7 @@ fn run_connection_commands<S: QuerySession>(
                                         sql,
                                         Some(&stmt),
                                         None,
-                                        Some(&error.cause.message),
+                                        Some(&error.message),
                                     );
                                 record_client_warnings(&*output, &*engine);
                                 aborted = true;
@@ -3168,24 +3240,29 @@ fn run_connection_commands<S: QuerySession>(
                             }
                             Err(error) => {
                                 drop(result);
+                                // Rows already reached the client: the
+                                // failure is classified, never retried.
+                                let StmtRetry::Answer(error) =
+                                    stmt_retry_after_error(engine, SqlQueryError::from(error.cause), false, retried)
+                                else {
+                                    unreachable!("an unsafe attempt is never re-run");
+                                };
+                                end_stmt_retry(engine, &mut was_retrying);
                                     pending_extension = None;
                                     engine.on_extension_stmt_end(
                                         true,
                                         sql,
                                         Some(&stmt),
                                         None,
-                                        Some(&error.cause.message),
+                                        Some(&error.message),
                                     );
                                 engine.finish_execute_stmt(query_started.elapsed());
-                                return Err(MysqlConnectionError::PartialResult(
-                                        error.cause.message.clone(),
-                                ));
+                                return Err(MysqlConnectionError::PartialResult(error.message));
                             }
                         }
                         break 'attempt;
                         }
-                        engine.set_retrying(false);
-                        engine.set_tiflash_fallback(false);
+                        end_stmt_retry(engine, &mut was_retrying);
                         pending_extension = None;
                         engine.on_extension_stmt_end(true, sql, Some(&stmt), None, None);
                         record_client_warnings(&*output, &*engine);
@@ -3441,13 +3518,16 @@ fn run_connection_commands<S: QuerySession>(
                     // the read engines after a TiFlash server timeout; the
                     // fallback's timeout is appended after the re-run.
                     let mut retried = false;
+                    let mut was_retrying = None;
                     let mut fallback_error = None;
                     let mut extension_error = None;
                     'attempt: loop {
-                    // An error not yet written, one a re-run may answer
-                    // instead (Go's `retryable`), and whether the execute
-                    // raised it (rather than the first row's write).
-                    let mut unanswered: Option<(SqlQueryError, bool)> = None;
+                    // The attempt's error, answered once the transaction
+                    // has classified it: whether the execute raised it
+                    // (rather than the first row's write), and whether a
+                    // re-run may answer instead (Go `stmtRetrySafe`; a
+                    // cursor or a written row makes the attempt unsafe).
+                    let mut unanswered: Option<(SqlQueryError, bool, bool)> = None;
                     // Go's read-only cursor: the execute materializes the
                     // rows, holds them on the statement, and answers with
                     // only the column definitions plus an EOF whose
@@ -3516,8 +3596,7 @@ fn run_connection_commands<S: QuerySession>(
                                         }
                                         Err(PreparedCursorOpenError::Query(error)) => {
                                             drop(result);
-                                                extension_error = Some(error.error_string());
-                                            write_query_error(output, &error, protocol_41)?;
+                                            unanswered = Some((error, true, false));
                                         }
                                         Err(PreparedCursorOpenError::Transport(error)) => {
                                             return Err(error);
@@ -3534,7 +3613,9 @@ fn run_connection_commands<S: QuerySession>(
                             Ok(GeneralExecuteOutcome::Write(outcome)) => {
                                 write_outcome = Some(outcome);
                             }
-                            Err(error) => unanswered = Some((error, true)),
+                            // Go: an execute error is `stmtRetrySafe`
+                            // even under a cursor.
+                            Err(error) => unanswered = Some((error, true, true)),
                         }
                         match detached {
                             Some(Ok((source, sizes))) => match open_lazy_cursor(
@@ -3552,16 +3633,14 @@ fn run_connection_commands<S: QuerySession>(
                                     commands.stmt_execute_successes += 1;
                                 }
                                 Err(PreparedCursorOpenError::Query(error)) => {
-                                        extension_error = Some(error.error_string());
-                                    write_query_error(output, &error, protocol_41)?;
+                                    unanswered = Some((error, true, false));
                                 }
                                 Err(PreparedCursorOpenError::Transport(error)) => {
                                     return Err(error);
                                 }
                             },
                                 Some(Err(error)) => {
-                                    extension_error = Some(error.error_string());
-                                    write_query_error(output, &error, protocol_41)?;
+                                    unanswered = Some((error, true, false));
                                 }
                             None => {}
                         }
@@ -3582,6 +3661,9 @@ fn run_connection_commands<S: QuerySession>(
                         }
                     } else {
                     let mut write_outcome = None;
+                    // A failure after rows reached the client, classified
+                    // once the session is free.
+                    let mut partial = None;
                     match engine.execute_general(general, &values) {
                         Ok(GeneralExecuteOutcome::Rows(mut result)) => {
                             let write_result = {
@@ -3606,29 +3688,10 @@ fn run_connection_commands<S: QuerySession>(
                                     queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
-                                Err(error) if !error.bytes_escaped && error.retryable => {
-                                            unanswered =
-                                                Some((SqlQueryError::from(error.cause), false));
-                                }
                                 Err(error) if !error.bytes_escaped => {
-                                            extension_error = Some(
-                                                SqlQueryError::from(error.cause.clone())
-                                                    .error_string(),
-                                            );
-                                    write_error(
-                                        output,
-                                        1,
-                                        error.cause.code,
-                                        error.cause.state,
-                                        error.cause.message,
-                                        protocol_41,
-                                    )?;
+                                    unanswered = Some((SqlQueryError::from(error.cause), false, error.retryable));
                                 }
-                                Err(error) => {
-                                    return Err(MysqlConnectionError::PartialResult(
-                                        error.cause.message,
-                                    ))
-                                }
+                                Err(error) => partial = Some(SqlQueryError::from(error.cause)),
                             }
                         }
                         // Answered after the match: see the cursor arm
@@ -3637,7 +3700,16 @@ fn run_connection_commands<S: QuerySession>(
                         Ok(GeneralExecuteOutcome::Write(outcome)) => {
                             write_outcome = Some(outcome);
                         }
-                        Err(error) => unanswered = Some((error, true)),
+                        Err(error) => unanswered = Some((error, true, true)),
+                    }
+                    if let Some(error) = partial {
+                        // Rows already reached the client: the failure is
+                        // classified, never retried.
+                        let StmtRetry::Answer(error) = stmt_retry_after_error(engine, error, false, retried) else {
+                            unreachable!("an unsafe attempt is never re-run");
+                        };
+                        end_stmt_retry(engine, &mut was_retrying);
+                        return Err(MysqlConnectionError::PartialResult(error.message));
                     }
                     if let Some(outcome) = write_outcome {
                         let info = engine.statement_info();
@@ -3655,18 +3727,21 @@ fn run_connection_commands<S: QuerySession>(
                         commands.stmt_execute_successes += 1;
                     }
                     }
-                    if let Some((error, executed)) = unanswered {
-                        if !retried && engine.retry_after_query_error(error.code) {
-                            retried = true;
-                            engine.set_retrying(true);
-                            continue 'attempt;
-                        }
-                        if !retried && engine.tiflash_fallback_allowed(error.code) {
-                            retried = true;
-                            engine.set_tiflash_fallback(true);
-                            fallback_error = Some(error);
-                            continue 'attempt;
-                        }
+                    if let Some((error, executed, safe)) = unanswered {
+                        let error = match stmt_retry_after_error(engine, error, safe, retried) {
+                            StmtRetry::Retry => {
+                                retried = true;
+                                begin_stmt_retry(engine, &mut was_retrying);
+                                continue 'attempt;
+                            }
+                            StmtRetry::TiFlashFallback(error) => {
+                                retried = true;
+                                engine.set_tiflash_fallback(true);
+                                fallback_error = Some(error);
+                                continue 'attempt;
+                            }
+                            StmtRetry::Answer(error) => error,
+                        };
                             extension_error = Some(error.error_string());
                         if executed {
                             write_query_error(output, &error, protocol_41)?;
@@ -3688,8 +3763,7 @@ fn run_connection_commands<S: QuerySession>(
                     if let Some(error) = &fallback_error {
                         engine.append_statement_error(error);
                     }
-                    engine.set_retrying(false);
-                    engine.set_tiflash_fallback(false);
+                    end_stmt_retry(engine, &mut was_retrying);
                     record_client_warnings(&*output, &*engine);
                     pending_extension = None;
                     engine.on_extension_stmt_end(
@@ -4336,121 +4410,6 @@ mod dispatch_failure_log_tests {
 }
 
 #[cfg(test)]
-mod connection_alive_tests {
-    use super::ConnectionAliveProbe;
-    use std::net::{TcpListener, TcpStream};
-
-    /// Go `BufferedReadConn.IsAlive`: a quiet client is alive, and only the
-    /// client's end of stream makes the probe answer dead.
-    #[test]
-    fn the_probe_answers_dead_only_after_the_client_closes() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive(), "a quiet client is alive");
-        drop(client);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while probe.is_alive() {
-            assert!(std::time::Instant::now() < deadline, "EOF never observed");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // The probe leaves the socket blocking, so the command loop's next
-        // read blocks again.
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 0);
-    }
-
-    /// The same probe over a Unix-domain socket connection.
-    #[cfg(unix)]
-    #[test]
-    fn the_probe_sees_a_unix_socket_client_close() {
-        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        std::io::Write::write_all(&mut &client, b"x").unwrap();
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive(), "a client byte is no end of stream");
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 1);
-        drop(client);
-        assert!(!probe.is_alive(), "the closed peer is an end of stream");
-    }
-
-    /// Go `TestBufferedReadConnConcurrentReadAndIsAlive`: the SQLKiller
-    /// probe runs concurrently with the connection read loop, which must
-    /// never see the probe (a socket switched to non-blocking would fail its
-    /// blocking read with `WouldBlock`).
-    #[test]
-    fn test_buffered_read_conn_concurrent_read_and_is_alive() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let reader_socket = server.try_clone().unwrap();
-        let probe = ConnectionAliveProbe { socket: server.into() };
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Keep the server socket busy so the connection read loop is active,
-        // with pauses that leave its blocking read waiting.
-        let writer = {
-            let stop = std::sync::Arc::clone(&stop);
-            let mut client = client.try_clone().unwrap();
-            std::thread::spawn(move || {
-                let payload = [b'x'; 4096];
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if std::io::Write::write_all(&mut client, &payload).is_err() {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                }
-            })
-        };
-        // The connection read loop.
-        let reader = std::thread::spawn(move || {
-            let mut buf = [0_u8; 1024];
-            let mut reader_socket = reader_socket;
-            loop {
-                match std::io::Read::read(&mut reader_socket, &mut buf) {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        let mut probes = 0;
-        while std::time::Instant::now() < deadline {
-            probe.is_alive();
-            probes += 1;
-        }
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        writer.join().unwrap();
-        drop(client);
-        reader.join().unwrap().expect("the read loop never sees the probe");
-        assert!(probes > 0);
-    }
-
-    /// The probe peeks rather than reads: a client byte stays for the
-    /// command loop.
-    #[test]
-    fn the_probe_leaves_client_bytes_unread() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        std::io::Write::write_all(&mut client, b"x").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let probe = ConnectionAliveProbe {
-            socket: server.into(),
-        };
-        assert!(probe.is_alive());
-        let mut byte = [0_u8; 1];
-        assert_eq!(std::io::Read::read(&mut &probe.socket, &mut byte).unwrap(), 1);
-        assert_eq!(&byte, b"x");
-    }
-}
-
-#[cfg(test)]
 mod check_auth_plugin_tests {
     use tidb_session::domain::peer_address::PeerAddress;
     use tidb_privilege::{
@@ -4959,6 +4918,24 @@ impl<R: std::io::Read> AuthPacketReader for PacketReader<R> {
     }
     fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
         PacketReader::read_packet(self)
+    }
+}
+
+impl AuthPacketReader for PacketIo {
+    fn sequence(&self) -> u8 {
+        PacketIo::sequence(self)
+    }
+    fn set_sequence(&mut self, sequence: u8) {
+        PacketIo::set_sequence(self, sequence);
+    }
+    fn compressed_sequence(&self) -> Option<u8> {
+        PacketIo::compressed_sequence(self)
+    }
+    fn set_compressed_sequence(&mut self, sequence: u8) {
+        PacketIo::set_compressed_sequence(self, sequence);
+    }
+    fn read_packet(&mut self) -> Result<Vec<u8>, PacketError> {
+        PacketIo::read_packet(self)
     }
 }
 

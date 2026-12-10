@@ -31,7 +31,7 @@ use crate::TaskManager;
 
 /// Go `mock.MockTaskManager`.
 #[derive(Default)]
-pub(crate) struct MockTaskManager {
+pub struct MockTaskManager {
     expected: Mutex<HashMap<String, VecDeque<Box<dyn Any + Send>>>>,
     /// Go's `WithNewSession` answered with `fn(session)`, any times.
     session: Mutex<Option<std::sync::Arc<dyn SessionContext>>>,
@@ -49,7 +49,9 @@ pub(crate) struct MockTaskManager {
 pub(crate) type TaskAnswer<T> = Box<dyn FnOnce(&Task) -> T + Send>;
 
 impl MockTaskManager {
-    pub(crate) fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
+    /// Queues `answer` for the next call of `method` (`Method:id` for one
+    /// task).
+    pub fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
         self.expected.lock().unwrap().entry(method.into()).or_default().push_back(Box::new(answer));
     }
 
@@ -102,7 +104,7 @@ impl MockTaskManager {
     }
 
     /// Go `ctrl.Satisfied()`.
-    pub(crate) fn assert_satisfied(&self) {
+    pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
             assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
         }
@@ -174,6 +176,9 @@ impl TaskManager for MockTaskManager {
     }
     fn get_all_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         self.answer("GetAllTasks")
+    }
+    fn get_active_task_counts_by_keyspace(&self, _ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+        self.answer("GetActiveTaskCountsByKeyspace")
     }
     fn get_all_subtasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
         self.answer("GetAllSubtasks")
@@ -279,6 +284,9 @@ impl TaskManager for MockTaskManager {
     }
     fn resume_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
         self.answer("ResumeSubtasks")
+    }
+    fn cancel_paused_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
+        self.answer("CancelPausedSubtasks")
     }
     fn get_subtask_errors(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<Vec<Option<SubtaskError>>> {
         self.answer("GetSubtaskErrors")
@@ -397,7 +405,7 @@ impl MockExtension {
     }
 
     /// Go `ctrl.Satisfied()`.
-    pub(crate) fn assert_satisfied(&self) {
+    pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
             assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
         }
@@ -416,7 +424,7 @@ impl crate::Extension for MockExtension {
         _: &tidb_gocontext::Context,
         _: &dyn tidb_dxf_storage::TaskHandle,
         _: &mut Task,
-        _: &[String],
+        _: usize,
         _: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
         if self.test_defaults && !self.has_answer("OnNextSubtasksBatch") {
@@ -576,10 +584,10 @@ impl crate::Extension for MockScheduler {
         ctx: &tidb_gocontext::Context,
         h: &dyn tidb_dxf_storage::TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
-        self.ext.on_next_subtasks_batch(ctx, h, task, exec_ids, next_step)
+        self.ext.on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
     }
     fn on_done(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
         self.ext.on_done(ctx, h, task)
@@ -637,7 +645,8 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
 }
 
 impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeHandle {
-    fn release(&self) {
+    fn release(&self, close_if_idle: bool) {
+        assert!(!close_if_idle, "Go expects Release(false)");
         self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn as_runtime(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {

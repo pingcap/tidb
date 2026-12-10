@@ -397,9 +397,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         node: &tidb_resolve::NodeW<QueryStmt>,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
+        self.prepare_query_node(node);
+        self.build_query_stmt(&node.node, is_cte)
+    }
+
+    /// [`Self::build_query_node`]'s setup before the statement's build.
+    pub(crate) fn prepare_query_node(&mut self, node: &tidb_resolve::NodeW<QueryStmt>) {
         self.resolve_ctx = node.get_resolve_context();
         self.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
-        self.build_query_stmt(&node.node, is_cte)
     }
 
     /// Go `buildResultSetNode`'s two statement arms (`:577-580`), which is how
@@ -416,7 +421,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         query: &QueryStmt,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
-        let owns_hint_build = self.begin_hint_build(query);
+        let stamped = self.begin_hint_build(query);
+        let owns_hint_build = stamped.is_some();
+        let query = stamped.as_ref().unwrap_or(query);
         self.is_cte = is_cte;
         let result = match query {
             QueryStmt::Select(select) => self.build_select(select).map(|(plan, _)| plan),
@@ -594,6 +601,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         index: usize,
     ) -> Result<(), PlanError> {
         let name = self.outer_ctes[index].name_original.clone();
+        // Go's blocks carry the `QueryBlockOffset` its hint walk stamped on
+        // the AST, so the seed and recursive rebuilds below reuse each
+        // block's offset. This builder numbers blocks as it builds them;
+        // every rebuild therefore restarts the numbering where the terms
+        // first began, or the recursive part's blocks (and the hints keyed by
+        // their offsets) shift by the blocks the first attempt built.
+        let terms_qb_offset = self.next_qb_offset;
         // 2. "Build plans for each part of SetOprStmt."
         let mut recursive: Vec<LogicalPlan> = Vec::new();
         // Go seeds this with a single `nil` and appends one entry per
@@ -670,6 +684,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         outer_limit: None,
                         ..stmt.clone()
                     };
+                    self.next_qb_offset = terms_qb_offset;
                     let mut seed = self.build_set_opr(&seed_stmt)?;
                     self.handle_helper.pop_map();
                     self.adjust_cte_plan_output_name(&mut seed, index)?;
@@ -725,6 +740,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 with: None,
                 ..stmt.clone()
             };
+            self.next_qb_offset = terms_qb_offset;
             let mut plan = self.build_set_opr(&whole)?;
             self.adjust_cte_plan_output_name(&mut plan, index)?;
             if let Some(previous) = self.outer_ctes[index].seed_lp.take() {

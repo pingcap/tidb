@@ -32,6 +32,7 @@ fn mview_info(stack: &UnistoreClusterStack, name: &str) -> tidb_model::table::Ma
 
 #[test]
 fn test_mview_refresh_source_info_lifecycle() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_sources (a int not null, b int not null)",
@@ -56,6 +57,7 @@ fn test_mview_refresh_source_info_lifecycle() {
 
 #[test]
 fn test_create_materialized_view_validation_coverage() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["set time_zone = '+08:00'", "create table t_mv_validation (a int not null, b int not null)"]);
     exec_err_contains(
@@ -137,6 +139,7 @@ fn test_create_materialized_view_validation_coverage() {
 
 #[test]
 fn test_create_materialized_view_nullable_aggregate_validation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_mv_nullable_sum (a int not null, b int)", "create materialized view log on t_mv_nullable_sum (a, b)"]);
     exec_err_contains(
@@ -155,6 +158,7 @@ fn test_create_materialized_view_nullable_aggregate_validation() {
 
 #[test]
 fn test_materialized_view_base_set_ti_flash_replica() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mv_tiflash (a int not null, b int not null)",
@@ -169,6 +173,7 @@ fn test_materialized_view_base_set_ti_flash_replica() {
 
 #[test]
 fn test_materialized_view_comment_only_base_column_modify() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mv_comment (a int not null, b int not null)",
@@ -188,6 +193,7 @@ fn test_materialized_view_comment_only_base_column_modify() {
 
 #[test]
 fn test_create_materialized_view_column_flags() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table base_mv_flags(id bigint not null auto_increment primary key, g1 int not null, v1 bigint not null, key idx_g1_id(g1, id))",
@@ -210,6 +216,7 @@ fn test_create_materialized_view_column_flags() {
 
 #[test]
 fn test_materialized_view_comment_length() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mv_comment_len (id bigint not null primary key, g1 int not null, v1 bigint not null, key idx_g1(g1))",
@@ -255,6 +262,7 @@ fn test_materialized_view_comment_length() {
 
 #[test]
 fn test_create_materialized_view_refresh_expr_type_validation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -280,6 +288,7 @@ fn test_create_materialized_view_refresh_expr_type_validation() {
 
 #[test]
 fn test_drop_materialized_view_when_disabled() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_drop_when_disabled (a int not null)",
@@ -293,6 +302,7 @@ fn test_drop_materialized_view_when_disabled() {
 
 #[test]
 fn test_drop_materialized_view_if_exists() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["drop materialized view if exists missing_mv", "drop materialized view if exists missing_schema.missing_mv"]);
     exec_err_contains(&mut tk, "drop materialized view log if exists on missing_base", "Table 'test.missing_base' doesn't exist");
@@ -326,6 +336,7 @@ fn test_drop_materialized_view_if_exists() {
 
 #[test]
 fn test_alter_materialized_view_refresh_expr_type_validation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -347,6 +358,7 @@ fn test_alter_materialized_view_refresh_expr_type_validation() {
 
 #[test]
 fn test_create_materialized_view_rejects_unsupported_select_clauses() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t (a int not null, b int not null)", "create materialized view log on t (a, b)"]);
     for (sql, err_part) in [
@@ -376,6 +388,7 @@ fn test_create_materialized_view_rejects_unsupported_select_clauses() {
 
 #[test]
 fn test_create_table_like_should_not_carry_materialized_view_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -405,6 +418,7 @@ fn next_refresh_check(tk: &mut Session, id: i64, columns: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_refresh_info_next_unix_seconds_derivation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -432,6 +446,7 @@ fn test_create_materialized_view_refresh_info_next_unix_seconds_derivation() {
 
 #[test]
 fn test_create_materialized_view_refresh_info_next_unix_seconds_uses_utc() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "set time_zone = '+08:00'",
@@ -549,6 +564,7 @@ fn cutover(
         expected_last_success_read_tso_null: last_success_read_tso_null,
         next_refresh_unix_seconds: None,
         should_update_next_refresh_unix_seconds: false,
+        old_mview_has_affinity: false,
     };
     let context = tk.ddl_statement_context().with_ddl_query(format!("REFRESH MATERIALIZED VIEW {view} COMPLETE OUT OF PLACE"));
     ddl.refresh_materialized_view_complete_out_of_place_cutover(schema_id, "test", view, args, &context)
@@ -584,6 +600,7 @@ fn dependent_mviews_of(stack: &UnistoreClusterStack, mlog: &str) -> Vec<i64> {
 
 #[test]
 fn test_materialized_view_out_of_place_cutover_updates_mlog_dependencies() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     let (old_id, shadow_id, expected, sources, revision) = cutover_fixture(
         &stack,
@@ -601,6 +618,7 @@ fn test_materialized_view_out_of_place_cutover_updates_mlog_dependencies() {
 
 #[test]
 fn test_materialized_view_out_of_place_cutover_failure_rolls_back_mlog_dependencies() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     let (old_id, shadow_id, expected, sources, revision) =
         cutover_fixture(&stack, &mut tk, "t_cutover_rollback", "mv_cutover_rollback", "__mv_shadow_cutover_rollback");
@@ -620,6 +638,7 @@ fn test_materialized_view_out_of_place_cutover_failure_rolls_back_mlog_dependenc
 
 #[test]
 fn test_materialized_view_out_of_place_cutover_publish_event_error_keeps_refresh_metadata_atomic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     let (old_id, shadow_id, expected, sources, revision) = cutover_fixture(
         &stack,
@@ -653,6 +672,7 @@ fn test_materialized_view_out_of_place_cutover_publish_event_error_keeps_refresh
 
 #[test]
 fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_cutover_affinity (a int not null, b int not null)",
@@ -699,11 +719,13 @@ fn test_materialized_view_out_of_place_cutover_failure_keeps_old_affinity_group(
     assert!(tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
     cutover(&stack, &mut tk, "mv_cutover_affinity", old_id, shadow_id, 123456790, sources, None, expected).unwrap();
     assert_eq!(id_of(&stack, "mv_cutover_affinity"), shadow_id);
-    assert!(!tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
+    // Go master 6cc48a0c639: the old view's group stays until delete-range GC.
+    assert!(tidb_domain_affinity::get_groups(&[old_group.clone()]).unwrap().contains_key(&old_group));
 }
 
 #[test]
 fn test_materialized_view_shadow_manual_drop() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for drop_source in [false, true] {
         // t.Run(fmt.Sprintf("source_dropped_%t", dropSource))
         let (stack, mut tk) = mview_test_kit();
@@ -792,6 +814,7 @@ fn test_materialized_view_shadow_manual_drop() {
 
 #[test]
 fn test_materialized_view_shadow_can_only_be_dropped_by_internal_cleanup() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_shadow_cleanup (a int not null, b int not null)",
@@ -839,6 +862,7 @@ fn test_materialized_view_shadow_can_only_be_dropped_by_internal_cleanup() {
 
 #[test]
 fn test_create_materialized_view_reject_non_base_object() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t (a int)", "create materialized view log on t (a)", "create view v as select a from t"]);
     exec_err_contains(&mut tk, "create materialized view mv_v (a, c) as select a, count(1) from v group by a", "is not BASE TABLE");
@@ -846,6 +870,7 @@ fn test_create_materialized_view_reject_non_base_object() {
 
 #[test]
 fn test_drop_table_materialized_view_constraints() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_drop_constraints (a int not null, b int not null)",
@@ -870,6 +895,7 @@ fn test_drop_table_materialized_view_constraints() {
 
 #[test]
 fn test_materialized_view_partition_ddl_constraints() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_partition_mlog (id bigint not null, v int not null)", "create materialized view log on t_partition_mlog (id, v)"]);
     exec_err_contains(
@@ -904,6 +930,7 @@ fn test_materialized_view_partition_ddl_constraints() {
 
 #[test]
 fn test_alter_materialized_view_metadata_ddl() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -932,6 +959,7 @@ fn test_alter_materialized_view_metadata_ddl() {
 
 #[test]
 fn test_alter_materialized_view_attributes_updates_alert_thresholds() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_mv_attr (a int not null, b int not null)", "create materialized view log on t_mv_attr (a, b)"]);
     for (attributes, err_part) in [
@@ -974,6 +1002,7 @@ fn test_alter_materialized_view_attributes_updates_alert_thresholds() {
 
 #[test]
 fn test_materialized_view_related_tables_ddl_rejected() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_ddl_mv (a int not null, b int)", "create materialized view log on t_ddl_mv (a, b)"]);
     for (sql, err) in [
@@ -1009,14 +1038,20 @@ fn test_materialized_view_related_tables_ddl_rejected() {
 /// offsets and a non-clustered handle.
 #[test]
 fn test_mview_refresh_source_info_log_sets() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_mviewutil::refresh_source::{delete_refresh_source_info, insert_refresh_source_ids, read_refresh_source_ids};
     let all_rows = "select MVIEW_ID, MLOG_ID from mysql.tidb_mview_fast_refresh_source_info use index(idx_mlog) order by MVIEW_ID, MLOG_ID";
     for layout in ["bootstrap", "nonclustered_with_extra_column"] {
         let (_stack, mut tk) = mview_test_kit();
+        let _skip_guard;
         if layout != "bootstrap" {
             // "SQL access must not depend on column offsets or physical
-            // handle encoding." (Go's next-gen reserved-object failpoint has
-            // nothing to skip on this store.)
+            // handle encoding. Allow replacing the protected NextGen system
+            // table for this layout fixture."
+            _skip_guard = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen",
+                "return(true)",
+            );
             must_exec_all(&mut tk, &[
                 "drop table mysql.tidb_mview_fast_refresh_source_info",
                 "create table mysql.tidb_mview_fast_refresh_source_info (MLOG_ID bigint not null, EXTRA int default 7, MVIEW_ID bigint not null, primary key (MVIEW_ID, MLOG_ID) nonclustered, key idx_mlog (MLOG_ID, MVIEW_ID))",

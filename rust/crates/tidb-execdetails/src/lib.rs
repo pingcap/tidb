@@ -26,6 +26,7 @@ pub mod ruv2_metrics;
 pub mod exec_details;
 pub mod runtime_stats;
 pub mod tiflash_stats;
+pub mod tiflash_execution_units;
 
 /// The cop-side runtime info of one plan id: its actual rows and display
 /// text (Go `CopRuntimeStats.GetActRows` and `String`).
@@ -83,8 +84,16 @@ pub const TP_FK_CHECK_RUNTIME_STATS: i32 = 17;
 pub const TP_FK_CASCADE_RUNTIME_STATS: i32 = 18;
 /// Go `TpRURuntimeStats`: the tp for `RURuntimeStats`.
 pub const TP_RU_RUNTIME_STATS: i32 = 19;
-/// Go master `TpMViewCompleteDeltaApplyRuntimeStats` (after master's
-/// `TpExplainRURuntimeStats` .. `TpMViewDeltaMergeAggRuntimeStats`).
+/// Go `TpExplainRURuntimeStats`: the tp for `ExplainRURuntimeStats`.
+pub const TP_EXPLAIN_RU_RUNTIME_STATS: i32 = 20;
+/// Go `TpHashStateRuntimeStats`: the tp for typed hash-state evidence.
+pub const TP_HASH_STATE_RUNTIME_STATS: i32 = 21;
+/// Go `TpWriteRuntimeStats`: the tp for processed DML work.
+pub const TP_WRITE_RUNTIME_STATS: i32 = 22;
+/// Go `TpJoinedRowsRuntimeStats`: the tp for join pairs before residual
+/// filtering.
+pub const TP_JOINED_ROWS_RUNTIME_STATS: i32 = 23;
+/// Go `TpMViewCompleteDeltaApplyRuntimeStats`.
 pub const TP_MVIEW_COMPLETE_DELTA_APPLY_RUNTIME_STATS: i32 = 25;
 /// Go master `TpMViewDeltaMergeAggRuntimeStats`.
 pub const TP_MVIEW_DELTA_MERGE_AGG_RUNTIME_STATS: i32 = 24;
@@ -118,21 +127,27 @@ pub trait RuntimeStats: Any + Send {
     fn tp(&self) -> i32;
     /// The Go type switch's `rs.(*ConcreteType)` seam.
     fn as_any(&self) -> &dyn Any;
+
+    /// Go's `GetPointResponseStats() util.PointResponseStats` interface
+    /// (statement RU's `statementRUPointResponseStatsProvider`): `None` for
+    /// stats that do not provide it.
+    fn point_response_stats(&self) -> Option<tikv_client::PointResponseStats> {
+        None
+    }
 }
 
-/// Go `RURuntimeStats`'s `RuntimeStats` methods; the type and its formatting
-/// live with the RU v2 metrics in [`crate::ruv2_metrics`].
-impl RuntimeStats for crate::ruv2_metrics::RuRuntimeStats {
+/// Go `RURuntimeStats`'s `RuntimeStats` methods.
+impl RuntimeStats for crate::runtime_stats::RuRuntimeStats {
     fn string(&self) -> String {
-        crate::ruv2_metrics::RuRuntimeStats::string(self)
+        crate::runtime_stats::RuRuntimeStats::string(self)
     }
 
     fn merge(&mut self, other: &dyn RuntimeStats) {
         if let Some(tmp) = other
             .as_any()
-            .downcast_ref::<crate::ruv2_metrics::RuRuntimeStats>()
+            .downcast_ref::<crate::runtime_stats::RuRuntimeStats>()
         {
-            crate::ruv2_metrics::RuRuntimeStats::merge(self, tmp);
+            crate::runtime_stats::RuRuntimeStats::merge(self, tmp);
         }
     }
 

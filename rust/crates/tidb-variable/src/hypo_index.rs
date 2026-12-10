@@ -26,13 +26,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_hack::GoToLower;
 
-use tidb_model::index::IndexInfo;
+use tidb_model::index::{HypoIndexInfo, IndexInfo};
 
 /// Go `SessionVars.HypoIndexes`: `dbName -> tblName -> idxName -> idxInfo`,
 /// every key lowercase.
 #[derive(Clone, Debug, Default)]
 pub struct HypoIndexes {
-    by_table: BTreeMap<String, BTreeMap<String, BTreeMap<String, IndexInfo>>>,
+    by_table: BTreeMap<String, BTreeMap<String, BTreeMap<String, HypoIndexInfo>>>,
     /// How many ids [`Self::add`] has handed out.
     allocated_ids: i64,
 }
@@ -57,7 +57,7 @@ impl HypoIndexes {
             .flat_map(BTreeMap::values_mut)
         {
             allocated_ids += 1;
-            index.id = -allocated_ids;
+            index.index.id = -allocated_ids;
         }
         Self {
             by_table,
@@ -83,7 +83,7 @@ impl HypoIndexes {
             .by_table
             .get(&database.go_to_lower())
             .and_then(|tables| tables.get(&table.go_to_lower()))
-            .map(|indexes| indexes.values().collect())
+            .map(|indexes| indexes.values().map(|hypo| &hypo.index).collect())
             .unwrap_or_default();
         indexes.sort_by(|left, right| left.name.original().cmp(right.name.original()));
         indexes
@@ -97,7 +97,69 @@ impl HypoIndexes {
             .values()
             .flat_map(BTreeMap::values)
             .flat_map(BTreeMap::values)
+            .map(|hypo| &hypo.index)
             .find(|index| index.id == id)
+    }
+
+    /// Go `SessionVars.GetHypoIndexTableInfo` (c09f6278deb): `table` as an
+    /// EXPLAIN plans it -- a clone carrying the hidden columns of the
+    /// session's hypothetical expression indexes, each given the next column
+    /// id and offset and made public -- and those indexes ordered by
+    /// `Name.O`, their key parts re-pointed at the clone's offsets. `None`
+    /// means no hidden column was needed: the table plans as it is.
+    #[must_use]
+    pub fn table_info_for(
+        &self,
+        database: &str,
+        table: &tidb_model::TableInfo,
+    ) -> (Option<tidb_model::TableInfo>, Vec<IndexInfo>) {
+        let Some(hypo_indexes) = self
+            .by_table
+            .get(&database.go_to_lower())
+            .and_then(|tables| tables.get(table.name.lowercase()))
+            .filter(|indexes| !indexes.is_empty())
+        else {
+            return (None, Vec::new());
+        };
+        let mut ordered: Vec<&HypoIndexInfo> = hypo_indexes.values().collect();
+        ordered.sort_by(|left, right| left.index.name.original().cmp(right.index.name.original()));
+        let mut columns_by_name: BTreeMap<String, (i64, i64)> = table
+            .columns
+            .iter_deref()
+            .map(|column| {
+                let column = column.read();
+                (column.name.lowercase().to_owned(), (column.id, column.offset))
+            })
+            .collect();
+        let mut hypo_table: Option<tidb_model::TableInfo> = None;
+        let mut indexes = Vec::with_capacity(ordered.len());
+        for hypo in ordered {
+            let mut index = hypo.index.clone();
+            if !hypo.hidden_columns.is_empty() {
+                for hidden in &hypo.hidden_columns {
+                    if columns_by_name.contains_key(hidden.name.lowercase()) {
+                        continue;
+                    }
+                    let hypo_table = hypo_table.get_or_insert_with(|| table.clone_like_go());
+                    let mut column = hidden.clone_like_go();
+                    hypo_table.max_column_id += 1;
+                    column.id = hypo_table.max_column_id;
+                    column.offset = hypo_table.columns.len() as i64;
+                    column.state = tidb_model::SchemaState::PUBLIC;
+                    columns_by_name.insert(column.name.lowercase().to_owned(), (column.id, column.offset));
+                    hypo_table.columns.push_go(column);
+                }
+                index = index.clone_like_go();
+                for index_column in index.columns.iter_deref() {
+                    let mut index_column = index_column.write();
+                    if let Some((_, offset)) = columns_by_name.get(index_column.name.lowercase()) {
+                        index_column.offset = *offset;
+                    }
+                }
+            }
+            indexes.push(index);
+        }
+        (hypo_table, indexes)
     }
 
     /// Go `addHypoIndexIntoCtx`.
@@ -111,6 +173,7 @@ impl HypoIndexes {
         database: &str,
         table: &str,
         mut index: IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
         let indexes = self
             .by_table
@@ -127,7 +190,7 @@ impl HypoIndexes {
         }
         self.allocated_ids += 1;
         index.id = -self.allocated_ids;
-        indexes.insert(name, index);
+        indexes.insert(name, HypoIndexInfo { index, hidden_columns });
         Ok(())
     }
 

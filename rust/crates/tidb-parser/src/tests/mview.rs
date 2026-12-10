@@ -113,6 +113,9 @@ fn materialized_view_ddl_statements() {
         ),
         ("CREATE MATERIALIZED VIEW IF NOT EXISTS log (a) AS SELECT 1", true, "CREATE MATERIALIZED VIEW IF NOT EXISTS `log` (`a`) AS SELECT 1"),
         ("CREATE MATERIALIZED VIEW mv IF NOT EXISTS (a) AS SELECT 1", false, ""),
+        // MATERIALIZED is a Go master token: a quoted spelling is an
+        // identifier, which the grammar does not take there.
+        ("CREATE `MATERIALIZED` VIEW mv (a) AS SELECT 1", false, ""),
         ("CREATE MATERIALIZED VIEW LOG ON IF NOT EXISTS t (a)", false, ""),
     ];
     run_test(&table);

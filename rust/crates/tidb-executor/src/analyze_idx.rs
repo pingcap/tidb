@@ -52,6 +52,10 @@ pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
     pub(crate) cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     /// Go `StmtCtx.ResourceGroupName`.
     pub(crate) resource_group: &'a str,
+    /// Go `SessionVars.InRestrictedSQL`.
+    pub(crate) in_restricted_sql: bool,
+    /// Go `distsql.Analyze`'s `dctx` collector and `e.planID`.
+    pub(crate) runtime_stats: &'a crate::analyze::AnalyzeRuntimeStats,
 }
 
 /// What `buildStatsFromResult` merges from the responses.
@@ -193,7 +197,14 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
         let transport_request = builder
             .build_transport_request(self.cancellation.clone())
             .map_err(|e| error(format!("{e:?}")))?;
-        let mut result = runtime.analyze(&transport_request, true).map_err(|e| error(e.to_string()))?;
+        let mut result = runtime
+            .analyze(
+                &transport_request,
+                self.in_restricted_sql,
+                self.runtime_stats.source.clone(),
+                self.runtime_stats.plan_id,
+            )
+            .map_err(|e| error(e.to_string()))?;
         let outcome = (|| {
             while let Some(bytes) = result.next_raw().map_err(|e| error(e.to_string()))? {
                 let response = tipb::AnalyzeIndexResp::decode(bytes.as_slice()).map_err(|e| error(e.to_string()))?;

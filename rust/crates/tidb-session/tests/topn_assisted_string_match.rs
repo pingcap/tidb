@@ -25,10 +25,10 @@ use serde_json::Value;
 use tidb_datatype::{new_collation_enabled, set_new_collation_enabled_for_test};
 use tidb_session::{Session, StmtResult};
 
-const GO_INPUT: &str =
-    include_str!("../../../../pkg/planner/cardinality/testdata/cardinality_suite_in.json");
-const GO_OUTPUT: &str =
-    include_str!("../../../../pkg/planner/cardinality/testdata/cardinality_suite_out.json");
+// Go master's `pkg/planner/cardinality/testdata` at d7b9722adca (LIKE
+// estimates per pattern), newer than the branch's Go copy.
+const GO_INPUT: &str = include_str!("testdata/cardinality_suite_in.json");
+const GO_OUTPUT: &str = include_str!("testdata/cardinality_suite_out.json");
 
 struct RestoreCollationMode(bool);
 
@@ -205,6 +205,100 @@ fn topn_assisted_string_match_estimates_match_go_in_both_collation_modes() {
     run_topn_fixture(false, &input, &output);
     run_topn_fixture(true, &input, &output);
     run_collation_column_fixture(&input, &output);
+}
+
+/// Go `getTableReaderEstRows`: the estimate of the plan's root row.
+fn table_reader_est_rows(session: &mut Session, query: &str) -> f64 {
+    rows(session, &format!("explain format = 'brief' {query}"))[0][1]
+        .parse()
+        .unwrap()
+}
+
+/// Go `TestLikeEstimationOnSortKeysForGeneralCI` (d7b9722adca), its column
+/// statistics half: the index-only half needs Go's `InitStatsLite` reload.
+#[test]
+fn test_like_estimation_on_sort_keys_for_general_ci() {
+    let _restore = RestoreCollationMode(new_collation_enabled());
+    let mut session = Session::new();
+    set_new_collation_enabled_for_test(true);
+    session
+        .run("create table t(a varchar(64) collate utf8mb4_general_ci, b varchar(64) collate utf8mb4_unicode_ci)")
+        .unwrap();
+    for _ in 0..5 {
+        session.run(r#"insert into t values ("Needle Target", "Needle Target")"#).unwrap();
+    }
+    for _ in 0..95 {
+        session.run(r#"insert into t values ("other value", "other value")"#).unwrap();
+    }
+    session.run("analyze table t all columns with 2 topn").unwrap();
+    session.run("set @@tidb_default_string_match_selectivity = 0").unwrap();
+    let mut est = |sql: &str| table_reader_est_rows(&mut session, sql);
+    // The stats of a general_ci column hold sort keys; LIKE is matched
+    // against them.
+    assert_eq!(est("select * from t where a like '%needle%'"), 5.0);
+    assert_eq!(est("select * from t where a not like '%NEEDLE%'"), 95.0);
+    assert_eq!(est("select * from t where a like 'needle targe_'"), 5.0);
+    assert_eq!(est("select * from t where a like '%absent%'"), 1.0);
+    // A comparison under another collation is not matched on the column's
+    // sort keys, and neither is a collation without one fixed-width weight
+    // per character. Both fall back to the guess from the pattern:
+    // 0.8 * 0.3^2 = 0.072.
+    assert_eq!(est("select * from t where a like '%nee%' collate utf8mb4_bin"), 7.2);
+    assert_eq!(est("select * from t where b like '%nee%'"), 7.2);
+    // ILIKE compares lower-cased ASCII under the binary collation, which the
+    // sort keys cannot tell.
+    assert_eq!(est("select * from t where a ilike '%nee%'"), 7.2);
+}
+
+/// Go `TestLikeEstimationFromPatternLength` (d7b9722adca).
+#[test]
+fn test_like_estimation_from_pattern_length() {
+    let _restore = RestoreCollationMode(new_collation_enabled());
+    let mut session = Session::new();
+    set_new_collation_enabled_for_test(true);
+    // The stats of a unicode_ci column cannot be used to evaluate a LIKE.
+    session.run("create table t(a varchar(64) collate utf8mb4_unicode_ci)").unwrap();
+    for _ in 0..100 {
+        session.run(r#"insert into t values ("some value")"#).unwrap();
+    }
+    session.run("analyze table t all columns").unwrap();
+    session.run("set @@tidb_default_string_match_selectivity = 0").unwrap();
+    let est = |cond: &str, session: &mut Session| table_reader_est_rows(session, &format!("select * from t where {cond}"));
+    for (cond, want) in [
+        // A pattern without a literal character matches everything, apart
+        // from 0.9 for each '_'.
+        ("a like '%'", 100.0),
+        ("a not like '%'", 1.0),
+        ("a like '%_%'", 90.0),
+        // One literal character gets the general default of 0.8, each
+        // further one multiplies by 0.3 and each '_' by 0.9.
+        ("a like '%e%'", 80.0),
+        ("a not like '%e%'", 20.0),
+        ("a like '%ab%'", 24.0),
+        ("a like '%abc%'", 7.2),
+        ("a ilike '%abc%'", 7.2),
+        ("a like '%a%b%'", 24.0),
+        ("a like '%a_b%'", 21.6),
+        ("a like '%a|%b%' escape '|'", 7.2),
+        ("a not like '%abc%'", 92.8),
+        // The estimate never goes below one row.
+        ("a like '%abcdefgh%'", 1.0),
+        ("a not like '%abcdefgh%'", 99.98),
+        // Several unestimated conditions still share one default: the
+        // smallest.
+        ("a like '%abc%' and a like '%e%'", 7.2),
+        // Patterns that are not LIKE keep the flat default.
+        ("a regexp 'abc'", 10.0),
+        ("a not regexp 'abc'", 90.0),
+    ] {
+        assert_eq!(est(cond, &mut session), want, "{cond}");
+    }
+    // Any other value of the variable is still used as is.
+    session.run("set @@tidb_default_string_match_selectivity = 0.8").unwrap();
+    assert_eq!(est("a like '%abc%'", &mut session), 80.0);
+    session.run("set @@tidb_default_string_match_selectivity = 0.3").unwrap();
+    assert_eq!(est("a like '%abc%'", &mut session), 30.0);
+    assert_eq!(est("a not like '%abc%'", &mut session), 70.0);
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

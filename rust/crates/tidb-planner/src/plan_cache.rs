@@ -314,6 +314,81 @@ mod tests {
         assert!(bound.contains("ROW(1,2,3)"), "{bound}");
         assert!(bound.contains("ROW(4,5,6)"), "{bound}");
     }
+
+    #[test]
+    fn borrowed_plan_cache_key_matches_owned_hash_eq_and_env_invalidation() {
+        use crate::plan_cache_lru::{LruPlanCache, PlanCacheValue};
+        use crate::plan_cache_utils::{
+            PhysicalPlanCacheKey, PhysicalPlanCacheKeyRef, PhysicalPlanCacheKeyView,
+            PreparedPlanCacheEnvironment,
+        };
+        use std::hash::{Hash, Hasher};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TestVal {
+            param: i64,
+            id: u64,
+        }
+        impl PlanCacheValue for TestVal {
+            type ParamTypes = i64;
+            fn param_types(&self) -> &Self::ParamTypes {
+                &self.param
+            }
+            fn memory_usage(&self) -> i64 {
+                16
+            }
+        }
+
+        fn hash_of<T: Hash + ?Sized>(val: &T) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            val.hash(&mut h);
+            h.finish()
+        }
+
+        let env_a = PreparedPlanCacheEnvironment::default()
+            .with_user_identity("root@%".to_owned())
+            .with_binding_sql(Some("SELECT /*+ USE_INDEX(t, idx) */ 1"), false);
+        let _warm_cached_hash = hash_of(&env_a);
+        let env_b = env_a.clone().with_user_identity("bench@%".to_owned());
+        assert_ne!(env_a, env_b);
+        assert_ne!(hash_of(&env_a), hash_of(&env_b));
+
+        let mut cache: LruPlanCache<TestVal, PhysicalPlanCacheKey> = LruPlanCache::new(16, 0, 0.0);
+        let key_ref = PhysicalPlanCacheKeyRef {
+            statement: "sbtest:SELECT c FROM sbtest1 WHERE id=?",
+            schema_version: 0,
+            stats_version_hash: 42,
+            environment: &env_a,
+            limit_values: &[10, 20],
+            dirty_tables: &[7],
+            relate_version: &[(7, 3), (9, 1)],
+            snapshot_version: Some(&[(7, 3), (9, 1)]),
+        };
+        let owned = key_ref.to_owned_key();
+        let view: &dyn PhysicalPlanCacheKeyView = &key_ref;
+        assert_eq!(hash_of(&owned), hash_of(view));
+
+        let expected = TestVal { param: 1, id: 999 };
+        cache.put(owned.clone(), 1, expected.clone());
+        assert_eq!(cache.get_matching(view, |&p| p == 1), Some(expected));
+        assert_eq!(cache.get_matching(view, |&p| p == 2), None);
+
+        // Mutated environment must invalidate CachedEnvHash and miss.
+        let key_ref_mut_env = PhysicalPlanCacheKeyRef {
+            environment: &env_b,
+            ..key_ref
+        };
+        let view_mut_env: &dyn PhysicalPlanCacheKeyView = &key_ref_mut_env;
+        assert_eq!(cache.get_matching(view_mut_env, |&p| p == 1), None);
+
+        // None vs Some snapshot_version must not collide.
+        let key_ref_no_snap = PhysicalPlanCacheKeyRef {
+            snapshot_version: None,
+            ..key_ref
+        };
+        let view_no_snap: &dyn PhysicalPlanCacheKeyView = &key_ref_no_snap;
+        assert_eq!(cache.get_matching(view_no_snap, |&p| p == 1), None);
+    }
 }
 
 /// Go `PlanCacheValue.Plan` beside the `PlanCacheStmt.PreparedAst` it was
@@ -733,6 +808,7 @@ impl PlanCacheInvalidation {
 #[derive(Default)]
 pub struct SessionPlanCache {
     state: Mutex<Option<CacheState>>,
+    has_instance: std::sync::atomic::AtomicBool,
     instance: Mutex<Option<Arc<InstancePlanCache<PhysicalPlanCacheKey, CachedPlanValue>>>>,
     instance_schema_version: Mutex<Option<u64>>,
 }
@@ -751,10 +827,13 @@ impl SessionPlanCache {
         if enabled {
             owner.start_maintenance();
         }
-        *self
+        let mut instance = self
             .instance
             .lock()
-            .expect("instance cache selection poisoned") = enabled.then(|| owner.instance.clone());
+            .expect("instance cache selection poisoned");
+        *instance = enabled.then(|| owner.instance.clone());
+        self.has_instance
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
     /// Persisted InfoSchema version for cluster catalogs rebuilt separately
     /// per session. Embedded catalogs retain their native metadata identity.
@@ -771,16 +850,16 @@ impl SessionPlanCache {
             .lock()
             .expect("plan cache schema version poisoned")
         {
-            key.schema_version = version;
+            // A snapshot-versioned key (40c5806c3f6) carries no schema version.
+            if key.snapshot_version.is_none() {
+                key.schema_version = version;
+            }
         }
         key
     }
     /// Metrics label for the selected physical cache owner.
     pub fn uses_instance(&self) -> bool {
-        self.instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .is_some()
+        self.has_instance.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Apply session capacity and memory monitoring and the domain's flush
@@ -876,26 +955,71 @@ impl SessionPlanCache {
         key: &PhysicalPlanCacheKey,
         parameter_types: &Arc<[PreparedParameterType]>,
     ) -> Option<CachedPhysicalPlan> {
-        if let Some(instance) = self
-            .instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .clone()
-        {
-            let value = instance.get(&self.instance_key(key), parameter_types)?;
-            let begin = std::time::Instant::now();
-            let plan = Arc::new(Mutex::new(
-                value
-                    .plan
-                    .lock()
-                    .expect("cached plan poisoned")
-                    .clone_for_execution(),
-            ));
-            tidb_planner_core_metrics::get_plan_cache_clone_duration()
-                .observe(begin.elapsed().as_secs_f64());
-            return Some(plan);
+        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(instance) = self
+                .instance
+                .lock()
+                .expect("instance cache selection poisoned")
+                .clone()
+            {
+                let value = instance.get(&self.instance_key(key), parameter_types)?;
+                let begin = std::time::Instant::now();
+                let plan = Arc::new(Mutex::new(
+                    value
+                        .plan
+                        .lock()
+                        .expect("cached plan poisoned")
+                        .clone_for_execution(),
+                ));
+                tidb_planner_core_metrics::get_plan_cache_clone_duration()
+                    .observe(begin.elapsed().as_secs_f64());
+                return Some(plan);
+            }
         }
         self.mutate(|plans| plans.get(key, parameter_types).map(|entry| entry.plan))
+    }
+
+    /// Allocation-free variant of [`Self::get`] over a borrowed lookup key and
+    /// parameter-type slice.
+    pub fn get_borrowed(
+        &self,
+        key: &crate::plan_cache_utils::PhysicalPlanCacheKeyRef<'_>,
+        parameter_types: &[PreparedParameterType],
+    ) -> Option<CachedPhysicalPlan> {
+        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(instance) = self
+                .instance
+                .lock()
+                .expect("instance cache selection poisoned")
+                .clone()
+            {
+                let owned_key = key.to_owned_key();
+                let owned_types: Arc<[PreparedParameterType]> = Arc::from(parameter_types);
+                let value = instance.get(&self.instance_key(&owned_key), &owned_types)?;
+                let begin = std::time::Instant::now();
+                let plan = Arc::new(Mutex::new(
+                    value
+                        .plan
+                        .lock()
+                        .expect("cached plan poisoned")
+                        .clone_for_execution(),
+                ));
+                tidb_planner_core_metrics::get_plan_cache_clone_duration()
+                    .observe(begin.elapsed().as_secs_f64());
+                return Some(plan);
+            }
+        }
+        let view: &dyn crate::plan_cache_utils::PhysicalPlanCacheKeyView = key;
+        self.mutate(|plans| {
+            plans
+                .get_matching(view, |cached| {
+                    crate::plan_cache_utils::prepared_parameter_types_compatible(
+                        cached,
+                        parameter_types,
+                    )
+                })
+                .map(|entry| entry.plan)
+        })
     }
 
     /// Go `LRUPlanCache.Delete`.
@@ -914,25 +1038,27 @@ impl SessionPlanCache {
             + (std::mem::size_of::<CachedPlanValue>()
                 + parameter_types.len() * std::mem::size_of::<PreparedParameterType>())
                 as i64;
-        if let Some(instance) = self
-            .instance
-            .lock()
-            .expect("instance cache selection poisoned")
-            .clone()
-        {
-            instance.put(
-                self.instance_key(&key),
-                CachedPlanValue {
-                    parameter_types,
-                    plan: Arc::new(Mutex::new(
-                        plan.lock()
-                            .expect("cached plan poisoned")
-                            .clone_for_execution(),
-                    )),
-                    memory,
-                },
-            );
-            return;
+        if self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(instance) = self
+                .instance
+                .lock()
+                .expect("instance cache selection poisoned")
+                .clone()
+            {
+                instance.put(
+                    self.instance_key(&key),
+                    CachedPlanValue {
+                        parameter_types,
+                        plan: Arc::new(Mutex::new(
+                            plan.lock()
+                                .expect("cached plan poisoned")
+                                .clone_for_execution(),
+                        )),
+                        memory,
+                    },
+                );
+                return;
+            }
         }
         self.mutate(|plans| {
             plans.put(
@@ -1013,6 +1139,33 @@ pub fn relate_versions(
     versions
 }
 
+/// Go `planCacheSnapshotVersions` (40c5806c3f6): each table's revision when
+/// every one of them is an ordinary stored table, else none.
+#[must_use]
+pub fn plan_cache_snapshot_versions(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    keys: &[tidb_infoschema::CatalogTableKey],
+) -> Option<Vec<(i64, u64)>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut versions = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
+            return None;
+        };
+        let info = table.meta();
+        let info = info.read();
+        if info.is_view() || info.temp_table_type != tidb_model::TempTableType::NONE {
+            return None;
+        }
+        versions.push((info.id, info.revision));
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    Some(versions)
+}
+
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
 #[must_use]
 pub fn tables_cacheable(
@@ -1052,6 +1205,11 @@ pub struct PlanCacheStmt {
     pub table_names: Vec<(String, String)>,
     /// Whether the statement calls a sequence builtin.
     pub contains_sequence_functions: bool,
+    /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
+    pub read_only: bool,
+    /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
+    /// DECIMAL precision and scale a cached plan requires exactly.
+    pub exact_decimal_param_offsets: Vec<usize>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1088,6 +1246,19 @@ impl PlanCacheStmt {
         environment.stats_version_hash(catalog, &self.stats_table_keys)
     }
 
+    /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6):
+    /// set at repeatable read for a read-only statement.
+    fn snapshot_version(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+    ) -> Option<Vec<(i64, u64)>> {
+        if !environment.repeatable_read() || !self.read_only {
+            return None;
+        }
+        plan_cache_snapshot_versions(catalog, &self.table_keys)
+    }
+
     /// Go `DEALLOCATE` / `COM_STMT_CLOSE`: the current environment's entry,
     /// every parameter-type variant of it, is deleted.
     pub fn discard_cached_plan(
@@ -1096,9 +1267,10 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
     ) {
+        let snapshot_version = self.snapshot_version(catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
-            schema_version: catalog.schema_version(),
+            schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
             stats_version_hash: self.stats_version_hash(catalog, environment),
             environment: environment.clone(),
             limit_values: self
@@ -1108,6 +1280,7 @@ impl PlanCacheStmt {
                 .clone(),
             dirty_tables: Vec::new(),
             relate_version: relate_versions(catalog, &self.table_keys),
+            snapshot_version,
         });
     }
 
@@ -1137,42 +1310,213 @@ impl PlanCacheStmt {
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
     ) -> Result<Option<PlanFromCache>, DriverError> {
         use std::sync::{Arc, Mutex};
-        if !tables_cacheable(catalog, &self.table_keys) {
-            return Ok(None);
+        // Single-pass live catalog resolution over `self.table_keys`: checks
+        // temporary-table refusal, collects `(table_id, revision)` for both
+        // `relate_version` and RR `snapshot_version`, collects dirty tables
+        // when the transaction has staged writes, and avoids 5 redundant
+        // InfoSchema lookups per EXECUTE.
+        let mut relate_stack = [(0i64, 0u64); 4];
+        let mut relate_len = 0usize;
+        let mut relate_heap: Vec<(i64, u64)> = Vec::new();
+        let mut dirty_stack = [0i64; 4];
+        let mut dirty_len = 0usize;
+        let mut dirty_heap: Vec<i64> = Vec::new();
+        let mut stats_ids_stack = [0i64; 4];
+        let mut stats_ids_len = 0usize;
+        let mut stats_ids_heap: Vec<i64> = Vec::new();
+        let want_stats_ids =
+            environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
+        let mut all_kv_tables = !self.table_keys.is_empty();
+
+        for key in &self.table_keys {
+            match catalog.get_by_key(key) {
+                Some(tidb_infoschema::TableEntry::Kv(table)) => {
+                    if table.temp_table_type() != tidb_model::TempTableType::NONE {
+                        return Ok(None);
+                    }
+                    let info = table.meta();
+                    let info = info.read();
+                    if info.is_view() {
+                        all_kv_tables = false;
+                    }
+                    let table_id = table.table_id();
+                    let pair = (info.id, info.revision);
+                    if relate_heap.is_empty() && relate_len < relate_stack.len() {
+                        relate_stack[relate_len] = pair;
+                        relate_len += 1;
+                    } else {
+                        if relate_heap.is_empty() {
+                            relate_heap.extend_from_slice(&relate_stack[..relate_len]);
+                        }
+                        relate_heap.push(pair);
+                    }
+                    if want_stats_ids {
+                        if stats_ids_heap.is_empty() && stats_ids_len < stats_ids_stack.len() {
+                            stats_ids_stack[stats_ids_len] = table_id;
+                            stats_ids_len += 1;
+                        } else {
+                            if stats_ids_heap.is_empty() {
+                                stats_ids_heap.extend_from_slice(&stats_ids_stack[..stats_ids_len]);
+                            }
+                            stats_ids_heap.push(table_id);
+                        }
+                    }
+                    if !dirty_ids.is_empty() {
+                        let is_dirty = match info.get_partition_info() {
+                            Some(pi) => pi
+                                .read()
+                                .definitions
+                                .map_visible(|definition| definition.id)
+                                .iter()
+                                .any(|id| dirty_ids.contains(id)),
+                            None => dirty_ids.contains(&table_id),
+                        };
+                        if is_dirty {
+                            if dirty_heap.is_empty() && dirty_len < dirty_stack.len() {
+                                dirty_stack[dirty_len] = table_id;
+                                dirty_len += 1;
+                            } else {
+                                if dirty_heap.is_empty() {
+                                    dirty_heap.extend_from_slice(&dirty_stack[..dirty_len]);
+                                }
+                                dirty_heap.push(table_id);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    all_kv_tables = false;
+                }
+            }
         }
-        let parameter_types: Arc<[PreparedParameterType]> =
-            values.iter().map(PreparedParameterType::of).collect();
-        let limit_values = self
-            .limit_parameter_orders
-            .iter()
-            .map(|order| match values.get(*order) {
-                Some(Datum::Int(value)) if (0..=10_000).contains(value) => Some(*value as u64),
-                Some(Datum::UInt(value)) if *value <= 10_000 => Some(*value),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(limit_values) = limit_values else {
-            return Ok(None);
+
+        let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
+            let slice = &mut relate_stack[..relate_len];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+                let mut write = 1usize;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                relate_len = write;
+            }
+            &relate_stack[..relate_len]
+        } else {
+            relate_heap.sort_unstable();
+            relate_heap.dedup();
+            &relate_heap
         };
-        let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
-            return Ok(None);
+
+        let dirty_tables: &[i64] = if dirty_heap.is_empty() {
+            let slice = &mut dirty_stack[..dirty_len];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+                let mut write = 1usize;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                dirty_len = write;
+            }
+            &dirty_stack[..dirty_len]
+        } else {
+            dirty_heap.sort_unstable();
+            dirty_heap.dedup();
+            &dirty_heap
         };
-        last_limit_values.clone_from(&limit_values);
-        drop(last_limit_values);
+
+        // Stack-backed parameter type slice on the common <=16 parameter path
+        // avoids allocating `Arc<[PreparedParameterType]>` on plan-cache hits.
+        // Go `matchesParamTypes`: an exact-decimal offset compares by its
+        // exact type on both lookup and insertion.
+        let type_of = |(order, value): (usize, &Datum)| {
+            let parameter_type = PreparedParameterType::of(value);
+            if self.exact_decimal_param_offsets.contains(&order) {
+                parameter_type.exact()
+            } else {
+                parameter_type
+            }
+        };
+        let mut param_types_stack = [PreparedParameterType::of(&Datum::Null); 16];
+        let mut param_types_heap: Vec<PreparedParameterType> = Vec::new();
+        let parameter_types_slice: &[PreparedParameterType] =
+            if values.len() <= param_types_stack.len() {
+                for (slot, typed) in param_types_stack.iter_mut().zip(values.iter().enumerate()) {
+                    *slot = type_of(typed);
+                }
+                &param_types_stack[..values.len()]
+            } else {
+                param_types_heap.extend(values.iter().enumerate().map(type_of));
+                &param_types_heap
+            };
+
+        let mut limit_values_heap: Vec<u64> = Vec::new();
+        if !self.limit_parameter_orders.is_empty() {
+            limit_values_heap.reserve(self.limit_parameter_orders.len());
+            for order in &self.limit_parameter_orders {
+                match values.get(*order) {
+                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => {
+                        limit_values_heap.push(*value as u64);
+                    }
+                    Some(Datum::UInt(value)) if *value <= 10_000 => {
+                        limit_values_heap.push(*value);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
+                return Ok(None);
+            };
+            last_limit_values.clone_from(&limit_values_heap);
+        }
+
+        // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
+        // repeatable read keys its entry by its tables' revisions.
+        let snapshot_version: Option<&[(i64, u64)]> =
+            (environment.repeatable_read() && self.read_only && all_kv_tables)
+                .then_some(relate_version);
+        // The execution checks the catalog it planned against; only the key
+        // drops the schema version.
         let schema_version = catalog.schema_version();
-        let cache_key = PhysicalPlanCacheKey {
-            statement: self.cache_key.clone(),
-            schema_version,
-            stats_version_hash: self.stats_version_hash(catalog, environment),
-            environment: environment.clone(),
-            limit_values,
-            dirty_tables: dirty_statement_tables(catalog, &self.table_keys, dirty_ids),
-            relate_version: relate_versions(catalog, &self.table_keys),
+        let stats_version_hash = if !environment.hashes_fresh_statistics() {
+            0
+        } else if want_stats_ids {
+            let ids: &[i64] = if stats_ids_heap.is_empty() {
+                &stats_ids_stack[..stats_ids_len]
+            } else {
+                &stats_ids_heap
+            };
+            environment.stats_version_hash_for_table_ids(catalog, ids)
+        } else {
+            self.stats_version_hash(catalog, environment)
         };
+        let cache_key_ref = crate::plan_cache_utils::PhysicalPlanCacheKeyRef {
+            statement: &self.cache_key,
+            schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
+            stats_version_hash,
+            environment,
+            limit_values: &limit_values_heap,
+            dirty_tables,
+            relate_version,
+            snapshot_version,
+        };
+        // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
+        // re-applies `tidb_enable_noop_functions`; a statement that falls
+        // back to the noop neither uses nor populates the cache, so mode
+        // changes and view-triggered fallbacks are always rechecked.
+        if let Some(ctx) = ctx {
+            crate::calc_found_rows::revalidate_sql_calc_found_rows(statement, ctx)
+                .map_err(crate::optimize::planner_error_to_driver)?;
+        }
         let refusal = environment.refusal(self.stmt_info);
-        let admitted = refusal.is_none();
+        let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
-            .then(|| cache.get(&cache_key, &parameter_types))
+            .then(|| cache.get_borrowed(&cache_key_ref, parameter_types_slice))
             .flatten();
         // Go `GetPlanFromPlanCache` refuses with `SetSkipPlanCache`, which
         // warns why.
@@ -1221,8 +1565,9 @@ impl PlanCacheStmt {
                 let Some((mut plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
                     return Ok(None);
                 };
-                // A rejected cache candidate still executes its plan once.
-                let cacheable = cacheable && admitted;
+                // A rejected cache candidate still executes its plan once;
+                // a view expanded while planning can fall back to the noop.
+                let cacheable = cacheable && admitted && !ctx.ignore_calc_found_rows();
                 // Go `generateNewPlan` caches the tree it just optimized
                 // without rebuilding it; a rebuild this tree cannot pass
                 // (a prefix column keeps its filter) fails on the next hit
@@ -1234,7 +1579,11 @@ impl PlanCacheStmt {
                 };
                 let plan = Arc::new(Mutex::new(plan));
                 if cacheable {
-                    cache.put(cache_key, parameter_types, Arc::clone(&plan));
+                    cache.put(
+                        cache_key_ref.to_owned_key(),
+                        Arc::from(parameter_types_slice),
+                        Arc::clone(&plan),
+                    );
                 }
                 (plan, generation, false)
             }
@@ -1360,6 +1709,14 @@ pub struct PlanCacheExecution {
 }
 
 impl PlanCacheStmt {
+    /// Go `GeneratePlanCacheStmtWithAST`'s `exactDecimalParamOffsets` of a
+    /// non-prepared statement.
+    #[must_use]
+    pub fn with_exact_decimal_param_offsets(mut self, offsets: &[usize]) -> Self {
+        self.exact_decimal_param_offsets = offsets.to_vec();
+        self
+    }
+
     /// Go's non-prepared plan cache collects its statistics tables from the
     /// parameterized statement, where an unqualified table name has no
     /// schema and resolves to no table (`planCacheStmtProcessor`): only a

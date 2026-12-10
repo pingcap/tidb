@@ -71,7 +71,7 @@ impl Manager {
     pub fn new(ctx: &Context, id: &str, task_table: Arc<dyn TaskTable>, resource: NodeResource) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             fields.push(str_field("server-id", id));
             logger = logger.with_fields(&fields);
         }
@@ -247,14 +247,24 @@ impl Manager {
         for task in task_infos {
             let (can_alloc, tasks_need_free) = self.slot_manager.can_alloc(&task.task_base);
             if !tasks_need_free.is_empty() {
-                self.cancel_task_executors(&tasks_need_free);
-                self.logger.info(
-                    "need to preempt tasks of low ranking",
-                    &[
-                        str_field("task", format!("{:?}", task.task_base)),
-                        str_field("preemptedTasks", format!("{tasks_need_free:?}")),
-                    ],
-                );
+                if self.drain_non_preemptible(&tasks_need_free) {
+                    self.sample_logger.info(
+                        "wait for non-preemptible tasks of low ranking to finish current subtask",
+                        &[
+                            str_field("task", format!("{:?}", task.task_base)),
+                            str_field("tasksNeedFree", format!("{tasks_need_free:?}")),
+                        ],
+                    );
+                } else {
+                    self.cancel_task_executors(&tasks_need_free);
+                    self.logger.info(
+                        "need to preempt tasks of low ranking",
+                        &[
+                            str_field("task", format!("{:?}", task.task_base)),
+                            str_field("preemptedTasks", format!("{tasks_need_free:?}")),
+                        ],
+                    );
+                }
                 // do not handle the tasks with low ranking if current task is waiting
                 // other tasks to free slots to make sure the order of running.
                 break;
@@ -340,6 +350,26 @@ impl Manager {
                 executor.cancel();
             }
         }
+    }
+
+    /// Go `drainNonPreemptible` (9439cca2440): asks any non-preemptible task
+    /// executors in `tasks` to exit after finishing their current subtask and
+    /// reports whether `tasks` contains any non-preemptible task. Preemptible
+    /// tasks in `tasks` are left running while waiting and will be preempted
+    /// once only preemptible tasks remain.
+    pub(crate) fn drain_non_preemptible(&self, tasks: &[TaskBase]) -> bool {
+        let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut has_non_preemptible = false;
+        for task in tasks {
+            if !task.extra_params.non_preemptible {
+                continue;
+            }
+            has_non_preemptible = true;
+            if let Some(executor) = executors.get(&task.id) {
+                executor.drain();
+            }
+        }
+        has_non_preemptible
     }
 
     /// Go `startTaskExecutor`: starts the runnable task's executor.

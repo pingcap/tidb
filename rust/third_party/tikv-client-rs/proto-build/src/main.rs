@@ -1,3 +1,7 @@
+
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
@@ -36,6 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".coprocessor.StoreBatchTaskResponse.data",
         ".kvrpcpb.TiFlashSystemTableResponse.data",
     ]);
+
+    // client-go attaches a *Consumption only after resource-control
+    // admission. Most request contexts have no penalty report.
+    prost.boxed(".kvrpcpb.ResourceControlContext.penalty");
 
     // Go's generated messages hold these optional sub-messages as pointers.
     // Inline, a region error (576 bytes), a key error (824) and the execution

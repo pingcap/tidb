@@ -2662,7 +2662,7 @@ mod tests {
             (
                 "select time, query from information_schema.cluster_slow_query where time >= '2020-01-01 11:00:00' and time <= '2020-01-02 10:00:00'",
                 &[("0419a542b000000000", "0419a544a000000001")],
-                &[2, 99],
+                &[2, 98],
                 false,
                 &[],
                 &[
@@ -2673,7 +2673,7 @@ mod tests {
             (
                 "select time, query from information_schema.cluster_slow_query order by time desc limit 3",
                 &[("01", "fb")],
-                &[2, 99],
+                &[2, 98],
                 true,
                 &["Limit 3"],
                 &[
@@ -2685,7 +2685,7 @@ mod tests {
             (
                 "select time, query from information_schema.cluster_slow_query where time between '2020-01-01 00:00:00' and '2020-01-04 00:00:00' order by time desc limit 2",
                 &[("0419a5420000000000", "0419a5480000000001")],
-                &[2, 99],
+                &[2, 98],
                 true,
                 &["Limit 2"],
                 &[
@@ -2720,7 +2720,7 @@ mod tests {
             (
                 "select query from information_schema.cluster_slow_query where query_time > 1 limit 5",
                 &[("01", "fb")],
-                &[10, 99],
+                &[10, 98],
                 false,
                 &["Selection", "Limit 5"],
                 &[&["select 2;"], &["select 3;"], &["select 4;"]],
@@ -2728,7 +2728,7 @@ mod tests {
             (
                 "select query from information_schema.cluster_slow_query order by query_time desc limit 2",
                 &[("01", "fb")],
-                &[10, 99],
+                &[10, 98],
                 false,
                 &["TopN 2"],
                 &[&["select 3;"], &["select 2;"]],
@@ -2744,7 +2744,7 @@ mod tests {
             (
                 "select avg(query_time), max(query), min(time) from information_schema.cluster_slow_query",
                 &[("01", "fb")],
-                &[2, 10, 99],
+                &[2, 10, 98],
                 false,
                 &["Aggregation"],
                 &[&["1.44", "select 5;", "2020-01-01 10:00:00.000000"]],
@@ -2752,7 +2752,7 @@ mod tests {
             (
                 "select query from information_schema.cluster_slow_query limit 1, 2",
                 &[("01", "fb")],
-                &[99],
+                &[98],
                 false,
                 &["Limit 3"],
                 &[&["select 2;"], &["select 3;"]],

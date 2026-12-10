@@ -414,6 +414,7 @@ impl SysVarCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             maps.session = new_session_cache;
             maps.global = new_global_cache;
+            tidb_vardef::SYS_VAR_CACHE_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         deps.resize_info_cache();
         Ok(())

@@ -273,38 +273,41 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
         let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
-        let (internal, trace) = {
+        let (internal, trace, cached, point_get) = {
             let mu = self.read_mu();
-            (
-                mu.request_source.is_internal(),
-                snapshot_read_trace_context_of(
-                    mu.exec_details.as_ref(),
-                    mu.caller_context.as_ref(),
-                    mu.timestamp.version(),
-                ),
-            )
+            let internal = mu.request_source.is_internal();
+            let trace = snapshot_read_trace_context_of(
+                mu.exec_details.as_ref(),
+                mu.caller_context.as_ref(),
+                mu.timestamp.version(),
+            );
+            let cached = mu.cache.get(&key, return_commit_ts);
+            let point_get = if cached.is_none() {
+                Some(self.point_get(&mu))
+            } else {
+                None
+            };
+            (internal, trace, cached, point_get)
         };
         let read = async move {
             let _timer = crate::stats::snapshot_command_timer("get", internal);
-            let (cached, point_get) = {
-                let mu = self.read_mu();
-                (mu.cache.get(&key, return_commit_ts), self.point_get(&mu))
-            };
             if let Some(entry) = cached {
                 return Ok(entry);
             }
+            let point_get = point_get.expect("point_get initialized on cache miss");
             let cache_read = point_get.timestamp.version() != u64::MAX;
+            let cache_key = cache_read.then(|| key.clone());
             // client-go `KVSnapshot.get` opens its span and discards the
             // derived ctx.
             let entry = crate::trace::detached_client_span(
                 "tikvSnapshot.get",
-                point_get.run_entry(key.clone(), return_commit_ts),
+                point_get.run_entry(key, return_commit_ts),
             )
             .await?;
             // `UpdateSnapshotCache` before the ReturnCommitTS check: a read at
             // `MaxUint64` reads the latest data and is not cached.
-            if cache_read {
-                self.write_mu().cache.update_point(key.clone(), entry.clone());
+            if let Some(cache_key) = cache_key {
+                self.write_mu().cache.update_point(cache_key, entry.clone());
             }
             crate::transaction::transaction::ensure_snapshot_commit_ts(
                 return_commit_ts,

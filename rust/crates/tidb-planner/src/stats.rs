@@ -348,14 +348,6 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         }
                     }
                     let paths = op.possible_paths().unwrap_or_default();
-                    // Go `deriveStats4DataSource`: the access paths left
-                    // after the heuristics and the index merges, counted for
-                    // RU v2.
-                    if let Some(metrics) =
-                        env.rule_context.and_then(|context| context.ruv2_metrics.as_ref())
-                    {
-                        metrics.add_plan_derive_stats_paths(paths.len() as i64);
-                    }
                     let (min_selectivity, index_force) = get_general_attributes_from_paths(
                         &paths,
                         op.table_stats.as_ref().map_or(0.0, StatsInfo::row_count),
@@ -1202,8 +1194,8 @@ mod analyzed_filter_selectivity_tests {
 
     /// Go `GetSelectivityByFilter` -> `GetStrMatchSelectivity`: a plain
     /// `prefix%` LIKE estimates from the histogram's bucket bounds, and a
-    /// pattern the histogram cannot answer falls back to
-    /// `GetStrMatchDefaultSelectivity` (0.1), never the generic 0.8.
+    /// pattern the histogram cannot answer falls back to Go master's
+    /// `strMatchDefaultSelectivity` guess from the pattern.
     #[test]
     fn a_prefix_like_uses_the_histogram_then_the_string_match_default() {
         let unique_id = 7;
@@ -1284,15 +1276,20 @@ mod analyzed_filter_selectivity_tests {
             "an empty histogram sample prices the out-of-range tail: {selectivity}"
         );
 
-        // A collection without the column gives it no node, and the
-        // uncovered pattern answers the 0.1 string-match default.
+        // A collection without the column gives it no node. With TopN-assisted
+        // estimation on, Go master (d7b9722adca) guesses the uncovered LIKE
+        // from its pattern: 0.8 for the first literal, x0.3 for each further
+        // one, so `gr%` is 0.24 and `green%` (0.8 * 0.3^4) is floored at one
+        // row of the 128.
         let bare = StatsInfo::new(128.0, [(unique_id, 3.0)]).with_hist_coll(
             info_only_hist_coll(128, unique_id + 1, "other"),
         );
+        let selectivity = analyzed_filter_selectivity(&bare, &[like("gr%")]).expect("analyzed");
+        assert!((selectivity - 0.24).abs() < 1e-12, "the pattern guess of gr%: {selectivity}");
         let selectivity = analyzed_filter_selectivity(&bare, &[like("green%")]).expect("analyzed");
         assert!(
-            (selectivity - 0.1).abs() < 1e-12,
-            "the default string-match selectivity is 0.1, not 0.8: {selectivity}"
+            (selectivity - 1.0 / 128.0).abs() < 1e-12,
+            "the pattern guess of green% is floored at one row: {selectivity}"
         );
     }
 }

@@ -562,6 +562,7 @@ fn bind_plan_expressions(
         | PhysicalPlan::Lock(_)
         | PhysicalPlan::UnionAll(_)
         | PhysicalPlan::Sequence(_)
+        | PhysicalPlan::CalcFoundRows(_)
         | PhysicalPlan::TableReader(_)
         | PhysicalPlan::ExchangeSender(_)
         | PhysicalPlan::IndexScan(_)
@@ -981,6 +982,30 @@ fn update_inner_scan_ranges(
     }
 }
 
+/// Go `rebuildRange(x.IndexPlans[0])` for `PhysicalIndexLookUpReader`:
+/// `IndexPlans` is `FlattenTreePushDownPlan`'s post-order list, whose head
+/// is the leftmost leaf -- the index scan, also under a pushed-down
+/// `LocalIndexLookUp`. Only that scan's ranges are rebuilt; the rest of the
+/// index side (a `LocalIndexLookUp`'s probe `TableRowIDScan`, Selections)
+/// only has its parameters bound.
+fn rebuild_index_plans_head(
+    plan: &mut PhysicalPlan,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Result<(), PlanCacheRebuildError> {
+    if plan.children().is_empty() {
+        return rebuild_ranges_for_cached_plan(plan, context);
+    }
+    bind_plan_expressions(plan, context)?;
+    let mut children = plan.base_mut().children_mut().iter_mut();
+    if let Some(head) = children.next() {
+        rebuild_index_plans_head(head, context)?;
+    }
+    for child in children {
+        bind_subtree_expressions(child, context)?;
+    }
+    Ok(())
+}
+
 /// Binds the parameters of a subtree whose ranges Go never rebuilds -- the
 /// table side of a lookup or index-merge reader is `(Selection) +
 /// TableRowIDScan` -- without re-deriving any range.
@@ -1024,7 +1049,7 @@ pub fn rebuild_ranges_for_cached_plan(
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
             if let Some(index_plan) = reader.index_plan.as_deref_mut() {
-                rebuild_ranges_for_cached_plan(index_plan, context)?;
+                rebuild_index_plans_head(index_plan, context)?;
             }
             // Go reads a parameter's value at evaluation time; this port
             // binds it into the expression, so the table side's Selection

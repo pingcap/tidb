@@ -295,7 +295,7 @@ fn analyze_overrides_request_source_at_the_send_boundary() {
         first.clone(),
         second.clone(),
     ])));
-    let mut result = runtime.analyze(&request, true).expect("analyze response");
+    let mut result = runtime.analyze(&request, true, None, 0).expect("analyze response");
     let metadata = result.result_metadata().clone();
     assert_eq!(result.next_raw().unwrap(), Some(first));
     assert_eq!(result.next_raw().unwrap(), Some(second));
@@ -588,4 +588,77 @@ fn registered_storage_error_survives_row_and_chunk_decoding() {
         iter.close().unwrap();
         assert!(closed.load(Ordering::SeqCst));
     }
+}
+
+const ANALYZE_PLAN_ID: i64 = 7;
+
+/// One `distsql.Analyze` request over `dctx` whose single raw response
+/// carries `scan_detail`, read once and closed (twice: Go's `closeOnce`).
+fn analyze_raw_response(
+    dctx: &Arc<tidb_execdetails::runtime_stats::RuntimeStatsColl>,
+    scan_detail: tikv_client::util::ScanDetail,
+) {
+    let response = TrackingResponse {
+        subsets: VecDeque::from([QueryResultSubset {
+            data: b"analyze payload!".to_vec().into(),
+            runtime: Some(ResponseRuntimeStats { scan_detail: Some(scan_detail), ..ResponseRuntimeStats::default() }),
+        }]),
+        closed: Arc::default(),
+        limiter_wait: tidb_kv::LimiterWaitStats::default(),
+    };
+    let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
+    let source: Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource> = dctx.clone();
+    let mut result = runtime
+        .analyze(&request(StoreType::TiKv), true, Some(source), ANALYZE_PLAN_ID)
+        .expect("analyze response");
+    assert_eq!(result.next_raw().unwrap(), Some(b"analyze payload!".to_vec()));
+    result.close().unwrap();
+    result.close().unwrap();
+}
+
+fn scan_detail(total_keys: i64, processed_keys: i64, processed_keys_size: i64, total_keys_size: i64) -> tikv_client::util::ScanDetail {
+    tikv_client::util::ScanDetail { total_keys, processed_keys, processed_keys_size, total_keys_size, ..Default::default() }
+}
+
+// pkg/distsql/distsql_test.go TestAnalyze's raw-response statistics. Go's
+// "subset details survive a response error" and "close collects unconsumed
+// details" cases have no counterpart: `kv.Response.next` answers a subset or
+// an error, and the Rust response has no unconsumed-statistics hook.
+#[test]
+fn analyze_records_raw_cop_stats_and_scan_bytes() {
+    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    analyze_raw_response(&dctx, scan_detail(17, 13, 19, 0));
+    assert!(dctx.exists_cop_stats(ANALYZE_PLAN_ID));
+    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
+    assert!((scan_bytes - 19.0 / 13.0 * 17.0).abs() < 1e-9, "{scan_bytes}");
+
+    // "uses backend scan bytes"
+    for detail in [scan_detail(10, 2, 6, 123), scan_detail(10, 0, 0, 123)] {
+        let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        analyze_raw_response(&dctx, detail);
+        assert_eq!(dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID), Some(123.0));
+    }
+
+    // "sums estimates before independent requests are flattened"
+    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    analyze_raw_response(&dctx, scan_detail(10, 1, 100, 0));
+    analyze_raw_response(&dctx, scan_detail(9, 9, 9, 0));
+    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
+    assert!((scan_bytes - 1009.0).abs() < 1e-9, "{scan_bytes}");
+}
+
+// TestAnalyze "collection disabled does not record details".
+#[test]
+fn analyze_records_nothing_without_execution_info() {
+    let set_collect = |on: bool| {
+        tidb_config::config_tree::config::update_global(|config| {
+            config.instance.enable_collect_execution_info = tidb_config::config_tree::marshal::AtomicBool::new(on);
+        });
+    };
+    set_collect(false);
+    let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    analyze_raw_response(&dctx, scan_detail(3, 1, 2, 0));
+    set_collect(true);
+    assert!(!dctx.exists_cop_stats(ANALYZE_PLAN_ID));
+    assert_eq!(dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID), None);
 }

@@ -82,7 +82,7 @@ impl DdlService for Unreached {
 }
 
 impl crate::domain_services::AnalyzePlanService for Unreached {
-    fn get_predicate_columns(&self, _table_id: i64) -> Result<Vec<i64>, DriverError> {
+    fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, DriverError> {
         unreachable!("a SET plans no ANALYZE")
     }
 

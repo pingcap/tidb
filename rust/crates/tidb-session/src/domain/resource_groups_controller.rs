@@ -77,6 +77,11 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(
         Arc::clone(&controller),
     ))));
+    // Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it.
+    let runtime = Arc::clone(&controller);
+    tidb_executor::table_reader::bind_resource_group_runtime_state(Some(Arc::new(move |name: &str| {
+        runtime.get_resource_group_runtime_state(name).map(|state| state.has_limited_burst)
+    })));
     Ok(controller)
 }
 
@@ -96,6 +101,7 @@ pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
     tikv_client::unset_resource_control_interceptor();
+    tidb_executor::table_reader::bind_resource_group_runtime_state(None);
     // Go `topsql.Close`: `BindRUVersionProvider(nil)`.
     tidb_topsql_stmtstats::bind_ru_version_provider(None);
     // Go cancels the controller's context and logs nothing.
@@ -144,3 +150,4 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
 #[cfg(test)]
 #[path = "resource_groups_keyspace_test.rs"]
 mod keyspace_tests;
+

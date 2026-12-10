@@ -38,6 +38,7 @@ use crate::request::Keyspace;
 use crate::request::KvRequest;
 use crate::request::Merge;
 use crate::request::NoTarget;
+use crate::request::plan::PlanOnce;
 use crate::request::Plan;
 use crate::request::PlanBuilder;
 use crate::request::Process;
@@ -55,7 +56,11 @@ use crate::retry::{
 use crate::store::Request as StoreRequest;
 use crate::tikv::MAX_WRITE_EXECUTION_TIME;
 use crate::timestamp::TimestampExt;
-use crate::transaction::buffer::{memdb_key_bounds, proto_mutations_from_memdb, Buffer};
+use crate::transaction::buffer::{
+    memdb_key_bounds, proto_mutations_from_memdb, Buffer, COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK,
+    COMMIT_MUTATION_FLAG_LOCKED, COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS,
+    COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS,
+};
 use crate::transaction::extract_lock_from_key_error;
 use crate::transaction::latch::LatchesScheduler;
 use crate::transaction::lock::format_key_for_log;
@@ -1417,7 +1422,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
             .one_region(reverse)
             .merge(CollectScannerRegionBatch)
             .plan();
-            let region_batch = plan.execute().await?;
+            let region_batch = plan.execute_once().await?;
             let region_start: Key = region_batch.range.0.into();
             let region_end: Key = region_batch.range.1.into();
             let raw_batch = region_batch.pairs;
@@ -1645,7 +1650,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         .observe_snapshot_regions(self.internal)
         .async_batch_get_metrics(self.enable_async_batch_get)
         .plan();
-        let responses = plan.execute().await?;
+        let responses = plan.execute_once().await?;
         if let Some(validator) = settings.visibility_validator {
             validator.check_visibility(snapshot_version).await?;
         }
@@ -1726,7 +1731,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         .async_batch_get_metrics(self.enable_async_batch_get)
         .merge(Collect)
         .plan();
-        let pairs = plan.execute().await?;
+        let pairs = plan.execute_once().await?;
         if let Some(validator) = settings.visibility_validator {
             validator.check_visibility(snapshot_version).await?;
         }
@@ -3166,7 +3171,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         .async_batch_get_metrics(enable_async_batch_get)
         .merge(Collect)
         .plan();
-        let pairs = plan.execute().await?;
+        let pairs = plan.execute_once().await?;
         if let Some(validator) = snapshot_visibility_validator {
             validator.check_visibility(snapshot_version).await?;
         }
@@ -4432,16 +4437,15 @@ impl<PdC: PdClient> Transaction<PdC> {
             }
         }
 
-        let mut mutations = Vec::new();
         let mut stashed_assertion = None;
         let mut prewrite_only_keys = Vec::new();
         // client-go invokes KvFilter while walking every value-bearing MemDB
         // entry, before operation lowering. The buffer builder also preserves
         // the mutation prefix when the callback fails so pessimistic locks can
         // be rolled back with the same key set as initKeysAndMutations.
-        let built_mutations = if let Some(filter) = &self.commit_settings.kv_filter {
-            match self.buffer.to_proto_mutations_with_filter(filter.as_ref()) {
-                Ok(mutations) => mutations,
+        let built = if let Some(filter) = &self.commit_settings.kv_filter {
+            match self.buffer.to_commit_mutations_with_filter(filter.as_ref()) {
+                Ok(built) => built,
                 Err((partial_mutations, error)) => {
                     self.prewritten = false;
                     self.spawn_pessimistic_initialization_rollback(partial_mutations);
@@ -4449,32 +4453,51 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
             }
         } else {
-            self.buffer.to_proto_mutations()
+            self.buffer.to_commit_mutations()
         };
+        let mut mutations = built.mutations;
+        let mutation_flags = built.flags;
+        let has_any_constraint_check = built.has_any_constraint_check;
+        let extra_presume_key_not_exists_keys = built.extra_presume_key_not_exists_keys;
         let skip_assertion_check_from_lock =
             crate::util::eval_failpoint_async("assertionSkipCheckFromLock", |_| ()).await
                 .ok()
                 .flatten()
                 .is_some();
-        for mut mutation in built_mutations {
-            if self.commit_settings.assertion_level == kvrpcpb::AssertionLevel::Off {
+        let clear_assertions = self.commit_settings.assertion_level == kvrpcpb::AssertionLevel::Off;
+        let check_lock_assertions =
+            self.is_pessimistic() && !clear_assertions && !skip_assertion_check_from_lock;
+        for (mutation, &flag_bits) in mutations.iter_mut().zip(mutation_flags.iter()) {
+            if clear_assertions {
                 mutation.assertion = kvrpcpb::Assertion::None as i32;
-            }
-            let physical_key = Key::from(mutation.key.clone());
-            let logical_key = physical_key.clone().truncate_keyspace(self.keyspace);
-            if self.is_pessimistic()
-                && self.commit_settings.assertion_level != kvrpcpb::AssertionLevel::Off
-                && !skip_assertion_check_from_lock
+            } else if check_lock_assertions
                 && stashed_assertion.is_none()
+                && (flag_bits & COMMIT_MUTATION_FLAG_LOCKED) != 0
             {
-                stashed_assertion = self
-                    .buffer
-                    .assertion_failure(&Key::from(mutation.key.clone()), self.timestamp.version());
+                let exists = (flag_bits & COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS) != 0;
+                let failed = match kvrpcpb::Assertion::try_from(mutation.assertion) {
+                    Ok(kvrpcpb::Assertion::Exist) => !exists,
+                    Ok(kvrpcpb::Assertion::NotExist) => exists,
+                    _ => false,
+                };
+                if failed {
+                    stashed_assertion = Some(kvrpcpb::AssertionFailed {
+                        start_ts: self.timestamp.version(),
+                        key: mutation.key.clone(),
+                        assertion: mutation.assertion,
+                        ..Default::default()
+                    });
+                }
             }
-            if kvrpcpb::Op::try_from(mutation.op) == Ok(kvrpcpb::Op::CheckNotExists) {
-                prewrite_only_keys.push(<&[u8]>::from(&logical_key).to_vec());
+            if mutation.op == kvrpcpb::Op::CheckNotExists as i32 {
+                let logical_key = match self.keyspace {
+                    Keyspace::Enable { .. } => Key::from(mutation.key.clone())
+                        .truncate_keyspace(self.keyspace)
+                        .into(),
+                    _ => mutation.key.clone(),
+                };
+                prewrite_only_keys.push(logical_key);
             }
-            mutations.push(mutation);
         }
         for key in prewrite_only_keys {
             self.buffer
@@ -4548,9 +4571,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         // Count logical key bytes because API-V2 request encoding is a Rust
         // transport boundary, not part of client-go's MemDB size.
         let write_size = mutations.iter().fold(0_u64, |total, mutation| {
-            let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.keyspace);
+            let logical_key_len = match self.keyspace {
+                Keyspace::Enable { .. } => {
+                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.keyspace);
+                    <&[u8]>::from(&logical_key).len()
+                }
+                _ => mutation.key.len(),
+            };
             total
-                .saturating_add(<&[u8]>::from(&logical_key).len() as u64)
+                .saturating_add(logical_key_len as u64)
                 .saturating_add(mutation.value.len() as u64)
         });
         let buffer_size = self.buffer.get_write_size() as u64;
@@ -4595,7 +4624,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         let commit_details = crate::util::commit_details_from_context(&trace_context).cloned();
         let write_keys = mutations.len();
         let auto_heartbeat_starter = self.auto_heartbeat_starter(None);
-        let presume_key_not_exists_keys = self.buffer.presume_key_not_exists_keys();
         let committer = Committer::new(
             primary_key,
             mutations,
@@ -4615,9 +4643,11 @@ impl<PdC: PdClient> Transaction<PdC> {
             buffer_size,
             self.start_instant,
         )
-        .with_pessimistic_lock_keys(self.buffer.pessimistic_lock_keys())
-        .with_presume_key_not_exists_keys(presume_key_not_exists_keys)
-        .with_constraint_check_keys(self.buffer.constraint_check_keys())
+        .with_commit_mutation_flags(
+            mutation_flags,
+            has_any_constraint_check,
+            extra_presume_key_not_exists_keys,
+        )
         .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
         .with_stashed_assertion(stashed_assertion)
         .with_auto_heartbeat_starter(auto_heartbeat_starter);
@@ -5238,7 +5268,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .one_region(reverse)
             .merge(CollectScannerRegionBatch)
             .plan();
-            let region_batch = plan.execute().await?;
+            let region_batch = plan.execute_once().await?;
             let raw_batch_len = region_batch.pairs.len();
             let raw_last_key = region_batch.pairs.last().map(|pair| -> Result<Key> {
                 if pair.key.is_empty() {
@@ -5502,25 +5532,31 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     async fn execute_pessimistic_lock_request(
         &self,
-        request: kvrpcpb::PessimisticLockRequest,
+        mut request: kvrpcpb::PessimisticLockRequest,
         timing: PessimisticLockDispatchTiming,
         resource_group_tag: Vec<u8>,
         resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<PessimisticLockOutput> {
-        let decorated_requests = Arc::new(Mutex::new(BTreeMap::<
-            Vec<Vec<u8>>,
-            kvrpcpb::PessimisticLockRequest,
-        >::new()));
+        let uses_dynamic_tagger = resource_group_tag.is_empty() && resource_group_tagger.is_some();
+        if !uses_dynamic_tagger && !resource_group_tag.is_empty() {
+            apply_pessimistic_lock_resource_tag(&mut request, &resource_group_tag, None);
+        }
+        let decorated_requests = uses_dynamic_tagger.then(|| {
+            Arc::new(Mutex::new(BTreeMap::<
+                Vec<Vec<u8>>,
+                kvrpcpb::PessimisticLockRequest,
+            >::new()))
+        });
         loop {
             let timing_for_dispatch = timing.clone();
             let timing_for_wait = timing.clone();
-            let resource_group_tag = resource_group_tag.clone();
-            let resource_group_tagger = resource_group_tagger.clone();
-            let decorated_requests = Arc::clone(&decorated_requests);
-            let plan = self
-                .plan(request.clone())
-                .decorate_shard_request(
+            let mut plan = self.plan(request.clone());
+            if let Some(decorated_requests) = decorated_requests.as_ref() {
+                let resource_group_tag = resource_group_tag.clone();
+                let resource_group_tagger = resource_group_tagger.clone();
+                let decorated_requests = Arc::clone(decorated_requests);
+                plan = plan.decorate_shard_request(
                     |request| {
                         request
                             .mutations
@@ -5549,7 +5585,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                                 .insert(identity, request.clone());
                         }
                     },
-                )
+                );
+            }
+            let plan = plan
                 .prepare_request(move |request| {
                     timing_for_dispatch.prepare(request)?;
                     Ok(())
@@ -5573,7 +5611,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 )
                 .merge(CollectPessimisticLock)
                 .plan()
-                .execute()
+                .execute_once()
                 .await
             } else {
                 plan.retry_multi_region_preserve_results(
@@ -5581,7 +5619,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 )
                 .merge(CollectPessimisticLock)
                 .plan()
-                .execute()
+                .execute_once()
                 .await
             };
             match result {
@@ -6226,13 +6264,13 @@ impl<PdC: PdClient> Transaction<PdC> {
                 )
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         }
 
@@ -7120,6 +7158,11 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     presume_key_not_exists_keys: Option<BTreeSet<Vec<u8>>>,
     #[new(default)]
     constraint_check_keys: BTreeSet<Vec<u8>>,
+    /// Parallel per-mutation commit flags collected in a single MemDB pass.
+    #[new(default)]
+    mutation_flags: Option<Vec<u8>>,
+    #[new(default)]
+    has_constraint_check_keys: bool,
     #[new(default)]
     for_update_ts_constraints: BTreeMap<Vec<u8>, u64>,
     #[new(default)]
@@ -7164,6 +7207,8 @@ impl<PdC: PdClient> Clone for Committer<PdC> {
             pessimistic_lock_keys: self.pessimistic_lock_keys.clone(),
             presume_key_not_exists_keys: self.presume_key_not_exists_keys.clone(),
             constraint_check_keys: self.constraint_check_keys.clone(),
+            mutation_flags: self.mutation_flags.clone(),
+            has_constraint_check_keys: self.has_constraint_check_keys,
             for_update_ts_constraints: self.for_update_ts_constraints.clone(),
             stashed_assertion: self.stashed_assertion.clone(),
             auto_heartbeat_starter: self.auto_heartbeat_starter.clone(),
@@ -7223,7 +7268,46 @@ impl<PdC: PdClient> Committer<PdC> {
 
     /// Go `twoPhaseCommitter.extractKeyExistsErr`: match the decoded error
     /// against the authoritative buffer's physical key namespace.
+    fn is_pessimistic_lock_mutation(&self, index: usize, key: &[u8]) -> bool {
+        self.mutation_flags
+            .as_ref()
+            .and_then(|flags| flags.get(index))
+            .is_some_and(|bits| (bits & COMMIT_MUTATION_FLAG_LOCKED) != 0)
+            || self.pessimistic_lock_keys.contains(key)
+    }
+
+    fn is_constraint_check_mutation(&self, index: usize, key: &[u8]) -> bool {
+        self.mutation_flags
+            .as_ref()
+            .and_then(|flags| flags.get(index))
+            .is_some_and(|bits| (bits & COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK) != 0)
+            || self.constraint_check_keys.contains(key)
+    }
+
+    fn has_any_constraint_check_keys(&self) -> bool {
+        self.has_constraint_check_keys || !self.constraint_check_keys.is_empty()
+    }
+
     fn mutation_presumes_key_not_exists(&self, key: &[u8]) -> bool {
+        if let Some(flags) = &self.mutation_flags {
+            let physical = Key::from(key.to_vec()).encode_keyspace(self.keyspace, KeyMode::Txn);
+            let physical_bytes = <&[u8]>::from(&physical);
+            if self
+                .presume_key_not_exists_keys
+                .as_ref()
+                .is_some_and(|keys| keys.contains(physical_bytes))
+            {
+                return true;
+            }
+            return self
+                .mutations
+                .iter()
+                .zip(flags.iter())
+                .any(|(mutation, &bits)| {
+                    (bits & COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS) != 0
+                        && mutation.key.as_slice() == physical_bytes
+                });
+        }
         if let Some(keys) = &self.presume_key_not_exists_keys {
             let physical = Key::from(key.to_vec()).encode_keyspace(self.keyspace, KeyMode::Txn);
             return keys.contains(<&[u8]>::from(&physical));
@@ -7277,6 +7361,18 @@ impl<PdC: PdClient> Committer<PdC> {
 
     fn with_constraint_check_keys(mut self, keys: BTreeSet<Vec<u8>>) -> Self {
         self.constraint_check_keys = keys;
+        self
+    }
+
+    fn with_commit_mutation_flags(
+        mut self,
+        flags: Vec<u8>,
+        has_constraint_check_keys: bool,
+        extra_presume_key_not_exists_keys: BTreeSet<Vec<u8>>,
+    ) -> Self {
+        self.mutation_flags = Some(flags);
+        self.has_constraint_check_keys = has_constraint_check_keys;
+        self.presume_key_not_exists_keys = Some(extra_presume_key_not_exists_keys);
         self
     }
 
@@ -7542,21 +7638,23 @@ impl<PdC: PdClient> Committer<PdC> {
             crate::util::eval_failpoint_async("beforePrewrite", |_| ()).await.ok();
         }
         self.pre_split_large_transaction_regions().await;
-        let binlog = self.settings.binlog.clone();
-        let primary = self.primary_key.as_ref().unwrap().clone();
-        let binlog_prewrite = async move {
-            match binlog {
-                Some(binlog) => Some(
+        let prewrite_started = Instant::now();
+        let (prewrite_result, binlog_result) = if let Some(binlog) = self.settings.binlog.clone() {
+            let primary = self.primary_key.as_ref().unwrap().clone();
+            let binlog_prewrite = async move {
+                Some(
                     binlog
                         .prewrite(crate::async_util::Cancellation::default(), primary.as_ref())
                         .await,
-                ),
-                None => None,
-            }
+                )
+            };
+            tokio::join!(
+                self.prewrite_with_bo(&prewrite_bo, prewrite_owner),
+                binlog_prewrite
+            )
+        } else {
+            (self.prewrite_with_bo(&prewrite_bo, prewrite_owner).await, None)
         };
-        let prewrite_started = Instant::now();
-        let (prewrite_result, binlog_result) =
-            tokio::join!(self.prewrite_with_bo(&prewrite_bo, prewrite_owner), binlog_prewrite);
         // client-go `commitDetail.PrewriteTime`.
         self.detail.lock().unwrap().prewrite_time = prewrite_started.elapsed();
         if let Some(binlog_result) = binlog_result {
@@ -7584,9 +7682,24 @@ impl<PdC: PdClient> Committer<PdC> {
 
         // `CheckNotExists` verifies delete-your-write constraints during
         // prewrite but creates no lock and must not appear in commit RPCs.
-        self.mutations.retain(|mutation| {
-            kvrpcpb::Op::try_from(mutation.op) != Ok(kvrpcpb::Op::CheckNotExists)
-        });
+        if let Some(flags) = self.mutation_flags.as_mut() {
+            let mut keep = 0;
+            for idx in 0..self.mutations.len() {
+                if self.mutations[idx].op != kvrpcpb::Op::CheckNotExists as i32 {
+                    if keep != idx {
+                        self.mutations.swap(keep, idx);
+                        flags.swap(keep, idx);
+                    }
+                    keep += 1;
+                }
+            }
+            self.mutations.truncate(keep);
+            flags.truncate(keep);
+        } else {
+            self.mutations.retain(|mutation| {
+                kvrpcpb::Op::try_from(mutation.op) != Ok(kvrpcpb::Op::CheckNotExists)
+            });
+        }
 
         // If we didn't use 1pc, prewrite will set `try_one_pc` to false.
         if self.options.try_one_pc {
@@ -8013,7 +8126,7 @@ impl<PdC: PdClient> Committer<PdC> {
         };
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let plan = plan_with_keyspace_name(
+        let mut plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
             self.keyspace_name.as_deref(),
@@ -8023,35 +8136,38 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        )
-        .decorate_shard_request(
-            |request| {
-                request
-                    .mutations
-                    .iter()
-                    .map(|mutation| mutation.key.clone())
-                    .collect()
-            },
-            move |request| {
-                apply_transaction_resource_group_tagger(
-                    request,
-                    has_static_resource_group_tag,
-                    resource_group_tagger.as_ref(),
-                );
-            },
-        )
-        .priority(self.options.priority)
-        .resolve_lock_with_context(
-            self.start_version.clone(),
-            self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-            self.lock_resolver_context.clone(),
-        )
-        .prewrite_lock_conflict(
-            self.start_version.version(),
-            false,
-            matches!(self.options.kind, TransactionKind::Optimistic),
         );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+            )
+            .prewrite_lock_conflict(
+                self.start_version.version(),
+                false,
+                matches!(self.options.kind, TransactionKind::Optimistic),
+            );
         if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                 .retry_multi_region_with_source_retry_owner_and_concurrency(
@@ -8062,7 +8178,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 .merge(CollectError)
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         } else {
             plan.retry_multi_region_with_concurrency(
@@ -8072,7 +8188,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .merge(CollectError)
             .extract_error()
             .plan()
-            .execute()
+            .execute_once()
             .await?;
         }
         crate::stats::observe_pipelined_flush(mutations.len(), size, started.elapsed());
@@ -9559,28 +9675,48 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         let pessimistic_for_update_ts = match &self.options.kind {
             TransactionKind::Pessimistic(for_update_ts)
-                if for_update_ts.version() == 0 && !self.constraint_check_keys.is_empty() =>
+                if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
             {
                 self.start_version.clone()
             }
             TransactionKind::Pessimistic(for_update_ts) => for_update_ts.clone(),
             TransactionKind::Optimistic => Timestamp::from_version(0),
         };
-        let mut request = match &self.options.kind {
-            TransactionKind::Optimistic => new_prewrite_request(
-                self.mutations.clone(),
-                primary_lock,
-                self.start_version.clone(),
-                lock_ttl,
-            ),
-            TransactionKind::Pessimistic(_) => new_pessimistic_prewrite_request(
-                self.mutations.clone(),
-                primary_lock,
-                self.start_version.clone(),
-                lock_ttl,
-                pessimistic_for_update_ts.clone(),
-            ),
-        };
+        // Prewrite is the sole consumer of mutation values; commit, rollback,
+        // and error validation inspect only keys and ops. Move each value out
+        // instead of cloning every row payload into the request.
+        let mut request_mutations = Vec::with_capacity(self.mutations.len());
+        for mutation in &mut self.mutations {
+            request_mutations.push(kvrpcpb::Mutation {
+                op: mutation.op,
+                key: mutation.key.clone(),
+                value: std::mem::take(&mut mutation.value),
+                assertion: mutation.assertion,
+            });
+        }
+        let mut request = new_prewrite_request(
+            request_mutations,
+            primary_lock,
+            self.start_version.clone(),
+            lock_ttl,
+        );
+        if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+            request.for_update_ts = pessimistic_for_update_ts.version();
+            request.pessimistic_actions = self
+                .mutations
+                .iter()
+                .enumerate()
+                .map(|(index, mutation)| {
+                    if self.is_pessimistic_lock_mutation(index, &mutation.key) {
+                        kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck as i32
+                    } else if self.is_constraint_check_mutation(index, &mutation.key) {
+                        kvrpcpb::prewrite_request::PessimisticAction::DoConstraintCheck as i32
+                    } else {
+                        kvrpcpb::prewrite_request::PessimisticAction::SkipPessimisticCheck as i32
+                    }
+                })
+                .collect();
+        }
 
         request.use_async_commit = self.options.async_commit;
         request.try_one_pc = self.options.try_one_pc;
@@ -9600,45 +9736,33 @@ impl<PdC: PdClient> Committer<PdC> {
             self.min_commit_ts.get(),
         );
         request.max_commit_ts = self.max_commit_ts;
-        if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
-            request.pessimistic_actions = self
+        if !self.for_update_ts_constraints.is_empty() {
+            request.for_update_ts_constraints = self
                 .mutations
                 .iter()
-                .map(|mutation| {
-                    if self.pessimistic_lock_keys.contains(&mutation.key) {
-                        kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck as i32
-                    } else if self.constraint_check_keys.contains(&mutation.key) {
-                        kvrpcpb::prewrite_request::PessimisticAction::DoConstraintCheck as i32
-                    } else {
-                        kvrpcpb::prewrite_request::PessimisticAction::SkipPessimisticCheck as i32
-                    }
+                .enumerate()
+                .filter_map(|(index, mutation)| {
+                    self.for_update_ts_constraints
+                        .get(&mutation.key)
+                        .copied()
+                        .map(|expected_for_update_ts| {
+                            kvrpcpb::prewrite_request::ForUpdateTsConstraint {
+                                index: index as u32,
+                                expected_for_update_ts,
+                            }
+                        })
                 })
                 .collect();
         }
-        request.for_update_ts_constraints = self
-            .mutations
-            .iter()
-            .enumerate()
-            .filter_map(|(index, mutation)| {
-                self.for_update_ts_constraints
-                    .get(&mutation.key)
-                    .copied()
-                    .map(|expected_for_update_ts| {
-                        kvrpcpb::prewrite_request::ForUpdateTsConstraint {
-                            index: index as u32,
-                            expected_for_update_ts,
-                        }
-                    })
-            })
-            .collect();
         self.settings
             .apply_request_context(&mut request, MAX_WRITE_EXECUTION_TIME);
         request.secondaries = if self.options.async_commit {
+            let primary_bytes = <&[u8]>::from(self.primary_key.as_ref().unwrap());
             self.mutations
                 .iter()
                 .filter(|mutation| {
-                    self.primary_key.as_ref().unwrap() != mutation.key.as_ref()
-                        && kvrpcpb::Op::try_from(mutation.op) != Ok(kvrpcpb::Op::CheckNotExists)
+                    mutation.key.as_slice() != primary_bytes
+                        && mutation.op != kvrpcpb::Op::CheckNotExists as i32
                 })
                 .map(|mutation| mutation.key.clone())
                 .collect()
@@ -9646,88 +9770,41 @@ impl<PdC: PdClient> Committer<PdC> {
             Vec::new()
         };
 
-        // A transport failure for any async-commit/1PC prewrite shard makes
-        // the transaction result ambiguous unless that same shard later
-        // receives a definitive successful response. Track physical attempts
-        // by key so region re-sharding can clear only the recovered subset.
-        let ambiguous_prewrite_keys = Arc::new(Mutex::new(BTreeSet::<Vec<u8>>::new()));
-        let tracked_keys = Arc::clone(&ambiguous_prewrite_keys);
-        let ambiguity_interceptor =
-            crate::interceptor::new_rpc_interceptor(
-                "tikv-client-transaction-prewrite-ambiguity",
-                move |_, request, next| {
-                    let keys = request
-                        .as_any()
-                        .downcast_ref::<kvrpcpb::PrewriteRequest>()
-                        .filter(|request| request.use_async_commit || request.try_one_pc)
-                        .map(|request| {
-                            request
-                                .mutations
-                                .iter()
-                                .map(|mutation| mutation.key.clone())
-                                .collect::<Vec<_>>()
-                        });
-                    let tracked_keys = Arc::clone(&tracked_keys);
-                    Box::pin(async move {
-                        let result = next().await;
-                        if let Some(keys) = keys {
-                            let mut ambiguous = tracked_keys.lock().unwrap();
-                            match &result {
-                                Err(error) if is_transaction_transport_error(error) => {
-                                    ambiguous.extend(keys);
-                                }
-                                Ok(response) => {
-                                    if let Some(response) =
-                                        response.downcast_ref::<kvrpcpb::PrewriteResponse>()
-                                    {
-                                        if response.region_error.as_ref().is_some_and(|error| {
-                                            error.undetermined_result.is_some()
-                                        }) {
-                                            ambiguous.extend(keys);
-                                        } else if response.region_error.is_none()
-                                            && response.errors.is_empty()
-                                        {
-                                            for key in keys {
-                                                ambiguous.remove(&key);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        result
-                    })
-                        as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-                },
-            );
-        let mut rpc_interceptor = RpcInterceptorChain::new();
-        if self.write_size
+        let tracks_ambiguity = self.options.async_commit || self.options.try_one_pc;
+        let needs_large_txn_heartbeat = self.write_size
             > crate::config::get_global_config()
                 .tikv_client
                 .ttl_refreshed_txn_size
                 .max(0) as u64
-        {
-            if let Some(start_heartbeat) = self.auto_heartbeat_starter.clone() {
-                let primary_key = <&[u8]>::from(&self.primary_key.clone().unwrap()).to_vec();
-                let min_commit_ts = self.min_commit_ts.clone();
-                rpc_interceptor.link(crate::interceptor::new_rpc_interceptor(
-                    "tikv-client-large-transaction-primary-prewrite-heartbeat",
-                    move |_, request, next| {
-                        let contains_primary = request
-                            .as_any()
-                            .downcast_ref::<kvrpcpb::PrewriteRequest>()
-                            .is_some_and(|request| {
-                                request
-                                    .mutations
-                                    .iter()
-                                    .any(|mutation| mutation.key == primary_key)
-                            });
-                        let start_heartbeat = start_heartbeat.clone();
-                        let min_commit_ts = min_commit_ts.clone();
-                        Box::pin(async move {
-                            let result = next().await;
-                            if contains_primary {
+            && self.auto_heartbeat_starter.is_some();
+
+        // A transport failure for any async-commit/1PC prewrite shard makes
+        // the transaction result ambiguous unless that same shard later
+        // receives a definitive successful response. Track physical attempts
+        // by key so region re-sharding can clear only the recovered subset,
+        // borrowing `request` across `next().await` so the happy path avoids
+        // key cloning and mutex locking.
+        let ambiguous_prewrite_keys: Option<Arc<(atomic::AtomicBool, Mutex<BTreeSet<Vec<u8>>>)>> =
+            tracks_ambiguity.then(|| {
+                Arc::new((
+                    atomic::AtomicBool::new(false),
+                    Mutex::new(BTreeSet::<Vec<u8>>::new()),
+                ))
+            });
+        let rpc_interceptor = if tracks_ambiguity || needs_large_txn_heartbeat {
+            let mut chain = RpcInterceptorChain::new();
+            if needs_large_txn_heartbeat {
+                if let Some(start_heartbeat) = self.auto_heartbeat_starter.clone() {
+                    let primary_key = <&[u8]>::from(self.primary_key.as_ref().unwrap()).to_vec();
+                    let min_commit_ts = self.min_commit_ts.clone();
+                    chain.link(crate::interceptor::new_rpc_interceptor(
+                        "tikv-client-large-transaction-primary-prewrite-heartbeat",
+                        move |_, request, next| {
+                            let start_heartbeat = start_heartbeat.clone();
+                            let min_commit_ts = min_commit_ts.clone();
+                            let primary_key = primary_key.clone();
+                            Box::pin(async move {
+                                let result = next().await;
                                 if let Ok(response) = &result {
                                     if response
                                         .downcast_ref::<kvrpcpb::PrewriteResponse>()
@@ -9736,10 +9813,83 @@ impl<PdC: PdClient> Committer<PdC> {
                                                 && response.errors.is_empty()
                                                 && response.one_pc_commit_ts == 0
                                         })
+                                        && request
+                                            .as_any()
+                                            .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                                            .is_some_and(|request| {
+                                                request
+                                                    .mutations
+                                                    .iter()
+                                                    .any(|mutation| mutation.key == primary_key)
+                                            })
                                     {
                                         start_heartbeat(min_commit_ts, false);
                                     }
                                 }
+                                result
+                            })
+                                as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
+                        },
+                    ));
+                }
+            }
+            if let Some(tracked_state) = ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
+                chain.link(crate::interceptor::new_rpc_interceptor(
+                    "tikv-client-transaction-prewrite-ambiguity",
+                    move |_, request, next| {
+                        let tracked_state = Arc::clone(&tracked_state);
+                        Box::pin(async move {
+                            let result = next().await;
+                            let Some(prewrite_req) = request
+                                .as_any()
+                                .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                                .filter(|req| req.use_async_commit || req.try_one_pc)
+                            else {
+                                return result;
+                            };
+                            match &result {
+                                Err(error) if is_transaction_transport_error(error) => {
+                                    let mut ambiguous = tracked_state.1.lock().unwrap();
+                                    ambiguous.extend(
+                                        prewrite_req
+                                            .mutations
+                                            .iter()
+                                            .map(|mutation| mutation.key.clone()),
+                                    );
+                                    tracked_state.0.store(true, atomic::Ordering::Release);
+                                }
+                                Ok(response) => {
+                                    if let Some(response) =
+                                        response.downcast_ref::<kvrpcpb::PrewriteResponse>()
+                                    {
+                                        if response.region_error.as_ref().is_some_and(|error| {
+                                            error.undetermined_result.is_some()
+                                        }) {
+                                            let mut ambiguous = tracked_state.1.lock().unwrap();
+                                            ambiguous.extend(
+                                                prewrite_req
+                                                    .mutations
+                                                    .iter()
+                                                    .map(|mutation| mutation.key.clone()),
+                                            );
+                                            tracked_state.0.store(true, atomic::Ordering::Release);
+                                        } else if response.region_error.is_none()
+                                            && response.errors.is_empty()
+                                            && tracked_state.0.load(atomic::Ordering::Acquire)
+                                        {
+                                            let mut ambiguous = tracked_state.1.lock().unwrap();
+                                            for mutation in &prewrite_req.mutations {
+                                                ambiguous.remove(&mutation.key);
+                                            }
+                                            if ambiguous.is_empty() {
+                                                tracked_state
+                                                    .0
+                                                    .store(false, atomic::Ordering::Release);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {}
                             }
                             result
                         })
@@ -9747,53 +9897,58 @@ impl<PdC: PdClient> Committer<PdC> {
                     },
                 ));
             }
-        }
-        rpc_interceptor.link(ambiguity_interceptor);
-        if let Some(existing) = self.rpc_interceptor.clone() {
-            rpc_interceptor.link(Arc::new(existing));
-        }
+            if let Some(existing) = self.rpc_interceptor.clone() {
+                chain.link(Arc::new(existing));
+            }
+            Some(chain)
+        } else {
+            self.rpc_interceptor.clone()
+        };
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let plan = plan_with_keyspace_name(
+        let mut plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
             self.keyspace_name.as_deref(),
-            Some(rpc_interceptor),
+            rpc_interceptor,
             self.resource_group_name.as_deref(),
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        )
-        .decorate_shard_request(
-            |request| {
-                request
-                    .mutations
-                    .iter()
-                    .map(|mutation| mutation.key.clone())
-                    .collect()
-            },
-            move |request| {
-                apply_transaction_resource_group_tagger(
-                    request,
-                    has_static_resource_group_tag,
-                    resource_group_tagger.as_ref(),
-                );
-            },
-        )
-        .priority(self.options.priority)
-        .resolve_lock_with_context_and_pessimistic_region(
-            self.start_version.clone(),
-            self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-            self.lock_resolver_context.clone(),
-            None,
-        )
-        .prewrite_lock_conflict(
-            self.start_version.version(),
-            self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
-            matches!(self.options.kind, TransactionKind::Optimistic),
         );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context_and_pessimistic_region(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+                None,
+            )
+            .prewrite_lock_conflict(
+                self.start_version.version(),
+                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
+                matches!(self.options.kind, TransactionKind::Optimistic),
+            );
         let response_result = if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                 .retry_multi_region_with_source_retry_owner(
@@ -9803,20 +9958,22 @@ impl<PdC: PdClient> Committer<PdC> {
                 .merge(CollectError)
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
                 .merge(CollectError)
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await
         };
         let response = match response_result {
             Ok(response) => response,
             Err(error) => {
-                let ambiguous = !ambiguous_prewrite_keys.lock().unwrap().is_empty()
+                let ambiguous = ambiguous_prewrite_keys
+                    .as_ref()
+                    .is_some_and(|state| !state.1.lock().unwrap().is_empty())
                     || has_undetermined_region_error(&error);
                 let error = normalize_prewrite_error(self.validate_key_exists_error(error));
                 if (self.options.async_commit || self.options.try_one_pc) && ambiguous {
@@ -10030,13 +10187,13 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await
         };
         self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
@@ -10364,7 +10521,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
         let lock_resolver_context = self.lock_resolver_context;
-        let plan = plan_with_keyspace_name(
+        let mut plan = plan_with_keyspace_name(
             self.rpc,
             self.keyspace,
             self.keyspace_name.as_deref(),
@@ -10374,24 +10531,27 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details,
             ReplicaReadConfig::default(),
             req,
-        )
-        .decorate_shard_request(
-            |request| request.keys.clone(),
-            move |request| {
-                apply_transaction_resource_group_tagger(
-                    request,
-                    has_static_resource_group_tag,
-                    resource_group_tagger.as_ref(),
-                );
-            },
-        )
-        .priority(self.options.priority)
-        .resolve_lock_with_context(
-            start_version,
-            self.options.retry_options.lock_backoff,
-            self.keyspace,
-            lock_resolver_context,
         );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| request.keys.clone(),
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context(
+                start_version,
+                self.options.retry_options.lock_backoff,
+                self.keyspace,
+                lock_resolver_context,
+            );
         if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                 .retry_multi_region_with_source_retry_owner(
@@ -10400,13 +10560,13 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff)
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         }
         Ok(())
@@ -10421,7 +10581,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .apply_cleanup_request_context(&mut request, MAX_WRITE_EXECUTION_TIME);
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let plan = plan_with_keyspace_name(
+        let mut plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
             self.keyspace_name.as_deref(),
@@ -10431,24 +10591,27 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        )
-        .decorate_shard_request(
-            |request| request.keys.clone(),
-            move |request| {
-                apply_transaction_resource_group_tagger(
-                    request,
-                    has_static_resource_group_tag,
-                    resource_group_tagger.as_ref(),
-                );
-            },
-        )
-        .priority(self.options.priority)
-        .resolve_lock_with_context(
-            self.start_version.clone(),
-            self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-            self.lock_resolver_context.clone(),
         );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| request.keys.clone(),
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+            );
         if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                 .retry_multi_region_with_source_retry_owner(
@@ -10457,13 +10620,13 @@ impl<PdC: PdClient> Committer<PdC> {
                 )
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         } else {
             plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
                 .extract_error()
                 .plan()
-                .execute()
+                .execute_once()
                 .await?;
         }
         Ok(())
@@ -10524,14 +10687,14 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         let pessimistic_only =
             matches!(self.options.kind, TransactionKind::Pessimistic(_)) && !prewritten;
-        let pessimistic_lock_keys = self.pessimistic_lock_keys.clone();
         let keys = self
             .mutations
             .iter()
-            .filter(move |mutation| {
-                !pessimistic_only || pessimistic_lock_keys.contains(&mutation.key)
+            .enumerate()
+            .filter(|(index, mutation)| {
+                !pessimistic_only || self.is_pessimistic_lock_mutation(*index, &mutation.key)
             })
-            .map(|mutation| Key::from(mutation.key.clone()))
+            .map(|(_, mutation)| Key::from(mutation.key.clone()))
             .collect::<Vec<_>>();
         match self.options.kind.clone() {
             TransactionKind::Pessimistic(for_update_ts) if !prewritten => {
@@ -10567,13 +10730,13 @@ impl<PdC: PdClient> Committer<PdC> {
                         )
                         .extract_error()
                         .plan()
-                        .execute()
+                        .execute_once()
                         .await?;
                 } else {
                     plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
                         .extract_error()
                         .plan()
-                        .execute()
+                        .execute_once()
                         .await?;
                 }
             }

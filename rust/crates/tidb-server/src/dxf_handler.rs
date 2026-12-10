@@ -149,7 +149,7 @@ pub(crate) fn serve_with_context(
         .and_then(|tail| tail.split_once('/'))
         .filter(|(_, id)| !id.contains('/'));
     let expected = match route {
-        "/dxf/schedule/status" | "/dxf/task/active" | "/dxf/task/history" => "GET",
+        "/dxf/schedule/status" | "/dxf/task/active" | "/dxf/nodes" | "/dxf/task/history" => "GET",
         "/dxf/schedule" => "POST",
         "/dxf/schedule/tune" => "GET and POST",
         "/dxf/schedule/max_concurrent_task" | "/dxf/schedule/task_cleanup_batch_size" => {
@@ -173,7 +173,7 @@ pub(crate) fn serve_with_context(
         Err(error) => return Some(response(Code::BAD_REQUEST, Err(error))),
     };
     let background = tidb_gocontext::Context::background();
-    let parent = if route == "/dxf/task/history" {
+    let parent = if matches!(route, "/dxf/task/history" | "/dxf/nodes") {
         request_context
     } else {
         &background
@@ -201,6 +201,19 @@ pub(crate) fn serve_with_context(
                 tidb_dxf_handle::get_active_task_summary(&ctx).map_err(internal)?,
             )
             .unwrap()),
+            // Go `DXFNodesHandler` (e63714fd000).
+            "/dxf/nodes" => {
+                let nodes = tidb_dxf_handle::list_managed_nodes(&ctx).map_err(|error| {
+                    tidb_logutil::bg_logger().warn("failed to get DXF nodes", &[tidb_logutil::zap_error(&error)]);
+                    internal(error)
+                })?;
+                Ok(serde_json::Value::Array(
+                    nodes
+                        .into_iter()
+                        .map(|node| serde_json::json!({"host": node.id, "role": node.role, "cpu_count": node.cpu_count}))
+                        .collect(),
+                ))
+            }
             "/dxf/task/history" => {
                 let (size, token, keyspace) =
                     parse_task_history_query(query).map_err(|error| (Code::BAD_REQUEST, error))?;

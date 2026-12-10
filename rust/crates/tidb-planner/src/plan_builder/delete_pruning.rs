@@ -18,9 +18,8 @@
 //! removing a record needs nothing else; the rest is pruned from the read, so
 //! `delete from t` scans the narrowest covering index. Go declines for a
 //! partitioned table, a partial index, and (statement-wide) a table another
-//! table's foreign key references -- the last is the caller's `has_fk`. This
-//! port also keeps the whole row where its DELETE executor needs it:
-//! generated or hidden (expression-index) columns, and temporary tables.
+//! table's foreign key references -- the last is the caller's `has_fk` --
+//! and a table with an MV log.
 
 use std::collections::BTreeSet;
 
@@ -71,9 +70,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go `hasMLog`: an MV log records the deleted rows' tracked columns.
         if table.is_partitioned()
             || table.has_mlog()
-            || table.is_temporary()
-            || table.columns.iter().any(|column| column.read().hidden)
-            || table.columns.iter().any(|column| column.read().is_generated())
+            || has_non_public_column(&table)
             || table
                 .table_indices()
                 .iter()
@@ -110,6 +107,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         Some((DeleteColPos { kept, extra_handle }, pairs))
     }
+}
+
+/// Go prunes over `DeletableCols()` / `DeletableIndices()`, the columns its
+/// DELETE read carries. This read carries Go `Cols()` (the public columns, a
+/// column's position its offset); the two agree only while every column is
+/// public. During a schema change (a MODIFY COLUMN's changing column, a
+/// column being added or dropped) the whole row is kept instead.
+fn has_non_public_column(table: &tidb_infoschema::table_source::SourceTable) -> bool {
+    table
+        .table
+        .as_ref()
+        .is_some_and(|stored| stored.deletable_columns().len() != table.columns.len())
 }
 
 /// One table a multi-table DELETE removes rows from, as the statement named
@@ -191,15 +200,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 table.columns.iter().position(|column| column.read().id == id)
             };
             // Go skips pruning for a partitioned table, a table with an MV log,
-            // a partial index and a foreign key anywhere in the statement; this
-            // port also keeps the
-            // whole row for generated or hidden columns and temporary tables.
+            // a partial index and a foreign key anywhere in the statement.
             let skip = input.has_fk
                 || table.is_partitioned()
                 || table.has_mlog()
-                || table.is_temporary()
-                || table.columns.iter().any(|column| column.read().hidden)
-                || table.columns.iter().any(|column| column.read().is_generated())
+                || has_non_public_column(&table)
                 || table
                     .table_indices()
                     .iter()

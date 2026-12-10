@@ -270,6 +270,7 @@ fn create_table_with_range_column_partition_error_matrix() {
 /// the metadata itself.
 #[test]
 fn create_table_with_range_column_partition_valid_shapes() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     // The eight-partition datetime log table.
     tk.must_exec("create table log_message_1 (add_time datetime not null default '2000-01-01 00:00:00', \
@@ -372,6 +373,7 @@ fn create_table_with_range_column_partition_valid_shapes() {
 /// (`pkg/ddl/tests/partition/db_partition_test.go:551-559`).
 #[test]
 fn create_table_with_range_column_partition_value_count_rows_report_1653() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     for sql in [
         "create table t (id int) partition by range columns (id) (partition p0 values less than (1, 2))",
@@ -527,6 +529,7 @@ fn create_table_with_list_partition_error_matrix() {
 /// db_partition_test.go:923-931).
 #[test]
 fn create_table_with_list_partition_valid_shapes() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let valid = [
         "create table t (a int) partition by list (a) (partition p0 values in (1))",
@@ -743,6 +746,7 @@ fn create_table_with_list_columns_partition_error_matrix() {
 /// (`pkg/ddl/tests/partition/db_partition_test.go:1118-1152`).
 #[test]
 fn create_table_with_list_columns_partition_valid_shapes() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let valid = [
         "create table t (a int) partition by list columns (a) (partition p0 values in (1))",

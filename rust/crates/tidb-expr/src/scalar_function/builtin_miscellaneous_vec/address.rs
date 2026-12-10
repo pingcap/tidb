@@ -66,29 +66,29 @@ fn parse_address(
             let get = cells.variable_cells();
             let rows = input.num_rows();
             result.reserve_string_with_size_hint(rows, 16);
-            let mut ipv6 = [0; 16];
             result.try_append_byte_rows(rows, |row, output| {
                 let row = selection.map_or(row, |select| select[row]);
                 if cells.is_null(row) {
                     return Ok(false);
                 }
-                match std::str::from_utf8(get(row))
+                let value = get(row);
+                match std::str::from_utf8(value)
                     .ok()
                     .and_then(|text| text.parse().ok())
                 {
                     Some(IpAddr::V4(address)) => output.append(&address.octets()),
-                    Some(IpAddr::V6(address)) => {
-                        let bytes = address.octets();
-                        if compare2::is_ipv4_mapped_bytes(&bytes) {
-                            // Go's vector kernel only overwrites the last
-                            // six bytes of its shared IPv6 buffer here.
-                            ipv6[10..].copy_from_slice(&bytes[10..]);
-                        } else {
-                            ipv6 = bytes;
-                        }
-                        output.append(&ipv6);
+                    // Go 786bc8f76fd clears the mapped address's prefix
+                    // (`clear(res[:10])`): every IPv6 result is its 16 bytes.
+                    Some(IpAddr::V6(address)) => output.append(&address.octets()),
+                    // Go `vecEvalString`: `ec.HandleError` per rejected row.
+                    None => {
+                        crate::expression_errors::handle_wrong_value_for_type(
+                            ctx,
+                            &String::from_utf8_lossy(value),
+                            "inet6_aton",
+                        )?;
+                        return Ok(false);
                     }
-                    None => return Ok(false),
                 }
                 Ok(true)
             })
@@ -212,7 +212,7 @@ mod tests {
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     #[test]
-    fn inet6_aton_retains_go_buffer_prefix_in_selected_order() {
+    fn inet6_aton_clears_the_mapped_prefix_in_selected_order() {
         let field = FieldType::new(FieldTypeCode::VarString);
         let mut source = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 4);
         source.append_bytes(0, b"::ffff:192.0.2.1");
@@ -241,7 +241,7 @@ mod tests {
         assert!(values.is_null(3));
         assert_eq!(
             values.get_raw(4),
-            &[32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 1]
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 1]
         );
     }
 }

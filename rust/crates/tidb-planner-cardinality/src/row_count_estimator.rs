@@ -450,9 +450,10 @@ pub fn between_row_count_on_column(
         .top_n
         .as_ref()
         .map_or(0, |topn| topn.between_count(low_encoded, high_encoded));
-    // Only the default estimate takes the TopN rows; the min/max stay the
-    // histogram's, matching the source.
+    // Go master 2698c93765f: the histogram excludes TopN values, which also
+    // contribute to the upper bound.
     result.est += topn_count as f64;
+    result.max_est += topn_count as f64;
     result
 }
 
@@ -1082,7 +1083,11 @@ pub fn equal_row_count_on_index(
     }
     let (hist_count, matched) = histogram.equal_row_count(&value, true, Collation::Binary);
     let hist_ndv = (histogram.ndv - topn_num(index.top_n.as_ref()) as i64) as f64;
+    // A zero Repeat means no point frequency was recorded for this upper
+    // bound, not that the value has no rows (Go a17d9ca1220). See
+    // `equal_row_count_on_column`.
     if matched
+        && hist_count > 0.0
         && !is_last_bucket_end_value_underrepresented(
             histogram,
             &value,

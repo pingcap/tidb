@@ -385,17 +385,19 @@ fn global_index_statistics_match_go() {
             "ALTER TABLE global_index_stats ADD UNIQUE INDEX idx(b) GLOBAL",
         );
     };
+    // Go master's combined global merge (a17d9ca1220) estimates 4 rows
+    // (`gorun-master`).
     let expected = [
         [
             "IndexReader",
-            "5.00",
+            "4.00",
             "root",
             "partition:all",
             "index:IndexRangeScan",
         ],
         [
             "└─IndexRangeScan",
-            "5.00",
+            "4.00",
             "cop[tikv]",
             "table:global_index_stats, index:idx(b)",
             "range:[-inf,16), keep order:true",
@@ -477,7 +479,7 @@ fn global_index_statistics_match_go() {
         "EXPLAIN FORMAT = 'brief' SELECT b FROM global_index_stats \
          USE INDEX(idx) WHERE b < 16 ORDER BY b",
     ));
-    assert_eq!(explain[0][1], "5.00");
+    assert_eq!(explain[0][1], "4.00");
 
     create(&mut session, true);
     rows(&mut session, "ANALYZE TABLE global_index_stats INDEX");
@@ -1514,9 +1516,12 @@ fn add_index_runs_as_a_persisted_job_like_go() {
             ),
             "{table}"
         );
+        // Go master 741a24acaf2: the cancelled step returns the job to its
+        // entry baseline, before the reorganization type was chosen
+        // (gorun-master).
         assert_eq!(
             last_job(&mut session),
-            "add index|none|0|cancelled|txn-merge, max_node_count=3",
+            "add index|none|0|cancelled|max_node_count=3",
             "{table}"
         );
     }

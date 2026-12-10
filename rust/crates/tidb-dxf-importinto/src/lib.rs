@@ -15,6 +15,8 @@ mod conflict_resolution;
 /// A call-counting [`ImportStore`] for tests.
 #[doc(hidden)]
 pub mod counting_store;
+pub mod expired_file_daemon;
+mod gc_barrier_daemon;
 pub mod job;
 pub mod planner;
 pub mod proto;
@@ -141,6 +143,7 @@ pub type ImportQueryRunner = fn(
     sctx: &dyn tidb_dxf_storage::SessionContext,
     q: &tidb_executor_importer::query_source::QuerySource,
     import_sql: &str,
+    column_cnt: usize,
     mem_quota: i64,
     output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error>;
@@ -158,6 +161,7 @@ pub(crate) fn run_import_query(
     sctx: &dyn tidb_dxf_storage::SessionContext,
     q: &tidb_executor_importer::query_source::QuerySource,
     import_sql: &str,
+    column_cnt: usize,
     mem_quota: i64,
     output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> Result<(), Error> {
@@ -165,7 +169,7 @@ pub(crate) fn run_import_query(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ok_or_else(|| plain("this instance cannot run import queries"))?;
-    runner(ctx, sctx, q, import_sql, mem_quota, output)
+    runner(ctx, sctx, q, import_sql, column_cnt, mem_quota, output)
 }
 
 /// Go `importinto`'s `init`: registers the task type's scheduler,
@@ -174,6 +178,8 @@ pub fn register() {
     scheduler::register();
     task_executor::register();
     clean_up::register();
+    expired_file_daemon::register();
+    gc_barrier_daemon::register();
 }
 
 #[cfg(test)]

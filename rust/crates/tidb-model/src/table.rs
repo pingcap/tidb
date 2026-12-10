@@ -1126,6 +1126,9 @@ impl StatsLoadItem {
 
 /// Go `DefaultTTLJobInterval`.
 pub const DEFAULT_TTL_JOB_INTERVAL: &str = "24h";
+/// Go `StarterDefaultTTLJobInterval` (5da082e132b): the default interval of
+/// TTL jobs in starter deployment mode.
+pub const STARTER_DEFAULT_TTL_JOB_INTERVAL: &str = "15m";
 /// Go `OldDefaultTTLJobInterval`.
 pub const OLD_DEFAULT_TTL_JOB_INTERVAL: &str = "1h";
 

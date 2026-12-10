@@ -788,7 +788,7 @@ pub(crate) fn rune_width(value: &[u8]) -> usize {
     decode_rune(value).map_or(1, |(_, width)| width)
 }
 
-fn general_weight(codepoint: u32) -> u16 {
+pub(crate) fn general_weight(codepoint: u32) -> u16 {
     let codepoint = codepoint as usize;
     if codepoint > 0xFFFF {
         return 0xFFFD;

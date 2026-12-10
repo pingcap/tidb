@@ -381,32 +381,34 @@ fn test_packet_io_read_zstd() {
     assert_eq!(reader.read_packet().unwrap(), QUERY_PAYLOAD);
 }
 
+/// Go `TestCompressedWriterShort` and `TestCompressedWriterThreshold`
+/// (8947a33f183): an envelope up to `minCompressLength` is sent verbatim,
+/// one byte more is compressed, for both codecs.
 #[test]
 fn test_compressed_writer_short_and_threshold() {
-    for length in [10, MIN_COMPRESS_LENGTH] {
-        let payload = vec![b'x'; length];
-        let mut writer =
-            CompressedWriter::new(Cursor::new(Vec::new()), CompressionAlgorithm::Zlib).unwrap();
+    // Go master's `minCompressLength`; MySQL's own is 50.
+    assert_eq!(MIN_COMPRESS_LENGTH, 512);
+    for algorithm in [CompressionAlgorithm::Zlib, CompressionAlgorithm::Zstd] {
+        for payload in [b"test_short".to_vec(), vec![b'a'; MIN_COMPRESS_LENGTH]] {
+            let mut writer = CompressedWriter::new(Cursor::new(Vec::new()), algorithm).unwrap();
+            writer.write_bytes(&payload).unwrap();
+            writer.flush_envelope().unwrap();
+            let encoded = writer.into_inner().into_inner();
+            let header = CompressedHeader::decode(encoded[..7].try_into().unwrap());
+            assert_eq!((header.compressed_len, header.uncompressed_len), (payload.len(), 0));
+            assert_eq!(&encoded[7..], payload);
+        }
+
+        let payload = vec![b'a'; MIN_COMPRESS_LENGTH + 1];
+        let mut writer = CompressedWriter::new(Cursor::new(Vec::new()), algorithm).unwrap();
         writer.write_bytes(&payload).unwrap();
         writer.flush_envelope().unwrap();
         let encoded = writer.into_inner().into_inner();
-        assert_eq!(
-            CompressedHeader::decode(encoded[..7].try_into().unwrap()).uncompressed_len,
-            0
-        );
-        assert_eq!(&encoded[7..], payload);
+        let header = CompressedHeader::decode(encoded[..7].try_into().unwrap());
+        assert_eq!(header.uncompressed_len, MIN_COMPRESS_LENGTH + 1);
+        assert!(encoded.len() < MIN_COMPRESS_LENGTH);
+        assert_eq!(read_all_compressed(encoded, algorithm, payload.len()), payload);
     }
-
-    let payload = vec![b'x'; MIN_COMPRESS_LENGTH + 1];
-    let mut writer =
-        CompressedWriter::new(Cursor::new(Vec::new()), CompressionAlgorithm::Zlib).unwrap();
-    writer.write_bytes(&payload).unwrap();
-    writer.flush_envelope().unwrap();
-    let encoded = writer.into_inner().into_inner();
-    assert_eq!(
-        CompressedHeader::decode(encoded[..7].try_into().unwrap()).uncompressed_len,
-        51
-    );
 }
 
 #[test]
@@ -421,14 +423,14 @@ fn zlib_reused_encoder_switches_between_stored_and_compressed_envelopes() {
         })
         .collect();
     let repeated = random[..16_384].repeat(4);
-    let short = b"result packet ".repeat(9);
+    let short = b"result packet ".repeat(40);
     let mut writer = CompressedWriter::new(Vec::new(), CompressionAlgorithm::Zlib).unwrap();
     let inputs = [
         (random.as_slice(), false),
         (short.as_slice(), true),
         (repeated.as_slice(), true),
-        (&random[..512], false),
         (&random[..513], false),
+        (&random[..600], false),
         (short.as_slice(), true),
         (random.as_slice(), false),
     ];
@@ -466,24 +468,38 @@ fn compressed_batch_flushes_only_when_input_crosses_one_mib() {
     assert_eq!(writer.compressed_sequence(), 1);
 }
 
+/// Go `TestCompressedReaderRejectsABrokenPacket`'s zlib cases
+/// (8947a33f183): `readZlibPayload` reads no more than the header's length
+/// and refuses bytes after the stream's end or a bad checksum.
 #[test]
-fn short_incompressible_zlib_envelope_keeps_its_checksum_and_sequence() {
-    let payload: Vec<u8> = (0u8..128).map(|byte| byte.wrapping_mul(149)).collect();
-    let mut writer = CompressedWriter::new(Vec::new(), CompressionAlgorithm::Zlib).unwrap();
-    writer.write_bytes(&payload).unwrap();
-    writer.flush_envelope().unwrap();
-    assert_eq!(writer.compressed_sequence(), 1);
-
-    let wire = writer.into_inner();
-    let header = CompressedHeader::decode(wire[..7].try_into().unwrap());
-    assert_eq!(header.sequence, 0);
-    assert_eq!(header.uncompressed_len, payload.len());
-    assert_eq!(header.compressed_len, payload.len() + 11);
-    assert_eq!(&wire[7..10], &[0x78, 0x01, 0x01]);
-    assert_eq!(
-        read_all_compressed(wire, CompressionAlgorithm::Zlib, payload.len()),
-        payload,
-    );
+fn compressed_reader_rejects_a_broken_zlib_payload() {
+    let payload = b"abc".repeat(1000);
+    let mut compressed = Vec::new();
+    {
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        encoder.write_all(&payload).unwrap();
+        encoder.finish().unwrap();
+    }
+    let packet = |uncompressed_len: usize, body: &[u8]| {
+        let mut bytes = CompressedHeader { compressed_len: body.len(), sequence: 0, uncompressed_len }
+            .encode()
+            .unwrap()
+            .to_vec();
+        bytes.extend_from_slice(body);
+        bytes
+    };
+    let read = |bytes: Vec<u8>| {
+        let mut reader = CompressedReader::new(Cursor::new(bytes), CompressionAlgorithm::Zlib).unwrap();
+        reader.read_bytes(&mut [0; 4]).unwrap_err().to_string()
+    };
+    assert!(read(packet(16, &compressed)).contains("the header says 16"));
+    let mut trailing = compressed.clone();
+    trailing.push(b'x');
+    assert!(read(packet(payload.len(), &trailing)).contains("1 bytes after the end"));
+    let mut corrupt = compressed.clone();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    read(packet(payload.len(), &corrupt));
+    assert_eq!(read_all_compressed(packet(payload.len(), &compressed), CompressionAlgorithm::Zlib, payload.len()), payload);
 }
 
 #[test]
@@ -491,22 +507,22 @@ fn test_compressed_writer_long_zlib_and_zstd() {
     for (algorithm, payload, expected_len) in [
         (
             CompressionAlgorithm::Zlib,
-            b"test_zlib test_zlib test_zlib test_zlib test_zlib test_zlib test_zlib".as_slice(),
+            b"test_zlib ".repeat(200),
             None::<usize>,
         ),
         (
             CompressionAlgorithm::Zstd,
-            b"test_zstd test_zstd test_zstd test_zstd test_zstd test_zstd test_zstd".as_slice(),
+            b"test_zstd ".repeat(200),
             None,
         ),
     ] {
         let mut writer = CompressedWriter::new(Cursor::new(Vec::new()), algorithm).unwrap();
-        writer.write_bytes(payload).unwrap();
+        writer.write_bytes(&payload).unwrap();
         writer.flush_envelope().unwrap();
         let encoded = writer.into_inner().into_inner();
         let header = CompressedHeader::decode(encoded[..7].try_into().unwrap());
         assert_eq!(header.sequence, 0);
-        assert_eq!(header.uncompressed_len, 69);
+        assert_eq!(header.uncompressed_len, 2000);
         assert_eq!(header.compressed_len, encoded.len() - 7);
         assert!(header.compressed_len < header.uncompressed_len);
         if let Some(expected_len) = expected_len {

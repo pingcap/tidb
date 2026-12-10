@@ -43,6 +43,12 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     /// # Errors
     /// The query failed.
     fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>>;
+    /// Go `GetActiveTaskCountsByKeyspace`: the number of active tasks (rows
+    /// in the task table), in total and per keyspace.
+    ///
+    /// # Errors
+    /// The query failed.
+    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary>;
     /// Go `GetAllSubtasks`.
     ///
     /// # Errors
@@ -196,6 +202,11 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     /// # Errors
     /// The statement failed.
     fn resume_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()>;
+    /// Go master `CancelPausedSubtasks` (f964de317be).
+    ///
+    /// # Errors
+    /// The statement failed.
+    fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()>;
     /// Go `GetSubtaskErrors`.
     ///
     /// # Errors
@@ -227,6 +238,9 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     }
     fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         Self::get_all_tasks(self, ctx)
+    }
+    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+        Self::get_active_task_counts_by_keyspace(self, ctx)
     }
     fn get_all_subtasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
         Self::get_all_subtasks(self, ctx)
@@ -325,6 +339,9 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     fn resume_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         Self::resume_subtasks(self, ctx, task_id)
     }
+    fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
+        Self::cancel_paused_subtasks(self, ctx, task_id)
+    }
     fn get_subtask_errors(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<Option<SubtaskError>>> {
         Self::get_subtask_errors(self, ctx, task_id)
     }
@@ -354,8 +371,9 @@ pub trait Extension: Send + Sync {
     /// Go `OnNextSubtasksBatch`: the subtask metas of the next step, when the
     /// task enters its first step from pending, or all scheduled subtasks
     /// finished without error. It returns nothing for `StepDone`, and must
-    /// not change the task's state. `exec_ids` are the eligible execution
-    /// nodes, within the task's limits such as its max node count.
+    /// not change the task's state. `node_cnt` is a planning hint bounded by
+    /// the eligible node count and `MaxNodeCount`; the framework chooses
+    /// execution nodes after planning (e04f0af14ed).
     ///
     /// # Errors
     /// The subtasks cannot be generated.
@@ -364,7 +382,7 @@ pub trait Extension: Send + Sync {
         ctx: &tidb_gocontext::Context,
         h: &dyn tidb_dxf_storage::TaskHandle,
         task: &mut Task,
-        exec_ids: &[String],
+        node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, Error>;
 
@@ -495,27 +513,6 @@ pub trait Cleaner: Send + Sync {
     fn as_batch_cleaner(&self) -> Option<&dyn BatchCleaner> {
         None
     }
-
-    /// Go's `cleaner.(ExpiredFileCleaner)` assertion.
-    fn as_expired_file_cleaner(&self) -> Option<&dyn ExpiredFileCleaner> {
-        None
-    }
-}
-
-/// Go `ExpiredFileCleaner`: an owner-side cleanup of expired files, on top
-/// of a [`Cleaner`]. It must honor `ctx` promptly: `Manager::stop` waits for
-/// a running call once ownership is lost.
-pub trait ExpiredFileCleaner: Cleaner {
-    /// Go `CleanExpiredFiles`.
-    ///
-    /// # Errors
-    /// The cleanup failed.
-    fn clean_expired_files(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        task_info_getter: &dyn tidb_dxf_storage::TaskCleanupInfoGetter,
-        cloud_storage_uri: &str,
-    ) -> std::result::Result<(), Error>;
 }
 
 /// Go `BatchCleaner`: a cleaner the scheduler calls once per pass with a
@@ -607,15 +604,6 @@ pub fn register_cleaner_factory(task_type: tidb_dxf::TaskType, ctor: CleanerFact
 /// Go `getCleanerFactory`.
 pub(crate) fn get_cleaner_factory(task_type: &tidb_dxf::TaskType) -> Option<CleanerFactoryFn> {
     CLEANER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(task_type).cloned()
-}
-
-/// Go `getCleanerFactories`: every registered factory with its task type,
-/// in task type order.
-pub(crate) fn get_cleaner_factories() -> Vec<(tidb_dxf::TaskType, CleanerFactoryFn)> {
-    let map = CLEANER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut factories: Vec<_> = map.iter().map(|(tp, f)| (tp.clone(), std::sync::Arc::clone(f))).collect();
-    factories.sort_by_key(|f| f.0.to_string());
-    factories
 }
 
 /// Go `ClearCleanerFactory`: only used in test.

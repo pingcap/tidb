@@ -281,9 +281,17 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
     if !strict_identity {
         return plan;
     }
-    // Go `doPhysicalProjectionElimination`: a column an UPDATE assignment
-    // reads, which the child carries under another identity, keeps the
-    // projection.
+    let PhysicalPlan::Projection(mut projection) = plan else {
+        unreachable!("the projection arm was checked above")
+    };
+    // Go `doPhysicalProjectionElimination`: a child Projection takes this
+    // projection's schema first (unless this one is empty) ...
+    let child = &mut projection.base.children_mut()[0];
+    if !projection_schema.is_empty() && matches!(child, PhysicalPlan::Projection(_)) {
+        child.base_mut().base.set_schema(Some(projection_schema.clone()));
+    }
+    // ... and only then does a column an UPDATE assignment reads, which the
+    // child carries under another identity, keep the projection.
     if !col_ref_from_update_plan.is_empty() {
         let child_schema = child.schema();
         let renames_update_column =
@@ -298,16 +306,8 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
                             .is_none_or(|child_column| child_column.unique_id != column.unique_id)
                 });
         if renames_update_column {
-            return plan;
+            return PhysicalPlan::Projection(projection);
         }
-    }
-
-    let PhysicalPlan::Projection(mut projection) = plan else {
-        unreachable!("the projection arm was checked above")
-    };
-    let child = &mut projection.base.children_mut()[0];
-    if !projection_schema.is_empty() && matches!(child, PhysicalPlan::Projection(_)) {
-        child.base_mut().base.set_schema(Some(projection_schema));
     }
     if retain_node {
         return PhysicalPlan::Projection(projection);

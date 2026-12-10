@@ -105,9 +105,8 @@ struct Shared {
     /// tracker hangs under.
     mem_tracker: Arc<tidb_memory::Tracker>,
     /// The table reader a task builds: its shape, which `TryNewCacheChunk`
-    /// allocates by, and `exec.Next`'s RU v2 recording of it.
+    /// allocates by.
     table_reader_meta: ExecutorMeta,
-    table_reader_ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
     /// Go `e.stats` (`initRuntimeStats`), when the statement collects them.
     stats: Option<crate::index_lookup_stats::IndexLookUpStatsHandle>,
     /// Go `index`.
@@ -203,7 +202,7 @@ impl LookupTaskSender {
     fn submit_table(&self, task: LookupTask) {
         let shared = Arc::clone(&self.shared);
         let request = Arc::clone(&self.table_request);
-        let job = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        let job = move || {
             if shared.finished.load(Ordering::Acquire) {
                 return;
             }
@@ -216,7 +215,7 @@ impl LookupTaskSender {
                     .record_table_task(started, rows.order.len());
             }
             let _ = done.send(rows);
-        });
+        };
         self.workers.submit(job);
     }
 
@@ -389,16 +388,45 @@ impl IndexLookUpExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
-        let table_info = table.meta().read().clone();
-        // Go: a temporary table's lookup is a dummy; its rows are the union
-        // scan's.
-        let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
-        let index = table_info
+        let mut table_info = table.meta().read().clone();
+        let stored_index = table_info
             .indices
             .iter_deref()
             .find(|index| index.read().id == scan.index_id)
-            .map(|index| index.read().clone())
-            .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+            .map(|index| index.read().clone());
+        let (table, index) = match stored_index {
+            Some(index) => (table, index),
+            // Go builds over the plan's own `ts.Table` and `is.Index`: under
+            // EXPLAIN, `GetHypoIndexTableInfo`'s table and one of the
+            // session's hypothetical indexes (c09f6278deb).
+            None => {
+                let hypo = ctx
+                    .hypo_indexes()
+                    .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+                let database = is.physical_kv_table_database_by_id(scan.physical_table_id).unwrap_or_default();
+                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_info);
+                let index = indexes
+                    .into_iter()
+                    .find(|index| index.id == scan.index_id)
+                    .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+                let table = match hypo_info {
+                    Some(info) => {
+                        let common = tidb_table::table_from_meta::table_from_meta(
+                            &info,
+                            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+                        )
+                        .map_err(|error| ExecError::Internal(error.into()))?;
+                        table_info = info;
+                        std::sync::Arc::new(common)
+                    }
+                    None => table,
+                };
+                (table, index)
+            }
+        };
+        // Go: a temporary table's lookup is a dummy; its rows are the union
+        // scan's.
+        let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
         // Go `ExtraHandleCol` / `CommonHandleCols`, resolved against the
         // table side's schema.
         let (handle_cols, primary_key_index): (Vec<Column>, _) = match &v.extra_handle_col {
@@ -524,10 +552,6 @@ impl IndexLookUpExecutor {
                 meta.max_chunk_size(),
             )
             .with_alloc_pool(meta.alloc_pool().cloned()),
-            table_reader_ruv2: tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                "*executor.TableReaderExecutor",
-                ctx.ruv2_metrics(),
-            ),
             // Go `initRuntimeStats` and `prepareHandleFetch`'s
             // `indexScanBasicStats` of the index plan root.
             stats: ctx.executor_runtime_stats_source().map(|source| {
@@ -798,7 +822,7 @@ impl IndexLookUpExecutor {
             &plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         let mut by_items = self.by_items.clone();
         let mut index_types = self.index_types.clone();
         // Go `tblScanIdxForRewritePartitionID`.
@@ -868,7 +892,7 @@ impl IndexLookUpExecutor {
             &table_plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         table_request.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         let workers = LookupWorkerPool::new(self.index_lookup_concurrency, adaptive_limit_controller.is_some());
         let sender = LookupTaskSender {
@@ -910,9 +934,9 @@ impl IndexLookUpExecutor {
             pending_handles: Vec::new(),
             pending_handles_mem_usage: 0,
         };
-        let worker = tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        let worker = move || {
             index_worker.run(&sender);
-        });
+        };
         workers.submit(worker);
         self.workers = Some(workers);
         Ok(())
@@ -1784,11 +1808,6 @@ fn execute_table_task(
         // Go `exec.TryNewCacheChunk(tableReader)` and `exec.Next`.
         let mut chk = shared.table_reader_meta.new_chunk();
         let next = reader.next(&mut chk);
-        tidb_executor_internal_exec::ruv2::record_leaf_next(
-            shared.table_reader_ruv2.as_ref(),
-            chk.num_rows(),
-            shared.table_reader_meta.schema().columns.len(),
-        );
         if let Err(error) = next {
             let _ = reader.close();
             return Err(error);

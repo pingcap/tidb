@@ -21,7 +21,7 @@
 
 use super::*;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses an aggregate call `NAME([DISTINCT|ALL] arg [, arg ...])`;
     /// `COUNT(*)` is modelled as the single-element literal `1` (matching
     /// the Go AST's `COUNT(1)` restore). A comma-separated arg list is
@@ -446,14 +446,14 @@ impl Parser {
             });
         }
         Ok(Expr::GroupConcat {
-            written: Some(written),
+            written: Some(written.into_owned()),
             distinct,
             args,
             order_by,
             separator: tidb_ast::TypedString::new(
                 separator,
-                self.connection_charset.clone(),
-                self.connection_collation.clone(),
+                self.connection_charset.to_owned(),
+                self.connection_collation.to_owned(),
             ),
         })
     }

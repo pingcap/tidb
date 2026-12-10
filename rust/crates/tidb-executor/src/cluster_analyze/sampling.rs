@@ -585,6 +585,7 @@ impl SamplingSchema {
         }
         let slots = self.statistics_slots(plan);
         Ok(tidb_stats::row_sample_collector::RowSampleCollectorProto {
+            ndv_sample_count: collector.ndv_sample_count,
             count: collector.count.unwrap_or_default(),
             null_counts: slots.iter().map(|i| collector.null_counts[*i]).collect(),
             total_sizes: slots.iter().map(|i| collector.total_size[*i]).collect(),
@@ -594,6 +595,7 @@ impl SamplingSchema {
                     Some(tidb_stats::FmSketchProto {
                         mask: collector.fm_sketch[*i].mask.unwrap_or_default(),
                         hashset: collector.fm_sketch[*i].hashset.clone(),
+                        multi_hashset: collector.fm_sketch[*i].multi_hashset.clone(),
                     })
                 })
                 .collect(),
@@ -626,6 +628,7 @@ impl SamplingSchema {
                 sample_size: Some(options.num_samples as i64),
                 sketch_size: Some(tidb_stats::MAX_SKETCH_SIZE as i64),
                 sample_rate: Some(sample_rate),
+                ndv_rate: options.ndv_rate,
                 columns_info,
                 primary_column_ids: if self.common_handle {
                     self.primary_ids.clone()
@@ -863,6 +866,7 @@ where
             &mem_tracker,
             statement.sampling_stats_concurrency,
             killer,
+            statement,
         );
         let special = special
             .join()
@@ -986,6 +990,8 @@ where
                         timeout,
                         cancellation: cancellation.clone(),
                         resource_group,
+                        in_restricted_sql: statement.auto_analyze,
+                        runtime_stats: &statement.runtime_stats,
                     };
                     match exec.analyze_index_ndv_push_down() {
                         Ok((null_count, sketch)) => {
@@ -1099,6 +1105,7 @@ pub(super) fn collect_regions<S>(
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
     sampling_stats_concurrency: usize,
     killer: &tidb_sqlkiller::SqlKiller,
+    statement: &crate::analyze::AnalyzeStatement,
 ) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
@@ -1129,7 +1136,12 @@ where
     );
     let mut runtime = tidb_distsql::InjectedQueryRuntime::new(transport);
     let mut result = runtime
-        .analyze(&request, true)
+        .analyze(
+            &request,
+            statement.auto_analyze,
+            statement.runtime_stats.source.clone(),
+            statement.runtime_stats.plan_id,
+        )
         .map_err(|e| error(e.to_string()))?;
     let outcome = build_sampling_collector(
         &mut result,

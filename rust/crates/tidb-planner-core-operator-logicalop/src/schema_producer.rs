@@ -47,21 +47,32 @@ use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLA
 
 /// Go `expression.GetUsedList(ctx, usedCols, schema)` (`schema.go:338`).
 ///
+/// Go `usedListSetThreshold`: the number of used columns from which
+/// [`get_used_list`] builds a set of UniqueIDs.
+const USED_LIST_SET_THRESHOLD: usize = 32;
+
 /// One flag per column of `schema`: whether `used_cols` references it. The
 /// second pass is Go's generated-column rule — when a used column is virtual,
 /// every other column with an EQUAL virtual expression and an equal result
 /// type is used too, because they are the same generated value.
 #[must_use]
 pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> Vec<bool> {
+    // Membership is decided by UniqueID only, so a set of UniqueIDs gives
+    // the same answer as Schema.Contains, without scanning usedCols for every
+    // schema column (93855ad9651). Below the threshold the linear scan avoids
+    // building and probing a set.
+    let used_ids: Option<std::collections::HashSet<i64>> = (used_cols.len() >= USED_LIST_SET_THRESHOLD)
+        .then(|| used_cols.iter().map(|col| col.unique_id).collect());
     let mut used = vec![false; schema.len()];
     for i in 0..schema.columns.len() {
         if used[i] {
             continue;
         }
         let column = &schema.columns[i];
-        used[i] = used_cols
-            .iter()
-            .any(|candidate| candidate.unique_id == column.unique_id);
+        used[i] = match &used_ids {
+            Some(ids) => ids.contains(&column.unique_id),
+            None => used_cols.iter().any(|candidate| candidate.unique_id == column.unique_id),
+        };
         if !used[i] {
             continue;
         }

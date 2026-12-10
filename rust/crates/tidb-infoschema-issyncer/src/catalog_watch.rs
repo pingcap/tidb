@@ -115,12 +115,18 @@ pub type SchemaBuilder = Box<
 pub struct InfoCache {
     /// Go `Loader.crossKS`: historical reads use the same isolated loader.
     cross_ks: bool,
+    /// Go `Loader.legacyNextGen`: whether the cross-KS target is a NextGen
+    /// keyspace retaining Classic system-table IDs; unset until the first
+    /// load reads it.
+    legacy_next_gen: std::sync::OnceLock<bool>,
     // Publishers hold the historical cache lock across admission and publication.
     published: arc_swap::ArcSwap<SessionExtendedInfoSchema>,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
     gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
     gc_check: Mutex<(i64, std::time::Instant)>,
+    /// Go `InfoCache.gcRunning`: one background compaction at a time.
+    gc_running: Arc<std::sync::atomic::AtomicBool>,
     /// Go `Data.recentMinTS`.
     pub data: Arc<tidb_infoschema::infoschema_v2::Data>,
     /// Go `Syncer`'s `s.m`: one reload at a time, held across the load, the
@@ -155,11 +161,13 @@ impl InfoCache {
         historical.insert(built.clone(), built.schema_commit_ts());
         Self {
             cross_ks: false,
+            legacy_next_gen: std::sync::OnceLock::new(),
             published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
             gc_store: RwLock::new(None),
             gc_check: Mutex::new((built.schema_meta_version(), std::time::Instant::now())),
+            gc_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             data,
             reload: Mutex::new(()),
             builder: RwLock::new(None),
@@ -178,6 +186,12 @@ impl InfoCache {
     /// Go `Loader.crossKS` / `Syncer.crossKS`.
     pub fn is_cross_ks(&self) -> bool { self.cross_ks }
 
+    /// Go `Loader.legacyNextGen`, for the loads that initialize it.
+    pub fn legacy_next_gen_cell(&self) -> &std::sync::OnceLock<bool> { &self.legacy_next_gen }
+
+    /// Go `Loader.isLegacyNextGen`: false until a load initialized it.
+    pub fn is_legacy_next_gen(&self) -> bool { self.legacy_next_gen.get().copied().unwrap_or(false) }
+
     /// Go `NewCache(store)`: install the store used to compact V2 btrees.
     pub fn install_gc_store(&self, store: Arc<dyn tidb_kv::kv_storage::Storage>) {
         *self.gc_store.write().unwrap() = Some(store);
@@ -188,19 +202,38 @@ impl InfoCache {
         let mut check = self.gc_check.lock().unwrap();
         if check.0 == 0 { *check = (version, std::time::Instant::now()); return; }
         if version <= check.0.saturating_add(128) || check.1.elapsed() <= std::time::Duration::from_secs(60) { return; }
+        // Go `gcRunning.CompareAndSwap(false, true)`: while a compaction
+        // runs, the check window stays where it was.
+        if self.gc_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
         *check = (version, std::time::Instant::now());
-        let Some(store) = self.gc_store.read().unwrap().clone() else { return; };
+        // Go `defer h.gcRunning.Store(false)`, on every exit of the run.
+        struct Running(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Running {
+            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        }
+        let running = Running(Arc::clone(&self.gc_running));
+        let store = self.gc_store.read().unwrap().clone();
         let data = self.data.clone();
         let _ = std::thread::Builder::new().name("infoschema-gc".into()).spawn(move || {
+            let _running = running;
             // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
+            let Some(store) = store else { return; };
             let Some(helper) = store.as_helper_storage() else { return; };
-            if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) { data.gc_old_version(oldest); }
+            if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) { data.gc_old_version_all(oldest); }
         });
     }
 
     /// Go `InfoCache.GetAndResetRecentInfoSchemaTS`: the min start ts for
     /// `InfoSyncer.ReportMinStartTS`, reset to the round's current TS.
     pub fn get_and_reset_recent_info_schema_ts(&self, now: u64) -> u64 {
+        if now != u64::MAX {
+            // Go: readers older than `tidb_gc_max_wait_time` stop reporting.
+            let lower_limit = tikv_client::oracle::go_time_to_lower_limit_start_ts(
+                tikv_client::oracle::get_time_from_ts(now),
+                tidb_vardef::GC_MAX_WAIT_TIME.load(Ordering::Acquire).wrapping_mul(1000),
+            );
+            self.data.recent_min_ts_lower_limit.store(lower_limit, Ordering::Release);
+        }
         self.data.recent_min_ts.swap(now, Ordering::AcqRel)
     }
 
@@ -381,7 +414,7 @@ impl InfoCache {
             && version > latest.schema_meta_version()
         {
             let reloaded = if self.cross_ks {
-                crate::catalog_reload::reload_cross_ks_catalog(snapshot, &latest)?
+                crate::catalog_reload::reload_cross_ks_catalog(snapshot, &latest, &self.legacy_next_gen)?
             } else {
                 crate::catalog_reload::reload_cluster_catalog(
                     snapshot,
@@ -410,6 +443,7 @@ impl InfoCache {
             }
         } else {
             let mut loaded = if self.cross_ks {
+                crate::cross_ks::init_legacy_next_gen(snapshot, &self.legacy_next_gen)?;
                 crate::cross_ks::load_info_schema(snapshot)?
             } else {
                 crate::catalog_reload::load_info_schema_for_mode(snapshot, latest.is_v2())?
@@ -745,6 +779,8 @@ pub enum CatalogReloadPass {
 #[derive(Clone, Debug)]
 pub struct CatalogReloadWaker {
     signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    /// Completed reload passes, announced to the MDL check loop.
+    passes: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl CatalogReloadWaker {
@@ -760,6 +796,25 @@ impl CatalogReloadWaker {
         }
         condvar.notify_all();
     }
+
+    /// Go `MDLCheckLoop`'s `<-s.mdlCheckCh` arm beside its ticker: waits until
+    /// a reload pass completes or `timeout` passes. Go's `SyncLoop` sends on
+    /// the unbuffered channel without blocking after every pass, so only a
+    /// pass that ends while the checker waits wakes it.
+    /// Answers whether a pass ended (rather than the timeout).
+    pub fn wait_for_reload_pass(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.passes;
+        let count = match lock.lock() {
+            Ok(count) => count,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seen = *count;
+        let (count, _) = match condvar.wait_timeout_while(count, timeout, |count| *count == seen) {
+            Ok(woken) => woken,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *count != seen
+    }
 }
 
 /// The running reload thread. Dropping it stops and joins the thread, so a
@@ -767,6 +822,7 @@ impl CatalogReloadWaker {
 #[derive(Debug)]
 pub struct Syncer {
     signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    passes: Arc<(Mutex<u64>, Condvar)>,
     stats: Arc<StatCounters>,
     worker: Option<JoinHandle<()>>,
 }
@@ -785,8 +841,10 @@ impl Syncer {
             return Err(CatalogReloadError::ZeroInterval);
         }
         let signal = Arc::new((Mutex::new(ReloadSignal::default()), Condvar::new()));
+        let passes = Arc::new((Mutex::new(0_u64), Condvar::new()));
         let stats = Arc::new(StatCounters::default());
         let worker_signal = Arc::clone(&signal);
+        let worker_passes = Arc::clone(&passes);
         let worker_stats = Arc::clone(&stats);
         let worker = std::thread::Builder::new()
             .name("catalog-reloader".to_owned())
@@ -827,11 +885,16 @@ impl Syncer {
                         continue;
                     }
                     run_one_pass(&catalog, &worker_stats, &mut pass, nudged);
+                    // Go `SyncLoop`: `select { case s.mdlCheckCh <- struct{}{}: default: }`.
+                    let (count, waiting) = &*worker_passes;
+                    *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                    waiting.notify_all();
                 }
             })
             .map_err(|error| CatalogReloadError::Spawn(error.to_string()))?;
         Ok(Self {
             signal,
+            passes,
             stats,
             worker: Some(worker),
         })
@@ -842,6 +905,7 @@ impl Syncer {
     pub fn waker(&self) -> CatalogReloadWaker {
         CatalogReloadWaker {
             signal: Arc::clone(&self.signal),
+            passes: Arc::clone(&self.passes),
         }
     }
 
@@ -986,17 +1050,47 @@ mod tests {
             schema
         }));
         let old = cache.get_latest();
-        cache.refresh_snapshot_ts(100);
-        assert_eq!(cache.get_latest().schema_ts(), 100);
+        // Timestamps within `tidb_gc_max_wait_time` of the reporting round.
+        let ts = |secs_ago: u64| {
+            tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now() - Duration::from_secs(secs_ago))
+        };
+        let (now, newer) = (ts(0), ts(10));
+        cache.refresh_snapshot_ts(newer);
+        assert_eq!(cache.get_latest().schema_ts(), newer);
         assert_eq!(old.schema_ts(), 42);
-        cache.get_and_reset_recent_info_schema_ts(200);
+        cache.get_and_reset_recent_info_schema_ts(now);
         cache.get_latest().v2().unwrap().schema_table_infos("absent").unwrap();
-        assert_eq!(cache.get_and_reset_recent_info_schema_ts(200), 100);
+        assert_eq!(cache.get_and_reset_recent_info_schema_ts(now), newer);
+        // A reader older than `tidb_gc_max_wait_time` no longer reports.
         old.v2().unwrap().schema_table_infos("absent").unwrap();
-        assert_eq!(cache.get_and_reset_recent_info_schema_ts(200), 42);
+        assert_eq!(cache.get_and_reset_recent_info_schema_ts(now), now);
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
-        assert_eq!(cache.get_latest().schema_ts(), 100);
+        assert_eq!(cache.get_latest().schema_ts(), newer);
+    }
+
+    /// Go `TestGCOldVersionTruncateAndResident` case 9 (6cc2b24dd98):
+    /// expired and zero-TS readers do not hide an eligible reader's TS.
+    #[test]
+    fn expired_and_zero_ts_readers_do_not_hide_eligible_ones() {
+        struct Empty;
+        impl tidb_infoschema::infoschema_v2::TableLoader for Empty {
+            fn load_table(&self, _: i64, _: i64, _: u64) -> Result<tidb_infoschema::infoschema_v2::CachedTable, tidb_infoschema::cluster_catalog::ClusterCatalogError> { panic!("no tables") }
+            fn list_tables(&self, _: i64, _: u64) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> { Ok(vec![]) }
+        }
+        let cache = InfoCache::new(catalog_at(7));
+        let now = std::time::SystemTime::now();
+        let now_ts = tikv_client::oracle::go_time_to_ts(now);
+        cache.get_and_reset_recent_info_schema_ts(now_ts);
+        let read = |ts| {
+            tidb_infoschema::infoschema_v2::InfoSchemaV2::new(cache.data.clone(), Arc::new(Empty), 7, ts).table_item_by_id(1)
+        };
+        let max_wait = tidb_vardef::GC_MAX_WAIT_TIME.load(Ordering::Acquire) as u64;
+        read(tikv_client::oracle::go_time_to_ts(now - Duration::from_secs(max_wait + 60)));
+        read(0);
+        let eligible = tikv_client::oracle::go_time_to_ts(now - Duration::from_secs(10));
+        read(eligible);
+        assert_eq!(cache.get_and_reset_recent_info_schema_ts(now_ts), eligible);
     }
 
     #[test]

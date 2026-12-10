@@ -787,3 +787,95 @@ fn clone_preserves_the_join_type_and_the_projection() {
         vec![vec![Some(7), None]]
     );
 }
+
+/// Go `TestJoinerJoinedRows` "joined rows before residual filtering": every
+/// join type counts the candidate pairs it evaluated, before its residual
+/// conditions; null-extension and anti/semi output add none; a semi family
+/// stops after the first accepted candidate. Go's "joined rows on outer
+/// panic" subtests inject a panicking chunk append / iterator, which this
+/// chunk API has no hook for.
+#[test]
+fn test_joiner_joined_rows_before_residual_filtering() {
+    let null = || Expression::Constant(tidb_expr::constant::Constant::new(Datum::Null, long()));
+    let four = || chunk_of(&[Some(0), Some(1), Some(2), Some(3)]);
+    for join_type in [
+        JoinType::Inner,
+        JoinType::LeftOuter,
+        JoinType::RightOuter,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+        JoinType::LeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemiJoin,
+    ] {
+        for is_na in [false, true] {
+            for (name, conditions, want_semi_rows) in [
+                ("none", Vec::new(), 1),
+                ("true", vec![always_true()], 1),
+                ("false", vec![always_false()], 4),
+                ("null", vec![null()], 4),
+            ] {
+                let case = format!("{join_type:?}/null-aware={is_na}/{name}");
+                let mut joiner = new_joiner(
+                    TestCtx,
+                    join_type,
+                    false,
+                    &[Datum::Null],
+                    conditions,
+                    &[long()],
+                    &[long()],
+                    None,
+                    is_na,
+                    sizes(),
+                );
+                joiner.reset_joined_rows(true);
+                let outer_chunk = four();
+                let outer = outer_chunk.get_row(0);
+                let inners = four();
+                let mut iter = tidb_chunk::iterator::LendingIterator::chunk(&inners);
+                iter.begin();
+                let mut result = output(2);
+                result.set_required_rows(2, 4);
+                while iter.current().is_some() {
+                    result.reset();
+                    joiner
+                        .try_to_match_inners(outer, &mut iter, &mut result, NAAJType::LeftNotNullRightNotNull)
+                        .expect(&case);
+                }
+                // Null-extension and anti/semi output must not add candidate
+                // pairs.
+                result.reset();
+                joiner.on_miss_match(false, outer, &mut result);
+                let stats = tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None);
+                joiner.register_joined_rows(Some(&stats), 1);
+                let want = if matches!(join_type, JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter) {
+                    4
+                } else {
+                    // Semi joins stop after the first matching candidate.
+                    want_semi_rows
+                };
+                assert_eq!(stats.get_root_joined_rows(1), Some(want), "{case}");
+
+                // Publishing twice or opening an empty execution cannot
+                // duplicate prior work.
+                joiner.register_joined_rows(Some(&stats), 1);
+                joiner.reset_joined_rows(true);
+                joiner.register_joined_rows(Some(&stats), 1);
+                assert_eq!(stats.get_root_joined_rows(1), Some(want), "{case}");
+
+                if !is_na {
+                    // Building the outer side must count every evaluated
+                    // outer pair.
+                    joiner.reset_joined_rows(true);
+                    iter.begin();
+                    let mut status = Vec::new();
+                    while iter.current().is_some() {
+                        result.reset();
+                        joiner.try_to_match_outers(&mut iter, outer, &mut result, &mut status).expect(&case);
+                    }
+                    joiner.register_joined_rows(Some(&stats), 2);
+                    assert_eq!(stats.get_root_joined_rows(2), Some(4), "{case}");
+                }
+            }
+        }
+    }
+}

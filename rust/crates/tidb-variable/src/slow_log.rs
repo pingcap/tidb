@@ -135,10 +135,6 @@ pub const SLOW_LOG_TIKV_CPU_USAGE_DURATION: &str = "Tikv_cpu_time";
 pub const SLOW_LOG_STORAGE_FROM_KV: &str = "Storage_from_kv";
 /// Go `SlowLogStorageFromMPP`.
 pub const SLOW_LOG_STORAGE_FROM_MPP: &str = "Storage_from_mpp";
-/// Go `SlowLogRequestUnitV2`.
-pub const SLOW_LOG_REQUEST_UNIT_V2: &str = "Request_unit_v2";
-/// Go `SlowLogRequestUnitV2Detail`.
-pub const SLOW_LOG_REQUEST_UNIT_V2_DETAIL: &str = "Request_unit_v2_detail";
 /// Go `SlowLogConnIDStr`.
 pub const SLOW_LOG_CONN_ID_STR: &str = "Conn_ID";
 /// Go `SlowLogSessAliasStr`.
@@ -341,8 +337,6 @@ pub struct SlowQueryLogItems {
     pub resource_group_name: String,
     /// Go `RUDetails`.
     pub ru_details: Option<Arc<tikv_client::RuDetails>>,
-    /// Go `RUV2Metrics`.
-    pub ruv2_metrics: Option<tidb_execdetails::ruv2_metrics::RUV2Metrics>,
     /// Go `MemMax`.
     pub mem_max: i64,
     /// Go `DiskMax`.
@@ -387,30 +381,6 @@ pub struct SlowLogSessionVars {
     /// Go `CurrentDBChanged`; the caller clears it after formatting, as Go's
     /// `SlowLogFormat` does.
     pub current_db_changed: bool,
-    /// Go `RUV2Weights()`.
-    pub ruv2_weights: tidb_execdetails::ruv2_metrics::RUV2Weights,
-}
-
-/// Go `SessionVars.RUV2Weights()`: the TiDB-side RU v2 weights of the
-/// global config (`ruv2WeightsFromConfig`).
-#[must_use]
-pub fn ruv2_weights() -> tidb_execdetails::ruv2_metrics::RUV2Weights {
-    let config = tidb_config::config_tree::config::get_global_config().ru_v2;
-    tidb_execdetails::ruv2_metrics::RUV2Weights {
-        ru_scale: config.ru_scale,
-        result_chunk_cells: config.result_chunk_cells,
-        executor_l1: config.executor_l1,
-        executor_l2: config.executor_l2,
-        executor_l3: config.executor_l3,
-        executor_l5_insert_rows: config.executor_l5_insert_rows,
-        plan_cnt: config.plan_cnt,
-        plan_derive_stats_paths: config.plan_derive_stats_paths,
-        resource_manager_read_cnt: config.resource_manager_read_cnt,
-        resource_manager_write_cnt: config.resource_manager_write_cnt,
-        write_keys: config.write_keys,
-        session_parser_total: config.session_parser_total,
-        txn_cnt: config.txn_cnt,
-    }
 }
 
 /// Go `writeSlowLogItem`: `# key: value\n`.
@@ -918,21 +888,6 @@ pub fn slow_log_format(vars: &SlowLogSessionVars, items: &SlowQueryLogItems) -> 
         SLOW_LOG_STORAGE_FROM_MPP,
         bool_text(items.storage_mpp),
     );
-    let (tikv_ru, tiflash_ru) = ru_details.map_or((0.0, 0.0), |details| {
-        (details.tikv_ru_v2(), details.tiflash_ru())
-    });
-    let (total, formatted) = tidb_execdetails::ruv2_metrics::format_ruv_2_summary(
-        items.ruv2_metrics.as_ref(),
-        vars.ruv2_weights,
-        tikv_ru,
-        tiflash_ru,
-    );
-    if !total.is_empty() {
-        write_slow_log_item(&mut buf, SLOW_LOG_REQUEST_UNIT_V2, &total);
-    }
-    if !formatted.is_empty() {
-        write_slow_log_item(&mut buf, SLOW_LOG_REQUEST_UNIT_V2_DETAIL, &formatted);
-    }
     if !items.session_connect_attrs.is_empty() {
         buf.push_str(SLOW_LOG_ROW_PREFIX_STR);
         buf.push_str(SLOW_LOG_SESSION_CONNECT_ATTRS);
@@ -1494,17 +1449,5 @@ mod tests {
              # Unpacked_bytes_sent_tiflash_cross_zone: 0\n\
              # Unpacked_bytes_received_tiflash_cross_zone: 40\n"
         );
-    }
-
-    /// Go `ruv2WeightsFromConfig(DefaultRUV2Config())`.
-    #[test]
-    fn ruv2_weights_come_from_the_config() {
-        let weights = ruv2_weights();
-        let config = tidb_config::config_tree::config::get_global_config().ru_v2;
-        assert_eq!(weights.ru_scale, config.ru_scale);
-        assert_eq!(weights.executor_l2, config.executor_l2);
-        assert_eq!(weights.session_parser_total, config.session_parser_total);
-        assert_eq!(weights.txn_cnt, config.txn_cnt);
-        assert!(weights.ru_scale > 0.0);
     }
 }

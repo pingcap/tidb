@@ -333,6 +333,9 @@ pub struct StatementKvContext {
     /// The session's keyspace, which the deadlocks its locks detect are
     /// recorded under (multi-keyspace design §6.8); empty for none.
     pub keyspace_name: String,
+    /// Go master `SessionVars.EnableSharedLockUpgrade` (94eb995357f), which
+    /// `newLockCtx` copies to `LockCtx.AllowSharedLockUpgrade`.
+    pub allow_shared_lock_upgrade: bool,
 }
 
 impl std::fmt::Debug for StatementKvContext {
@@ -353,6 +356,7 @@ impl std::fmt::Debug for StatementKvContext {
             .field("commit_details", &self.commit_details.is_some())
             .field("request_source_type", &self.request_source_type)
             .field("resource_group_name", &self.resource_group_name)
+            .field("allow_shared_lock_upgrade", &self.allow_shared_lock_upgrade)
             .finish()
     }
 }

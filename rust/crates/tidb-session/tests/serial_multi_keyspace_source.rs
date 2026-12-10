@@ -587,6 +587,7 @@ impl tidb_domain_affinity::PdAffinityClient for CountingAffinity {
         &self,
         _groups: &tidb_domain_affinity::AffinityGroups,
         _skip_exist_check: bool,
+        _inherit_policy_from: &std::collections::BTreeMap<String, String>,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         self.count();
         Ok(tidb_domain_affinity::AffinityGroupStates::new())
@@ -598,8 +599,17 @@ impl tidb_domain_affinity::PdAffinityClient for CountingAffinity {
         self.count();
         Ok(tidb_domain_affinity::AffinityGroupStates::new())
     }
-    fn get_all_affinity_groups(
+    fn get_affinity_groups_by_prefix(
         &self,
+        _prefix: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        self.count();
+        Ok(tidb_domain_affinity::AffinityGroupStates::new())
+    }
+    fn update_affinity_group_policies(
+        &self,
+        _ids: &[String],
+        _policy: &str,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         self.count();
         Ok(tidb_domain_affinity::AffinityGroupStates::new())

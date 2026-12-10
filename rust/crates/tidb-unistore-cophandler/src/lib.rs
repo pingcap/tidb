@@ -53,7 +53,6 @@ mod index_lookup_tests;
 #[cfg(test)]
 mod mpp_task_tests;
 
-use tidb_datatype::CollationCollator;
 use eval_context::{RequestEvalContext, SharedExpression};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -896,42 +895,13 @@ impl TopNSpec {
     }
 
     /// Go `topNExec.open`'s key evaluation (`mpp_exec.go`):
-    /// every key datum of one surviving row. Computed keys and kinds beyond
-    /// [`compare_sort_keys`] are a later course, matching the aggregation
-    /// lowering's leaf contract; surfacing the refusal here keeps the sort
-    /// comparator total.
+    /// every key datum of one surviving row.
     fn evaluate(&self, row: &[tidb_datatype::Datum]) -> Result<Vec<tidb_datatype::Datum>, String> {
-        use tidb_datatype::Datum;
-        self.keys
-            .iter()
-            .map(|(expr, _, _)| {
-                let datum = eval_datum(expr, row)?;
-                match datum {
-                    Datum::Null
-                    | Datum::Int(_)
-                    | Datum::UInt(_)
-                    | Datum::Decimal(_)
-                    | Datum::Real(_)
-                    | Datum::Float32(_)
-                    | Datum::String(_)
-                    | Datum::Bytes(_)
-                    | Datum::Time(_)
-                    | Datum::Duration(_)
-                    | Datum::Enum(..)
-                    | Datum::Set(..) => Ok(datum),
-                    _ => Err("ordering over this datum kind is a later course".to_owned()),
-                }
-            })
-            .collect()
+        self.keys.iter().map(|(expr, _, _)| eval_datum(expr, row)).collect()
     }
 
 }
 
-/// Go `types.Datum.Compare` (`pkg/types/datum.go`) over the datum kinds a
-/// lowered scan can produce as a sort key: NULL orders before every
-/// non-NULL datum, numerics compare by value across signedness, `Time` and
-/// `Duration` through their own comparators, and the string kinds under the
-/// key's collation.
 /// Go's cop TopN is NOT sort-then-truncate: `topNHeap.tryToAddRow`
 /// (`cophandler/topn.go`) admits a row iff it sorts STRICTLY before the heap
 /// root -- a tie never evicts, so among equal keys the EARLIEST scanned rows
@@ -1045,47 +1015,15 @@ fn go_topn_heap_finish(
     sorted
 }
 
+/// Go `topNSorter.Less` / `topNHeap.Less` (`cophandler/topn.go`):
+/// `Datum.Compare` under the key's collator.
 fn compare_sort_keys(
     left: &tidb_datatype::Datum,
     right: &tidb_datatype::Datum,
     collation: &tidb_charset::Collation,
 ) -> Result<std::cmp::Ordering, String> {
-    use std::cmp::Ordering;
-    use tidb_datatype::Datum;
-    let ordering = match (left, right) {
-        (Datum::Null, Datum::Null) => Ordering::Equal,
-        (Datum::Null, _) => Ordering::Less,
-        (_, Datum::Null) => Ordering::Greater,
-        (Datum::Int(l), Datum::Int(r)) => l.cmp(r),
-        (Datum::UInt(l), Datum::UInt(r)) => l.cmp(r),
-        (Datum::Int(l), Datum::UInt(r)) => {
-            if *l < 0 {
-                Ordering::Less
-            } else {
-                (*l as u64).cmp(r)
-            }
-        }
-        (Datum::UInt(l), Datum::Int(r)) => {
-            if *r < 0 {
-                Ordering::Greater
-            } else {
-                l.cmp(&(*r as u64))
-            }
-        }
-        (Datum::Decimal(l), Datum::Decimal(r)) => l.cmp(r),
-        (Datum::Real(l), Datum::Real(r)) => l.total_cmp(r),
-        (Datum::Float32(l), Datum::Float32(r)) => l.total_cmp(r),
-        (Datum::Time(l), Datum::Time(r)) => l.compare(*r),
-        (Datum::Duration(l), Datum::Duration(r)) => l.compare(*r),
-        // `compareMysqlEnum`/`compareMysqlSet`: by name under the collator.
-        (Datum::Enum(l, _), Datum::Enum(r, _)) => collation.compare(l.name_bytes(), r.name_bytes()),
-        (Datum::Set(l, _), Datum::Set(r, _)) => collation.compare(l.name_bytes(), r.name_bytes()),
-        _ => match (left.as_raw_bytes(), right.as_raw_bytes()) {
-            (Some(l), Some(r)) => collation.key(l).cmp(&collation.key(r)),
-            _ => return Err("ordering over this datum pair is a later course".to_owned()),
-        },
-    };
-    Ok(ordering)
+    left.compare(right, collation.clone())
+        .map_err(|error| error.to_string())
 }
 
 /// Go `buildDAG` (`cop_handler.go`), the guards and decode.
@@ -1376,21 +1314,21 @@ fn field_type_from_pb_column(column: &tipb::ColumnInfo) -> tidb_datatype::FieldT
         // ENUM/SET decode their stored ordinal against this list.
         field_type = field_type.with_elems(column.elems.iter().map(String::as_str));
     }
-    // Go `RestoreCollationIDIfNeeded` then `GetCharsetInfoByID`. A zero id is
-    // the wire's "unset" and would resolve to a collation the column does not
-    // have, so it is left alone.
+    // Go `charset.GetCharsetInfoByID(int(collate.RestoreCollationIDIfNeeded(
+    // col.GetCollation())))`: the column's charset AND collation come from its
+    // collation id. A zero id is the wire's "unset" and would resolve to a
+    // collation the column does not have, so it is left alone.
     //
-    // Nothing in this handler's filter CONSULTS this: a pushed-down string
-    // comparison carries its collation on the expression (its argument's
-    // field type, as `tidb_expr::distsql_builtin::pb_to_expr` decodes it),
-    // which is where Go reads it from too. It is carried for fidelity with `fieldTypeFromPBColumn`, so a
-    // later reader that does consult the column's own collation finds the
-    // one the request named rather than a default.
+    // The charset matters to a pushed-down `to_binary` over a column
+    // reference, whose type is this one: a GBK/GB18030 column read as
+    // utf8mb4 encodes nothing, so `hex(a) = '<gb18030 hex>'` filters out
+    // every row.
     if column.collation() != 0 {
-        let name = tidb_datatype::proto_to_collation(column.collation());
-        if !name.is_empty() {
-            field_type.set_collation_name(name);
-        }
+        let (charset, collation, _) = tidb_charset::get_charset_info_by_id(
+            tidb_datatype::restore_collation_id_if_needed(column.collation()),
+        );
+        field_type.set_charset_name(&charset);
+        field_type.set_collation_name(&collation);
     }
     field_type
 }
@@ -1451,6 +1389,7 @@ mod tests {
     }
 
     use super::*;
+    use tidb_datatype::CollationCollator;
     use tidb_unistore_tikv::mvcc_store::MvccStore;
 
     // All WRITTEN: Go's cop_handler coverage rides the store's RPC suites.

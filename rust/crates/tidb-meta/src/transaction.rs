@@ -69,8 +69,12 @@ impl NextGenBootTableVersion {
     pub const BASE: Self = Self(1);
     /// Adds `mysql.tidb_masking_policy`.
     pub const MASKING_POLICY: Self = Self(2);
+    /// Adds `mysql.tidb_storage_class_transition_history`.
+    pub const STORAGE_CLASS_TRANSITION: Self = Self(3);
     /// Adds materialized-view maintenance metadata tables.
-    pub const MATERIALIZED_VIEW: Self = Self(3);
+    pub const MATERIALIZED_VIEW: Self = Self(4);
+    /// Adds `mysql.tidb_mview_fast_refresh_source_info`.
+    pub const MATERIALIZED_VIEW_REFRESH_SOURCE: Self = Self(5);
 }
 
 /// Go `DDLTableVersion`.
@@ -794,6 +798,31 @@ impl<T: MetaTransaction> Mutator<T> {
         structure.h_set(key::DBS, &field, &value::serialize_db_info(database)?)
     }
 
+    /// Go `GetLegacySystemDBID`: the `mysql` database a Classic bootstrap
+    /// created, ignoring the reserved NextGen ID; 0 when there is none.
+    /// Classic creates mysql early, so checking the first ten database IDs
+    /// also covers a partial bootstrap without loading every database.
+    pub fn get_legacy_system_db_id(&self) -> Result<i64> {
+        for id in 1..=10 {
+            if let Some(database) = self.database(id)? {
+                if database.name.lowercase() == "mysql" {
+                    return Ok(database.id);
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    /// Go `Mutator.IsLegacyNextGen`: on the next-gen kernel, whether the
+    /// keyspace bootstrapped with the Classic layout (no `mysql` at its
+    /// reserved id); always false on the classic kernel.
+    pub fn is_legacy_next_gen(&self) -> Result<bool> {
+        if !tidb_config_kerneltype::is_next_gen() {
+            return Ok(false);
+        }
+        Ok(!self.is_database_exist(tidb_metadef::system::SYSTEM_DATABASE_ID)?)
+    }
+
     /// Go `Mutator.IsDatabaseExist`.
     pub fn is_database_exist(&self, database_id: i64) -> Result<bool> {
         let mut transaction = self.lock()?;
@@ -843,14 +872,16 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.CreateMySQLDatabaseIfNotExists`.
     pub fn create_mysql_database_if_not_exists(&self) -> Result<i64> {
+        // A keyspace bootstrapped by Classic retains its mysql database ID
+        // after switching to a NextGen binary (8ee91eaa0f6).
+        let existing = self.system_database_id()?;
+        if existing != 0 {
+            return Ok(existing);
+        }
         if tidb_config_kerneltype::is_next_gen() {
             let id = tidb_metadef::system::SYSTEM_DATABASE_ID;
             self.create_sys_database_by_id_if_not_exists("mysql", id)?;
             return Ok(id);
-        }
-        let existing = self.system_database_id()?;
-        if existing != 0 {
-            return Ok(existing);
         }
         let id = self.gen_global_id()?;
         self.create_sys_database_by_id("mysql", id)?;
@@ -877,8 +908,17 @@ impl<T: MetaTransaction> Mutator<T> {
         })
     }
 
-    /// Go `Mutator.GetSystemDBID`.
+    /// Go `Mutator.GetSystemDBID`: on NextGen the reserved-ID `mysql`, else
+    /// the legacy one a Classic bootstrap left.
     pub fn system_database_id(&self) -> Result<i64> {
+        if tidb_config_kerneltype::is_next_gen() {
+            if let Some(database) = self.database(tidb_metadef::system::SYSTEM_DATABASE_ID)? {
+                if database.name.lowercase() == "mysql" {
+                    return Ok(database.id);
+                }
+            }
+            return self.get_legacy_system_db_id();
+        }
         Ok(self
             .databases()?
             .into_iter()
@@ -1699,13 +1739,28 @@ impl<T: MetaTransaction> Mutator<T> {
         self.history_ddl_jobs_from_field(None, BTreeSet::new(), BTreeSet::new())
     }
 
-    /// Go `Mutator.GetLastHistoryDDLJobsIteratorWithFilter`.
+    /// Go `Mutator.GetLastHistoryDDLJobsIteratorWithFilter` (5f929142dfb): a
+    /// positive `min_job_id` bounds the reverse scan
+    /// (`NewHashReverseIterWithLowerBound`), so older history is never read.
     pub fn get_last_history_ddl_jobs_iterator_with_filter<J: DdlJobCodec>(
         &self,
         schema_names: BTreeSet<String>,
         table_names: BTreeSet<String>,
+        min_job_id: i64,
     ) -> Result<HistoryDdlJobIterator<J>> {
-        self.history_ddl_jobs_from_field(None, schema_names, table_names)
+        if min_job_id <= 0 {
+            return self.history_ddl_jobs_from_field(None, schema_names, table_names);
+        }
+        let mut transaction = self.lock()?;
+        let prefix = encode_meta_key_prefix(key::DDL_JOB_HISTORY);
+        let lower = encode_meta_key(key::DDL_JOB_HISTORY, &key::job_id_key(min_job_id));
+        let iterator = transaction.reverse_scan_prefix_with_lower_bound(&prefix, Some(&lower))?;
+        Ok(HistoryDdlJobIterator {
+            iterator,
+            schema_names,
+            table_names,
+            marker: std::marker::PhantomData,
+        })
     }
 
     /// Go `Mutator.GetHistoryDDLJobsIterator`, inclusive of `start_job_id`.

@@ -55,6 +55,12 @@ pub trait RpcInterceptor: Send + Sync + RpcInterceptorAny {
         self.rpc_interceptor_as_any()
     }
 
+    /// Returns `true` when this interceptor is currently a pass-through no-op
+    /// (for example, an observability counter whose global switch is disabled).
+    fn is_passthrough(&self) -> bool {
+        false
+    }
+
     /// Run this interceptor around `next`.
     fn wrap<'a>(
         &'a self,
@@ -123,6 +129,56 @@ where
     })
 }
 
+struct ConditionalRpcInterceptor<P> {
+    name: &'static str,
+    is_passthrough: P,
+    function: Arc<RpcInterceptorFn>,
+}
+
+impl<P: Fn() -> bool + Send + Sync + 'static> RpcInterceptor for ConditionalRpcInterceptor<P> {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn is_passthrough(&self) -> bool {
+        (self.is_passthrough)()
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        target: &'a str,
+        request: &'a dyn Request,
+        next: RpcNext<'a>,
+    ) -> BoxFuture<'a, RpcDispatchResult> {
+        (self.function)(target, request, next)
+    }
+}
+
+/// Build a named RPC interceptor with a dynamic pass-through predicate so hot
+/// dispatch paths can avoid closure/future boxing while the interceptor is off.
+pub fn new_rpc_interceptor_with_passthrough<P, F>(
+    name: &'static str,
+    is_passthrough: P,
+    function: F,
+) -> RpcInterceptorHandle
+where
+    P: Fn() -> bool + Send + Sync + 'static,
+    F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(ConditionalRpcInterceptor {
+        name,
+        is_passthrough,
+        function: Arc::new(function),
+    })
+}
+
 /// The context key client-go's `interceptor.WithRPCInterceptor` binds under.
 struct RpcInterceptorCtxKey;
 
@@ -172,6 +228,11 @@ impl RpcInterceptorChain {
     /// Whether this chain has no interceptors.
     pub fn is_empty(&self) -> bool {
         self.interceptors.is_empty()
+    }
+
+    /// Whether every linked interceptor is currently a pass-through no-op.
+    pub fn is_passthrough(&self) -> bool {
+        self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
@@ -236,6 +297,10 @@ impl RpcInterceptor for RpcInterceptorChain {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn is_passthrough(&self) -> bool {
+        RpcInterceptorChain::is_passthrough(self)
     }
 
     fn wrap<'a>(

@@ -169,6 +169,7 @@ pub mod analyze;
 mod aggregation_tests;
 pub mod catalog;
 pub mod create_view;
+pub mod calc_found_rows;
 pub mod cte;
 pub mod delete_pruning;
 pub mod dml_source;
@@ -766,6 +767,18 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub alloc_id_for_cte_storage: i32,
     /// Go `buildingViewStack`, the recursive-view guard.
     pub building_view_stack: BTreeSet<SchemaTableKey>,
+    /// Go `foundRowsPlan`: the logical count branch of the top-level
+    /// SELECT's `SQL_CALC_FOUND_ROWS`.
+    pub found_rows_plan: Option<LogicalPlan>,
+    /// Go `buildingFoundRows`: true while building the data and count plans
+    /// for `SQL_CALC_FOUND_ROWS`. View definitions are unavailable during
+    /// preprocessing, so their expressions are checked when expanded to keep
+    /// the two plans from reading different rows.
+    pub building_found_rows: bool,
+    /// The statement context Go's found-rows build reads through `b.ctx`
+    /// (`StmtCtx.IgnoreCalcFoundRows`, `NoopFuncsMode`, warnings); `None`
+    /// for a build that is no statement's, which never counts.
+    pub found_rows_stmt_ctx: Option<tidb_sessionctx::StmtContext>,
     /// Go `b.visitInfo`: the privileges the plan being built needs.
     pub visit_info: Vec<visit_info::VisitInfo>,
 
@@ -1883,6 +1896,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             name_map_cte: BTreeSet::new(),
             alloc_id_for_cte_storage: 0,
             building_view_stack: BTreeSet::new(),
+            found_rows_plan: None,
+            building_found_rows: false,
+            found_rows_stmt_ctx: None,
             visit_info: Vec::new(),
             sub_query_ctx: SubQueryCtx::NotHandlingSubquery,
             sub_query_hint_flags: 0,
@@ -2155,9 +2171,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.dynamic_prune_fallback = Some(fallback);
     }
 
-    fn begin_hint_build(&mut self, query: &tidb_ast::QueryStmt) -> bool {
+    /// Go `optimize`'s `ast.Walk(node, hintProcessor)` before the build: the
+    /// walk stamps every SelectStmt's `QueryBlockOffset` in Go's visit order
+    /// (the select list before FROM). The query root then builds from the
+    /// stamped copy, as Go builds from the stamped AST; `None` when an
+    /// enclosing build already owns the hints.
+    fn begin_hint_build(&mut self, query: &tidb_ast::QueryStmt) -> Option<tidb_ast::QueryStmt> {
         if self.qb_hint_handler.is_some() {
-            return false;
+            return None;
         }
         let mut query = query.clone();
         let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
@@ -2171,7 +2192,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
-        true
+        Some(query)
     }
 
     fn end_hint_build(&mut self) {
@@ -2966,7 +2987,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                             not,
                             true,
                             hint_flags,
-                            true,
                             treat_as_exists,
                         ) {
                             Ok(plan) => Lowered::Applied(plan),
@@ -3290,7 +3310,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let mut rewriter = self.expression_rewriter();
                 rewriter.ctx_stack_append(left.clone(), FieldName::default());
                 let plan = rewriter
-                    .handle_in_subquery(outer, &left, inner, *not, false, hint_flags, true, true)?;
+                    .handle_in_subquery(outer, &left, inner, *not, false, hint_flags, true)?;
                 Ok((plan, true))
             }
             Expr::Exists { subquery, not } => {
@@ -3650,6 +3670,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ]),
             ));
         };
+        // Go `buildDataSource` (c09f6278deb): under EXPLAIN the table is
+        // `TableFromMeta` of `GetHypoIndexTableInfo`, which carries the hidden
+        // columns of the session's hypothetical expression indexes.
+        let hypo_table = self.source.hypo_source_table(&db_name, table);
+        let table = hypo_table.as_ref().unwrap_or(table);
         // `:4957` `tryLockMDLAndUpdateSchemaIfNecessary`: a stored table joins
         // the transaction's metadata-lock map. A temporary table is never
         // locked (a LOCAL one is not attached, a GLOBAL one skips the lock),
@@ -3739,9 +3764,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .gen_with_stack_by_args(&[]),
             ));
         }
+        // Go `getPossibleAccessPaths` (`planbuilder.go:1332`, `:1419`): an
+        // EXPLAIN also plans the session's hypothetical TiFlash replica and
+        // hypothetical indexes, as public paths after the real ones.
+        let (hypo_indexes, hypo_tiflash_replica) = self.hypo_access_paths(&db_name, table);
         // `:5102` "Try to substitute generate column only if there is an index
-        // on generate column."
-        if table.table_indices().iter().any(|index| {
+        // on generate column." Go master walks the possible paths, so a
+        // hypothetical expression index counts (c09f6278deb).
+        if table.table_indices().iter().chain(&hypo_indexes).any(|index| {
             index.read().is_public()
                 && index.read().columns.iter_deref().any(|index_column| {
                     table
@@ -3751,11 +3781,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }) {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
-
-        // Go `getPossibleAccessPaths` (`planbuilder.go:1332`, `:1419`): an
-        // EXPLAIN also plans the session's hypothetical TiFlash replica and
-        // hypothetical indexes, as public paths after the real ones.
-        let (hypo_indexes, hypo_tiflash_replica) = self.hypo_access_paths(&db_name, table);
         let as_name = table_ref.alias.clone();
         let visible_table = as_name.clone().unwrap_or_else(|| table.table_name());
         let mut force_no_index_lookup_push_down = false;
@@ -4012,7 +4037,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .collect()
             },
         );
-        self.is_sampling |= sample_info.is_some();
+        // Go `b.isSampling = ds.SampleInfo != nil`: the data source built
+        // last decides.
+        self.is_sampling = sample_info.is_some();
 
         let mut data_source = DataSource {
             base: self.base(DataSource::TYPE),
@@ -5624,6 +5651,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Ok(LogicalPlan::TableDual(dual));
         }
         let mut logical_limit = LogicalLimit::new(self.base(LogicalLimit::TYPE), offset, count);
+        // Go: `if hint := b.TableHints(); hint != nil { li.PreferLimitToCop = ... }`.
+        logical_limit.prefer_limit_to_cop = self.hints.prefer_limit_to_cop;
         logical_limit.base.set_children(vec![plan]);
         Ok(LogicalPlan::Limit(logical_limit))
     }
@@ -5933,10 +5962,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any clause's error, or an unported clause (`INTO OUTFILE`) or
     /// unported shape inside one, each naming its Go symbol.
     pub fn build_select(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        let owns_hint_build =
-            self.begin_hint_build(&tidb_ast::QueryStmt::Select(Box::new(select.clone())));
-        self.next_qb_offset += 1;
-        self.qb_offset.push(self.next_qb_offset);
+        let stamped = self.begin_hint_build(&tidb_ast::QueryStmt::Select(Box::new(select.clone())));
+        let owns_hint_build = stamped.is_some();
+        let select = match &stamped {
+            Some(tidb_ast::QueryStmt::Select(stamped)) => stamped.as_ref(),
+            _ => select,
+        };
+        // Go `b.pushSelectOffset(sel.QueryBlockOffset)`. A SELECT no walk
+        // numbered (an UPDATE/DELETE source under its own handler) takes
+        // the next offset in build order.
+        let offset = if select.query_block_offset > 0 {
+            self.next_qb_offset = self.next_qb_offset.max(select.query_block_offset);
+            select.query_block_offset
+        } else {
+            self.next_qb_offset += 1;
+            self.next_qb_offset
+        };
+        self.qb_offset.push(offset);
         let result = self.build_select_in_query_block(select);
         self.qb_offset.pop();
         if owns_hint_build {

@@ -130,3 +130,38 @@ fn prepared_typed_markers_match_go_result_metadata_on_type_changes() {
         }
     }
 }
+
+/// Go `TestPlanCacheWithUnrelatedSchemaChange`
+/// (`pkg/planner/core/tests/prepare/prepare_test.go`, 40c5806c3f6): at
+/// repeatable read a cached read-only plan survives another table's DDL and
+/// misses once its own table changes.
+#[test]
+fn test_plan_cache_with_unrelated_schema_change() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(150)).expect("session opens");
+    let mut ddl = stack.factory.open_session(session_context(151)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table t (a int, b int)",
+        "insert into t values (1, 10), (2, 20)",
+        "set @@tidb_enable_prepared_plan_cache=1",
+        "prepare stmt from 'select * from t where a < ?'",
+        "set @a = 2",
+    ] {
+        rows(&mut tk, sql);
+    }
+    rows(&mut ddl, "use test");
+    let execute = |tk: &mut Session, from_cache: &str| {
+        assert_eq!(displayed(rows(tk, "execute stmt using @a")), [["1", "10"]]);
+        assert_eq!(displayed(rows(tk, "select @@last_plan_from_cache")), [[from_cache]]);
+    };
+    execute(&mut tk, "0");
+    execute(&mut tk, "1");
+
+    rows(&mut ddl, "create table unrelated (a int)");
+    execute(&mut tk, "1");
+
+    rows(&mut ddl, "alter table t add index idx_a (a)");
+    execute(&mut tk, "0");
+    execute(&mut tk, "1");
+}

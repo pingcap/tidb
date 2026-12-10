@@ -334,7 +334,7 @@ pub(crate) fn bootstrapped() -> MetaStore {
         value::serialize_db_info(&mysql).expect("the mysql database encodes"),
     );
     for system_table_name in [
-        tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+        tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         "tidb_ddl_job",
         "tidb_ddl_history",
         "tidb_mdl_info",
@@ -953,7 +953,10 @@ fn persisted_action_panic_preserves_checkpoint_and_discards_unfinished_metadata(
             assert_eq!(active.job.state, JobState::CANCELLING);
             assert_eq!(active.job.error_count, 1);
             assert!(active.job.error.is_none());
-            assert_eq!(active.job.last_schema_version, 55);
+            // Go master 2098c6222d2 (`TestStepSavepointPanicAndErrEntryTooLarge`):
+            // a panicked step returns the job to its entry baseline with
+            // LastSchemaVersion reset.
+            assert_eq!(active.job.last_schema_version, 0);
             assert_eq!(active.job.raw_args, raw);
             let done = plan_worker_step(&mut store, job.id, 20_000).unwrap();
             assert!(done.terminal);
@@ -3058,7 +3061,7 @@ fn create_table_stages_the_go_notifier_row_in_the_catalog_transaction() {
     let (_, notifier) = catalog
         .table_info_by_name(
             "mysql",
-            tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+            tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         )
         .expect("the notifier table is bootstrapped");
     let notifier = notifier.read();
@@ -3175,7 +3178,7 @@ fn notifier_events(
     let (_, notifier) = catalog
         .table_info_by_name(
             "mysql",
-            tidb_metadef::system_tables_def::NOTIFIER_TABLE_NAME,
+            tidb_metadef::system_tables_def::TIDB_DDL_NOTIFIER_TABLE_NAME,
         )
         .expect("the notifier table is bootstrapped");
     let notifier = notifier.read();

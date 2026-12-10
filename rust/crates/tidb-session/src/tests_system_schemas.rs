@@ -249,6 +249,12 @@ fn enumerating_the_system_schema_lists_the_bootstrap_tables() {
         "tidb_masking_policy",
         "tidb_mdl_info",
         "tidb_mdl_view",
+        "tidb_mlog_purge_hist",
+        "tidb_mlog_purge_info",
+        "tidb_mview_fast_refresh_source_info",
+        "tidb_mview_refresh_alert",
+        "tidb_mview_refresh_hist",
+        "tidb_mview_refresh_info",
         "tidb_pitr_id_map",
         "tidb_restore_registry",
         "tidb_runaway_queries",
@@ -1447,11 +1453,14 @@ fn tidb_index_usage_records_a_partitioned_global_index_point_read() {
         session
             .run("EXPLAIN SELECT pk, id FROM usage_global_index USE INDEX (idx_id) WHERE id = 1"),
     );
+    // Go master (gorun-master): `Limit` over the PartitionUnion, the cap
+    // `TryAddExtraLimit` adds to EXPLAIN's statement.
     assert!(
-        select_limit_plan
-            .first()
-            .and_then(|row| row.first())
-            .is_some_and(|name| name.starts_with("PartitionUnion")),
+        select_limit_plan.first().and_then(|row| row.first()).is_some_and(|name| name.starts_with("Limit"))
+            && select_limit_plan
+                .get(1)
+                .and_then(|row| row.first())
+                .is_some_and(|name| name.contains("PartitionUnion")),
         "sql_select_limit suppresses Go's fast-plan path: {select_limit_plan:?}"
     );
     session.run("SET @@sql_select_limit = DEFAULT").unwrap();
@@ -1691,14 +1700,23 @@ fn transaction_observation_batch_summary_completion_visibility_and_physical_iden
 fn skip_extractor_keeps_the_predicates_above_the_memory_table() {
     let mut session = Session::new();
     let sql = "explain select table_name from information_schema.tables where table_schema = 'test'";
+    // Go master c4994b2578d keeps the extracted name predicate as a
+    // Selection for its collation recheck; the extractor still claims it.
     let extracted = row_text(session.run(sql));
-    assert!(!extracted.iter().any(|row| row[0].contains("Selection")), "{extracted:?}");
+    assert!(
+        extracted.iter().any(|row| row[0].contains("MemTableScan") && row[4] == "table_schema:[\"test\"]"),
+        "{extracted:?}"
+    );
     let _guard = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/planner/core/operator/logicalop/skipExtractor",
         "return(true)",
     );
     let skipped = row_text(session.run(sql));
     assert!(skipped.iter().any(|row| row[0].contains("Selection")), "{skipped:?}");
+    assert!(
+        skipped.iter().any(|row| row[0].contains("MemTableScan") && row[4].is_empty()),
+        "{skipped:?}"
+    );
 }
 
 /// Go's `buildDataSource` makes a virtual table a `LogicalMemTable` in every
@@ -1715,7 +1733,7 @@ fn a_subquery_over_information_schema_reads_the_memory_table() {
         .run("insert into t values (4611686018427387907), (5)")
         .unwrap();
     let sql = "select a from t where a in (select tidb_table_id from \
-               information_schema.tables where table_schema = 'information_schema' \
+               information_schema.tables where table_schema = 'INFORMATION_SCHEMA' \
                and table_name = 'TABLES')";
     assert_eq!(row_text(session.run(sql)), [["4611686018427387907"]]);
     let plan = row_text(session.run(&format!("explain {sql}")));
@@ -1931,8 +1949,15 @@ fn metrics_schema_tables_describe_and_show_like_go() {
     );
     let full = row_text(session.run("SHOW FULL TABLES FROM metrics_schema LIKE 'tidb_qps'"));
     assert_eq!(full, [["tidb_qps", "SYSTEM VIEW"]]);
+    // Go master c4994b2578d rechecks the extracted name under the column's
+    // utf8mb4_bin collation, where `METRICS_SCHEMA` is not `metrics_schema`
+    // (gorun-master: 0 and 642).
     let counted = row_text(session.run(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'metrics_schema'",
+    ));
+    assert_eq!(counted, [["0"]]);
+    let counted = row_text(session.run(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'METRICS_SCHEMA'",
     ));
     assert_eq!(counted, [["642"]]);
     let error = session
@@ -1962,7 +1987,7 @@ fn metrics_schema_tables_describe_and_show_like_go() {
 /// unpartitioned tables (all partition cells NULL, a CREATE_TIME), a
 /// partition definition's MAX_DATA_LENGTH and DATA_FREE are 0 rather than
 /// NULL, a view's COLUMNS rows carry no charset or collation, and the default
-/// resource group is bootstrapped with `BACKGROUND=(TASK_TYPES='stats')`.
+/// resource group has no background task types (Go master 32438d055a8).
 /// Captured from the oracle.
 #[test]
 fn partitions_views_and_default_group_follow_go() {
@@ -1994,7 +2019,7 @@ fn partitions_views_and_default_group_follow_go() {
         row_text(session.run(
             "SELECT background FROM information_schema.resource_groups WHERE name = 'default'",
         ));
-    assert_eq!(group, [["TASK_TYPES='stats'"]]);
+    assert_eq!(group, [["NULL"]]);
 }
 
 /// SHOW forms whose output Go defines and this tier lacked, captured from the
@@ -2009,7 +2034,7 @@ fn show_forms_follow_go() {
     assert_eq!(
         created[0][1],
         "CREATE RESOURCE GROUP `default` RU_PER_SEC=2147483647, PRIORITY=MEDIUM, \
-         BURSTABLE(UNLIMITED), BACKGROUND=(TASK_TYPES='stats')"
+         BURSTABLE(UNLIMITED)"
     );
     assert_eq!(
         session
@@ -2345,4 +2370,24 @@ fn table_sizes_are_estimated_over_the_statements_pinned_schema() {
         .all(|ids| ids.contains(&table_id)));
     session.run("COMMIT").unwrap();
     assert!(row_text(session.run(tables)).is_empty());
+}
+
+/// Go master f21129ffa32 (`executor/infoschema_mv`): a materialized view's
+/// comment column is as wide as a table's, and the information_schema name
+/// is matched under the column's collation (c4994b2578d).
+#[test]
+fn materialized_view_comment_column_matches_table_comment() {
+    let mut session = Session::new();
+    assert_eq!(
+        row_text(session.run(
+            "select table_name, column_name, column_type, character_maximum_length, character_octet_length \
+             from information_schema.columns where table_schema = 'INFORMATION_SCHEMA' \
+             and ((table_name = 'TABLES' and column_name = 'TABLE_COMMENT') \
+             or (table_name = 'TIDB_MVIEWS' and column_name = 'MVIEW_COMMENT')) order by table_name"
+        )),
+        [
+            ["TABLES", "TABLE_COMMENT", "varchar(2048)", "2048", "8192"],
+            ["TIDB_MVIEWS", "MVIEW_COMMENT", "varchar(2048)", "2048", "8192"],
+        ]
+    );
 }

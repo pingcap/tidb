@@ -52,14 +52,17 @@ pub fn save_column_stats_usage_for_table<C: StatsSessionContext + ?Sized>(
 }
 
 /// Go `GetPredicateColumns`: the IDs of the table's predicate columns, after
-/// the usage of its dropped columns is deleted.
+/// the usage of its dropped columns is deleted. Go master (48db2c32147) reads
+/// the columns of `tbl_info`, the table the ANALYZE plans, not the latest
+/// schema's.
 pub fn get_predicate_columns<C: StatsSessionContext + ?Sized>(
     sctx: &C,
-    table_id: i64,
+    tbl_info: &tidb_model::TableInfo,
 ) -> Result<Vec<i64>, SqlExecError> {
+    let table_id = tbl_info.id;
     // Each time we retrieve the predicate columns, we also attempt to remove
     // any column stats usage information whose column is dropped.
-    cleanup_dropped_column_stats_usage(sctx, table_id)?;
+    cleanup_dropped_column_stats_usage(sctx, tbl_info)?;
     let (rows, _) = exec_rows(
         sctx,
         "SELECT column_id, CONVERT_TZ(last_used_at, @@TIME_ZONE, '+00:00') FROM mysql.column_stats_usage WHERE table_id = %? AND last_used_at IS NOT NULL",
@@ -72,7 +75,13 @@ pub fn get_predicate_columns<C: StatsSessionContext + ?Sized>(
         if row.get(1).is_none_or(tidb_datatype::Datum::is_null) {
             continue;
         }
-        column_ids.push(row.first().map_or(0, tidb_datatype::Datum::get_int64));
+        let col_id = row.first().map_or(0, tidb_datatype::Datum::get_int64);
+        // A column that tbl_info does not have, such as one added after
+        // tbl_info was read, keeps its usage for a later ANALYZE.
+        if tbl_info.find_column_by_id(col_id).is_none() {
+            continue;
+        }
+        column_ids.push(col_id);
     }
     Ok(column_ids)
 }
@@ -80,26 +89,27 @@ pub fn get_predicate_columns<C: StatsSessionContext + ?Sized>(
 /// Go `cleanupDroppedColumnStatsUsage`.
 fn cleanup_dropped_column_stats_usage<C: StatsSessionContext + ?Sized>(
     sctx: &C,
-    table_id: i64,
+    tbl_info: &tidb_model::TableInfo,
 ) -> Result<(), SqlExecError> {
-    let Some(table) = sctx.latest_table_meta_by_id(table_id) else {
-        // Usually, it should not happen. But if it happens, we can safely do
-        // nothing.
-        return Ok(());
-    };
+    let table_id = tbl_info.id;
     // Due to SQL limitations, column IDs must be converted to strings for
     // proper escaping in the query.
-    let column_ids = table
-        .read()
+    let column_ids = tbl_info
         .columns
         .iter_deref()
         .map(|column| column.read().id.to_string())
         .collect::<Vec<_>>();
     let column_ids = column_ids.iter().map(String::as_bytes).collect::<Vec<_>>();
+    // Delete the usage of dropped columns. A column added after tbl_info was
+    // read has an ID above MaxColumnID, so its usage stays.
     exec_rows(
         sctx,
-        "DELETE FROM mysql.column_stats_usage WHERE table_id = %? AND column_id NOT IN (%?)",
-        &[SqlArg::Signed(table_id), SqlArg::Strings(&column_ids)],
+        "DELETE FROM mysql.column_stats_usage WHERE table_id = %? AND column_id <= %? AND column_id NOT IN (%?)",
+        &[
+            SqlArg::Signed(table_id),
+            SqlArg::Signed(tbl_info.max_column_id),
+            SqlArg::Strings(&column_ids),
+        ],
     )?;
     Ok(())
 }

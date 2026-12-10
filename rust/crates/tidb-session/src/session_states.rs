@@ -86,7 +86,15 @@ impl Session {
     /// Go `session.CheckCanMigrateStates`: whether the session's state can
     /// move to another session.
     pub fn check_can_migrate_states(&self) -> Result<(), DriverError> {
-        if self.in_transaction() {
+        // Go `s.txn.Valid()`: a `tidb_snapshot` statement's read context is
+        // no transaction there -- Go reads that snapshot without activating
+        // one -- so only this port's statement-scoped stale context is
+        // excluded.
+        let valid = self
+            .txn_ctx
+            .as_ref()
+            .is_some_and(|txn| !(txn.stale.is_some() && !txn.is_staleness));
+        if valid {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
                     .gen_with_stack_by_args(&["session has an active transaction".into()]),
@@ -351,17 +359,13 @@ impl Session {
             }
         }
         {
-            let mut vars: Vec<_> = states.system_vars.iter().collect();
-            // Go OrderByDependency partitions depended variables before their consumers.
-            vars.sort_by_key(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "tidb_allow_mpp" | "tidb_enable_noop_functions" | "tidb_enable_local_txn"
-                )
-            });
-            for (name, value) in vars {
+            let names: Vec<&String> = states.system_vars.keys().collect();
+            // Some variables must be set before others, e.g.
+            // tidb_enable_noop_functions should be before noop variables.
+            for name in tidb_variable::sysvar::order_by_dependency(&names) {
+                let value = &states.system_vars[&name];
                 // Go logs and continues when versions differ in variable availability or validation.
-                if let Err(error) = self.vars.set_system(name, value.to_owned()) {
+                if let Err(error) = self.vars.set_system(&name, value.to_owned()) {
                     tidb_logutil::bg_logger().warn(
                         "restoring session variable failed",
                         &[
@@ -374,6 +378,12 @@ impl Session {
                     );
                 }
             }
+        }
+        // SetSystemVar restores SnapshotTS without loading the corresponding
+        // schema.
+        if states.system_vars.contains_key(tidb_vardef::tidb_vars::TIDB_SNAPSHOT) {
+            let ts = self.vars.snapshot_ts();
+            self.load_snapshot_schema_after_set(ts, false)?;
         }
         if !states.resource_group_name.is_empty() {
             let group = &states.resource_group_name;

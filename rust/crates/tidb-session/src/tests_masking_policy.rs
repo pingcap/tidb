@@ -38,6 +38,10 @@ fn rows(session: &mut Session, sql: &str) -> Vec<String> {
 }
 
 #[test]
+// Go master ff28966df44: the job's error is the bare
+// `meta.ErrMaskingPolicyExists`, whose message is its raw template (a Go
+// master dbterror probe: `GetMsg()` = "Masking policy '%-.192s' already
+// exists").
 fn a_policy_created_while_the_job_waited_is_if_not_exists_note_like_go() {
     let domain = crate::domain::mock_store::MockStoreDomain::create()
         .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
@@ -52,28 +56,28 @@ fn a_policy_created_while_the_job_waited_is_if_not_exists_note_like_go() {
             "c",
             "create masking policy if not exists p on t0(c) as upper(c) enable",
             None,
-            vec!["Note|8268|masking policy already exists"],
+            vec!["Note|8268|Masking policy '%-.192s' already exists"],
             "p|c|upper(c)",
         ),
         (
             "b",
             "create masking policy if not exists p on t1(c) as upper(c) enable",
             None,
-            vec!["Note|8268|masking policy already exists"],
+            vec!["Note|8268|Masking policy '%-.192s' already exists"],
             "p|b|upper(b)",
         ),
         (
             "c",
             "create masking policy p on t2(c) as upper(c) enable",
-            Some((8268, "masking policy already exists")),
-            vec!["Error|8268|masking policy already exists"],
+            Some((8268, "Masking policy '%-.192s' already exists")),
+            vec!["Error|8268|Masking policy '%-.192s' already exists"],
             "p|c|upper(c)",
         ),
         (
             "b",
             "create masking policy p on t3(c) as upper(c) enable",
-            Some((8268, "masking policy already exists")),
-            vec!["Error|8268|masking policy already exists"],
+            Some((8268, "Masking policy '%-.192s' already exists")),
+            vec!["Error|8268|Masking policy '%-.192s' already exists"],
             "p|b|upper(b)",
         ),
         (

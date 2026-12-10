@@ -660,11 +660,11 @@ impl<C: Columns + Send + Sync + 'static> ShuffleExec<C> {
         // directly into that closure would prevent Close from releasing it.
         let (sender, receiver) = bounded(1);
         // Go's worker goroutines inherit the statement's profiler labels.
-        match tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+        match tidb_goruntime::goroutine::go(move || {
             let mut job = receiver.recv().expect("shuffle startup job");
             run(&mut job);
             job
-        })) {
+        }) {
             Ok(handle) => {
                 assert!(sender.send(job).is_ok(), "shuffle startup receiver exited");
                 Ok(handle)

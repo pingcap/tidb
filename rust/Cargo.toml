@@ -6,12 +6,15 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/tidb-dev-unify",
     "crates/tidb-metering-sdk",
     "crates/tidb-oss-sdk",
     "crates/tidb-aws-sdk",
     "crates/tidb-azure-sdk",
     "crates/tidb-dxf-importinto-conflictedkv",
     "crates/tidb-dxf-importinto-conflictpath",
+    "crates/tidb-ingestor-globalsort-orphandata",
+    "crates/tidb-meta-masking",
     "crates/tidb-dxf-importinto-conflictrows",
     "crates/tidb-dxf-importinto-jobhistory",
     "crates/tidb-dxf-importinto-taskkey",
@@ -292,6 +295,7 @@ members = [
     "crates/tidb-kv",
     "crates/tidb-tiflash",
     "crates/tidb-trxevents",
+    "crates/tidb-resourcegroup-ruv2",
     "crates/tidb-resourcegrouptag",
     "crates/tidb-tablecodec",
     "crates/tidb-expr",
@@ -358,6 +362,7 @@ members = [
     "crates/tidb-session-cursor",
     "crates/tidb-util-config",
     "crates/tidb-util-serviceurl",
+    "crates/tidb-util-regionsplit",
     "crates/tidb-variable",
     "crates/tidb-autoid",
     "crates/tidb-autoid-service",

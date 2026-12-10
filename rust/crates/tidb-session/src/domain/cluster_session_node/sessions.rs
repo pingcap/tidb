@@ -304,12 +304,15 @@ impl DomainSessions for Domain {
             commit_hooks: Box::new({
                 let bindings = self.binding_handle_slot();
                 let schema_validator = self.schema_validator.clone();
+                let schema_pins = Arc::clone(&self.schema_pins);
                 move |session, schema_version| {
                     Box::new(NodeCommitHooks {
                         bindings: bindings.clone(),
                         schema_validator: schema_validator.clone(),
                         schema_version,
                         catalog: session.shared_catalog(),
+                        schema_pins: Arc::clone(&schema_pins),
+                        connection_id,
                     })
                 }
             }),
@@ -321,6 +324,10 @@ impl DomainSessions for Domain {
         });
         let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
         session.set_transaction_store(Box::new(storage.clone()));
+        // Go reads TIDB_TRX for internal work through the domain's session
+        // manager (`InfoSyncer().GetSessionManager()`; `CLUSTER_TIDB_TRX`
+        // through the server's): the database read-only drain needs it.
+        session.set_domain_process_registry(self.processes.clone());
         session.set_stats_handle(stats_handle);
         session.set_global_binding_slot(self.binding_handle_slot());
         session.set_global_id_generator(Arc::new(ClusterGlobalIds {
@@ -1280,8 +1287,9 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
         collation: &str,
         sql_or_digest: &str,
         analyze: bool,
+        redact_log: &str,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError> {
-        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze)
+        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze, redact_log)
     }
 
     fn reload(&self) -> Result<(), tidb_driver_error::DriverError> {

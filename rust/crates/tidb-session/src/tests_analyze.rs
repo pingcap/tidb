@@ -370,7 +370,9 @@ fn analyze_predicate_columns_forget_a_dropped_column_as_go() {
              WHERE t.table_schema = 'test' AND t.table_name = 't'",
         ))
     };
-    assert_eq!(saved(&mut session), [["0", "0", "0", "-1", "PREDICATE", ""]]);
+    // Go e73d535e340 / f40ad1d845c: an option the statement did not set saves
+    // the column DEFAULT (sample_rate -1).
+    assert_eq!(saved(&mut session), [["0", "-1", "0", "-1", "PREDICATE", ""]]);
     session
         .run("ANALYZE TABLE t COLUMNS a, c WITH 7 BUCKETS, 0.5 SAMPLERATE")
         .unwrap();

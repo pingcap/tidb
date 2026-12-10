@@ -337,7 +337,6 @@ pub(crate) fn begin_dml_execution(executor: &'static str) -> DmlExecutionRegions
     }
 }
 
-pub(crate) use tidb_planner::optimize::record_plan_builder_metric;
 
 /// Go `planner.Optimize` for a query statement: `TryFastPlan`, else the
 /// statement's one build and optimization.

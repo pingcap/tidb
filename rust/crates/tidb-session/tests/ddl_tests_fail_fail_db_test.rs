@@ -40,6 +40,7 @@ fn run_ddl_job_panic(fast_create_table: bool) {
 /// Go `TestRunDDLJobPanicEnableFastCreateTable`.
 #[test]
 fn test_run_ddl_job_panic_enable_fast_create_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     run_ddl_job_panic(true);
 }
 
@@ -47,6 +48,7 @@ fn test_run_ddl_job_panic_enable_fast_create_table() {
 /// cancelled.
 #[test]
 fn test_run_ddl_job_panic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     run_ddl_job_panic(false);
 }
 
@@ -55,6 +57,7 @@ fn test_run_ddl_job_panic() {
 /// sub-job step it runs.
 #[test]
 fn on_run_one_job_step_counts_job_steps() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     let mut tk = TestKit::new();
@@ -79,6 +82,7 @@ fn on_run_one_job_step_counts_job_steps() {
 /// `tidb_ddl_error_count_limit` 3, leaves both tables as they were.
 #[test]
 fn test_halfway_cancel_exchange_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("create database cancel_job_db");
     tk.must_exec("use cancel_job_db");
@@ -116,7 +120,7 @@ fn test_fail_before_decode_args() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     const FP: &str = "github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs";
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_secs(5));
     tk.must_exec("use test");
     tk.must_exec("create table t1 (c1 int, c2 int);");
     tk.must_exec("insert t1 values (1, 2);");
@@ -209,6 +213,7 @@ fn test_cancel_add_index_job_error() {
 /// is not in Go).
 #[test]
 fn test_update_handle_failed() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle", "1*return");
     tk.must_exec("create database if not exists test_handle_failed");
@@ -230,6 +235,7 @@ fn test_update_handle_failed() {
 /// Rust retried it forever). Message and count from a Go master probe.
 #[test]
 fn update_handle_failed_past_the_error_limit_fails_the_job() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t(a int primary key, b int)");
@@ -257,6 +263,7 @@ fn update_handle_failed_past_the_error_limit_fails_the_job() {
 /// "Cancelled DDL job".
 #[test]
 fn test_cancel_add_index_panic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::{Arc, Mutex};
     let mut tk = TestKit::new();
     let tk_cancel = Arc::new(Mutex::new(tk.new_tk()));
@@ -296,6 +303,7 @@ fn test_cancel_add_index_panic() {
 /// back: error, count and state from a Go master testkit probe.
 #[test]
 fn backfill_worker_panic_rolls_the_add_index_back() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t(c1 int, c2 int)");
@@ -322,6 +330,7 @@ fn backfill_worker_panic_rolls_the_add_index_back() {
 /// between partitions of an ADD INDEX (`mockUpdateCachedSafePoint`).
 #[test]
 fn test_partition_add_index_gc() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     if tk.must_query("select @@tidb_schema_cache_size > 0").rows() == [vec!["1".to_owned()]] {
         // This test mock GC expire time exceeded, it's ok for infoschema v1 because it does not visit the network.
@@ -351,6 +360,7 @@ fn test_partition_add_index_gc() {
 /// with the recovered error, and the table keeps its partitions.
 #[test]
 fn test_partition_add_panic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("use test;");
     tk.must_exec("drop table if exists t;");

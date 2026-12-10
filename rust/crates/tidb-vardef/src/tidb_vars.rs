@@ -376,6 +376,9 @@ pub const TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE: &str = "tidb_opt_enable_semi_join_r
 pub const TIDB_OPT_ENABLE_CORRELATION_ADJUSTMENT: &str = "tidb_opt_enable_correlation_adjustment";
 /// TiDBOptLimitPushDownThreshold determines if push Limit or TopN down to TiKV forcibly.
 /// Go `TiDBOptLimitPushDownThreshold`.
+/// Go `TiDBOptEnableSkipScan` (f840673761d): controls whether the optimizer
+/// can use skip index scan.
+pub const TIDB_OPT_ENABLE_SKIP_SCAN: &str = "tidb_opt_enable_skip_scan";
 pub const TIDB_OPT_LIMIT_PUSH_DOWN_THRESHOLD: &str = "tidb_opt_limit_push_down_threshold";
 /// TiDBOptCorrelationThreshold is a guard to enable row count estimation using column order correlation.
 /// Go `TiDBOptCorrelationThreshold`.
@@ -781,6 +784,27 @@ pub const TIDB_STMT_SUMMARY_REFRESH_INTERVAL: &str = "tidb_stmt_summary_refresh_
 /// TiDBStmtSummaryHistorySize indicates the history size of each statement summary.
 /// Go `TiDBStmtSummaryHistorySize`.
 pub const TIDB_STMT_SUMMARY_HISTORY_SIZE: &str = "tidb_stmt_summary_history_size";
+
+/// Go master `TiDBTTLEnableIndexScan` (c5c97d97a64): index-ordered TTL scans
+/// over a suitable secondary or nonclustered primary index.
+pub const TIDB_TTL_ENABLE_INDEX_SCAN: &str = "tidb_ttl_enable_index_scan";
+
+/// Go master `TiDBEnableSharedLockUpgrade` (94eb995357f): whether shared
+/// locks may upgrade to exclusive locks during pessimistic locking.
+pub const TIDB_ENABLE_SHARED_LOCK_UPGRADE: &str = "tidb_enable_shared_lock_upgrade";
+
+/// Go master `TiDBEnableTiKVShortCircuitExpression` (bb80c86a127): whether
+/// TiKV evaluates pushed-down expressions with short circuits.
+pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str = "tidb_enable_tikv_short_circuit_expression";
+
+/// Go `TiDBStorageClassTransitionHistorySize`: the number of ended
+/// storage-class transitions retained in the system history table.
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: &str = "tidb_storage_class_transition_history_size";
+
+/// Go master `TiDBStorageClassIntervalRecalcPeriod` (74567244061): how often
+/// the DDL owner re-evaluates storage class `less_than` interval selectors.
+/// 0 disables the recalculation.
+pub const TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: &str = "tidb_storage_class_interval_recalc_period";
 /// TiDBStmtSummaryMaxStmtCount indicates the max number of statements kept in memory.
 /// Go `TiDBStmtSummaryMaxStmtCount`.
 pub const TIDB_STMT_SUMMARY_MAX_STMT_COUNT: &str = "tidb_stmt_summary_max_stmt_count";
@@ -1295,6 +1319,14 @@ pub const TIDB_ANALYZE_COLUMN_OPTIONS: &str = "tidb_analyze_column_options";
 /// TiDBAnalyzeDefaultNumBuckets sets the default number of histogram buckets for analyze operations.
 /// Go `TiDBAnalyzeDefaultNumBuckets`.
 pub const TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: &str = "tidb_analyze_default_num_buckets";
+/// Go `TiDBAnalyzeSampledNDVThreshold`: the row count above which ANALYZE
+/// estimates NDV from a sample (0 disables it).
+pub const TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: &str = "tidb_analyze_sampled_ndv_threshold";
+/// Go `TiDBEnableTxnFile`: whether the file-based transaction feature is on.
+pub const TIDB_ENABLE_TXN_FILE: &str = "tidb_enable_txn_file";
+/// Go `TiDBTxnFileMinMutationSize`: the minimum mutation size for using
+/// file-based transactions.
+pub const TIDB_TXN_FILE_MIN_MUTATION_SIZE: &str = "tidb_txn_file_min_mutation_size";
 /// TiDBAnalyzeDefaultNumTopN sets the default number of TopN entries for analyze operations.
 /// Go `TiDBAnalyzeDefaultNumTopN`.
 pub const TIDB_ANALYZE_DEFAULT_NUM_TOP_N: &str = "tidb_analyze_default_num_topn";
@@ -1761,6 +1793,18 @@ pub const TSO_CLIENT_RPC_MODE_PARALLEL: &str = "PARALLEL";
 /// by 3/4, at the expense of about 4 times the amount of TSO RPC calls.
 /// Go `TSOClientRPCModeParallelFast`.
 pub const TSO_CLIENT_RPC_MODE_PARALLEL_FAST: &str = "PARALLEL-FAST";
+
+/// Go `TSOClientRPCModeToConcurrency` (28be764dba4): the PD client
+/// concurrency for a TSO RPC mode, zero for an unsupported mode.
+#[must_use]
+pub fn tso_client_rpc_mode_to_concurrency(mode: &str) -> isize {
+    match mode {
+        TSO_CLIENT_RPC_MODE_DEFAULT => 1,
+        TSO_CLIENT_RPC_MODE_PARALLEL => 2,
+        TSO_CLIENT_RPC_MODE_PARALLEL_FAST => 4,
+        _ => 0,
+    }
+}
 /// StrategyStandard is a choice of variable TiDBPipelinedDmlResourcePolicy,
 /// the best performance policy
 /// Go `StrategyStandard`.
@@ -1855,5 +1899,19 @@ mod tests {
         for (actual, expected) in names {
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tso_client_rpc_mode_tests {
+    /// Go `TSOClientRPCModeToConcurrency` (28be764dba4).
+    #[test]
+    fn tso_client_rpc_mode_to_concurrency_like_go() {
+        use super::*;
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_DEFAULT), 1);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL), 2);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL_FAST), 4);
+        assert_eq!(tso_client_rpc_mode_to_concurrency("parallel"), 0);
+        assert_eq!(tso_client_rpc_mode_to_concurrency(""), 0);
     }
 }

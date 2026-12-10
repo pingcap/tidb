@@ -1881,14 +1881,17 @@ impl AnalysisJobFactory {
         global_stats: &Table,
         partition_stats: &HashMap<PartitionIdAndName, Table>,
     ) -> (Indicators, HashSet<i64>) {
-        let columns = global_stats
-            .existence_map
-            .as_ref()
-            .expect("eligible global statistics must have an existence map")
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .column_count();
-        assert_ne!(columns, 0, "Column count should not be 0");
+        tidb_intest::assert_with_message(
+            global_stats.existence_map.is_some(),
+            "ColAndIdxExistenceMap should not be nil",
+        );
+        // Go 128073829d4: the map is empty if the stats were loaded before
+        // the DDL event wrote the column records; fall back to the row count
+        // only, so that the size does not need table info.
+        let columns = match existence_column_count(global_stats) {
+            0 => 1,
+            columns => columns,
+        };
 
         let mut total_change = 0.0;
         let mut total_size = 0.0;
@@ -1972,15 +1975,27 @@ impl PartitionIdAndName {
 }
 
 fn table_size(stats: &Table) -> f64 {
-    let columns = stats
-        .existence_map
-        .as_ref()
-        .expect("eligible statistics must have an existence map")
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .column_count();
-    assert_ne!(columns, 0, "Column count should not be 0");
-    stats.hist_coll.realtime_count as f64 * columns as f64
+    let count = stats.hist_coll.realtime_count as f64;
+    tidb_intest::assert_with_message(count >= 0.0, "Table count should not be negative");
+    tidb_intest::assert_with_message(
+        stats.existence_map.is_some(),
+        "ColAndIdxExistenceMap should not be nil",
+    );
+    // Go 128073829d4: an empty map (stats loaded before the DDL event wrote
+    // the column records) falls back to the row count only.
+    match existence_column_count(stats) {
+        0 => count,
+        columns => count * columns as f64,
+    }
+}
+
+/// `ColAndIdxExistenceMap.ColNum()`, 0 for a nil map.
+fn existence_column_count(stats: &Table) -> usize {
+    stats.existence_map.as_ref().map_or(0, |map| {
+        map.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .column_count()
+    })
 }
 
 fn analyze_version_matches(stats: &Table, requested_version: i32) -> bool {
@@ -2094,6 +2109,17 @@ pub fn valid_to_analyze(last_failed: i64, average: i64) -> (bool, String) {
     (true, String::new())
 }
 
+/// Go `checkTableReadyForAnalyze` (b98174386ec): a materialized view whose
+/// initial build is not ready is not analyzed yet; the job is retried.
+fn check_table_ready_for_analyze(table: &TableInfo) -> Option<ValidationResult> {
+    let view = table.materialized_view.as_ref()?;
+    let state = tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&view.read()));
+    if state.is_ready() {
+        return None;
+    }
+    Some(ValidationResult::invalid(state.access_error_message(table.name.original()), true))
+}
+
 impl NonPartitionedTableAnalysisJob {
     fn validate_and_prepare<C: AnalysisJobContext + ?Sized>(
         &mut self,
@@ -2108,6 +2134,9 @@ impl NonPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         self.schema_name = schema_name;
         self.table_name = table.name.original().to_owned();
         self.index_names = current_index_names(&table, &self.index_ids);
@@ -2171,6 +2200,9 @@ impl StaticPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         let Some(partition) = table.get_partition_info() else {
             return ValidationResult::invalid("table is not a partitioned table", false);
         };
@@ -2260,6 +2292,9 @@ impl DynamicPartitionedTableAnalysisJob {
             }
             TableLookup::Found { schema_name, table } => (schema_name, table),
         };
+        if let Some(result) = check_table_ready_for_analyze(&table) {
+            return result;
+        }
         let Some(partition) = table.get_partition_info() else {
             return ValidationResult::invalid("table is not a partitioned table", false);
         };
@@ -3050,6 +3085,43 @@ mod tests {
         queue.initialize().unwrap();
         assert_eq!(queue.len().unwrap(), 1);
         assert_eq!(queue.peek().unwrap().table_id(), 11);
+    }
+
+    /// Go `TestNonPartitionedTableValidateAndPrepareRetriesNotReadyMV`
+    /// (b98174386ec): a materialized view whose initial build is not ready
+    /// is not analyzed, and the job is retried; a ready one is analyzed.
+    #[test]
+    fn not_ready_materialized_view_is_retried_not_analyzed() {
+        let mut table = (*table_info(20, "mv_not_ready", &[])).clone();
+        table.partition = None;
+        table.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo {
+            init_build_state: tidb_model::table::MViewInitBuildState::BUILDING,
+            ..tidb_model::table::MaterializedViewInfo::default()
+        }));
+        let context = MockJobContext {
+            lookup: Mutex::new(Some(TableLookup::Found {
+                schema_name: "test".to_owned(),
+                table: Arc::new(table.clone()),
+            })),
+            last_failed: Mutex::new(Ok(NO_RECORD)),
+            average: Mutex::new(Ok(NO_RECORD)),
+            ..MockJobContext::default()
+        };
+        let mut job = AnalysisJob::NonPartitioned(NonPartitionedTableAnalysisJob {
+            table_id: 20,
+            ..NonPartitionedTableAnalysisJob::default()
+        });
+        let result = job.validate_and_prepare(&context);
+        assert!(!result.valid);
+        assert!(result.must_retry);
+        assert!(result.reason.contains("initial build is in progress"), "{}", result.reason);
+
+        table.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo::default()));
+        *context.lookup.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TableLookup::Found {
+            schema_name: "test".to_owned(),
+            table: Arc::new(table),
+        });
+        assert_eq!(job.validate_and_prepare(&context), ValidationResult::valid());
     }
 
     #[test]

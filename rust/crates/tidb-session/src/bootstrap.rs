@@ -45,6 +45,13 @@ pub trait UpgradeSession {
     fn get_store(&self) -> &dyn UpgradeStore;
     /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
     fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
+    /// Go `Parse`: the statements of `sql` under the session's sql_mode.
+    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, SqlQueryError>;
+    /// Go `AffectedRows`: the last statement's count.
+    fn affected_rows(&mut self) -> Result<u64, SqlQueryError>;
+    /// Go `GetSessionVars().InRestrictedSQL = restricted`: answers the
+    /// previous value.
+    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError>;
 }
 
 /// Go `kv.Storage` as the bootstrap and upgrade reach it: each method is one
@@ -54,14 +61,34 @@ pub trait UpgradeStore {
     fn get_metadata_lock(&self) -> Result<Option<bool>, String>;
     /// Go `Mutator.SetMetadataLock`.
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String>;
+    /// Go `initMDLVariable`'s transaction (35599163cae): applies `policy` to
+    /// the metadata-lock key and answers `(enable, isNull)`.
+    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+        let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
+            None
+        } else {
+            self.get_metadata_lock()?
+        };
+        let (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
+        if let Some(value) = write {
+            self.set_metadata_lock(value)?;
+        }
+        Ok((enable, is_null))
+    }
     /// Go `Mutator.GetDDLTableVersion`.
     fn get_ddl_table_version(&self) -> Result<i64, String>;
     /// Go `Reader.GetBootstrapVersion`.
     fn get_bootstrap_version(&self) -> Result<i64, String>;
     /// Go `Mutator.FinishBootstrap`.
     fn finish_bootstrap(&self, version: i64) -> Result<(), String>;
+    /// Go `Reader.GetStarterBootstrapVersion` in `RunInNewTxn(..., false, ...)`.
+    fn get_starter_bootstrap_version(&self) -> Result<i64, String>;
+    /// Go `Mutator.FinishStarterBootstrap` in `RunInNewTxn(..., true, ...)`.
+    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String>;
     /// Go `Storage.GetClusterID`.
     fn get_cluster_id(&self) -> u64;
+    /// Go `meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()`.
+    fn is_legacy_next_gen(&self) -> Result<bool, String>;
 }
 
 /// Go `kv.Storage` over this node's transaction opener.
@@ -116,6 +143,25 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         })
     }
 
+    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+        // Go applies the policy in one transaction.
+        let (mut enable, mut is_null) = (false, false);
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
+            let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
+                None
+            } else {
+                mutator.get_metadata_lock().map_err(MetaTxnError::from)?
+            };
+            let write;
+            (enable, is_null, write) = crate::upgrade_run::apply_mdl_init_policy(stored, policy);
+            match write {
+                Some(value) => mutator.set_metadata_lock(value).map_err(MetaTxnError::from),
+                None => Ok(()),
+            }
+        })?;
+        Ok((enable, is_null))
+    }
+
     fn get_ddl_table_version(&self) -> Result<i64, String> {
         let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
         let version = {
@@ -149,8 +195,32 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         })
     }
 
+    fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
+        let mut version = 0;
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
+            version = mutator.get_starter_bootstrap_version().map_err(MetaTxnError::from)?;
+            Ok(())
+        })?;
+        Ok(version)
+    }
+
+    fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+            mutator.finish_starter_bootstrap(version).map_err(MetaTxnError::from)
+        })
+    }
+
     fn get_cluster_id(&self) -> u64 {
         self.opener.cluster_id()
+    }
+
+    fn is_legacy_next_gen(&self) -> Result<bool, String> {
+        let mut legacy = false;
+        self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+            legacy = mutator.is_legacy_next_gen().map_err(MetaTxnError::from)?;
+            Ok(())
+        })?;
+        Ok(legacy)
     }
 }
 
@@ -538,15 +608,17 @@ mod tests {
         let mut session = Session::new();
         let text = crate::tests_support::row_text;
         let jobs = text(session.run("ADMIN SHOW DDL JOBS 100"));
-        assert_eq!(jobs.len(), 58);
+        // Go master (32438d055a8): the last bootstrap job creates `test`
+        // (./gorun-master's newest job is 127, and 63 jobs in all).
+        assert_eq!(jobs.len(), 63);
         assert_eq!(
             (jobs[0][0].as_str(), jobs[0][3].as_str()),
-            ("116", "alter resource group")
+            ("127", "create schema")
         );
-        assert_eq!((jobs[57][0].as_str(), jobs[57][1].as_str()), ("3", "sys"));
+        assert_eq!((jobs[62][0].as_str(), jobs[62][1].as_str()), ("3", "sys"));
         session.run("CREATE TABLE test.layout_t (a INT)").unwrap();
         let newest = text(session.run("ADMIN SHOW DDL JOBS 1"));
-        assert_eq!(newest[0][0], "118");
-        assert_eq!(newest[0][6], "117");
+        assert_eq!(newest[0][0], "129");
+        assert_eq!(newest[0][6], "128");
     }
 }

@@ -136,6 +136,19 @@ fn get_used_list_marks_only_referenced_columns() {
     assert_eq!(used, vec![true, false, true]);
 }
 
+/// Go 93855ad9651: from `usedListSetThreshold` (32) used columns,
+/// `GetUsedList` decides membership through a UniqueID set, with the same
+/// answer as the linear scan.
+#[test]
+fn get_used_list_over_a_wide_used_set_matches_the_scan() {
+    let ids: Vec<i64> = (1..=80).collect();
+    let output = schema(&ids);
+    let used_cols: Vec<_> = (1..=80).filter(|id| id % 2 == 0).map(column).collect();
+    assert!(used_cols.len() >= 32);
+    let used = schema_producer::get_used_list(&used_cols, &output);
+    assert_eq!(used, ids.iter().map(|id| id % 2 == 0).collect::<Vec<_>>());
+}
+
 /// Go `LogicalSchemaProducer.Schema()` (`logical_schema_producer.go:80`).
 #[test]
 fn materialized_schema_falls_back_to_the_single_child() {

@@ -131,6 +131,11 @@ pub struct AnalyzeOptions {
     pub sample_rate: Option<f64>,
     /// The statement's keyspace's defaults for the two sizes.
     pub defaults: tidb_stats::builder::AnalyzeDefaults,
+    /// Go `opts[ast.AnalyzeOptNDVRate]`: the NDVRATE the statement or the
+    /// saved options ask for, or a non-positive value for none.
+    pub requested_ndv_rate: f64,
+    /// Go `AnalyzeColumnsReq.NdvRate`: the rate `chooseNDVRate` sends.
+    pub ndv_rate: Option<f64>,
 }
 
 impl Default for AnalyzeOptions {
@@ -142,6 +147,8 @@ impl Default for AnalyzeOptions {
             num_samples: 0,
             sample_rate: None,
             defaults,
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
         }
     }
 }
@@ -204,8 +211,6 @@ pub struct AnalyzeStatement {
     pub enable_ddl_analyze_exec_opt: bool,
     /// Pinned `tidb_enable_analyze_snapshot` count-reconciliation policy.
     pub analyze_snapshot: bool,
-    /// Pinned `tidb_merge_partition_stats_concurrency` TopN worker count.
-    pub partition_merge_concurrency: usize,
     /// Session ANALYZE coprocessor concurrency; nonpositive selects adaptive sizing.
     pub scan_concurrency: i64,
     /// Go `SessionVars.AnalyzeStoreBatchSize`: the full-sampling request's
@@ -222,6 +227,29 @@ pub struct AnalyzeStatement {
     pub eval_context: AnalyzeEvalContext,
     /// The effective knobs.
     pub options: AnalyzeOptions,
+    /// Go `e.ctx.GetDistSQLCtx()`'s `RuntimeStatsColl` and `e.planID`.
+    pub runtime_stats: AnalyzeRuntimeStats,
+}
+
+/// Go `distsql.Analyze`'s `dctx` collector and `planID`: where the
+/// statement's analyze requests record their statistics and scan bytes.
+#[derive(Clone, Default)]
+pub struct AnalyzeRuntimeStats {
+    /// Go `DistSQLContext.RuntimeStatsColl`, `None` when the statement
+    /// collects no execution info.
+    pub source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    /// Go `Analyze.ID()`.
+    pub plan_id: i64,
+}
+
+impl std::fmt::Debug for AnalyzeRuntimeStats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AnalyzeRuntimeStats")
+            .field("collects", &self.source.is_some())
+            .field("plan_id", &self.plan_id)
+            .finish()
+    }
 }
 
 impl AnalyzeStatement {
@@ -239,7 +267,6 @@ impl AnalyzeStatement {
             skip_missing_partition_stats: true,
             enable_ddl_analyze_exec_opt: false,
             analyze_snapshot: false,
-            partition_merge_concurrency: 1,
             scan_concurrency: tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY,
             store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             build_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize,
@@ -247,6 +274,7 @@ impl AnalyzeStatement {
             sampling_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY as usize,
             eval_context: crate::StmtContext::for_query().into(),
             options: AnalyzeOptions::default(),
+            runtime_stats: AnalyzeRuntimeStats::default(),
         }
     }
 }
@@ -338,8 +366,9 @@ pub struct AnalyzedIndex {
     pub column_positions: Vec<usize>,
     /// Go `IndexColumn.Length`, in key-part order.
     pub prefix_lengths: Vec<i64>,
-    /// Go `IndexInfo.Unique` on a one-column index: what switches the TopN
-    /// off for the index AND for the column it covers, because a value that
+    /// Go `UniqueBySchema(tableInfo, true, id)`: the index's key is distinct
+    /// (a one-column key, or a composite NOT NULL key), which switches its
+    /// TopN off, and a one-column key's column's too, because a value that
     /// occurs at most once has no "top" to list.
     pub single_column_unique: bool,
 }
@@ -376,11 +405,10 @@ impl AnalyzePlan {
                     )));
                 }
             }
-            if let (true, Some(first)) = (
-                index.single_column_unique,
-                index.column_positions.first().copied(),
-            ) {
-                unique_covered[first] = true;
+            // Only a one-column key proves its column distinct (Go
+            // `uniqueBySchema`'s `len(idx.Columns) == 1`).
+            if let (true, [first]) = (index.single_column_unique, index.column_positions.as_slice()) {
+                unique_covered[*first] = true;
             }
         }
         Ok(Self {
@@ -1158,6 +1186,8 @@ mod tests {
             &plan,
             &AnalyzeOptions {
                 sample_rate: Some(1.0),
+                requested_ndv_rate: -1.0,
+                ndv_rate: None,
                 ..AnalyzeOptions::default()
             },
             None,
@@ -1228,6 +1258,8 @@ mod tests {
         let plan = one_int_column_plan();
         let full_options = AnalyzeOptions {
             sample_rate: Some(1.0),
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
             ..AnalyzeOptions::default()
         };
         let mut region = AnalyzeRun::start(&plan, &full_options, None).unwrap();
@@ -1251,6 +1283,8 @@ mod tests {
         );
         let options = AnalyzeOptions {
             sample_rate: Some(0.1),
+            requested_ndv_rate: -1.0,
+            ndv_rate: None,
             ..full_options
         };
         let run = AnalyzeRun::start(&plan, &options, Some(100)).unwrap();

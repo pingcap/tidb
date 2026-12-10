@@ -180,8 +180,53 @@ pub fn run_analyze_stmt<C: AutoAnalyzeSessionContext + ?Sized>(
     }
 }
 
-/// Go `AutoAnalyze`.
-pub fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
+/// Go `Runner` (b9c05e66744): runs the auto-analyze statements.
+pub struct Runner<'a> {
+    proc_ids: &'a dyn AutoAnalyzeProcIdGenerator,
+    track: TrackSysProc,
+    untrack: UnTrackSysProc,
+}
+
+/// Go `NewRunner`: a [`Runner`] that tracks each statement in the system
+/// process tracker (`track` / `untrack`) under an ID from `proc_ids`.
+#[must_use]
+pub fn new_runner(
+    proc_ids: &dyn AutoAnalyzeProcIdGenerator,
+    track: TrackSysProc,
+    untrack: UnTrackSysProc,
+) -> Runner<'_> {
+    Runner {
+        proc_ids,
+        track,
+        untrack,
+    }
+}
+
+impl Runner<'_> {
+    /// Go `Runner.AutoAnalyze`: runs one auto-analyze statement in
+    /// `context` and reports whether it succeeded.
+    pub fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
+        &self,
+        context: &C,
+        stats_version: i32,
+        need_version_rewrite_warn: bool,
+        sql: &str,
+        arguments: &[SqlArg<'_>],
+    ) -> bool {
+        auto_analyze(
+            context,
+            self.proc_ids,
+            Arc::clone(&self.track),
+            Arc::clone(&self.untrack),
+            stats_version,
+            need_version_rewrite_warn,
+            sql,
+            arguments,
+        )
+    }
+}
+
+fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
     context: &C,
     generator: &dyn AutoAnalyzeProcIdGenerator,
     track: TrackSysProc,

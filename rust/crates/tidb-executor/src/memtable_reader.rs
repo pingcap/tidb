@@ -107,6 +107,11 @@ pub struct ViewerState {
     /// The instance's connection registry, absent for a session no server
     /// front end owns.
     pub registry: Option<process::ProcessRegistry>,
+    /// Go `domain.GetDomain(sctx).InfoSyncer().GetSessionManager()`: the
+    /// node's registry, set only for an internal session (which has no
+    /// session manager of its own); only `TIDB_TRX` reads it, for
+    /// bf712cf67f6's read-only drain.
+    pub domain_registry: Option<process::ProcessRegistry>,
     /// This connection's id, user name, current schema, status text and
     /// resource group, which stand for it when there is no registry.
     pub connection_id: u64,
@@ -279,14 +284,15 @@ impl ViewerState {
     }
 
     /// Go `DDLJobRetriever.initial`: the running jobs, then the meta history
-    /// newest first, read from the session's store.
-    fn all_ddl_jobs(
+    /// newest first, read from the session's store as `filter` narrows them.
+    fn ddl_jobs_with_filter(
         &self,
+        filter: &tidb_ddl::ddl_history::DdlJobsFilter,
     ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError> {
         self.ddl_job_history_store
             .as_ref()
             .ok_or_else(|| DriverError::unsupported("this session has no store to read DDL jobs from"))?
-            .all_ddl_jobs()
+            .ddl_jobs_with_filter(filter)
             .map_err(|message| DriverError::unsupported(message))
     }
 
@@ -442,7 +448,16 @@ impl MemTableRetriever for InstanceStateRetriever {
             // Go `DDLJobsReaderExec`: the running jobs, then the history, over
             // the statement's own InfoSchema (the snapshot schema under
             // `tidb_snapshot`, the transaction's otherwise).
-            let (running, history) = self.viewer.all_ddl_jobs()?;
+            let filter = match &read.extractor {
+                Some(Extractor::InfoSchema(extractor)) => tidb_ddl::ddl_history::DdlJobsFilter::new(
+                    extractor.col_predicates.get("state"),
+                    extractor.col_predicates.get("db_name").cloned().unwrap_or_default(),
+                    extractor.col_predicates.get("table_name").cloned().unwrap_or_default(),
+                    extractor.min_job_id,
+                ),
+                _ => tidb_ddl::ddl_history::DdlJobsFilter::default(),
+            };
+            let (running, history) = self.viewer.ddl_jobs_with_filter(&filter)?;
             let jobs = running.into_iter().chain(history).collect::<Vec<_>>();
             return Ok(crate::infoschema_reader::ddl_jobs_rows(
                 &jobs,
@@ -1015,13 +1030,13 @@ pub fn peer_cluster_table_rows(
     let discovered = syncer.get_all_server_info().map_err(DriverError::unsupported)?;
     if !discovered
         .values()
-        .any(|server| server.static_info.id == local_id && server.static_info.ip != "<nil>")
+        .any(|server| server.static_info.id == local_id && !server.static_info.is_disable_rpc())
     {
         rows.clear();
     }
     let servers: Vec<_> = discovered
         .into_values()
-        .filter(|server| server.static_info.id != local_id && server.static_info.ip != "<nil>")
+        .filter(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
         .collect();
     if servers.is_empty() {
         return Ok((rows, Vec::new()));

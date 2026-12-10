@@ -115,10 +115,18 @@ impl NetworkCollector {
     }
 
     pub(crate) fn on_request(&self, request: &dyn crate::store::Request) -> Option<u64> {
+        self.on_request_with_size(request, None)
+    }
+
+    pub(crate) fn on_request_with_size(
+        &self,
+        request: &dyn crate::store::Request,
+        precomputed_size: Option<u64>,
+    ) -> Option<u64> {
         if !self.observes_traffic() {
             return None;
         }
-        let size = request.network_request_size();
+        let size = precomputed_size.unwrap_or_else(|| request.network_request_size());
         if size == 0 {
             return Some(size);
         }

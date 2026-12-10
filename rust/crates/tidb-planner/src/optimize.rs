@@ -98,7 +98,7 @@ pub fn should_try_engine_restricted_rounds(ctx: &StmtContext) -> bool {
 }
 
 /// Go `alternativeRounds`, in the order `optimize` runs them.
-pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 7] = [
+pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 8] = [
     AlternativeRound {
         name: "non-decorrelate",
         adjust_flag: |flag| flag & !tidb_planner_core_rule::flags::DECORRELATE,
@@ -120,6 +120,34 @@ pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 7] = [
             )
         },
         setup: |ctx| (ctx.clone(), None),
+    },
+    AlternativeRound {
+        // greedy-output-rows (62c036ff635): rebuild with greedy join reorder
+        // costing each join group input by its estimated output rows. By
+        // default an input also counts the rows below it, so a small
+        // aggregation over a large join is joined last even when it could
+        // drive index lookups into the other inputs. Round 1 arms this round
+        // when a greedy group of at least three inputs has an input costed
+        // above its output rows.
+        name: "greedy-output-rows",
+        adjust_flag: |flag| flag,
+        // Go `shouldTryGreedyOutputRowsRound`.
+        enabled: |ctx| {
+            ctx.enable_alternative_logical_plans()
+                && ctx.alternative_logical_plan_signals().greedy_output_rows.load(Ordering::Acquire)
+                    == tidb_exprctx::context::AlternativeRoundState::ELIGIBLE
+        },
+        setup: |ctx| {
+            let state = &ctx.alternative_logical_plan_signals().greedy_output_rows;
+            state.store(tidb_exprctx::context::AlternativeRoundState::ACTIVE, Ordering::Release);
+            // This round is enabled only when round 1 made it eligible.
+            (
+                ctx.clone(),
+                Some(Box::new(move || {
+                    state.store(tidb_exprctx::context::AlternativeRoundState::ELIGIBLE, Ordering::Release)
+                })),
+            )
+        },
     },
     AlternativeRound {
         name: "correlate",
@@ -716,14 +744,27 @@ pub fn build_logical_plan(
     parts: &BuilderParts<'_>,
     query: &tidb_ast::QueryStmt,
     building_view: Option<(&str, &str)>,
-) -> Result<(LogicalPlan, u64, Vec<VisitInfo>), PlanError> {
+) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>), PlanError> {
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
         let node = tidb_resolve::NodeW::new(query.clone());
-        let plan = builder.build_query_node(&node, false)?;
+        // Go `PlanBuilder.Build`: SQL_CALC_FOUND_ROWS in views created before
+        // native support was ignored; keep ignoring it there, otherwise a
+        // view's count can replace the outer query's total.
+        builder.found_rows_stmt_ctx = Some(ctx.clone());
+        let plan = match &node.node {
+            tidb_ast::QueryStmt::Select(select)
+                if builder.should_calc_found_rows(select) && builder.building_view_stack.is_empty() =>
+            {
+                builder.prepare_query_node(&node);
+                builder.build_select_with_found_rows(select)?
+            }
+            _ => builder.build_query_node(&node, false)?,
+        };
         ctx.set_block_as_names(builder.statement_block_as_names());
         Ok((
             plan,
+            builder.found_rows_plan.take(),
             builder.get_opt_flag(),
             std::mem::take(&mut builder.visit_info),
         ))
@@ -777,7 +818,7 @@ pub fn build_and_optimize_logical_plan_round(
     // `DurationRewrite` is the time `builder.Build` took.
     ctx.phase_durations().reset_rewrite_phase_info();
     let begin_rewrite = std::time::Instant::now();
-    let (plan, opt_flag, built_visits) = build_logical_plan(parts, query, None)?;
+    let (plan, found_rows_plan, opt_flag, built_visits) = build_logical_plan(parts, query, None)?;
     ctx.phase_durations()
         .set_duration_rewrite(begin_rewrite.elapsed());
     // Go `buildAndOptimizeLogicalPlanRound`: `CheckPrivilege` and
@@ -819,7 +860,7 @@ pub fn build_and_optimize_logical_plan_round(
         parts.column_ids,
         &ctx.session_zone(),
     )?;
-    let (physical, cost) = crate::optimizer::physical_optimize(
+    let (mut physical, mut cost) = crate::optimizer::physical_optimize(
         &logical,
         parts.plan_ids,
         parts.column_ids,
@@ -830,6 +871,37 @@ pub fn build_and_optimize_logical_plan_round(
             context: ctx,
         },
     )?;
+    // Go: the SQL_CALC_FOUND_ROWS count branch is `DoOptimize`d on its own
+    // with the statement's flags, then joined with the data plan.
+    if let Some(count_logic) = found_rows_plan {
+        let count_logic = crate::optimizer::optimize_built_logical(
+            count_logic,
+            opt_flag_adjust(opt_flag),
+            parts.catalog,
+            ctx,
+            parts.use_plan_cache,
+            parts.plan_ids,
+            parts.column_ids,
+            &ctx.session_zone(),
+        )?;
+        let (count_plan, count_cost) = crate::optimizer::physical_optimize(
+            &count_logic,
+            parts.plan_ids,
+            parts.column_ids,
+            ctx,
+            &std::collections::BTreeSet::new(),
+            &crate::optimizer::StatementUsedStats {
+                catalog: parts.catalog,
+                context: ctx,
+            },
+        )?;
+        physical = tidb_planner_core_operator_physicalop::physical_calc_found_rows::PhysicalCalcFoundRows::new(
+            parts.plan_ids,
+            physical,
+            count_plan,
+        );
+        cost += count_cost;
+    }
     Ok((logical, physical, cost))
 }
 
@@ -961,7 +1033,6 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
-    record_plan_builder_metric(ctx);
     let (_, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
     // Go `buildSelectInto` optimizes the target query (whose own
@@ -975,13 +1046,6 @@ pub fn optimize_query_stmt(
         )?;
     }
     Ok(physical)
-}
-
-/// Go `PlanBuilder.Build`'s `planBuilderCnt` (RU v2's plan count).
-pub fn record_plan_builder_metric(ctx: &StmtContext) {
-    if let Some(metrics) = ctx.ruv2_metrics() {
-        metrics.add_plan_cnt(1);
-    }
 }
 
 /// The statement layer's error for a planner failure.
@@ -1203,6 +1267,9 @@ impl NonPreparedPlanCache {
 pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go `SessionVars`' non-prepared plan cache.
     fn non_prepared_plan_cache_mut(&mut self) -> &mut NonPreparedPlanCache;
+    /// Go `sctx.Value(core.PointPlanKey)`: the point plan a multi-statement
+    /// query prebuilt for the running statement.
+    fn point_plan_key_value(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
     /// The session's physical plan cache (Go `GetSessionPlanCache`).
     fn plan_cache_rebuild(&self) -> &crate::plan_cache::SessionPlanCache;
     /// The statement's hints, parsed without catalog metadata.
@@ -1584,7 +1651,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 };
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables(),
+                        .with_non_prepared_stats_tables()
+                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(
@@ -1729,7 +1797,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 };
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
-                        .with_non_prepared_stats_tables(),
+                        .with_non_prepared_stats_tables()
+                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(
@@ -1845,9 +1914,17 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
 
     /// Whether the statement may use the non-prepared cache now.
     fn non_prepared_plan_cache_allowed(&self, statement: &Stmt) -> bool {
-        // Go `getPlanFromNonPreparedPlanCache`: a statement of a
-        // multi-statement query never reaches the cache.
-        if self.get_session_vars().in_multi_stmts {
+        // Go `getPlanFromNonPreparedPlanCache`: inside a multi-statement
+        // query, prebuilt plans contain literal values and must not be
+        // cached under a parameterized SQL key. A nil plan leaves normal
+        // planning available.
+        if self.get_session_vars().in_multi_stmts
+            && self.point_plan_key_value().is_some_and(|value| {
+                value
+                    .downcast_ref::<crate::point_get_plan::PointPlanVal>()
+                    .is_some_and(|value| value.plan.is_some())
+            })
+        {
             return false;
         }
         let hints = self.parse_statement_hints_without_catalog(

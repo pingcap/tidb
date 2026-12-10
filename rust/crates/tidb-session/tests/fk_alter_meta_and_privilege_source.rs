@@ -537,6 +537,58 @@ fn rename_table_rewrites_the_constraint_reference() {
     assert_eq!(referred_foreign_keys(&tk, "test3", "tt1").len(), 1);
 }
 
+/// Go `TestRenameTablesWithForeignKey`'s 3a025027921 additions: a
+/// multi-table RENAME that moves tables through reused intermediate names
+/// points each child at its parent's final name (pingcap/tidb#70087), for a
+/// parent swap, a parent and child moved together, and a self-reference.
+#[test]
+fn rename_tables_preserves_fk_bindings_through_reused_names() {
+    let mut tk = TestKit::new();
+    tk.must_exec("set @@foreign_key_checks=1");
+    tk.must_exec("use test");
+    tk.must_exec("create table p1 (id int primary key)");
+    tk.must_exec("create table p2 (id int primary key)");
+    tk.must_exec("create table p3 (id int primary key)");
+    tk.must_exec("create table c1 (id int primary key, pid int, index(pid), constraint fk_c1 foreign key(pid) references p1(id))");
+    tk.must_exec("insert into p1 values (1)");
+    tk.must_exec("insert into p3 values (3)");
+    tk.must_exec("insert into c1 values (1, 1)");
+
+    tk.must_exec("rename table p1 to tmp, p2 to p1, tmp to p2, p3 to tmp");
+    tk.must_query("select referenced_table_name from information_schema.referential_constraints where constraint_schema = 'test' and constraint_name = 'fk_c1'")
+        .check(["p2"]);
+    tk.must_get_err_code("insert into c1 values (3, 3)", 1452);
+    tk.must_get_err_code("delete from p2 where id = 1", 1451);
+    tk.must_query("select * from c1").check(["1 1"]);
+
+    // Move both the parent and its child through reused intermediate names.
+    tk.must_exec("rename table p2 to tmp_parent, c1 to tmp_child, tmp_parent to p2_final, tmp_child to c1_final");
+    let child = declared(&tk, "test", "c1_final");
+    assert_eq!(child[0].ref_schema.to_lowercase(), "test");
+    assert_eq!(child[0].ref_table.to_lowercase(), "p2_final");
+    tk.must_get_err_code("insert into c1_final values (3, 3)", 1452);
+    tk.must_get_err_code("delete from p2_final where id = 1", 1451);
+
+    tk.must_exec("create table self_ref (id int primary key, pid int, foreign key(pid) references self_ref(id))");
+    tk.must_exec("insert into self_ref values (1, null), (2, 1)");
+    tk.must_exec("rename table self_ref to self_tmp, self_tmp to self_final");
+    let self_ref = declared(&tk, "test", "self_final");
+    assert_eq!(self_ref[0].ref_schema.to_lowercase(), "test");
+    assert_eq!(self_ref[0].ref_table.to_lowercase(), "self_final");
+    tk.must_get_err_code("delete from self_final where id = 1", 1451);
+
+    // A child moved to another schema in the same statement is found at its
+    // final location (gorun-master: `test2.c_moved` references
+    // `test`.`p_final`).
+    tk.must_exec("create database test2");
+    tk.must_exec("create table p (id int primary key)");
+    tk.must_exec("create table c (id int primary key, pid int, index(pid), constraint fk_c foreign key(pid) references p(id))");
+    tk.must_exec("rename table p to p_final, c to test2.c_moved");
+    let moved = declared(&tk, "test2", "c_moved");
+    assert_eq!(moved[0].ref_schema.to_lowercase(), "test");
+    assert_eq!(moved[0].ref_table.to_lowercase(), "p_final");
+}
+
 // --- TestTruncateOrDropTableWithForeignKeyReferred
 //     (pkg/ddl/tests/fk/foreign_key_test.go:801) ---
 //

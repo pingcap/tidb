@@ -419,7 +419,7 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 /// Extract the highest-priority typed error from a TiKV key error.
 pub fn extract_key_error(key_error: &mut kvrpcpb::KeyError) -> BoxError {
-    if fail::eval("mockRetryableErrorResp", |value| {
+    if crate::util::failpoints_enabled() && fail::eval("mockRetryableErrorResp", |value| {
         value
             .as_deref()
             .expect("mockRetryableErrorResp must return a bool")

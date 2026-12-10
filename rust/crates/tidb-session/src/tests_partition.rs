@@ -1050,9 +1050,16 @@ fn dml_explain_and_execution_share_partition_and_lock_plans() {
                 .collect();
             assert_eq!(plain_shape, analyzed_shape, "{mode}: {statement}");
             if !statement.starts_with("INSERT") {
+                // Go master e5c382810a7: the partitioned point read is a
+                // Point_Get, which takes the pessimistic lock itself
+                // (`handle:1, lock`) instead of a SelectLock above it.
+                assert!(!plain.iter().any(|row| row[0].contains("SelectLock")), "{mode}: {statement}: {plain:?}");
                 assert_eq!(
-                    plain.iter().any(|row| row[0].contains("SelectLock")),
-                    mode == "pessimistic"
+                    plain
+                        .iter()
+                        .any(|row| row[0].contains("Point_Get") && row.last().is_some_and(|info| info.ends_with(", lock"))),
+                    mode == "pessimistic",
+                    "{mode}: {statement}: {plain:?}"
                 );
             }
         }
@@ -4735,7 +4742,7 @@ fn partition_lock_batch_outer_join() {
 /// Go `tryPointGetPlan` / `newBatchPointGetPlan` (`globalindex/point_get.test`):
 /// the fast point plan keeps a partitioned table's global unique index and
 /// its `PARTITION (...)` names, which the reader applies to the partition the
-/// entry records. With statistics the ordinary planner would read the
+/// entry records; the batch form declines a `PARTITION` clause. With statistics the ordinary planner would read the
 /// clustered prefix instead, so only the fast plan prints TiDB's
 /// `Point_Get_1`/`Batch_Point_Get_1` (TiDB's recording).
 #[test]
@@ -4766,9 +4773,12 @@ fn a_global_unique_index_takes_the_fast_point_plan_under_a_partition_clause() {
     ] {
         assert_eq!(first_row(&mut session, sql), "Point_Get_1 table:pt, index:idx(a)", "{sql}");
     }
+    // Go `tryWhereIn2BatchPointGet` skips a statement naming partitions,
+    // global index or not: the ordinary planner reads the clustered prefix
+    // (gorun-master).
     assert_eq!(
         first_row(&mut session, "select * from pt partition(p0) where a in (1,2,3)"),
-        "Batch_Point_Get_1 table:pt, index:idx(a)"
+        "TableReader_6 partition:p0"
     );
     assert!(crate::tests_support::row_text(session.run("select a from pt partition(p1) where a = 1")).is_empty());
     assert_eq!(
@@ -5011,4 +5021,26 @@ fn a_reader_pruned_to_no_partition_does_not_detach_as_go() {
         assert_eq!(result.try_detach().is_some(), detaches, "{sql}");
         result.close(&mut session).unwrap();
     }
+}
+
+/// Go `TestIssue25528` (`tests/integrationtest/t/executor/partition/issues.test`):
+/// a generated column keeps the statement off the fast plan, so under
+/// static pruning the locking point read names the partition's physical ID;
+/// it locks that partition's row.
+#[test]
+fn static_pruned_locking_point_read_locks_the_partition_row() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_partition_prune_mode = 'static'");
+    tk.must_exec("create table issue25528 (id int primary key, balance DECIMAL(10, 2), balance2 DECIMAL(10, 2) GENERATED ALWAYS AS (-balance) VIRTUAL, created_at TIMESTAMP) PARTITION BY HASH(id) PARTITIONS 8");
+    tk.must_exec("insert into issue25528 (id, balance, created_at) values(1, 100, '2021-06-17 22:35:20')");
+    tk.must_exec("begin pessimistic");
+    tk.must_query("select * from issue25528 where id = 1 for update")
+        .check(["1 100.00 -100.00 2021-06-17 22:35:20"]);
+    let mut other = tk.new_tk();
+    other.must_exec("use test");
+    other.must_exec("begin pessimistic");
+    other.must_get_err_code("select * from issue25528 where id = 1 for update nowait", 3572);
+    other.must_exec("rollback");
+    tk.must_exec("rollback");
 }

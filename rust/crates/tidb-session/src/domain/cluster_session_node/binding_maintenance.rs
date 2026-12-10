@@ -218,6 +218,14 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
         });
     }
 
+    fn enable_redact_log(&self) -> String {
+        self.0.with_session(|session| session.vars.enable_redact_log().to_owned())
+    }
+
+    fn set_enable_redact_log(&mut self, value: &str) {
+        self.0.with_session(|session| session.vars.set_enable_redact_log(value.to_owned()));
+    }
+
     fn set_cost_model_version(&mut self, version: i64) {
         let _ = self.0.with_session(|session| {
             session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION, version.to_string())

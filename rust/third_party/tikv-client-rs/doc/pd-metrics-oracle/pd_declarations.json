@@ -956,8 +956,8 @@
     {
       "source": "CmdFailedDurationGetAllKeyspacesGCStates",
       "field": "cmd_failed_duration_get_all_keyspaces_gc_states",
-      "collector": "cmdDuration",
-      "collector_field": "cmd_duration",
+      "collector": "cmdFailedDuration",
+      "collector_field": "cmd_failed_duration",
       "labels": [
         "get_all_keyspaces_gc_states"
       ]
@@ -1082,6 +1082,7 @@
     "TSORetryCount",
     "TSOBatchSendLatency",
     "RequestForwarded",
+    "OngoingRequestCountGauge",
     "EstimateTSOLatencyGauge",
     "CircuitBreakerCounters",
     "QueryRegionBestBatchSize",

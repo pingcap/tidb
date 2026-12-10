@@ -375,3 +375,34 @@ fn interval_partitioning_generates_and_moves_its_ends() {
         )
     );
 }
+
+/// Go `TestAlterFirstLastIntervalPartition`'s "FIRST preserves request and
+/// restores query" (d1f1bd2b2a1), observable half: a FIRST bound off the
+/// interval grid is refused and changes nothing; one on it drops the leading
+/// partitions and their rows. Expected values are `./gorun-master`'s.
+#[test]
+fn first_partition_less_than_keeps_a_refused_request() {
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session
+        .run("create table t_first (id int) partition by range columns (id) interval (10) first partition less than (10) last partition less than (50) null partition maxvalue partition")
+        .unwrap();
+    session.run("insert into t_first values (null), (5), (25), (45), (100)").unwrap();
+    assert_eq!(
+        code(&mut session, "alter table test.t_first first partition less than (35)"),
+        (8200, "Unsupported INTERVAL: expr (35) not matching FIRST + n INTERVALs (10 + n * 10)".to_owned())
+    );
+    session.run("alter table test.t_first first partition less than (30)").unwrap();
+    assert_eq!(
+        sorted(
+            &mut session,
+            "select partition_name from information_schema.partitions where table_name = 't_first' order by partition_ordinal_position"
+        )
+        .concat(),
+        ["P_LT_30", "P_LT_40", "P_LT_50", "P_MAXVALUE", "P_NULL"]
+    );
+    assert_eq!(
+        row_text(session.run("select id from t_first order by id")),
+        [["NULL"], ["25"], ["45"], ["100"]]
+    );
+}

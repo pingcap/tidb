@@ -373,40 +373,6 @@
     "name": "resource_manager_client_request_retry",
     "type": 0
   },
-  "RequestSourceRUCounter": {
-    "help": "Counter of request RU accounting deltas grouped by resource group and request source. Refund deltas are stored as positive values under direction=refund.",
-    "metric": [
-      {
-        "counter": {
-          "value": 1.25
-        },
-        "label": [
-          {
-            "name": "cluster",
-            "value": "oracle"
-          },
-          {
-            "name": "direction",
-            "value": "variable3"
-          },
-          {
-            "name": "request_source",
-            "value": "variable1"
-          },
-          {
-            "name": "resource_group",
-            "value": "variable0"
-          },
-          {
-            "name": "type",
-            "value": "variable2"
-          }
-        ]
-      }
-    ],
-    "name": "resource_manager_client_request_ru_total",
-    "type": 0
-  },
   "ResourceGroupStatusGauge": {
     "help": "Status of the resource group.",
     "metric": [

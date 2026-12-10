@@ -60,7 +60,7 @@ const CSV_ONLY_OPTIONS: &[&str] = &[
 ];
 
 /// Go `allowedOptionsOfImportFromQuery`.
-const QUERY_ALLOWED_OPTIONS: &[&str] = &["thread", "disable_precheck"];
+const QUERY_ALLOWED_OPTIONS: &[&str] = &["disk_quota", "thread", "disable_precheck"];
 
 /// What the constant an option's literal folds to is, in the terms Go's
 /// `optAsString` / `optAsInt64` test.
@@ -145,7 +145,7 @@ fn is_supported_cloud_storage_uri(uri: &str) -> bool {
     let bucket = rest.split(['/', '?']).next().unwrap_or_default();
     matches!(
         scheme.to_ascii_lowercase().as_str(),
-        "s3" | "ks3" | "oss" | "gcs" | "gs" | "azure" | "azblob"
+        "s3" | "ks3" | "oss" | "tos" | "gcs" | "gs" | "azure" | "azblob"
     ) && !bucket.is_empty()
 }
 

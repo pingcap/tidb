@@ -71,6 +71,10 @@ use super::{error, Result};
 /// Go `getTableKeyColumns`: the cluster-index key columns and their types.
 pub fn get_table_key_columns(tbl: &TableInfo) -> Result<(Vec<ColumnInfo>, Vec<FieldType>)> {
     if tbl.pk_is_handle {
+        // An integer clustered primary key is encoded directly in the record
+        // key. It normally has no independent primary IndexInfo, so TTL's
+        // existing PK scan path splits and paginates the table by this handle
+        // column.
         for index in 0..tbl.columns.len() {
             let Some(col) = tbl.columns.get(index) else {
                 continue;
@@ -547,53 +551,19 @@ impl PhysicalTable {
             return Ok(vec![new_full_range()]);
         }
 
-        let mut scan_ranges = Vec::with_capacity(key_ranges.len());
-        let mut cur_scan_start = null_datum();
-        for (i, key_range) in key_ranges.iter().enumerate() {
-            let mut cur_scan_end = null_datum();
-            if i != key_ranges.len() - 1 {
-                if is_int {
-                    cur_scan_end = get_next_int_datum_from_common_handle(
-                        &key_range.end_key,
-                        &record_prefix,
-                        unsigned,
-                    );
-                } else {
-                    cur_scan_end = get_next_bytes_handle_datum(&key_range.end_key, &record_prefix);
-                    if let Some(decode) = decode {
-                        cur_scan_end = decode(cur_scan_end.go_bytes());
-                    }
-
-                    // "" is the smallest value for string/[]byte, skip to add
-                    // it to ranges.
-                    if cur_scan_end.go_bytes().is_empty() {
-                        continue;
-                    }
-                }
+        scan_ranges_from_raw_key_ranges(&key_ranges, |end_key| {
+            if is_int {
+                return Ok((get_next_int_datum_from_common_handle(end_key, &record_prefix, unsigned), false));
             }
-
-            if !matches!(cur_scan_start, Datum::Null) && !matches!(cur_scan_end, Datum::Null) {
-                // Sometimes curScanStart >= curScanEnd because the edge datum
-                // is an approximate value. At this time, we should skip this
-                // range to ensure the incremental of ranges.
-                let cmp = cur_scan_start
-                    .compare(&cur_scan_end, Collation::Binary)
-                    .map_err(|err| error(err.to_string()))?;
-                if cmp != Ordering::Less {
-                    continue;
-                }
+            let mut d = get_next_bytes_handle_datum(end_key, &record_prefix);
+            if let Some(decode) = decode {
+                d = decode(d.go_bytes());
             }
-
-            scan_ranges.push(new_datum_range(
-                cur_scan_start.clone(),
-                cur_scan_end.clone(),
-            ));
-            if matches!(cur_scan_end, Datum::Null) {
-                break;
-            }
-            cur_scan_start = cur_scan_end;
-        }
-        Ok(scan_ranges)
+            // "" is the smallest value for string/[]byte, skip to add it to
+            // ranges.
+            let skip = d.go_bytes().is_empty();
+            Ok((d, skip))
+        })
     }
 
     /// Go `(*PhysicalTable).splitRawKeyRanges`.
@@ -654,6 +624,474 @@ impl PhysicalTable {
         }
         Ok(ranges)
     }
+}
+
+/// Go `TTLIndexScanPlan` (c5c97d97a64): the SQL result and pagination order
+/// of a TTL index scan.
+#[derive(Debug, Clone)]
+pub struct TtlIndexScanPlan {
+    /// Go `Index`.
+    pub index: GoShared<IndexInfo>,
+    /// Go `ScanColumns`.
+    pub scan_columns: Vec<ColumnInfo>,
+    /// Go `ScanColumnTypes`.
+    pub scan_column_types: Vec<FieldType>,
+    /// Go `OrderColumns`.
+    pub order_columns: Vec<ColumnInfo>,
+    /// Go `KeyColumnOffsets`.
+    pub key_column_offsets: Vec<usize>,
+}
+
+impl TtlIndexScanPlan {
+    /// Go `OrderKey`: the pagination values of a scan result row.
+    #[must_use]
+    pub fn order_key<'a>(&self, row: &'a [Datum]) -> &'a [Datum] {
+        &row[..self.order_columns.len()]
+    }
+
+    /// Go `TableKey`: the table key of a scan result row.
+    #[must_use]
+    pub fn table_key(&self, row: &[Datum]) -> Vec<Datum> {
+        self.key_column_offsets.iter().map(|&offset| row[offset].clone()).collect()
+    }
+
+    /// Go `containsFullTableKey`.
+    fn contains_full_table_key(&self) -> bool {
+        let index_columns = self.index.read().columns.len();
+        self.key_column_offsets.iter().all(|&offset| offset < index_columns)
+    }
+}
+
+/// Go `ttlIndexScanPlanLess`.
+fn ttl_index_scan_plan_less(lhs: &TtlIndexScanPlan, rhs: &TtlIndexScanPlan) -> bool {
+    let priority = |plan: &TtlIndexScanPlan| {
+        if plan.index.read().columns.len() == 1 {
+            0
+        } else if plan.contains_full_table_key() {
+            1
+        } else {
+            2
+        }
+    };
+    let (lhs_priority, rhs_priority) = (priority(lhs), priority(rhs));
+    if lhs_priority != rhs_priority {
+        return lhs_priority < rhs_priority;
+    }
+    if lhs.order_columns.len() != rhs.order_columns.len() {
+        return lhs.order_columns.len() < rhs.order_columns.len();
+    }
+    lhs.scan_columns.len() < rhs.scan_columns.len()
+}
+
+/// `types.UnspecifiedLength`.
+const UNSPECIFIED_LENGTH: i64 = -1;
+
+impl PhysicalTable {
+    /// Go `FindTTLIndex`: an index that can scan in its physical index order,
+    /// or `None`.
+    #[must_use]
+    pub fn find_ttl_index(&self) -> Option<GoShared<IndexInfo>> {
+        self.time_column.as_ref()?;
+        let indices = self.table_info.read().indices.handles();
+        let mut best: Option<TtlIndexScanPlan> = None;
+        for idx in indices.into_iter().flatten() {
+            if let Ok(plan) = self.build_ttl_index_scan_plan(&idx) {
+                if best.as_ref().is_none_or(|best| ttl_index_scan_plan_less(&plan, best)) {
+                    best = Some(plan);
+                }
+            }
+        }
+        best.map(|plan| plan.index)
+    }
+
+    /// Go `BuildTTLIndexScanPlan`: validates an index and derives its scan
+    /// and pagination columns. The generated ORDER BY must be fully
+    /// satisfied by the index order, so every page is a strict cursor in the
+    /// physical index scan.
+    pub fn build_ttl_index_scan_plan(&self, idx: &GoShared<IndexInfo>) -> Result<TtlIndexScanPlan> {
+        let Some(time_column) = self.time_column.as_ref() else {
+            return Err(error("TTL time column and index are required"));
+        };
+        let table = self.table_info.read();
+        let index = idx.read();
+        if index.primary && table.has_clustered_index() {
+            // A clustered primary key is the table path itself, not a separate
+            // index keyspace; it stays on the PK scan path.
+            return Err(error(format!("clustered primary index {} uses the table scan path", index.name.original())));
+        }
+        if index.state != SchemaState::PUBLIC
+            || index.invisible
+            || index.global
+            || index.mv_index
+            || index.is_columnar_index()
+            || !index.condition_expr_string.is_empty()
+            || index.columns.is_empty()
+        {
+            return Err(error(format!("index {} is not a supported TTL scan index", index.name.original())));
+        }
+        let index_cols = index.columns.handles().into_iter().flatten().collect::<Vec<_>>();
+        if index_cols[0].read().name.lowercase() != time_column.name.lowercase() {
+            return Err(error(format!("TTL column {} is not the first index column", time_column.name.original())));
+        }
+
+        let table_columns = table.columns.handles();
+        let mut index_columns = Vec::with_capacity(index_cols.len());
+        for idx_col in &index_cols {
+            let idx_col = idx_col.read();
+            let column = usize::try_from(idx_col.offset).ok().and_then(|offset| table_columns.get(offset).cloned());
+            let (Some(Some(column)), UNSPECIFIED_LENGTH) = (column, idx_col.length) else {
+                // Prefix indexes are ordered by the stored prefix, while TTL
+                // cursor predicates compare full column values.
+                return Err(error(format!(
+                    "index column {} cannot be used as a full TTL pagination column",
+                    idx_col.name.original()
+                )));
+            };
+            let column = column.read().clone();
+            if column.hidden {
+                // Hidden columns cannot be referenced by the generated SQL.
+                return Err(error(format!("index column {} is not a visible table column", idx_col.name.original())));
+            }
+            index_columns.push(column);
+        }
+        if index.unique {
+            for column in &index_columns[1..] {
+                if !tidb_mysql::has_not_null_flag(column.field_type.flags() as usize) {
+                    // NULLs in the non-TTL columns make the index non-unique for
+                    // pagination; the expiry predicate excludes NULL TTL values.
+                    return Err(error(format!(
+                        "unique index {} has nullable non-TTL column {}",
+                        index.name.original(),
+                        column.name.original()
+                    )));
+                }
+            }
+        }
+
+        let mut key_column_offsets: Vec<Option<usize>> = vec![None; self.key_columns.len()];
+        let mut key_columns_in_index = 0;
+        for (i, key_column) in self.key_columns.iter().enumerate() {
+            if let Some(j) = index_columns.iter().position(|column| column.id == key_column.id) {
+                key_column_offsets[i] = Some(j);
+                key_columns_in_index += 1;
+            }
+        }
+        let contains_full_key = key_columns_in_index == self.key_columns.len();
+        let contains_partial_key = key_columns_in_index > 0 && !contains_full_key;
+
+        let mut order_columns = index_columns.clone();
+        if !index.unique && !contains_full_key {
+            if contains_partial_key || !self.can_use_handle_in_ttl_index_order() {
+                // A non-unique index orders by its columns plus an implicit
+                // table-key suffix, which the cursor can follow only by
+                // appending the full table key.
+                return Err(error(format!(
+                    "index {} cannot seek by its physical table-key suffix",
+                    index.name.original()
+                )));
+            }
+            order_columns.extend(self.key_columns.iter().cloned());
+        }
+        for column in &order_columns {
+            match column.field_type.code().mysql_type() {
+                tidb_mysql::TypeSet => {
+                    return Err(error(format!(
+                        "index {} requires unsupported SET pagination column {}",
+                        index.name.original(),
+                        column.name.original()
+                    )));
+                }
+                tidb_mysql::TypeFloat | tidb_mysql::TypeDouble => {
+                    return Err(error(format!(
+                        "index {} requires unsupported floating-point pagination column {}",
+                        index.name.original(),
+                        column.name.original()
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        // Keep both the declared index key and the pagination key as prefixes
+        // of every result row; append only the missing table-key columns.
+        let mut scan_columns = index_columns;
+        let key_column_offsets = key_column_offsets
+            .into_iter()
+            .enumerate()
+            .map(|(i, offset)| {
+                offset.unwrap_or_else(|| {
+                    scan_columns.push(self.key_columns[i].clone());
+                    scan_columns.len() - 1
+                })
+            })
+            .collect();
+        let scan_column_types = scan_columns.iter().map(|column| column.field_type.clone()).collect();
+        Ok(TtlIndexScanPlan {
+            index: idx.clone(),
+            scan_columns,
+            scan_column_types,
+            order_columns,
+            key_column_offsets,
+        })
+    }
+
+    /// Go `canUseHandleInTTLIndexOrder`.
+    fn can_use_handle_in_ttl_index_order(&self) -> bool {
+        let table = self.table_info.read();
+        if table.pk_is_handle {
+            // Unsigned integer primary keys order differently in SQL than the
+            // signed hidden handle suffix.
+            return self.key_columns.len() == 1
+                && !tidb_mysql::has_unsigned_flag(self.key_columns[0].field_type.flags() as usize);
+        }
+        if !table.is_common_handle {
+            // The hidden _tidb_rowid suffix is an internal signed integer.
+            return true;
+        }
+        drop(table);
+        if self.common_handle_has_prefix_column() {
+            return false;
+        }
+        if self.table_info.read().common_handle_version != 0 || !tidb_datatype::new_collation_enabled() {
+            return true;
+        }
+        // v0 common handles with new collations store non-binary string
+        // handles as sort keys, whose order SQL cannot match.
+        !self.key_columns.iter().any(|column| {
+            column.field_type.eval_type() == tidb_datatype::EvalType::String
+                && !tidb_mysql::has_binary_flag(column.field_type.flags() as usize)
+        })
+    }
+
+    /// Go `commonHandleHasPrefixColumn`.
+    fn common_handle_has_prefix_column(&self) -> bool {
+        let table = self.table_info.read();
+        if !table.is_common_handle {
+            return false;
+        }
+        let Some(primary) = find_primary_index(&table) else {
+            return true;
+        };
+        let columns = table.columns.handles();
+        let primary = primary.read();
+        for idx_col in primary.columns.handles().into_iter().flatten() {
+            let idx_col = idx_col.read();
+            if idx_col.length == UNSPECIFIED_LENGTH {
+                continue;
+            }
+            let Some(Some(column)) = usize::try_from(idx_col.offset).ok().and_then(|offset| columns.get(offset).cloned())
+            else {
+                return true;
+            };
+            let flen = column.read().field_type.flen();
+            if flen == UNSPECIFIED_LENGTH || idx_col.length < flen {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Go `SplitIndexScanRanges`: index-scan ranges split by the selected
+    /// index's region distribution, each a `[start, end)` interval over the
+    /// TTL column. Go type-asserts the store to a `tikv.Storage`; `None` is
+    /// that failed assertion.
+    pub fn split_index_scan_ranges<Tz: chrono::TimeZone + 'static>(
+        &self,
+        store: Option<&dyn RegionCache>,
+        idx: &IndexInfo,
+        expire_time: DateTime<Utc>,
+        loc: &Tz,
+        split_cnt: i64,
+    ) -> Result<Vec<ScanRange>> {
+        let Some(time_column) = self.time_column.as_ref() else {
+            return Ok(vec![new_full_range()]);
+        };
+        if split_cnt <= 1 {
+            return Ok(vec![new_full_range()]);
+        }
+        let Some(store) = store else {
+            return Ok(vec![new_full_range()]);
+        };
+
+        let encode = |datum: Datum| -> Result<Vec<u8>> {
+            tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
+                .encode_key_in_timezone(loc, &[datum])
+                .map_err(|err| error(err.to_string()))
+        };
+        let index_prefix = table_key::encode_index_seek_key(self.id, idx.id, &[]);
+        let start_key = table_key::encode_index_seek_key(self.id, idx.id, &encode(Datum::MinNotNull)?);
+        let ft = &time_column.field_type;
+        let expire = expire_time.with_timezone(loc).naive_local();
+        let expire_datum = time_datum(expire, ft.code(), ft.decimal())?;
+        let end_key = table_key::encode_index_seek_key(self.id, idx.id, &encode(expire_datum)?);
+        if end_key <= start_key {
+            return Ok(vec![new_full_range()]);
+        }
+        let key_ranges = self.split_raw_key_ranges(store, &start_key, &end_key, split_cnt)?;
+        if key_ranges.len() <= 1 {
+            return Ok(vec![new_full_range()]);
+        }
+        let scan_ranges = scan_ranges_from_raw_key_ranges(&key_ranges, |end_key| {
+            time_datum_at_or_before_index_boundary(end_key, &index_prefix, ft, loc)
+        })?;
+        if scan_ranges.is_empty() {
+            return Ok(vec![new_full_range()]);
+        }
+        Ok(scan_ranges)
+    }
+}
+
+/// `types.NewTime(types.FromGoTime(t), tp, fsp)` as a datum.
+fn time_datum(value: chrono::NaiveDateTime, code: tidb_datatype::FieldTypeCode, fsp: i64) -> Result<Datum> {
+    use chrono::{Datelike, Timelike};
+    let kind = match code {
+        tidb_datatype::FieldTypeCode::Date => tidb_datatype::TimeType::Date,
+        tidb_datatype::FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
+        _ => tidb_datatype::TimeType::DateTime,
+    };
+    let core = tidb_datatype::CoreTime::from_date(
+        u16::try_from(value.year()).map_err(|err| error(err.to_string()))?,
+        value.month() as u8,
+        value.day() as u8,
+        value.hour() as u8,
+        value.minute() as u8,
+        value.second() as u8,
+        value.nanosecond() / 1000,
+    );
+    let time = tidb_datatype::Time::new(core, kind, fsp).map_err(|err| error(err.to_string()))?;
+    Ok(Datum::Time(time))
+}
+
+/// Go `timeDatumAtOrBeforeIndexBoundary`: maps an arbitrary Region boundary
+/// to the greatest temporal value at the column's FSP whose complete
+/// encoding is no greater than the boundary. `skip` is true when no
+/// non-zero valid value exists at or before it (a zero temporal value is not
+/// a safe SQL bound), so the range merges into the following one.
+fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
+    boundary: &[u8],
+    index_prefix: &[u8],
+    ft: &FieldType,
+    loc: &Tz,
+) -> Result<(Datum, bool)> {
+    use tidb_datatype::FieldTypeCode;
+    let code = ft.code();
+    let mut fsp = ft.decimal();
+    if fsp == UNSPECIFIED_LENGTH {
+        fsp = 0;
+    }
+    if !(0..=6).contains(&fsp) {
+        return Err(error(format!("invalid temporal FSP: {fsp}")));
+    }
+    if !matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp) {
+        return Err(error(format!("unsupported temporal type: {}", code.mysql_type())));
+    }
+    let utc = |y, mo, d, h, mi, s, micros: i64| {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).single().expect("a valid calendar instant").timestamp_micros() + micros
+    };
+    let mut step_micros: i64 = 1;
+    for _ in fsp..6 {
+        step_micros *= 10;
+    }
+    let mut min_micros = Utc.with_ymd_and_hms(0, 1, 1, 0, 0, 0).single().expect("year zero").timestamp_micros();
+    let mut max_micros = utc(9999, 12, 31, 23, 59, 59, 1_000_000 - step_micros);
+    if code == FieldTypeCode::Date {
+        step_micros = 24 * 3600 * 1_000_000;
+        max_micros = utc(9999, 12, 31, 0, 0, 0, 0);
+    } else if code == FieldTypeCode::Timestamp {
+        min_micros = utc(1970, 1, 1, 0, 0, 1, 0);
+        max_micros = utc(2038, 1, 19, 3, 14, 7, 1_000_000 - step_micros);
+    }
+    let make_datum = |micros: i64| -> Result<Datum> {
+        let value = DateTime::from_timestamp_micros(micros).expect("an in-range instant").naive_utc();
+        time_datum(value, code, fsp)
+    };
+    let encode_datum = |datum: Datum| -> Result<Vec<u8>> {
+        // Candidates are built in UTC; TIMESTAMPs are encoded in UTC too, so
+        // the search follows the physical index order independently of DST.
+        let encoder = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled());
+        let encoded = if code == FieldTypeCode::Timestamp {
+            encoder.encode_key_in_timezone(&Utc, &[datum])
+        } else {
+            encoder.encode_key_in_timezone(loc, &[datum])
+        }
+        .map_err(|err| error(err.to_string()))?;
+        let mut key = index_prefix.to_vec();
+        key.extend_from_slice(&encoded);
+        Ok(key)
+    };
+
+    let kind = match code {
+        FieldTypeCode::Date => tidb_datatype::TimeType::Date,
+        FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
+        _ => tidb_datatype::TimeType::DateTime,
+    };
+    let zero = tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, fsp).map_err(|err| error(err.to_string()))?;
+    if boundary <= encode_datum(Datum::Time(zero))?.as_slice() {
+        return Ok((null_datum(), true));
+    }
+
+    // Binary-search every valid value at the column's FSP.
+    let (mut low, mut high) = (0_i64, (max_micros - min_micros) / step_micros);
+    let mut best = -1_i64;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let key = encode_datum(make_datum(min_micros + mid * step_micros)?)?;
+        if key.as_slice() <= boundary {
+            best = mid;
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if best < 0 {
+        return Ok((null_datum(), true));
+    }
+    let mut result = make_datum(min_micros + best * step_micros)?;
+    if code == FieldTypeCode::Timestamp {
+        if let Datum::Time(time) = &mut result {
+            time.convert_time_zone(&Utc, loc).map_err(|err| error(err.to_string()))?;
+        }
+    }
+    Ok((result, false))
+}
+
+/// Go `scanRangesFromRawKeyRanges`: `[start, end)` scan ranges over the
+/// decoded region boundaries; a boundary `decode_end` marks as skipped merges
+/// into the next range, and non-incremental boundaries are dropped.
+fn scan_ranges_from_raw_key_ranges(
+    key_ranges: &[KeyRange],
+    mut decode_end: impl FnMut(&[u8]) -> Result<(Datum, bool)>,
+) -> Result<Vec<ScanRange>> {
+    let mut scan_ranges = Vec::with_capacity(key_ranges.len());
+    let mut cur_scan_start = null_datum();
+    for (i, key_range) in key_ranges.iter().enumerate() {
+        let mut cur_scan_end = null_datum();
+        if i != key_ranges.len() - 1 {
+            let (end, skip) = decode_end(&key_range.end_key)?;
+            if skip {
+                continue;
+            }
+            cur_scan_end = end;
+        }
+
+        if !matches!(cur_scan_start, Datum::Null) && !matches!(cur_scan_end, Datum::Null) {
+            // Region boundaries can map to approximate datum boundaries. Skip
+            // non-incremental ranges rather than producing empty scan tasks.
+            let cmp = cur_scan_start
+                .compare(&cur_scan_end, Collation::Binary)
+                .map_err(|err| error(err.to_string()))?;
+            if cmp != Ordering::Less {
+                continue;
+            }
+        }
+
+        scan_ranges.push(new_datum_range(cur_scan_start.clone(), cur_scan_end.clone()));
+        if matches!(cur_scan_end, Datum::Null) {
+            break;
+        }
+        cur_scan_start = cur_scan_end;
+    }
+    Ok(scan_ranges)
 }
 
 // -------------------------------------------------------------------------

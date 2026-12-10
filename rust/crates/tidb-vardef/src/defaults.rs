@@ -87,6 +87,8 @@ pub const DEF_OPT_WRITE_ROW_ID: bool = false;
 pub const DEF_OPT_ENABLE_CORRELATION_ADJUSTMENT: bool = true;
 /// Go `DefOptLimitPushDownThreshold` (= `5000`).
 pub const DEF_OPT_LIMIT_PUSH_DOWN_THRESHOLD: i64 = 5000;
+/// Go `DefOptEnableSkipScan`.
+pub const DEF_OPT_ENABLE_SKIP_SCAN: bool = false;
 /// Go `DefOptCorrelationThreshold` (= `0.9`).
 pub const DEF_OPT_CORRELATION_THRESHOLD: f64 = 0.9;
 /// Go `DefOptCorrelationExpFactor` (= `1`).
@@ -387,8 +389,8 @@ pub const DEF_TIDB_ALLOW_AUTO_RAND_EXPLICIT_INSERT: bool = false;
 /// Go `DefTiDBEnableClusteredIndex` (= `ClusteredIndexDefModeOn`).
 /// Resolved from Go ClusteredIndexDefModeOn = 1.
 pub const DEF_TIDB_ENABLE_CLUSTERED_INDEX: i64 = 1;
-/// Go `DefTiDBRedactLog` (= `Off`).
-pub const DEF_TIDB_REDACT_LOG: &str = "OFF";
+/// Go `DefTiDBRedactLog` (= `On`, 47dc1214658).
+pub const DEF_TIDB_REDACT_LOG: &str = "ON";
 /// Go `DefTiDBRestrictedReadOnly` (= `false`).
 pub const DEF_TIDB_RESTRICTED_READ_ONLY: bool = false;
 /// Go `DefTiDBSuperReadOnly` (= `false`).
@@ -457,6 +459,17 @@ pub const DEF_TIDB_STMT_SUMMARY_INTERNAL_QUERY: bool = false;
 pub const DEF_TIDB_STMT_SUMMARY_REFRESH_INTERVAL: i64 = 1800;
 /// Go `DefTiDBStmtSummaryHistorySize` (= `24`).
 pub const DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE: i64 = 24;
+/// Go master `DefTiDBTTLEnableIndexScan`.
+pub const DEF_TIDB_TTL_ENABLE_INDEX_SCAN: bool = true;
+/// Go master `DefTiDBEnableSharedLockUpgrade`.
+pub const DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE: bool = false;
+/// Go master `DefTiDBEnableTiKVShortCircuitExpression`.
+pub const DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: bool = false;
+/// Go `DefTiDBStorageClassTransitionHistorySize`.
+pub const DEF_TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: i64 = 1000;
+/// Go master `DefTiDBStorageClassIntervalRecalcPeriod` (`24 * time.Hour`),
+/// in nanoseconds.
+pub const DEF_TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: i64 = 24 * 60 * 60 * 1_000_000_000;
 /// Go `DefTiDBStmtSummaryMaxStmtCount` (= `3000`).
 pub const DEF_TIDB_STMT_SUMMARY_MAX_STMT_COUNT: i64 = 3000;
 /// Go `DefTiDBStmtSummaryMaxSQLLength` (= `32768`).
@@ -541,6 +554,16 @@ pub const DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: bool = true;
 pub const DEF_TIDB_ANALYZE_COLUMN_OPTIONS: &str = "ALL";
 /// Go `DefTiDBAnalyzeDefaultNumBuckets` (= `256`).
 pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS: i64 = 256;
+/// Go `DefTiDBAnalyzeSampledNDVThreshold`.
+pub const DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD: i64 = 0;
+/// Go `DefTiDBEnableTxnFile`.
+pub const DEF_TIDB_ENABLE_TXN_FILE: bool = false;
+/// Go `DefTiDBTxnFileMinMutationSize`: 0, so the threshold defaults to
+/// `tikv-client.txn-file-min-mutation-size`.
+pub const DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE: u64 = 0;
+/// Go `MinTiDBTxnFileMinMutationSize`: the minimum valid nonzero value of
+/// `tidb_txn_file_min_mutation_size` (1 MiB).
+pub const MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE: u64 = 1 << 20;
 /// Go `DefTiDBAnalyzeDefaultNumTopN` (= `100`).
 pub const DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N: i64 = 100;
 /// Go `DefTiDBMemOOMAction` (= `"CANCEL"`).

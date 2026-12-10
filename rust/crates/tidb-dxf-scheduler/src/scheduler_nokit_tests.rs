@@ -119,6 +119,7 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(server_nodes.clone()));
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas.clone()));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
+    task_mgr.expect::<tidb_dxf_storage::Result<Vec<tidb_dxf::SubtaskBase>>>("GetActiveSubtasks", Ok(Vec::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>("SwitchTaskStepInBatch", Ok(()));
     tidb_kv::set_txn_total_size_limit(1);
     sch.switch2_next_step().unwrap();
@@ -129,6 +130,7 @@ fn test_scheduler_on_next_stage() {
     sch_ext.expect::<Result<Vec<String>, Error>>("GetEligibleInstances", Ok(server_nodes.clone()));
     sch_ext.expect::<Result<Vec<Vec<u8>>, Error>>("OnNextSubtasksBatch", Ok(subtask_metas.clone()));
     task_mgr.expect_get_used_slots_on_nodes(Ok(HashMap::new()));
+    task_mgr.expect::<tidb_dxf_storage::Result<Vec<tidb_dxf::SubtaskBase>>>("GetActiveSubtasks", Ok(Vec::new()));
     task_mgr.expect::<tidb_dxf_storage::Result<()>>(
         "SwitchTaskStepInBatch",
         Err(StorageError::annotate(StorageError::UnstableSubtasks, "expected 2, got 100")),
@@ -319,6 +321,7 @@ fn test_scheduler_not_allocate_slots() {
     set_extension(&sch, &sch_ext);
     sch_ext.expect::<Result<(), Error>>("OnDone", Ok(()));
     task_mgr.expect("GetTaskBaseByID", base_answer(&task));
+    task_mgr.expect::<tidb_dxf_storage::Result<()>>("CancelPausedSubtasks", Ok(()));
     task_mgr.expect::<tidb_dxf_storage::Result<HashMap<SubtaskState, i64>>>(
         "GetSubtaskCntGroupByStates",
         Ok(cnts(&[(SUBTASK_STATE_PENDING, 0), (SUBTASK_STATE_RUNNING, 0)])),
@@ -431,6 +434,19 @@ fn test_scheduler_maintain_task_fields() {
     assert!(scheduler.on_resuming().unwrap_err().to_string().contains("resume err"));
     assert!(same(&scheduler.get_task_clone(), &task));
     task_mgr.assert_satisfied();
+    // finish resuming once paused subtasks are 0 even if running subtasks remain
+    task_mgr.expect::<tidb_dxf_storage::Result<HashMap<SubtaskState, i64>>>(
+        "GetSubtaskCntGroupByStates",
+        Ok(cnts(&[(SUBTASK_STATE_RUNNING, 1)])),
+    );
+    task_mgr.expect("ResumedTask", ok());
+    scheduler.on_resuming().unwrap();
+    let mut tmp_task = task.clone();
+    tmp_task.base.state = TASK_STATE_RUNNING;
+    assert!(same(&scheduler.get_task_clone(), &tmp_task));
+    task_mgr.assert_satisfied();
+
+    scheduler.store_task(task.clone());
     // resume task successfully
     task_mgr.expect("GetSubtaskCntGroupByStates", no_cnts());
     task_mgr.expect("ResumedTask", ok());
@@ -442,6 +458,21 @@ fn test_scheduler_maintain_task_fields() {
 
     // test onReverting
     scheduler.store_task(task.clone());
+    // paused subtasks must be drained before checking current step or calling OnDone/RevertedTask
+    task_mgr.expect("CancelPausedSubtasks", fail("cancel paused err"));
+    assert!(scheduler.on_reverting().unwrap_err().to_string().contains("cancel paused err"));
+    assert!(same(&scheduler.get_task_clone(), &task));
+    task_mgr.assert_satisfied();
+
+    task_mgr.expect("CancelPausedSubtasks", ok());
+    task_mgr.expect("GetSubtaskCntGroupByStates", no_cnts());
+    sch_ext.expect::<Result<(), Error>>("OnDone", Err(err("on done err")));
+    assert!(scheduler.on_reverting().unwrap_err().to_string().contains("on done err"));
+    assert!(same(&scheduler.get_task_clone(), &task));
+    task_mgr.assert_satisfied();
+    sch_ext.assert_satisfied();
+
+    task_mgr.expect("CancelPausedSubtasks", ok());
     task_mgr.expect("GetSubtaskCntGroupByStates", no_cnts());
     sch_ext.expect::<Result<(), Error>>("OnDone", Ok(()));
     task_mgr.expect("RevertedTask", fail("reverted err"));
@@ -449,6 +480,7 @@ fn test_scheduler_maintain_task_fields() {
     assert!(same(&scheduler.get_task_clone(), &task));
     task_mgr.assert_satisfied();
     // revert task successfully
+    task_mgr.expect("CancelPausedSubtasks", ok());
     task_mgr.expect("GetSubtaskCntGroupByStates", no_cnts());
     sch_ext.expect::<Result<(), Error>>("OnDone", Ok(()));
     task_mgr.expect("RevertedTask", ok());

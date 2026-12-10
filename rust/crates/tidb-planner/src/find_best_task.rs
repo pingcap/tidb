@@ -232,38 +232,56 @@ pub fn max_prefix_len(candidates: &[Vec<Column>], keys: &[Column]) -> usize {
         .unwrap_or(0)
 }
 
-/// `isSortPropCompatibleWithJoinKeys`, with no constant columns.
-///
-/// The `constantCols` set comes from the join's functional dependencies, which
-/// this tier does not derive; leaving it empty makes the check STRICTER than
-/// Go's, so a property Go would accept may be refused here. NAMED RESIDUE.
+/// Go `isSortPropCompatibleWithJoinKeys`: leading join keys fixed to a
+/// single value (`constant_cols`) can be skipped when matching the required
+/// order.
 #[must_use]
-pub fn sort_prop_compatible_with_join_keys(sort_items: &[SortItem], join_keys: &[Column]) -> bool {
-    // With no constant column to skip over, Go's walk advances one key per
-    // sort item and fails on the first mismatch -- which is exactly "the sort
-    // items are a prefix of the join keys".
-    sort_items.len() <= join_keys.len()
-        && sort_items
-            .iter()
-            .zip(join_keys)
-            .all(|(item, key)| item.col.unique_id == key.unique_id)
+pub fn sort_prop_compatible_with_join_keys(
+    sort_items: &[SortItem],
+    join_keys: &[Column],
+    constant_cols: &tidb_intset::FastIntSet,
+) -> bool {
+    let mut key_pos = 0;
+    for item in sort_items {
+        let mut matched = false;
+        while key_pos < join_keys.len() {
+            if item.col.unique_id == join_keys[key_pos].unique_id {
+                key_pos += 1;
+                matched = true;
+                break;
+            }
+            if constant_cols.has(join_keys[key_pos].unique_id) {
+                key_pos += 1;
+                continue;
+            }
+            return false;
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 /// The child properties `PhysicalMergeJoin.tryToGetChildReqProp` builds, or
 /// `None` when the merge join cannot satisfy `prop` at all.
+/// `get_constant_cols` returns the join's constant columns; it is only
+/// called when `prop` has sort items.
 fn merge_join_child_props(
     join_type: LogicalJoinType,
     left_keys: &[Column],
     right_keys: &[Column],
     prop: &PhysicalProperty,
+    get_constant_cols: &dyn Fn() -> tidb_intset::FastIntSet,
 ) -> Option<[PhysicalProperty; 2]> {
     let (all, desc) = prop.all_same_order();
     if !prop.is_sort_item_empty() {
         if !all {
             return None;
         }
-        let match_left = sort_prop_compatible_with_join_keys(&prop.sort_items, left_keys);
-        let match_right = sort_prop_compatible_with_join_keys(&prop.sort_items, right_keys);
+        let constant_cols = get_constant_cols();
+        let match_left = sort_prop_compatible_with_join_keys(&prop.sort_items, left_keys, &constant_cols);
+        let match_right = sort_prop_compatible_with_join_keys(&prop.sort_items, right_keys, &constant_cols);
         if !match_left && !match_right {
             return None;
         }
@@ -423,6 +441,7 @@ pub fn exhaust_join(
     skip_hash_join: bool,
     forced_hash: bool,
     index_join_scan_ratio_pruned: [bool; 2],
+    get_constant_cols: &dyn Fn() -> tidb_intset::FastIntSet,
 ) -> Vec<EnumeratedJoin> {
     // Go `exhaustPhysicalPlans4LogicalJoin`: `if !p.IsNAAJ() && prop.IndexJoinProp
     // == nil { ...generate merge join and index join... }` -- merge join and
@@ -455,7 +474,7 @@ pub fn exhaust_join(
     // keys) return before its enforced candidate is considered.
     let mut out = Vec::new();
     if !join.keys_contain_enum_or_set && !join.has_null_eq {
-        let mut natural = merge_join_candidates(join, prop);
+        let mut natural = merge_join_candidates(join, prop, get_constant_cols);
         if join.no_merge && !join.force_merge {
             // Go builds the natural merge joins, then `NO_MERGE_JOIN` returns
             // none of them (and no enforced one).
@@ -615,6 +634,7 @@ fn enforced_merge_join_candidates(
         advisory_sort_items: Vec::new(),
         index_join_prop: None,
         partial_order_info: None,
+        skip_scan_info: None,
     };
     vec![EnumeratedJoin {
         strategy: JoinStrategy::Merge {
@@ -630,7 +650,11 @@ fn enforced_merge_join_candidates(
 /// `physicalop.GetMergeJoin` without the enforced branch, which
 /// `getEnforcedMergeJoin` reaches only under a `MERGE_JOIN` hint or with hash
 /// join disabled.
-fn merge_join_candidates(join: &LogicalJoin, prop: &PhysicalProperty) -> Vec<EnumeratedJoin> {
+fn merge_join_candidates(
+    join: &LogicalJoin,
+    prop: &PhysicalProperty,
+    get_constant_cols: &dyn Fn() -> tidb_intset::FastIntSet,
+) -> Vec<EnumeratedJoin> {
     // `GetMergeJoin`'s two up-front refusals, in Go's order: ENUM/SET keys
     // (`physical_merge_join.go:57-66`), then null-eq keys (`:70`).
     if join.keys_contain_enum_or_set || join.has_null_eq {
@@ -662,7 +686,8 @@ fn merge_join_candidates(join: &LogicalJoin, prop: &PhysicalProperty) -> Vec<Enu
         let (_, desc) = prop.all_same_order();
         // Go `GetMergeJoin` `Init`s the join (spending its plan id) BEFORE
         // `tryToGetChildReqProp`, which may then refuse it.
-        let child_props = merge_join_child_props(join.join_type, &left_keys, &right_keys, prop);
+        let child_props =
+            merge_join_child_props(join.join_type, &left_keys, &right_keys, prop, get_constant_cols);
         let discarded = child_props.is_none();
         out.push(EnumeratedJoin {
             strategy: JoinStrategy::Merge {
@@ -728,6 +753,7 @@ fn index_join_candidates(
             advisory_sort_items: Vec::new(),
             index_join_prop: None,
             partial_order_info: prop.partial_order_info.clone(),
+            skip_scan_info: None,
         };
         child_props[1 - outer_idx] = PhysicalProperty {
             cte_producer_status: prop.cte_producer_status,
@@ -792,6 +818,7 @@ fn hash_join_candidates(
         advisory_sort_items: Vec::new(),
         index_join_prop: None,
         partial_order_info: None,
+        skip_scan_info: None,
     };
     let mut candidates = Vec::new();
     // Go `getHashJoins`: with hash join v2 a semi or anti-semi join also
@@ -906,6 +933,7 @@ pub mod index_join_path;
 pub mod index_merge_intersection;
 pub mod index_merge_union;
 mod mpp_join;
+pub(crate) mod skip_scan;
 
 #[cfg(test)]
 mod tests {
@@ -930,7 +958,7 @@ mod tests {
             key_collation_conflicts: Vec::new(),
         };
         let prop = PhysicalProperty::default();
-        let candidates = merge_join_candidates(&join, &prop);
+        let candidates = merge_join_candidates(&join, &prop, &tidb_intset::FastIntSet::default);
         assert_eq!(candidates.len(), 1);
         for (child, key) in candidates[0].child_props.iter().zip([1, 2]) {
             assert_eq!(child.sort_items, vec![SortItem::from_unique_id(key, false)]);
@@ -938,7 +966,7 @@ mod tests {
         }
         join.right_properties.clear();
         assert!(
-            merge_join_candidates(&join, &prop).is_empty(),
+            merge_join_candidates(&join, &prop, &tidb_intset::FastIntSet::default).is_empty(),
             "an unordered parent does not authorize enforced child sorts"
         );
     }
@@ -965,7 +993,7 @@ mod tests {
             no_cop_push_down: true,
             ..PhysicalProperty::default()
         };
-        let candidates = exhaust_join(&join, &prop, true, (false, false), false, false, [false; 2]);
+        let candidates = exhaust_join(&join, &prop, true, (false, false), false, false, [false; 2], &tidb_intset::FastIntSet::default);
         assert!(!candidates.is_empty());
         // Go enumerates both probe paths and join families before the inner
         // datasource checks available access paths; sort properties are not

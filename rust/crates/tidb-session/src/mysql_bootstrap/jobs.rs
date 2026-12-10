@@ -39,7 +39,7 @@ use tidb_model::JobVersion;
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::{
-    bootstrap_default_resource_group, build_bootstrap_table, build_bootstrap_view, encode_error,
+    build_bootstrap_table, build_bootstrap_view, encode_error,
     get_schema_cache_size, schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError,
     BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB,
     SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
@@ -51,18 +51,8 @@ use tidb_ddl::cluster_ddl::{
 };
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
-use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
+use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES, NEXT_GEN_ONLY_BOOTSTRAP_TABLES};
 
-/// The tables Go's `versionedBootstrapSchemas` of this tree does not create:
-/// Go master's materialized-view version, which `BOOTSTRAP_TABLES` also
-/// carries for the next-gen layout.
-pub(super) const MATERIALIZED_VIEW_TABLES: [&str; 5] = [
-    "tidb_mview_refresh_info",
-    "tidb_mlog_purge_info",
-    "tidb_mview_refresh_hist",
-    "tidb_mview_refresh_alert",
-    "tidb_mlog_purge_hist",
-];
 
 /// The writes a planner has made on top of a snapshot, readable through the
 /// snapshot interface, so one job's planners see the previous job's commit.
@@ -269,13 +259,6 @@ fn run_ddl_job<S: MetaSnapshot>(
             tidb_ddl::cluster_ddl::create_object::create_view(
                 overlay, &schema, &name, create.or_replace, view.expect("bootstrap view metadata"),
                 context.as_ref(), &|| Ok(0), start_ts, false)
-        }
-        tidb_ast::DdlStmt::AlterResourceGroup(_) => {
-            let (group, _) = bootstrap_default_resource_group()?;
-            let mut job = tidb_ddl::cluster_ddl::resource_group::alter_resource_group(&group, context.as_ref());
-            tidb_ddl_jobsubmit::prepare_submit_batch(overlay, std::slice::from_mut(&mut job), start_ts, false)
-                .map_err(|error| job_error(error.to_string()))?;
-            Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
         }
         _ => return Err(job_error("unexpected bootstrap DDL".to_owned())),
     }.map_err(|error| job_error(error.to_string()))?;
@@ -574,10 +557,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         // `mysql.global_variables` and most others have a common handle).
         write_database(&mut overlay, tidb_metadef::system::SYS_DATABASE_ID, SYS_DB)?;
         let mut batch = Vec::new();
-        for table in BOOTSTRAP_TABLES
-            .iter()
-            .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name))
-        {
+        for table in BOOTSTRAP_TABLES.iter() {
             let info = build_bootstrap_table(table, start_ts)?;
             write_table(&mut overlay, database_id, &info)?;
             batch.push(info.id);
@@ -633,9 +613,11 @@ fn plan_with_executor<S: MetaSnapshot>(
             &create_sys,
             None,
         )?;
+        // Go classic `doDDLWorks`: every `versionedBootstrapSchemas` group
+        // but the `nextGenOnly` ones.
         for table in BOOTSTRAP_TABLES
             .iter()
-            .filter(|table| !MATERIALIZED_VIEW_TABLES.contains(&table.name))
+            .filter(|table| !NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name))
         {
             run(
                 &mut overlay,
@@ -667,25 +649,12 @@ fn plan_with_executor<S: MetaSnapshot>(
         create_test,
         None,
     )?;
-    // `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`.
-    let alter_group = format!(
-        "ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='{}')",
-        tidb_kv::INTERNAL_TXN_STATS
-    );
-    run(
-        &mut overlay,
-        &mut clock,
-        &mut last,
-        &alter_group,
-        None,
-    )?;
     let diff = last
         .diff
         .ok_or_else(|| BootstrapError::Encode("the bootstrap published no schema".to_owned()))?;
-    let resource_group_update = match last.resource_group_update {
-        Some(update) => update,
-        None => bootstrap_default_resource_group()?.1,
-    };
+    // Go master (32438d055a8) no longer alters the default group's
+    // background task types, so no bootstrap job writes the resource manager.
+    let resource_group_update = last.resource_group_update;
 
     // The tables the jobs created, as the catalog now holds them.
     overlay.show_all();

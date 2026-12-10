@@ -69,6 +69,13 @@ pub trait SchemaLeaseChecker: Send + Sync {
     fn check_schema_ver(&self, _check_ts: u64, _schema_ver: i64) -> Result<(), SchemaLeaseError> {
         Ok(())
     }
+
+    /// Go `SetOptionsBeforeCommit` (fd418040e3b): a transaction that skipped
+    /// MDL on some table turns off `kv.EnableAsyncCommit` and `kv.Enable1PC`,
+    /// so standard 2PC re-validates the schema at commit ts after prewrite.
+    fn forces_two_phase_commit(&self) -> bool {
+        false
+    }
 }
 
 /// What one transaction carries to its commit: the session's checker and

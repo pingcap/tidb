@@ -459,16 +459,9 @@ impl ViewerState {
                 // Go `buildTimeRanges(extractor.CoarseTimeRange)`, which the
                 // persistent (v2) retriever reads.
                 let time_ranges = match extractor {
-                    Some(MemTableExtractor::StatementsSummary(summary)) => summary
-                        .coarse_time_range
-                        .as_ref()
-                        .map(|range| {
-                            vec![tidb_stmtsummary::v2::reader::StmtTimeRange {
-                                begin: range.start_time.timestamp(),
-                                end: range.end_time.timestamp(),
-                            }]
-                        })
-                        .unwrap_or_default(),
+                    Some(MemTableExtractor::StatementsSummary(summary)) => {
+                        build_time_ranges(summary.coarse_time_range.as_ref())
+                    }
                     _ => Vec::new(),
                 };
                 self.statement_summary_rows(source, &selected, zone, false, digests, time_ranges)?
@@ -572,8 +565,13 @@ impl ViewerState {
         use tidb_datatype::{core_time_from_datetime, Datum, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 
-        let Some(registry) =
-            registry.or_else(|| self.registry.as_ref())
+        // Go (bf712cf67f6): an internal reader, which has no session manager
+        // of its own, reads the domain's (`InfoSyncer().GetSessionManager()`;
+        // `CLUSTER_TIDB_TRX` the server's): the database read-only drain
+        // scans it.
+        let Some(registry) = registry
+            .or(self.domain_registry.as_ref())
+            .or_else(|| self.registry.as_ref())
         else {
             return Ok(Vec::new());
         };
@@ -1105,7 +1103,7 @@ impl tidb_kv::Client for LocalTiDbCopClient {
             if syncer
                 .get_all_server_info()?
                 .into_values()
-                .any(|server| server.static_info.id != local_id && server.static_info.ip != "<nil>")
+                .any(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
             {
                 return Err("TiDB peer RPC client is not installed".into());
             }
@@ -1329,4 +1327,35 @@ fn parse_failpoint_server_info(s: &str) -> Vec<tidb_domain::cluster_topology::Cl
             }
         })
         .collect()
+}
+
+/// Go `buildTimeRanges` (`pkg/executor/stmtsummary.go`). Records carry
+/// whole-second begin/end, while the coarse range can carry a
+/// fractional-second bound: the lower bound is floored and the upper one
+/// ceiled, so the range only widens and every row the exact SQL predicates
+/// keep survives the coarse clipping (63cd22c529a).
+fn build_time_ranges(
+    range: Option<&tidb_planner::memtable_predicate_extractor::TimeRange>,
+) -> Vec<tidb_stmtsummary::v2::reader::StmtTimeRange> {
+    let Some(range) = range else {
+        return Vec::new();
+    };
+    let end = range.end_time.timestamp() + i64::from(range.end_time.timestamp_subsec_nanos() != 0);
+    vec![tidb_stmtsummary::v2::reader::StmtTimeRange { begin: range.start_time.timestamp(), end }]
+}
+
+#[cfg(test)]
+mod build_time_ranges_tests {
+    /// Go `buildTimeRanges`: a fractional upper bound is ceiled, a
+    /// fractional lower one floored.
+    #[test]
+    fn build_time_ranges_widens_fractional_bounds() {
+        let at = |secs: i64, nanos: u32| chrono::DateTime::from_timestamp(secs, nanos).unwrap();
+        let range = |start, end| tidb_planner::memtable_predicate_extractor::TimeRange { start_time: start, end_time: end };
+        assert!(super::build_time_ranges(None).is_empty());
+        let ranges = super::build_time_ranges(Some(&range(at(100, 500_000), at(200, 500_000))));
+        assert_eq!((ranges[0].begin, ranges[0].end), (100, 201));
+        let ranges = super::build_time_ranges(Some(&range(at(100, 0), at(200, 0))));
+        assert_eq!((ranges[0].begin, ranges[0].end), (100, 200));
+    }
 }

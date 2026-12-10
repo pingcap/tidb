@@ -2073,3 +2073,34 @@ fn add_column_rejects_a_computed_date_default_that_is_no_date() {
         "Invalid default value for 'd'",
     );
 }
+
+/// Go `TestColumnDefaults` "binary expression defaults" (Go 4150cef7a28):
+/// an expression default stores its SQL text, so only evaluated values are
+/// padded out to a `BINARY(n)` width.
+#[test]
+fn binary_expression_defaults_pad_only_evaluated_values() {
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session.run(
+        "create table binary_defaults (id int primary key, u binary(50) default (uuid()), b binary(50) default (uuid_to_bin(uuid())), v varbinary(50) default (uuid()), literal binary(4) default 'a', nullable binary(4) default null)",
+    )
+    .unwrap();
+    session.run("insert into binary_defaults(id) values (1), (2)").unwrap();
+    assert_eq!(
+        rows(&mut session, "select length(u), length(b), length(v), hex(literal), nullable is null, hex(substr(u,37)) = repeat('00',14), hex(substr(b,17)) = repeat('00',34) from binary_defaults order by id"),
+        [["50", "50", "36", "61000000", "1", "1", "1"], ["50", "50", "36", "61000000", "1", "1", "1"]]
+    );
+    assert_eq!(rows(&mut session, "select count(distinct u), count(distinct b) from binary_defaults"), [["2", "2"]]);
+    session.run("alter table binary_defaults alter column u set default (uuid())").unwrap();
+    session.run("insert into binary_defaults(id) values (3)").unwrap();
+    assert_eq!(
+        rows(&mut session, "select length(u), hex(substr(u,37)) = repeat('00',14) from binary_defaults where id = 3"),
+        [["50", "1"]]
+    );
+    session.run("alter table binary_defaults modify column u binary(60) default (uuid())").unwrap();
+    session.run("insert into binary_defaults(id) values (4)").unwrap();
+    assert_eq!(
+        rows(&mut session, "select length(u), hex(substr(u,37)) = repeat('00',24) from binary_defaults where id = 4"),
+        [["60", "1"]]
+    );
+}

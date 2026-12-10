@@ -550,8 +550,14 @@ pub trait DdlSchemaSync {
     fn owner_id(&self) -> &str;
 
     /// Waits until every registered node has acknowledged `version` for
-    /// `ddl_job_id`.
-    fn wait_version_synced(&self, ddl_job_id: i64, version: i64) -> Result<(), String>;
+    /// `ddl_job_id`; with `check_assumed_server`, the assumed servers of
+    /// other keyspaces too (Go `WaitVersionSynced`).
+    fn wait_version_synced(
+        &self,
+        ddl_job_id: i64,
+        version: i64,
+        check_assumed_server: bool,
+    ) -> Result<(), String>;
 
     /// Removes the per-job acknowledgement keys after the final phase.
     fn clean_job_versions(&self, ddl_job_id: i64) -> Result<(), String>;
@@ -742,6 +748,10 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
     {
         return true;
     }
+    // Go master d3b9f7c29b2: ingest leader changes (`common.IsRetryableError`).
+    if tidb_lightning_common::is_retryable_error(error) {
+        return true;
+    }
     error
         .mysql_error_code()
         .is_none_or(|code| tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&code))
@@ -750,7 +760,7 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
 // after the action snapshot must affect this error. Failed refresh retains the
 // process value published by the previous refresh or local SET GLOBAL.
-fn refresh_ddl_error_count_limit(
+pub(crate) fn refresh_ddl_error_count_limit(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     ddl_job_id: i64,
 ) -> i64 {
@@ -801,6 +811,10 @@ pub enum PersistedDdlJobOutcome {
     Finished,
     /// The active job remains paused; SQL waiters must keep waiting for history.
     Paused,
+    /// The job now involves other schema objects (Go master `deliveryJob`,
+    /// ff28966df44: a masking policy job whose table was renamed); it goes
+    /// back to the scheduler to check its dependencies on them.
+    Rescheduled,
 }
 
 /// Go `systable.Manager.GetJobByID`: delivery reads on a pooled session.
@@ -905,6 +919,11 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     schema_state.info_cache = schema_sync.info_cache();
     schema_state.vardef = vardef;
     let reorg_slot = add_index_reorg::ReorgSlot::default();
+    let involved_schema_infos = job_w
+        .job
+        .as_ref()
+        .map(|job| job.read().get_involving_schema_info().snapshot())
+        .unwrap_or_default();
     let outcome = (|| loop {
         let result = transit_one_job_step_and_wait_sync(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
@@ -929,6 +948,19 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         }
         if !refresh_delivered_job(backfiller, &mut job_w, check_owner, wait_retry)? {
             return Ok(PersistedDdlJobOutcome::Finished);
+        }
+        if job_w
+            .job
+            .as_ref()
+            .map(|job| job.read().get_involving_schema_info().snapshot())
+            .unwrap_or_default()
+            != involved_schema_infos
+        {
+            tidb_ddl_logutil::ddl_logger().info(
+                "job involves other schema objects now, reschedule it",
+                &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_w.job.as_ref().map_or(0, |job| job.read().id)))],
+            );
+            return Ok(PersistedDdlJobOutcome::Rescheduled);
         }
     })();
     // Go `deliveryJob`'s deferred `afterDeliveryJob` and
@@ -1054,7 +1086,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                     }
                 });
                 schema_sync
-                    .wait_version_synced(ddl_job_id, version)
+                    .wait_version_synced(ddl_job_id, version, should_check_assumed_server(&job))
                     .map_err(ClusterDdlError::SchemaSync)?;
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitVersionSynced", &mut ());
                 check_owner().map_err(ClusterDdlError::SchemaSync)?;
@@ -1151,16 +1183,24 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 *job_w.job.as_ref().unwrap().write() = *job;
                 step_committed = true;
                 if let Some((error, error_count)) = committed.run_error {
+                    // Go master 2098c6222d2: a non-retryable error skips the
+                    // sleep unless the job is rolling back or in a
+                    // non-rollbackable state and must keep retrying.
+                    let roll_forward = {
+                        let job = job_w.job.as_ref().unwrap().read();
+                        job.is_rollingback() || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
+                    };
                     if is_retryable_job_error(
                         &error,
                         error_count,
                         tidb_vardef::ddl_error_count_limit(),
-                    ) {
+                    ) || roll_forward {
                         check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                        // Go WaitTimeWhenErrorOccurred defaults to one second.
-                        // This wait belongs to the committed job step, not the
+                        // Go `GetWaitTimeWhenErrorOccurred()`. This wait
+                        // belongs to the committed job step, not the
                         // scheduler's scan cadence or the submitting session.
-                        wait_retry(Duration::from_secs(1)).map_err(ClusterDdlError::SchemaSync)?;
+                        wait_retry(crate::worker::get_wait_time_when_error_occurred())
+                            .map_err(ClusterDdlError::SchemaSync)?;
                     }
                 }
                 if schema_state.pending_version.is_none() {
@@ -2022,4 +2062,82 @@ pub(crate) fn ddl_transaction_options(
         tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
     )
     .with_request_source(crate::job_ctx::internal_ddl_source())
+}
+
+/// Go `shouldCheckAssumedServer`: the assumed server is the virtual server
+/// that takes part in the online schema change of some keyspace; it runs on
+/// a real server of a different keyspace, so only cross-keyspace NextGen
+/// system tables need it.
+fn should_check_assumed_server(job: &tidb_model::Job) -> bool {
+    if tidb_config_kerneltype::is_classic() {
+        return false;
+    }
+    if !tidb_metadef::is_reserved_id(job.schema_id) {
+        // Legacy NextGen uses ordinary schema IDs for mysql.
+        // The owner's InfoSchema may not have loaded a newly created built-in yet.
+        // A name that is not UTF-8 matches no built-in name.
+        return tidb_metadef::is_builtin_system_table(
+            job.schema_name.as_utf8().unwrap_or_default(),
+            job.table_name.as_utf8().unwrap_or_default(),
+        );
+    }
+    // Checking the table ID is enough, as NextGen forbids DDL involving
+    // multiple table IDs on system tables, such as RenameTables,
+    // TruncateTable, ExchangePartition, etc.
+    tidb_metadef::is_reserved_id(job.table_id)
+}
+
+#[cfg(test)]
+mod should_check_assumed_server_tests {
+    use super::should_check_assumed_server;
+    use tidb_model::Job;
+
+    fn job(schema_id: i64, table_id: i64, schema_name: &str, table_name: &str) -> Job {
+        let mut job = Job::default();
+        job.schema_id = schema_id;
+        job.table_id = table_id;
+        job.schema_name = schema_name.to_owned().into();
+        job.table_name = table_name.to_owned().into();
+        job
+    }
+
+    /// Go `TestShouldCheckAssumedServer`.
+    #[test]
+    fn test_should_check_assumed_server() {
+        let next_gen = tidb_config_kerneltype::is_next_gen();
+        for is_legacy_next_gen in [false, true] {
+            let (mysql_id, table_id) = if is_legacy_next_gen {
+                (1, 9999)
+            } else {
+                (tidb_metadef::system::SYSTEM_DATABASE_ID, tidb_metadef::system::TI_DBTABLE_ID)
+            };
+            // "Newly created built-ins already carry the owning schema ID in the job."
+            assert_eq!(should_check_assumed_server(&job(mysql_id, table_id, "mysql", "tidb")), next_gen);
+            // "The owner's InfoSchema may not contain a newly created legacy built-in yet."
+            assert_eq!(
+                should_check_assumed_server(&job(mysql_id, 10001, "mysql", "tidb_import_jobs")),
+                next_gen && is_legacy_next_gen
+            );
+            let mut involving = job(0, 100, "", "");
+            involving.involving_schema_info = tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![tidb_model::InvolvingSchemaInfo {
+                database: "mysql".to_owned().into(),
+                table: "tidb".to_owned().into(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            }]);
+            for job in [
+                job(0, 100, "", ""),
+                job(mysql_id, 0, "", ""),
+                job(mysql_id, 10000, "mysql", "custom_table"),
+                job(2, 10001, "test", "tidb_import_jobs"),
+                involving,
+            ] {
+                assert!(!should_check_assumed_server(&job));
+            }
+            // "Native NextGen recognizes reserved IDs even before the new table is loaded."
+            assert_eq!(
+                should_check_assumed_server(&job(mysql_id, tidb_metadef::RESERVED_GLOBAL_ID_LOWER_BOUND + 1, "", "")),
+                next_gen && !is_legacy_next_gen
+            );
+        }
+    }
 }

@@ -154,30 +154,6 @@ impl Session {
         }
     }
 
-    /// Go `Session.Parse`: a non-internal session's parse adds to
-    /// `RUV2PendingSessionParserTotal`, which the statement it parsed (or,
-    /// for a parse before its statement starts, the next one) takes over.
-    pub(crate) fn record_ruv2_session_parse(&mut self, sql: &str) {
-        if self.vars.restricted_sql {
-            return;
-        }
-        match self.statement_observation.as_ref().filter(|o| o.sql == sql) {
-            Some(observation) => observation.ruv2_metrics.add_session_parser_total(1),
-            None => self.ruv2_pending_session_parser_total += 1,
-        }
-    }
-
-    /// Go `clientConn.writeChunks`' deferred `AddResultChunkCells`: the
-    /// rows times columns the server wrote for the running statement.
-    pub fn add_result_chunk_cells(&mut self, cells: i64) {
-        if cells <= 0 {
-            return;
-        }
-        if let Some(observation) = &self.statement_observation {
-            observation.ruv2_metrics.add_result_chunk_cells(cells);
-        }
-    }
-
     pub(crate) fn start_observation_compile(&self) {
         if let Some(observation) = &self.statement_observation {
             let mut phases = observation
@@ -399,14 +375,9 @@ impl Session {
             .map_or(Duration::ZERO, |(_, duration)| duration);
         self.statement_txn_start_ts = 0;
         // Go `executeStmtImpl`: `sessVars.RUV2Metrics` is the statement ctx's,
-        // its bypass decided (`shouldBypass`: no internal source type here),
-        // and the parses counted since the last statement move into it.
+        // its bypass decided (`shouldBypass`: no internal source type here).
         let ruv2_metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
         ruv2_metrics.set_bypass(false);
-        let pending_parses = std::mem::take(&mut self.ruv2_pending_session_parser_total);
-        if pending_parses > 0 {
-            ruv2_metrics.add_session_parser_total(pending_parses);
-        }
         // Go `ResetContextOfStmt`: `vars.DurationWaitTS = 0`.
         self.phase_durations.reset_context_of_stmt();
         // Go `clientConn.dispatch`: `SQLCPUUsages.ResetCPUTimes()`.
@@ -428,6 +399,7 @@ impl Session {
         // Go `ExecStmt.Exec`'s `rm.DeriveChecker(...)` inputs, bound now; the
         // statement's group and plan digest complete them once it is planned.
         self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
+            normalized.clone(),
             digest.as_str().to_owned(),
             self.runaway_deriver(&text, &digest),
         ));
@@ -613,6 +585,10 @@ impl Session {
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
                 keyspace_name,
+                allow_shared_lock_upgrade: self
+                    .vars
+                    .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
+                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
             });
     }
 
@@ -644,6 +620,26 @@ impl Session {
     /// tagged as the statement's own. The statement's observation adopts
     /// these details when it starts.
     pub fn context_with_initialized_exec_details(&mut self, sql: &str) {
+        self.context_with_initialized_exec_details_inner(sql, None);
+    }
+
+    /// Like [`Self::context_with_initialized_exec_details`], reusing the
+    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` when client-charset text
+    /// matches `sql` verbatim (Go `PlanCacheStmt` / `InitSQLDigest`).
+    pub fn context_with_initialized_exec_details_with_digest(
+        &mut self,
+        sql: &str,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        self.context_with_initialized_exec_details_inner(sql, Some((normalized, digest)));
+    }
+
+    fn context_with_initialized_exec_details_inner(
+        &mut self,
+        sql: &str,
+        prepared: Option<(&str, &tidb_parser::Digest)>,
+    ) {
         if self.routed_statement_observation_depth != 0 {
             return;
         }
@@ -652,7 +648,11 @@ impl Session {
         // on the test's ctx, past no server door: that ctx's
         // `util.ExecDetailsKey` value is the statement's.
         let exec_details = self.ctx_exec_details.take().unwrap_or_default();
-        let (normalized, digest) = normalize_statement_digest(&self.statement_text(sql));
+        let text = self.statement_text(sql);
+        let (normalized, digest) = match prepared {
+            Some((norm, dig)) if text.as_ref() == sql => (norm.to_owned(), dig.clone()),
+            _ => normalize_statement_digest(&text),
+        };
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails {
             sql: sql.to_owned(),
@@ -694,7 +694,12 @@ impl Session {
 
     // SQL-level EXECUTE and the retained body share a result lifecycle. Replace
     // attribution with the retained SQL while keeping the command's clock.
-    pub(crate) fn retarget_prepared_statement_observation(&mut self, sql: &str) {
+    pub(crate) fn retarget_prepared_statement_observation_with_digest(
+        &mut self,
+        sql: &str,
+        prepared_normalized: &str,
+        prepared_digest: &tidb_parser::Digest,
+    ) {
         if self.routed_statement_observation_depth != 0
             && self
                 .statement_observation
@@ -708,7 +713,11 @@ impl Session {
         let text = statement_text_in(sql, tidb_parser::ParserConfig::default().charset_client)
             .into_owned();
         if let Some(observation) = &mut self.statement_observation {
-            let (normalized, digest) = normalize_statement_digest(&text);
+            let (normalized, digest) = if text == sql {
+                (prepared_normalized.to_owned(), prepared_digest.clone())
+            } else {
+                normalize_statement_digest(&text)
+            };
             if self.statement_normalized_sql.is_some() {
                 self.statement_normalized_sql = Some(normalized.clone());
             }
@@ -810,27 +819,6 @@ impl Session {
         }
     }
 
-    /// Go `SessionVars.RUV2Metrics`: the running statement's, else the last
-    /// one's.
-    pub(crate) fn session_ruv2_metrics(&self) -> Option<&Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
-        self.statement_observation
-            .as_ref()
-            .map(|observation| &observation.ruv2_metrics)
-            .or(self.last_ruv2_metrics.as_ref())
-    }
-
-    /// Go `SessionVars.RUV2Metrics` as `FormatRUV2Metrics` prints it (zero
-    /// weights).
-    pub fn ruv2_metrics_summary(&self) -> Option<String> {
-        let metrics = self.session_ruv2_metrics()?;
-        Some(tidb_execdetails::ruv2_metrics::format_ruv_2_metrics(
-            Some(metrics.as_ref()),
-            tidb_execdetails::ruv2_metrics::RUV2Weights::default(),
-            0.0,
-            0.0,
-        ))
-    }
-
     pub(crate) fn finish_statement_observation(
         &mut self,
         result: &Result<StatementCompletion, DriverError>,
@@ -887,6 +875,19 @@ impl Session {
         if let Some(observation) = &mut self.statement_observation {
             observation.prepared = true;
         }
+    }
+
+    /// Starts the outer durable scope for a binary prepared write, reusing the
+    /// `PREPARE`-time `(NormalizedSQL, SQLDigest)` without re-normalizing.
+    pub fn begin_prepared_routed_statement_observation_with_digest(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        normalized: &str,
+        digest: &tidb_parser::Digest,
+    ) {
+        self.context_with_initialized_exec_details_with_digest(sql, normalized, digest);
+        self.begin_prepared_routed_statement_observation(sql, stmt);
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
@@ -950,12 +951,6 @@ impl Session {
             .take()
         {
             observation.cop_stats.merge_commit_details(&commit_details);
-            // Go `finalizeStatementRUV2Metrics`: the commit's write keys and
-            // size.
-            tidb_execdetails::ruv2_metrics::update_ruv_2_metrics_from_commit_details(
-                Some(&observation.ruv2_metrics),
-                Some(&commit_details),
-            );
         }
         tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
         // Go observes compiled statements, not a parser failure without an AST.
@@ -1487,5 +1482,19 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
 
     fn top_ru_user(&self) -> String {
         Session::top_ru_user(self)
+    }
+
+    fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
+        tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
+            root_eof: self.stmt_ctx_shared.statement_ru_root_eof(),
+            found_in_plan_cache: self.vars.found_in_plan_cache,
+            restricted_sql: self.vars.restricted_sql,
+            // Go's `ServerStatusCursorExists`: the server's cursor fetches
+            // carry it on the connection, which this session does not see;
+            // a cursor statement here is never a finished one.
+            cursor_exists: false,
+            read_only_or_select: self.statement_read_only || self.statement_in_select,
+            connection_id: self.connection_id(),
+        }
     }
 }

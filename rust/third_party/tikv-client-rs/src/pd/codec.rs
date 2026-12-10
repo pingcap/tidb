@@ -231,6 +231,10 @@ where
         self.inner.clone().get_timestamp().await
     }
 
+    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
+        self.inner.clone().get_timestamp_async().await
+    }
+
     async fn get_min_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         self.inner.clone().get_min_timestamp().await
     }

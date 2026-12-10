@@ -23,7 +23,7 @@ use tidb_ast::{ColumnDef, IndexConstraintKind, TableConstraint};
 
 use crate::{is_name_or_keyword, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses the contents between the parentheses owned by the CREATE TABLE
     /// envelope. The caller consumes both parentheses so CTAS parentheses and
     /// element-list parentheses never share a boundary.
@@ -35,7 +35,7 @@ impl Parser {
         loop {
             if self.is_kw("KEY") || self.is_kw("INDEX") {
                 let kind = IndexConstraintKind::Index;
-                self.bump();
+                self.advance();
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.parse_optional_index_name()?;
                 let is_empty_index = name.as_deref() == Some("");
@@ -47,7 +47,7 @@ impl Parser {
                     true,
                 )?));
             } else if self.is_kw("VECTOR") {
-                self.bump();
+                self.advance();
                 self.expect_kw("INDEX")?;
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.parse_optional_index_name()?;
@@ -60,9 +60,9 @@ impl Parser {
                     true,
                 )?));
             } else if self.is_kw("FULLTEXT") {
-                self.bump();
+                self.advance();
                 if self.is_kw("KEY") || self.is_kw("INDEX") {
-                    self.bump();
+                    self.advance();
                 }
                 let name = self.parse_optional_index_name()?;
                 table_constraints.push(TableConstraint::Index(self.parse_index_constraint(
@@ -73,7 +73,7 @@ impl Parser {
                     false,
                 )?));
             } else if self.is_kw("COLUMNAR") {
-                self.bump();
+                self.advance();
                 self.expect_kw("INDEX")?;
                 let if_not_exists = self.parse_if_not_exists()?;
                 let name = self.parse_optional_index_name()?;
@@ -95,7 +95,7 @@ impl Parser {
                 return Err(self.err_here("unsupported table element"));
             }
             if self.is_op(",") {
-                self.bump();
+                self.advance();
                 continue;
             }
             break;
@@ -121,7 +121,7 @@ impl Parser {
     /// grammar itself.
     pub(crate) fn parse_table_constraint(&mut self) -> PResult<TableConstraint> {
         let constraint_name = if self.is_kw("CONSTRAINT") {
-            self.bump();
+            self.advance();
             if self.is_ident_like_name() {
                 Some(self.parse_ident_like_name()?)
             } else {
@@ -131,7 +131,7 @@ impl Parser {
             None
         };
         if self.is_kw("PRIMARY") {
-            self.bump();
+            self.advance();
             self.expect_kw("KEY")?;
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
@@ -144,9 +144,9 @@ impl Parser {
                 true,
             )?))
         } else if self.is_kw("UNIQUE") {
-            self.bump();
+            self.advance();
             if self.is_kw("KEY") || self.is_kw("INDEX") {
-                self.bump();
+                self.advance();
             }
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
@@ -159,7 +159,7 @@ impl Parser {
                 true,
             )?))
         } else if self.is_kw("KEY") || self.is_kw("INDEX") {
-            self.bump();
+            self.advance();
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
             let name = constraint_name.or(inline_name);
@@ -172,9 +172,9 @@ impl Parser {
                 true,
             )?))
         } else if self.is_kw("FULLTEXT") {
-            self.bump();
+            self.advance();
             if self.is_kw("KEY") || self.is_kw("INDEX") {
-                self.bump();
+                self.advance();
             }
             let inline_name = self.parse_optional_index_name()?;
             Ok(TableConstraint::Index(self.parse_index_constraint(
@@ -185,7 +185,7 @@ impl Parser {
                 false,
             )?))
         } else if self.is_kw("VECTOR") {
-            self.bump();
+            self.advance();
             self.expect_kw("INDEX")?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
@@ -199,7 +199,7 @@ impl Parser {
                 true,
             )?))
         } else if self.is_kw("COLUMNAR") {
-            self.bump();
+            self.advance();
             self.expect_kw("INDEX")?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = self.parse_optional_index_name()?;
@@ -213,12 +213,12 @@ impl Parser {
                 true,
             )?))
         } else if self.is_kw("CHECK") {
-            self.bump();
+            self.advance();
             let (check, injected_not_null) = self.parse_check_constraint(constraint_name, false)?;
             debug_assert!(!injected_not_null);
             Ok(TableConstraint::Check(check))
         } else if self.is_kw("FOREIGN") {
-            self.bump();
+            self.advance();
             self.expect_kw("KEY")?;
             let if_not_exists = self.parse_if_not_exists()?;
             let inline_name = if self.is_ident_like_name() {

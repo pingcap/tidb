@@ -24,7 +24,7 @@ const TABLE_ID: &str = "github.com/pingcap/tidb/pkg/ddl/MockModifyJobTableId";
 /// Go `TestTableError`.
 #[test]
 fn test_table_error() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_secs(5));
     tk.must_exec("use test");
 
     tk.must_exec("create table testDrop(a int)");
@@ -66,7 +66,7 @@ fn test_foreign_key_error() {
 /// Go `TestIndexError`.
 #[test]
 fn test_index_error() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_secs(5));
     tk.must_exec("use test");
     tk.must_exec("create table t (a int)");
     tk.must_exec("alter table t add index a(a)");

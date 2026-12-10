@@ -57,6 +57,10 @@ fn info_syncer_marshal() {
             // `ServerIDGetter: func() uint64 { return 0 }`.
             server_id_getter: Some(Arc::new(|| 0u64)),
             json_server_id: 1,
+            schema_read_only: false,
+            disable_rpc: false,
+            gc_affinity_groups: false,
+            storage_class_interval: false,
         },
         dynamic_info: DynamicInfo {
             labels: HashMap::from([("zone".to_owned(), "ap-northeast-1a".to_owned())]),

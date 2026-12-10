@@ -132,6 +132,33 @@ impl WarningCollector {
         Arc::ptr_eq(&self.warnings, &other.warnings)
     }
 
+    /// Clears the underlying warning buffer in place when this collector is the
+    /// sole owner (`Arc::get_mut`), returning `false` if any detached clone
+    /// still shares the handler.
+    pub fn try_reset_in_place(&mut self) -> bool {
+        if let Some(mutex) = Arc::get_mut(&mut self.warnings) {
+            mutex
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets the buffer in place and returns a handle to it when uniquely
+    /// owned, or allocates a fresh collector if any detached clone still
+    /// observes this handler.
+    #[must_use]
+    pub fn reuse_or_new(&mut self) -> Self {
+        if self.try_reset_in_place() {
+            self.clone()
+        } else {
+            Self::new()
+        }
+    }
+
     fn append(&self, level: WarningLevel, message: impl Into<String>) {
         self.append_owned_warning(Warning {
             level,

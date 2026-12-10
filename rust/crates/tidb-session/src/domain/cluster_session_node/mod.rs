@@ -327,7 +327,7 @@ mod mv_service_sessions;
 mod upgrade_session;
 pub use upgrade_session::{
     check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db, provision_accounts,
-    run_upgrade,
+    run_upgrade, with_starter_session,
 };
 pub use login_policy::DomainLoginPolicy;
 pub use sessions::*;
@@ -377,6 +377,12 @@ pub struct NodeConn {
 }
 
 impl NodeConn {
+    /// Go `txnManager.events` of this connection's transaction manager.
+    #[cfg(test)]
+    pub(crate) fn txn_events_for_test(&self) -> &crate::txn_manager::TxnEvents {
+        self.txn.events()
+    }
+
     /// Go `sessiontxn.GetTxnManager(sctx)`.
     pub(crate) fn txn_manager(&self) -> &TxnManager {
         &self.txn
@@ -666,6 +672,10 @@ struct NodeCommitHooks {
     schema_validator: Option<Arc<SchemaValidator>>,
     schema_version: i64,
     catalog: crate::SharedCatalog,
+    /// The node's MDL record and this connection's key in it, where the
+    /// tables the transaction skipped MDL on are kept (fd418040e3b).
+    schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    connection_id: u64,
 }
 
 impl CommitHooks for NodeCommitHooks {
@@ -674,13 +684,47 @@ impl CommitHooks for NodeCommitHooks {
     /// transaction was planned against (`GetTxnInfoSchema().SchemaMetaVersion()`:
     /// the version pinned at `BEGIN`, or the autocommit statement's own).
     /// The physical tables it wrote and the MDL switch are read at commit.
-    fn schema_lease_checker(&self) -> Option<Arc<dyn SchemaLeaseChecker>> {
+    ///
+    /// Go `RecordSkippedMDL` records each skipped table with its physical
+    /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
+    /// out of the skipped IDs it validates (fd418040e3b); both are read here
+    /// off the transaction's infoschema.
+    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>> {
+        let mut skipped = Vec::new();
+        if !skipped_mdl_table_ids.is_empty() {
+            let catalog = self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &table_id in skipped_mdl_table_ids {
+                let info = catalog.table_info_by_id(table_id);
+                if info
+                    .as_ref()
+                    .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
+                {
+                    continue;
+                }
+                skipped.push(table_id);
+                if let Some(partition) = info.and_then(|info| info.read().get_partition_info()) {
+                    skipped.extend(partition.read().definitions.snapshot().iter().map(|def| def.id));
+                }
+            }
+            skipped.sort_unstable();
+            skipped.dedup();
+        }
         self.schema_validator.as_ref().map(|validator| {
-            Arc::new(tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
-                Arc::clone(validator),
-                self.schema_version,
-            )) as Arc<dyn SchemaLeaseChecker>
+            Arc::new(
+                tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
+                    Arc::clone(validator),
+                    self.schema_version,
+                )
+                .with_skipped_mdl_table_ids(skipped),
+            ) as Arc<dyn SchemaLeaseChecker>
         })
+    }
+
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+        self.schema_pins.skipped_mdl_tables(self.connection_id)
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
@@ -741,8 +785,8 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
-        self.lifecycle().retry_after_query_error(code)
+    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        self.lifecycle().retry_after_query_error(error)
     }
 
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
@@ -1205,7 +1249,7 @@ impl<'s> ClusterServerSession<'s> {
                 let _commit_txn = CommitTxnRegions::begin(self.node.txn.explicit().is_some());
                 // Go `finishStmt`: a COMMIT's commit failure is annotated
                 // with the statement before it.
-                let previous = self.session.vars().prev_stmt_text.clone().unwrap_or_default();
+                let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or_default().to_owned();
                 self.commit_explicit()
                     .map_err(|error| error.annotate(&format!("previous statement: {previous}")))?;
             }
@@ -1532,6 +1576,7 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .vars()
             .scatter_region().to_owned();
+        let session_zone = self.session.vars().session_time_zone();
         let loaded = self.node.catalog.get_latest();
         for id in created {
             let found = loaded.table_info_by_id(*id);
@@ -1540,6 +1585,7 @@ impl<'s> ClusterServerSession<'s> {
                     regions.as_ref(),
                     &table.read(),
                     &scatter_scope,
+                    &session_zone,
                 );
             }
         }
@@ -1605,7 +1651,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
                 return error;
             }
         };
-        let Some(checker) = self.commit_hooks().schema_lease_checker() else {
+        let Some(checker) = self.commit_hooks().schema_lease_checker(&[]) else {
             return error;
         };
         match checker.check_schema_ver(check_ts, stmt_schema_ver) {
@@ -1910,6 +1956,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go builds a fresh statement context per statement: the previous
         // statement's counts and any file exchange it left unfinished end here.
         self.node.ok_packet = WriteOutcome::default();
+        self.node.txn.events_mut().begin_stmt();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
         self.session.decide_autocommit_statement_txn_mode(stmt);
         self.node.parked_local_infile = None;
@@ -1937,6 +1984,27 @@ impl<'s> ClusterServerSession<'s> {
             let result = self.run_statement(&body_sql, &body, record_failure);
             self.session.in_prepare = previous;
             return result;
+        }
+        // Go `ExplainExec.getAnalyzeExecToExecutedNoDelay`: `EXPLAIN ANALYZE
+        // ALTER TABLE ...`'s `DDLExec` has an empty schema, so it runs in
+        // `handleNoDelay` with the DDL's own semantics (the job's query is
+        // the whole statement), and the EXPLAIN then renders its plan. It
+        // runs inside the EXPLAIN's statement: the EXPLAIN alone is
+        // compiled, counted, logged and summarized.
+        if let Stmt::Admin(admin) = stmt {
+            if let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() {
+                if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
+                    let executed = self
+                        .compile(sql, target)
+                        .and_then(|compiled| self.run_without_result(compiled, sql, target));
+                    if let Err(error) = executed {
+                        if record_failure {
+                            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
         }
         // Go `Compile`'s fresh `TelemetryInfo`, for every statement
         // `runStmt` executes -- transaction control included.
@@ -1970,6 +2038,8 @@ impl<'s> ClusterServerSession<'s> {
             // Go `runStmt`'s `updateTelemetryMetric` after `Exec`, and
             // `ExecuteStmt`'s count when it succeeded.
             self.session.update_telemetry_metric();
+            // Go `ExecuteStmt`'s deferred `OnStmtEnd`.
+            self.node.txn.events_mut().on_stmt_end();
             controlled?;
             self.session.count_executed_statement();
             return Ok(Executed::Done(WriteOutcome::default()));
@@ -2003,6 +2073,8 @@ impl<'s> ClusterServerSession<'s> {
             self.session.update_telemetry_metric();
             outcome
         });
+        // Go `ExecuteStmt`'s deferred `OnStmtEnd`.
+        self.node.txn.events_mut().on_stmt_end();
         match executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();
@@ -2150,6 +2222,7 @@ impl<'s> ClusterServerSession<'s> {
         // Go builds a fresh statement context per statement, so the previous
         // statement's counts (`session.AffectedRows`) end here.
         self.node.ok_packet = WriteOutcome::default();
+        self.node.txn.events_mut().begin_stmt();
         self.session.restore_statement_variables();
         self.session.reset_plan_cache_tracker();
         // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
@@ -2268,8 +2341,13 @@ impl<'s> ClusterServerSession<'s> {
         };
         if let Some(template) = effective {
             if matches!(template, Stmt::Query(_)) {
-                // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`.
-                self.session.context_with_initialized_exec_details(&sql);
+                // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
+                // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
+                self.session.context_with_initialized_exec_details_with_digest(
+                    &sql,
+                    statement.normalized_sql(),
+                    statement.sql_digest(),
+                );
                 self.session.on_stmt_start(template);
                 self.lifecycle().on_provider_stmt_start(template)?;
             } else if is_write {
@@ -2277,7 +2355,12 @@ impl<'s> ClusterServerSession<'s> {
                 // storage attempt. Retain one observation until commit/retry
                 // has completed.
                 self.session
-                    .begin_prepared_routed_statement_observation(&sql, template);
+                    .begin_prepared_routed_statement_observation_with_digest(
+                        &sql,
+                        template,
+                        statement.normalized_sql(),
+                        statement.sql_digest(),
+                    );
                 // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
                 // `Compile`'s plan-cache lookup (whose miss warms the
                 // statement's provider up).
@@ -2850,7 +2933,10 @@ impl<'s> ClusterServerSession<'s> {
     /// (`session.go:2485`), and starts with `checkSEMStmt`, as Go's
     /// `PlanBuilder.Build` does for every statement.
     fn compile(&mut self, sql: &str, stmt: &Stmt) -> Result<CompiledStatement, SqlQueryError> {
-        let in_txn = self.node.txn.explicit().is_some() || self.session.in_transaction();
+        // Go `validateStatementInTxn` asks `vars.InTxn()`: a BEGIN, or an
+        // autocommit-off transaction once it activated -- not one a
+        // statement that read nothing left pending.
+        let in_txn = self.session.server_status_in_trans();
         self
             .session
             .validate_statement_in_txn(stmt, in_txn)
@@ -2887,6 +2973,12 @@ impl<'s> ClusterServerSession<'s> {
         // The node's own executors answer whatever shape the plan has.
         let route = self.route_for(stmt, &executor)?;
         if !matches!(route, StatementRoute::Ordinary) {
+            // Go's preprocessor writes `StmtCtx` as it walks (the noop
+            // warnings, `IgnoreCalcFoundRows`); a stored-state statement
+            // leaves the funnel whose compile phase would take that walk.
+            if let Some((_, mut scan)) = self.session.take_precompiled_preprocess(stmt) {
+                self.session.record_preprocess_effects(&mut scan);
+            }
             return Ok(CompiledStatement::StoredState(route));
         }
         // The session's FLUSH commits it the same way (`SimpleExec.autoNewTxn`).
@@ -2988,6 +3080,9 @@ impl<'s> ClusterServerSession<'s> {
         let shape = self.session.statement_read_shape_bound(stmt);
         self.session.on_stmt_start(stmt);
         self.lifecycle().on_provider_stmt_start(stmt)?;
+        // Go `ExecuteStmt`'s deferred `OnStmtEnd`: a query's ExecuteStmt
+        // returns its record set before the rows are read.
+        self.node.txn.events_mut().on_stmt_end();
         let telemetry = self.session.statement_telemetry();
         // Go `ExecuteStmt` compiles a locking SELECT once; its
         // `handlePessimisticLockError` re-opens the compiled plan.
@@ -3102,6 +3197,20 @@ impl NodeRestrictedSql {
             tidb_domain_core::sys_session::stats_session_error("cluster session factory is stopped")
         })?;
         let mut session = factory.open_system_session().map_err(boxed_sql_query_error)?;
+        // Go's internal session is a `sysSessionPool` session that
+        // `rebuildSysVarCache` ran every GLOBAL `SetGlobal` hook on, so it
+        // carries the value `tidb_redact_log`'s hook last stored
+        // (`s.EnableRedactLog = val; errors.RedactLogEnabled.Store(val)`).
+        // Reading the GLOBAL tier here instead can load it through restricted
+        // SQL, which re-enters this function.
+        session.vars.set_enable_redact_log(
+            match tidb_mysql::errors::redaction_mode() {
+                tidb_mysql::errors::RedactionMode::Enabled => tidb_vardef::tidb_vars::ON,
+                tidb_mysql::errors::RedactionMode::Marker => tidb_vardef::tidb_vars::MARKER,
+                tidb_mysql::errors::RedactionMode::Disabled => tidb_vardef::tidb_vars::OFF,
+            }
+            .to_owned(),
+        );
         self.issuer
             .inherit(&mut session)
             .map_err(|error| -> tidb_sqlexec::SqlExecError { error.to_mysql_error().message.into() })?;

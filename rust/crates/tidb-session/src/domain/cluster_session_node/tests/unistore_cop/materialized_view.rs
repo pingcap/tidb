@@ -2632,6 +2632,7 @@ fn exec_err_contains(session: &mut Session, sql: &str, expected: &str) {
 /// (`pkg/executor/test/mviewnested/nested_create_test.go`).
 #[test]
 fn test_create_materialized_view_on_materialized_view() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -2774,6 +2775,7 @@ fn query_rows(session: &mut Session, sql: &str) -> String {
 /// (`pkg/executor/test/mviewnested/nested_oop_test.go`).
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_replaces_m_log() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -2986,6 +2988,7 @@ fn test_materialized_view_refresh_complete_out_of_place_rebinds_dependent_materi
 /// the log tracks the new columns.
 #[test]
 fn test_alter_materialized_view_log_add_column_refresh_conflict() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for mode in ["fast", "complete delta apply", "complete out of place"] {
         for columns in ["s", "s, cnt"] {
             alter_mlog_add_column_refresh_conflict(mode, columns);
@@ -3761,7 +3764,7 @@ fn test_flashback_schema_materialized_view_atomicity() {
                     r#"1*return("injected recover schema maintenance error")"#,
                 ),
                 tidb_failpoint::enable_call_for_test(
-                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+                    "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
                     move |job| {
                         let job = job.downcast_mut::<tidb_model::Job>().unwrap();
                         if job.type_ == tidb_model::ActionType::ACTION_RECOVER_SCHEMA {
@@ -3868,6 +3871,7 @@ fn stack_session(stack: &UnistoreClusterStack) -> Session {
 /// output columns and that view's own log.
 #[test]
 fn test_materialized_view_output_log_modify_column() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -3900,7 +3904,7 @@ fn test_materialized_view_output_log_modify_column() {
 /// Go master `TestMaterializedViewOutputLogModifyColumnBatchRollback`
 /// (`mview_output_column_test.go`): a batched MODIFY COLUMN sub-job failing
 /// after an earlier one staged the base, view and log changes discards the
-/// whole step (`mustRollbackTxnOnError`), and the job rolls back with its
+/// whole step (the step savepoint), and the job rolls back with its
 /// restored sub-jobs.
 #[test]
 fn test_materialized_view_output_log_modify_column_batch_rollback() {
@@ -3937,7 +3941,8 @@ fn test_materialized_view_output_log_modify_column_batch_rollback() {
             }
         }
     });
-    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", {
+    // Go master 2098c6222d2: the outer step savepoint discards the batch.
+    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", {
         let (observed, failed_job_id) = (Arc::clone(&observed), Arc::clone(&failed_job_id));
         move |job| {
             let job = job.downcast_mut::<tidb_model::Job>().unwrap();
@@ -4000,6 +4005,7 @@ fn latest_history_job(session: &mut Session) -> tidb_model::Job {
 /// (`pkg/executor/test/mviewnested/nested_column_test.go`).
 #[test]
 fn test_nested_materialized_view_modify_column() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for multi_column in [false, true] {
         let (_stack, _users, mut tk) = go_master_mview_stack();
         must_exec_all(&mut tk, &[
@@ -4735,6 +4741,7 @@ fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() 
 /// the worker releases it before reuse.
 #[test]
 fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, Ordering};
     for columns in ["s", "s, cnt"] {
         for rollback in [false, true] {
@@ -5801,5 +5808,208 @@ fn test_materialized_view_refresh_create_m_log_conflict() {
         let mlog = stack.factory.catalog.get_latest().table_info_by_id(mlog_id(&mv)).expect("the view's log").read().clone();
         assert_eq!(mlog.materialized_view_log.as_ref().unwrap().read().base_table_id, mv.id);
         assert_eq!(answer(&mut tk, r"show tables like '\_\_mv\_shadow\_%'"), "RS:[]");
+    }
+}
+
+/// Go master `TestCreateMaterializedViewRetryUsesBuildResult` (5c04db44fbc):
+/// a metadata retry after the build reuses the persisted build result
+/// (one build, one read TSO), the result write retries without changing its
+/// TSO, a bad persisted result fails the job, and the reorg row is removed
+/// at the end.
+#[test]
+fn test_create_materialized_view_retry_uses_build_result() {
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+    use std::sync::Arc as A;
+    #[derive(Default, Clone, Copy)]
+    struct Case {
+        name: &'static str,
+        failpoint: &'static str,
+        fail_result_commit: bool,
+        ambiguous_commit: bool,
+        exhaust_retries: bool,
+        fail_result_read: bool,
+        cancel_retry: bool,
+        fail_refresh_info: bool,
+        invalid_result: &'static str,
+        want_err: &'static str,
+        empty: bool,
+    }
+    let cases = [
+        Case { name: "successful result commit", ..Case::default() },
+        Case { name: "after build", failpoint: "mockCreateMaterializedViewPostBuildRetryableErr", ..Case::default() },
+        Case { name: "after refresh info", failpoint: "mockCreateMaterializedViewPostBuildAfterRefreshInfoUpsertRetryableErr", ..Case::default() },
+        Case { name: "refresh info write", fail_refresh_info: true, ..Case::default() },
+        Case { name: "result commit", fail_result_commit: true, ..Case::default() },
+        Case { name: "ambiguous result commit", ambiguous_commit: true, ..Case::default() },
+        Case { name: "ambiguous result commit retry exhaustion", ambiguous_commit: true, exhaust_retries: true, ..Case::default() },
+        Case { name: "result commit retry exhaustion", fail_result_commit: true, exhaust_retries: true, ..Case::default() },
+        Case { name: "result commit read retry", fail_result_commit: true, exhaust_retries: true, fail_result_read: true, ..Case::default() },
+        Case { name: "cancel result retry", exhaust_retries: true, cancel_retry: true, ..Case::default() },
+        Case { name: "conflicting result", ambiguous_commit: true, exhaust_retries: true, invalid_result: "conflict", want_err: "conflicting persisted build read tso", ..Case::default() },
+        Case { name: "invalid result json", ambiguous_commit: true, exhaust_retries: true, invalid_result: "invalid", want_err: "decode persisted build result", ..Case::default() },
+        Case { name: "missing result tso", ambiguous_commit: true, exhaust_retries: true, invalid_result: "missing", want_err: "invalid persisted build read tso", ..Case::default() },
+        Case { name: "empty build", failpoint: "mockCreateMaterializedViewPostBuildRetryableErr", empty: true, ..Case::default() },
+    ];
+    const DDL: &str = "github.com/pingcap/tidb/pkg/ddl/";
+    let retryable = || tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE);
+    for tc in cases {
+        let (stack, mut session) = replay_go_master(
+            r#"["set tidb_mview_enable = ON", "OK"]
+["create database e29", "OK"]
+["use e29", "OK"]"#,
+        );
+        assert_eq!(answer(&mut session, "create table t (a int, b int not null)"), "OK");
+        if !tc.empty {
+            assert_eq!(answer(&mut session, "insert into t values (1, 10), (1, 5), (null, 7), (null, 3)"), "OK");
+        }
+        assert_eq!(answer(&mut session, "create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)"), "OK");
+        let mut guards = Vec::new();
+        if !tc.failpoint.is_empty() {
+            guards.push(tidb_failpoint::enable_for_test(&format!("{DDL}{}", tc.failpoint), "1*return(true)"));
+        }
+        if tc.exhaust_retries {
+            guards.push(tidb_failpoint::enable_for_test(&format!("{DDL}fastCreateMaterializedViewBuildResultRetry"), "return(true)"));
+        }
+        let builds = A::new(AtomicI32::new(0));
+        let attempts = A::new(AtomicI32::new(0));
+        let loads = A::new(AtomicI32::new(0));
+        let read_ts = A::new(AtomicU64::new(0));
+        let job_id = A::new(AtomicI64::new(0));
+        let changed_ts = A::new(AtomicBool::new(false));
+        let check = A::new(std::sync::Mutex::new(stack.factory.open_session(session_context(2600)).unwrap()));
+        {
+            let builds = A::clone(&builds);
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}createMaterializedViewBuildMaintainMemQuotaApplied"),
+                move |_| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+        }
+        {
+            let (attempts, read_ts, job_id, changed_ts) = (A::clone(&attempts), A::clone(&read_ts), A::clone(&job_id), A::clone(&changed_ts));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}beforeCreateMaterializedViewBuildResultCommit"),
+                move |arg| {
+                    let call = arg.downcast_mut::<(i64, u64, Option<tidb_terror::MysqlError>)>().unwrap();
+                    job_id.store(call.0, Ordering::SeqCst);
+                    if read_ts.compare_exchange(0, call.1, Ordering::SeqCst, Ordering::SeqCst).is_err()
+                        && read_ts.load(Ordering::SeqCst) != call.1
+                    {
+                        changed_ts.store(true, Ordering::SeqCst);
+                    }
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let failed_attempts = if tc.fail_result_read { 4 } else { 2 };
+                    let fail_commit = tc.cancel_retry
+                        || tc.exhaust_retries && attempt <= failed_attempts && (!tc.ambiguous_commit || attempt > 1);
+                    if fail_commit || attempt == 1 && tc.fail_result_commit {
+                        call.2 = Some(retryable());
+                    }
+                },
+            ));
+        }
+        if tc.ambiguous_commit {
+            let injected = A::new(AtomicBool::new(false));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}afterCreateMaterializedViewBuildResultCommit"),
+                move |arg| {
+                    let call = arg.downcast_mut::<(i64, u64, Option<tidb_terror::MysqlError>)>().unwrap();
+                    if !injected.swap(true, Ordering::SeqCst) {
+                        call.2 = Some(tidb_terror::MysqlError::from_terror(&tidb_terror::ERR_RESULT_UNDETERMINED));
+                    }
+                },
+            ));
+        }
+        {
+            let (attempts, loads, read_ts, check) = (A::clone(&attempts), A::clone(&loads), A::clone(&read_ts), A::clone(&check));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}beforeLoadCreateMaterializedViewBuildResult"),
+                move |arg| {
+                    let call = arg.downcast_mut::<(i64, Option<tidb_terror::MysqlError>)>().unwrap();
+                    if !tc.exhaust_retries || attempts.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    let load = loads.fetch_add(1, Ordering::SeqCst) + 1;
+                    if !tc.invalid_result.is_empty() && load == 1 {
+                        let result = match tc.invalid_result {
+                            "invalid" => "not json".to_owned(),
+                            "missing" => "{}".to_owned(),
+                            _ => format!(r#"{{"mview_build_read_tso":{}}}"#, read_ts.load(Ordering::SeqCst) + 1),
+                        };
+                        let sql = format!("update mysql.tidb_ddl_reorg set reorg_meta = '{result}' where job_id = {}", call.0);
+                        assert_eq!(answer(&mut check.lock().unwrap(), &sql), "OK");
+                    }
+                    if tc.cancel_retry {
+                        if load == 1 {
+                            let sql = format!("admin cancel ddl jobs {}", call.0);
+                            let rows = answer(&mut check.lock().unwrap(), &sql);
+                            assert!(rows.contains("successful"), "{rows}");
+                        }
+                        call.1 = Some(retryable());
+                    } else if tc.fail_result_read && load == 1 {
+                        call.1 = Some(retryable());
+                    }
+                },
+            ));
+        }
+        let refresh_failed = A::new(AtomicBool::new(false));
+        if tc.fail_refresh_info {
+            let refresh_failed = A::clone(&refresh_failed);
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}afterCreateMaterializedViewRefreshInfoWrite"),
+                move |arg| {
+                    let error = arg.downcast_mut::<Option<tidb_ddl_build::plan_error::DdlPlanError>>().unwrap();
+                    if error.is_none() && !refresh_failed.swap(true, Ordering::SeqCst) {
+                        *error = Some(tidb_ddl_build::plan_error::DdlPlanError::from_mysql_error(retryable()));
+                    }
+                },
+            ));
+        }
+        let created = answer(
+            &mut session,
+            "create materialized view mv_retry (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a",
+        );
+        drop(guards);
+        let job = job_id.load(Ordering::SeqCst);
+        assert_eq!(
+            answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")),
+            r#"RS:[["0"]]"#,
+            "{}: the build result is cleaned up",
+            tc.name
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "{}", tc.name);
+        assert!(!changed_ts.load(Ordering::SeqCst), "{}: read TSO changed between result-write attempts", tc.name);
+        if tc.cancel_retry || !tc.want_err.is_empty() {
+            let want = if tc.cancel_retry { "Cancelled DDL job" } else { tc.want_err };
+            assert!(created.starts_with("ERR") && created.contains(want), "{}: {created}", tc.name);
+            assert!(loads.load(Ordering::SeqCst) > 0, "{}", tc.name);
+            assert_eq!(answer(&mut session, "show tables like 'mv_retry'"), "RS:[]", "{}", tc.name);
+            assert_eq!(answer(&mut session, "select count(*) from mysql.tidb_mview_refresh_info"), r#"RS:[["0"]]"#);
+            continue;
+        }
+        assert_eq!(created, "OK", "{}", tc.name);
+        let want_rows = if tc.empty { "RS:[]" } else { r#"RS:[[null,"10","2"],["1","15","2"]]"# };
+        assert_eq!(answer(&mut session, "select a, s, cnt from mv_retry order by a"), want_rows, "{}", tc.name);
+        let ts = read_ts.load(Ordering::SeqCst);
+        assert_ne!(ts, 0, "{}", tc.name);
+        if tc.exhaust_retries {
+            let (mut want_attempts, want_loads) = if tc.fail_result_read { (4, 2) } else { (2, 1) };
+            if !tc.ambiguous_commit {
+                want_attempts += 1;
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), want_attempts, "{}", tc.name);
+            assert_eq!(loads.load(Ordering::SeqCst), want_loads, "{}", tc.name);
+        } else if tc.fail_result_commit || tc.ambiguous_commit {
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "{}", tc.name);
+        }
+        if tc.fail_refresh_info {
+            assert!(refresh_failed.load(Ordering::SeqCst));
+        }
+        assert_eq!(
+            answer(&mut session, "select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info"),
+            format!(r#"RS:[["{ts}"]]"#),
+            "{}",
+            tc.name
+        );
     }
 }

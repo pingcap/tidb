@@ -19,7 +19,7 @@ use tidb_lexer::{is_reserved, TokenKind};
 
 use crate::{PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Separates Go's no-`ON` role branches from privilege and PROXY forms
     /// before consuming anything. `ALL` remains on the existing privilege
     /// path because `REVOKE ALL, GRANT OPTION` is a separate Go conversion.
@@ -62,7 +62,7 @@ impl Parser {
     fn parse_grant_revoke_role_list(&mut self) -> PResult<Vec<RoleIdentity>> {
         let mut roles = vec![self.parse_grant_revoke_role()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             roles.push(self.parse_grant_revoke_role()?);
         }
         Ok(roles)
@@ -71,7 +71,7 @@ impl Parser {
     fn parse_grant_revoke_role_users(&mut self) -> PResult<Vec<tidb_ast::UserSpec>> {
         let mut users = vec![self.parse_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_user_spec()?);
         }
         Ok(users)
@@ -83,12 +83,14 @@ impl Parser {
         let token = self.peek().clone();
         let composed = self.peek_n(1).kind == TokenKind::UserVar;
         let role = match token.kind {
-            TokenKind::Ident => self.bump().text,
+            TokenKind::Ident => self.bump().text.into_owned(),
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 self.decode_string(&token.text)
             }
-            TokenKind::Keyword if !is_reserved(&token.text) && composed => self.bump().text,
+            TokenKind::Keyword if !is_reserved(&token.text) && composed => {
+                self.bump().text.into_owned()
+            }
             _ => return Err(self.err_here("expected a role name")),
         };
         let host = if self.peek().kind == TokenKind::UserVar {

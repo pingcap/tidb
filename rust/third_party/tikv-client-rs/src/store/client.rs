@@ -16,8 +16,8 @@ use tonic::IntoRequest;
 use tonic::Request as TonicRequest;
 
 use super::batch::{BatchCommandsDispatcher, BatchCommandsWorker, BatchRequestStageMetrics};
+use super::BatchCommandRequest;
 use super::Request;
-use super::{BatchCommandRequest, BatchCommandResponse};
 use crate::proto::debugpb::debug_client::DebugClient;
 use crate::proto::kvrpcpb;
 use crate::proto::tikvpb::tikv_client::TikvClient;
@@ -179,10 +179,20 @@ pub struct TikvConnect {
 
 impl TikvConnect {
     async fn connect_channels(&self, address: &str) -> Result<KvRpcClient> {
-        let mut clients = Vec::with_capacity(self.grpc_connection_count);
-        let mut debug_clients = Vec::with_capacity(self.grpc_connection_count);
-        let mut channels = Vec::with_capacity(self.grpc_connection_count);
-        for _ in 0..self.grpc_connection_count {
+        self.connect_channels_with_count(address, self.grpc_connection_count)
+            .await
+    }
+
+    pub(super) async fn connect_channels_with_count(
+        &self,
+        address: &str,
+        connection_count: usize,
+    ) -> Result<KvRpcClient> {
+        let connection_count = connection_count.max(1);
+        let mut clients = Vec::with_capacity(connection_count);
+        let mut debug_clients = Vec::with_capacity(connection_count);
+        let mut channels = Vec::with_capacity(connection_count);
+        for _ in 0..connection_count {
             let (client, debug_client, channel) = self
                 .security_mgr
                 .connect_with_http2_settings_and_timeout(
@@ -340,7 +350,7 @@ impl KvConnect for TikvConnect {
         // TiDB pools never batch. The worker owns only batchable physical
         // requests; unsupported requests retain the unary path below.
         Ok(if store_type == super::EndpointType::TiKv {
-            client.point_connector = Some(Arc::new(self.clone()));
+            client.read_connector = Some(Arc::new(self.clone()));
             client.with_batch_worker(&self.batch_config)
         } else {
             client
@@ -1502,7 +1512,7 @@ pub trait ClientEventListener: Send + Sync {
 /// types and abstractions of the client program into the grpc data types.
 #[derive(Clone)]
 pub struct KvRpcClient {
-    point_connector: Option<Arc<TikvConnect>>,
+    read_connector: Option<Arc<TikvConnect>>,
     rpc_clients: Arc<[TikvClient<Channel>]>,
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
@@ -1513,7 +1523,7 @@ pub struct KvRpcClient {
     timeout: Duration,
     batch_worker: Option<Arc<BatchCommandsWorker>>,
     event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
-    connection: Arc<RwLock<Option<Arc<ConnectionInfo>>>>,
+    connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
     open_tracing_enable: bool,
     /// client-go `connPool.metrics`: the observers of the store the last
     /// request named, replaced when a request names another store.
@@ -1572,7 +1582,7 @@ fn resolve_lock_collapse_request(
 impl KvRpcClient {
     /// client-go's batch loop marking its pool idle (`connPool.idle`).
     pub(crate) fn mark_idle(&self) {
-        if let Some(connection) = self.connection.read().unwrap().clone() {
+        if let Some(connection) = self.connection.load().as_deref() {
             connection.idle.store(true, Ordering::Release);
         }
     }
@@ -1610,7 +1620,7 @@ impl KvRpcClient {
             .collect::<Vec<_>>()
             .into();
         Self {
-            point_connector: None,
+            read_connector: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
             debug_clients,
@@ -1619,7 +1629,7 @@ impl KvRpcClient {
             timeout,
             batch_worker: None,
             event_listener: Arc::new(RwLock::new(None)),
-            connection: Arc::new(RwLock::new(None)),
+            connection: Arc::new(arc_swap::ArcSwapOption::empty()),
             store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
             open_tracing_enable: false,
         }
@@ -1703,11 +1713,19 @@ impl KvRpcClient {
 
     pub(crate) fn batch_metric_target(&self) -> String {
         self.connection
-            .read()
-            .unwrap()
-            .as_ref()
+            .load()
+            .as_deref()
             .map(|connection| connection.address.clone())
             .unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn batch_metric_target_eq(&self, expected: &str) -> bool {
+        self.connection
+            .load()
+            .as_deref()
+            .map_or("", |connection| connection.address.as_str())
+            == expected
     }
 
     pub(crate) fn with_batch_worker(mut self, config: &crate::config::TiKvClient) -> Self {
@@ -1842,38 +1860,45 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        let dispatch = async {
-            if let Some((key, request)) = resolve_lock_collapse_request(request) {
-                return self
-                    .dispatch_collapsed_resolve_lock(
-                        key,
-                        request,
-                        timeout.unwrap_or(self.timeout),
-                        forwarded_host,
-                    )
-                    .await;
+        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
+            if owner.is_cancelled() {
+                return Err(Error::ContextCanceled);
             }
-            if let Some(send) =
-                connection_thread::dispatch_point_get(self, request, timeout, forwarded_host)
-            {
-                return send.await;
-            }
-            self.dispatch_uncollapsed(request, timeout, forwarded_host)
-                .await
-        };
-        let Some(owner) = crate::async_util::background_rpc_cancellation() else {
-            return dispatch.await;
-        };
-        if owner.is_cancelled() {
-            return Err(Error::ContextCanceled);
+            return Box::pin(async move {
+                let dispatch = self.dispatch_without_bg_cancel(request, timeout, forwarded_host);
+                tokio::select! {
+                    _ = owner.cancelled() => Err(Error::ContextCanceled),
+                    result = dispatch => result,
+                }
+            })
+            .await;
         }
-        // Like Go SendRequest(ctx): cancel this logical caller. Dropping a
-        // batch submission retires its entry; a shared ResolveLock flight
-        // remains independent of any one waiter's context.
-        tokio::select! {
-            _ = owner.cancelled() => Err(Error::ContextCanceled),
-            result = dispatch => result,
+        self.dispatch_without_bg_cancel(request, timeout, forwarded_host)
+            .await
+    }
+
+    async fn dispatch_without_bg_cancel(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if let Some((key, request)) = resolve_lock_collapse_request(request) {
+            return Box::pin(self.dispatch_collapsed_resolve_lock(
+                key,
+                request,
+                timeout.unwrap_or(self.timeout),
+                forwarded_host,
+            ))
+            .await;
         }
+        if let Some(send) =
+            connection_thread::dispatch_connection_read(self, request, timeout, forwarded_host)
+        {
+            return send.await;
+        }
+        self.dispatch_uncollapsed(request, timeout, forwarded_host)
+            .await
     }
 
     async fn dispatch_collapsed_resolve_lock(
@@ -1968,133 +1993,68 @@ impl KvRpcClient {
         .await
     }
 
-    async fn send_request(
+    #[inline(never)]
+    async fn send_debug_region_properties(
         &self,
-        request: &dyn Request,
+        request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
-        forwarded_host: &str,
+        store_metrics: Arc<StoreMetrics>,
+        started_at: Instant,
     ) -> Result<Box<dyn Any>> {
-        if let Some(connection) = self.connection.read().unwrap().clone() {
-            if connection.closed.load(Ordering::Acquire) {
-                return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
-                    tonic::Status::unavailable("TiKV connection pool is closed"),
-                )));
-            }
-        }
-        let store_metrics = self.store_metrics(request);
-        let started_at = Instant::now();
-        if let Some(request) = request
-            .as_any()
-            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
-        {
-            let index = self.next_client_index();
-            self.observe_transient_failure_before_send(index, request);
-            let Some(debug_clients) = self.debug_clients.as_ref() else {
-                let result = crate::trace::with_grpc_open_tracing(
-                    self.open_tracing_enable,
-                    request.dispatch(&self.rpc_clients[index], timeout.unwrap_or(self.timeout)),
-                )
-                .await;
-                store_metrics.rpc.observe(
-                    request,
-                    result.as_ref().ok().map(|response| response.as_ref()),
-                    started_at.elapsed(),
-                );
-                return result;
-            };
-            self.set_connection_state(index, GrpcConnectionState::Connecting);
-            let mut wire_request = request.clone().into_request();
-            wire_request.set_timeout(timeout.unwrap_or(self.timeout));
-            crate::trace::inject_grpc_trace_metadata(
-                wire_request.metadata_mut(),
+        let index = self.next_client_index();
+        self.observe_transient_failure_before_send(index, request);
+        let Some(debug_clients) = self.debug_clients.as_ref() else {
+            let result = crate::trace::with_grpc_open_tracing(
                 self.open_tracing_enable,
-            );
-            let result = debug_clients[index]
-                .clone()
-                .get_region_properties(wire_request)
-                .await
-                .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
-                .map_err(Error::from)
-                .map_err(|error| self.wrap_connection_error(error));
-            self.set_connection_state(
-                index,
-                if result.is_ok() {
-                    GrpcConnectionState::Ready
-                } else {
-                    GrpcConnectionState::TransientFailure
-                },
-            );
+                request.dispatch(&self.rpc_clients[index], timeout.unwrap_or(self.timeout)),
+            )
+            .await;
             store_metrics.rpc.observe(
                 request,
                 result.as_ref().ok().map(|response| response.as_ref()),
                 started_at.elapsed(),
             );
             return result;
-        }
-        if let Some((worker, batch_request)) = self.batch_worker.as_ref().and_then(|worker| {
-            BatchCommandRequest::from_store_request(request)
-                .map(|batch_request| (worker, batch_request))
-        }) {
-            let timeout = timeout.unwrap_or(self.timeout);
-            let deadline = tokio::time::Instant::now() + timeout;
-            let mut submission = match worker
-                .submit_until(
-                    batch_request,
-                    request.batch_priority(),
-                    forwarded_host,
-                    deadline,
-                    Arc::clone(&store_metrics.batch_stage),
-                )
-                .await
-            {
-                Ok(submission) => submission,
-                Err(error) => {
-                    store_metrics
-                        .rpc
-                        .observe(request, None, started_at.elapsed());
-                    return Err(self.wrap_connection_error(error));
-                }
-            };
-            let response = match tokio::time::timeout_at(deadline, submission.recv()).await {
-                Err(_) => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        submission.timeout_reason(timeout, Instant::now()),
-                    ));
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Ok(Err(_)) => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::StringError(
-                        "BatchCommands worker stopped before responding".to_owned(),
-                    );
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Ok(Ok(result)) => result,
-            }
+        };
+        self.set_connection_state(index, GrpcConnectionState::Connecting);
+        let mut wire_request = request.clone().into_request();
+        wire_request.set_timeout(timeout.unwrap_or(self.timeout));
+        crate::trace::inject_grpc_trace_metadata(
+            wire_request.metadata_mut(),
+            self.open_tracing_enable,
+        );
+        let result = debug_clients[index]
+            .clone()
+            .get_region_properties(wire_request)
+            .await
+            .map(|response| Box::new(response.into_inner()) as Box<dyn Any>)
+            .map_err(Error::from)
             .map_err(|error| self.wrap_connection_error(error));
-            return match response {
-                Ok(response) => {
-                    let mut response = BatchCommandResponse::into_any(response);
-                    store_metrics.rpc.observe(
-                        request,
-                        Some(response.as_ref()),
-                        started_at.elapsed(),
-                    );
-                    crate::trace::trace_exec_details_response(started_at, response.as_ref());
-                    request.decode_transport_response(response.as_mut())?;
-                    Ok(response)
-                }
-                Err(error) => {
-                    store_metrics
-                        .rpc
-                        .observe(request, None, started_at.elapsed());
-                    Err(error)
-                }
-            };
-        }
+        self.set_connection_state(
+            index,
+            if result.is_ok() {
+                GrpcConnectionState::Ready
+            } else {
+                GrpcConnectionState::TransientFailure
+            },
+        );
+        store_metrics.rpc.observe(
+            request,
+            result.as_ref().ok().map(|response| response.as_ref()),
+            started_at.elapsed(),
+        );
+        result
+    }
+
+    #[inline(never)]
+    async fn send_unary_request(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        store_metrics: Arc<StoreMetrics>,
+        started_at: Instant,
+    ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
         let timeout = timeout.unwrap_or(self.timeout);
         self.observe_transient_failure_before_send(index, request);
@@ -2128,9 +2088,117 @@ impl KvRpcClient {
         result
     }
 
+    async fn send_request(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if let Some(connection) = self.connection.load().as_deref() {
+            if connection.closed.load(Ordering::Acquire) {
+                return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
+                    tonic::Status::unavailable("TiKV connection pool is closed"),
+                )));
+            }
+        }
+        let store_metrics = self.store_metrics(request);
+        let started_at = Instant::now();
+        if let Some(debug_req) = request
+            .as_any()
+            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
+        {
+            return Box::pin(self.send_debug_region_properties(
+                debug_req,
+                timeout,
+                store_metrics,
+                started_at,
+            ))
+            .await;
+        }
+        // Submit synchronously before any `.await` so `BatchCommandRequest` is
+        // never captured inside `send_request`'s async Future state machine.
+        let batch_submit = self.batch_worker.as_ref().and_then(|worker| {
+            BatchCommandRequest::from_store_request(request).map(|batch_request| {
+                (
+                    worker,
+                    worker.try_submit_with_stage_metrics(
+                        batch_request,
+                        request.batch_priority(),
+                        forwarded_host,
+                        Arc::clone(&store_metrics.batch_stage),
+                    ),
+                )
+            })
+        });
+        if let Some((worker, submit_result)) = batch_submit {
+            let timeout = timeout.unwrap_or(self.timeout);
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut submission = match submit_result {
+                Ok(submission) => submission,
+                Err((entry, submission)) => {
+                    match Box::pin(worker.submit_entry_until(entry, submission, deadline)).await {
+                        Ok(submission) => submission,
+                        Err(error) => {
+                            store_metrics
+                                .rpc
+                                .observe(request, None, started_at.elapsed());
+                            return Err(self.wrap_connection_error(error));
+                        }
+                    }
+                }
+            };
+            let response = match tokio::time::timeout_at(deadline, submission.recv()).await {
+                Err(_) => {
+                    submission.cancellation.cancel();
+                    let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                        submission.timeout_reason(timeout, Instant::now()),
+                    ));
+                    submission.complete_with_error(&error);
+                    Err(error)
+                }
+                Ok(Err(_)) => {
+                    submission.cancellation.cancel();
+                    let error = crate::Error::StringError(
+                        "BatchCommands worker stopped before responding".to_owned(),
+                    );
+                    submission.complete_with_error(&error);
+                    Err(error)
+                }
+                Ok(Ok(result)) => result,
+            }
+            .map_err(|error| self.wrap_connection_error(error));
+            return match response {
+                Ok(mut response) => {
+                    store_metrics.rpc.observe(
+                        request,
+                        Some(response.as_ref()),
+                        started_at.elapsed(),
+                    );
+                    crate::trace::trace_exec_details_response(started_at, response.as_ref());
+                    request.decode_transport_response(response.as_mut())?;
+                    Ok(response)
+                }
+                Err(error) => {
+                    store_metrics
+                        .rpc
+                        .observe(request, None, started_at.elapsed());
+                    Err(error)
+                }
+            };
+        }
+        Box::pin(self.send_unary_request(
+            request,
+            timeout,
+            forwarded_host,
+            store_metrics,
+            started_at,
+        ))
+        .await
+    }
+
     fn set_connection_state(&self, index: usize, state: GrpcConnectionState) {
         self.connection_states[index].store(state as u8, Ordering::Release);
-        let Some(connection) = self.connection.read().unwrap().clone() else {
+        let Some(connection) = self.connection.load_full() else {
             return;
         };
         crate::stats::set_grpc_connection_state(
@@ -2150,7 +2218,7 @@ impl KvRpcClient {
         {
             return;
         }
-        let Some(connection) = self.connection.read().unwrap().clone() else {
+        let Some(connection) = self.connection.load_full() else {
             return;
         };
         let store_id = request
@@ -2161,7 +2229,7 @@ impl KvRpcClient {
     }
 
     fn wrap_connection_error(&self, error: crate::Error) -> crate::Error {
-        match self.connection.read().unwrap().clone() {
+        match self.connection.load_full() {
             Some(_) if error.connection_info().is_some() => error,
             Some(connection) => crate::Error::Connection {
                 source: Box::new(error),
@@ -2215,12 +2283,12 @@ impl KvClient for KvRpcClient {
     }
 
     fn with_connection_info(self, address: String, version: u64) -> Self {
-        *self.connection.write().unwrap() = Some(Arc::new(ConnectionInfo {
+        self.connection.store(Some(Arc::new(ConnectionInfo {
             address,
             version,
             closed: Arc::new(AtomicBool::new(false)),
             idle: AtomicBool::new(false),
-        }));
+        })));
         for index in 0..self.rpc_clients.len() {
             self.set_connection_state(index, GrpcConnectionState::Idle);
         }
@@ -2229,21 +2297,21 @@ impl KvClient for KvRpcClient {
 
     fn is_idle(&self) -> bool {
         self.connection
-            .read()
-            .unwrap()
-            .as_ref()
+            .load()
+            .as_deref()
             .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
     }
 
     fn close(&self) {
-        if let Some(connection) = self.connection.read().unwrap().clone() {
+        let connection = self.connection.load_full();
+        if let Some(connection) = connection.as_ref() {
             connection.closed.store(true, Ordering::Release);
         }
         if let Some(worker) = &self.batch_worker {
             worker.close();
         }
         for index in 0..self.rpc_clients.len() {
-            let Some(connection) = self.connection.read().unwrap().clone() else {
+            let Some(connection) = connection.as_ref() else {
                 continue;
             };
             crate::stats::clear_grpc_connection_state(

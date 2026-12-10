@@ -1480,3 +1480,113 @@ fn test_encode_chunk_key_rows() {
         assert_eq!(keys[row_idx], subset[i]);
     }
 }
+
+/// Go master `TestMinMaxStringCollation` (c347025e200): under a collation
+/// other than binary, equal extrema may have different bytes, so a matching
+/// removal recomputes instead of keeping the old or added representation.
+#[test]
+fn test_min_max_string_collation() {
+    for (collation, replacement) in [
+        ("utf8mb4_general_ci", "A"),
+        ("utf8mb4_bin", "a "),
+        ("utf8mb4_0900_bin", "a"),
+        ("binary", "a"),
+    ] {
+        for agg_name in [names::MIN, names::MAX] {
+            let mut ft_str = ft(FieldTypeCode::VarString);
+            ft_str.set_collation_name(collation);
+            let ft_int = ft(FieldTypeCode::LongLong);
+            let fts = vec![ft_str.clone(), ft_int.clone(), ft_str.clone(), ft_int.clone(), ft_str.clone(), ft_int];
+            let (better, worse) = if agg_name == names::MAX { ("z", "0") } else { ("0", "z") };
+            struct Row<'a> {
+                old: &'a str,
+                added: &'a str,
+                removed: &'a str,
+                added_cnt: i64,
+                removed_cnt: i64,
+                count: i64,
+                want: &'a str,
+                recompute: bool,
+                binary_fast: bool,
+            }
+            let row = |old, added, removed, added_cnt, removed_cnt, count, want, recompute, binary_fast| Row {
+                old,
+                added,
+                removed,
+                added_cnt,
+                removed_cnt,
+                count,
+                want,
+                recompute,
+                binary_fast,
+            };
+            let rows = [
+                // Equal and add-dominant counts cannot prove the old bytes still exist.
+                row("a", replacement, "a", 1, 1, 1, "a", true, true),
+                row("a", replacement, "a", 2, 1, 2, "a", true, true),
+                row("a", replacement, "a", 1, 2, 1, "", true, false),
+                // Positive net counts also cannot prove the added representative still exists.
+                row(worse, "a", "a", 2, 1, 2, "a", true, true),
+                row("", "a", "a", 2, 1, 1, "a", true, true),
+                // Without deletions, a better addition remains safe to use directly.
+                row(worse, replacement, "", 1, 0, 2, replacement, false, false),
+                // A strictly better surviving addition can still take the fast path.
+                row("a", better, "a", 1, 1, 1, better, false, false),
+                // The better candidate was also deleted, so it cannot replace the old value.
+                row("a", better, better, 1, 1, 1, "", true, false),
+                row("a", worse, worse, 1, 1, 1, "a", false, false),
+                row("a", replacement, "", 1, 0, 2, "a", false, false),
+                row("a", "", "a", 0, 1, 0, "", false, false), // The group was deleted.
+                row("", "", "", 0, 0, 1, "", false, false),    // The group contains only NULL values.
+                row("", replacement, "", 1, 0, 1, replacement, false, false),
+            ];
+            let mut input = Chunk::new_chunk_with_capacity(&fts, rows.len());
+            let mut recompute_rows = Vec::new();
+            for (row_idx, row) in rows.iter().enumerate() {
+                for (i, value) in [row.added, row.removed, row.old].into_iter().enumerate() {
+                    if value.is_empty() {
+                        input.append_null(2 * i);
+                    } else {
+                        input.append_string(2 * i, value);
+                    }
+                }
+                input.append_int64(1, row.added_cnt);
+                input.append_int64(3, row.removed_cnt);
+                input.append_int64(5, row.count);
+                if row.recompute && !(collation == "binary" && row.binary_fast) {
+                    recompute_rows.push(row_idx);
+                }
+            }
+            let desc = agg_desc(agg_name, vec![col_arg(0, ft_str.clone())]);
+            let mut exec = Exec::new(new_mock_source(&[], Vec::new()));
+            exec.agg_mappings = vec![Mapping { col_id: vec![5], ..Mapping::default() }];
+            exec.delta_agg_col_count = 4;
+            let merger = exec
+                .build_min_max_merger(
+                    0,
+                    &mapping(desc, &[4], &[0, 1, 2, 3]),
+                    &std::collections::HashMap::from([(5, 0)]),
+                    &fts,
+                )
+                .unwrap();
+            let mut worker_data = crate::exec::MergeWorkerData::default();
+            worker_data.prepare_min_max_recompute(1);
+            let mut output = vec![None];
+            merger
+                .merge_chunk(&input, &[input.column(5).copy_construct()], &mut output, &mut worker_data)
+                .unwrap();
+            assert_eq!(vec![recompute_rows], worker_data.min_max_mapping_idx_to_rows, "{collation} {agg_name}");
+            let out = output[0].as_ref().unwrap();
+            for (row_idx, row) in rows.iter().enumerate() {
+                if out.is_null(row_idx) {
+                    assert!(
+                        row.want.is_empty() || (row.recompute && collation != "binary"),
+                        "{collation} {agg_name} row {row_idx}"
+                    );
+                } else {
+                    assert_eq!(row.want.as_bytes(), out.get_raw(row_idx).as_ref(), "{collation} {agg_name} row {row_idx}");
+                }
+            }
+        }
+    }
+}

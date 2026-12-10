@@ -17,7 +17,6 @@
 //! CREATE TABLE jobs under `tidb_enable_fast_create_table`, and inserts the
 //! batch into the job table in one transaction.
 
-use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +37,7 @@ pub(crate) struct JobSubmitResult {
     pub(crate) merged_table_id: Option<i64>,
 }
 
-type ResultCh = Sender<Result<JobSubmitResult, ClusterDdlError>>;
+type ResultCh = crossbeam_channel::Sender<Result<JobSubmitResult, ClusterDdlError>>;
 
 /// Go `JobWrapper`: one job and the result channels of every submission it
 /// carries (several once merged).
@@ -99,6 +98,7 @@ impl LimitJobCh {
 }
 
 /// Go `JobSubmitter`: the node's channel into its submit loop.
+#[derive(Clone)]
 pub(crate) struct JobSubmitter {
     limit_job_ch: crossbeam_channel::Sender<JobWrapper>,
 }
@@ -110,6 +110,7 @@ impl JobSubmitter {
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         timeout: Duration,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
+        server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     ) -> Self
     where
         S: StoreClient + Send + Sync + 'static,
@@ -124,6 +125,7 @@ impl JobSubmitter {
                     sess_pool.as_ref(),
                     timeout,
                     &ddl_job_done_ch_map,
+                    server_state.as_ref(),
                 )
             })
             .expect("the DDL job submitter thread starts");
@@ -132,7 +134,7 @@ impl JobSubmitter {
 
     /// Go `executor.deliveryJob` and the wait on its result channel.
     pub(crate) fn delivery_job(&self, spec: JobSpec) -> Result<JobSubmitResult, ClusterDdlError> {
-        let (result_ch, result) = channel();
+        let (result_ch, result) = crossbeam_channel::bounded(1);
         self.limit_job_ch
             .send(JobWrapper {
                 spec,
@@ -145,6 +147,62 @@ impl JobSubmitter {
     }
 }
 
+/// Go `executor.submitJobWithoutWaiting` (74567244061): writes a job to the
+/// DDL job table and returns its ID and done signal without waiting for it to
+/// run. The caller owns the done signal and removes it with
+/// [`DdlJobDoneChMap::delete`]. If `ctx` ends after the job was handed to the
+/// submitter, a thread waits for the late acknowledgement and removes the done
+/// signal, so a retiring owner does not leave it behind.
+pub(crate) fn submit_job_without_waiting(
+    submitter: &JobSubmitter,
+    ctx: &tidb_gocontext::Context,
+    executor_ctx: &tidb_gocontext::Context,
+    ddl_job_done_ch_map: &Arc<DdlJobDoneChMap>,
+    spec: JobSpec,
+) -> Result<(i64, Arc<crate::real_tikv_ddl::JobDoneCh>), ClusterDdlError> {
+    let stopped = || ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned());
+    let ctx_err = |ctx: &tidb_gocontext::Context| {
+        ClusterDdlError::NotCommitted(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()))
+    };
+    // Buffered, so the submitter never blocks on a caller that left.
+    let (result_ch, result) = crossbeam_channel::bounded(1);
+    let job_w = JobWrapper {
+        spec,
+        result_ch: vec![result_ch],
+    };
+    crossbeam_channel::select! {
+        send(submitter.limit_job_ch, job_w) -> sent => sent.map_err(|_| stopped())?,
+        recv(ctx.done()) -> _ => return Err(ctx_err(ctx)),
+    }
+    crossbeam_channel::select! {
+        recv(result) -> answer => {
+            let answer = answer.map_err(|_| stopped())??;
+            let done = ddl_job_done_ch_map.load(answer.job_id).ok_or_else(|| {
+                ClusterDdlError::NotCommitted(format!(
+                    "done channel of DDL job {} is not registered",
+                    answer.job_id
+                ))
+            })?;
+            Ok((answer.job_id, done))
+        }
+        recv(ctx.done()) -> _ => {
+            let ddl_job_done_ch_map = Arc::clone(ddl_job_done_ch_map);
+            let executor_ctx = executor_ctx.clone();
+            std::thread::spawn(move || {
+                crossbeam_channel::select! {
+                    recv(result) -> answer => {
+                        if let Ok(Ok(answer)) = answer {
+                            ddl_job_done_ch_map.delete(answer.job_id);
+                        }
+                    }
+                    recv(executor_ctx.done()) -> _ => {}
+                }
+            });
+            Err(ctx_err(ctx))
+        }
+    }
+}
+
 /// Go `submitLoop`: a job, and every job queued behind it, are one batch.
 fn submit_loop<S: StoreClient>(
     receiver: crossbeam_channel::Receiver<JobWrapper>,
@@ -152,6 +210,7 @@ fn submit_loop<S: StoreClient>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
 ) {
     let mut ch = LimitJobCh(receiver);
     while let Ok(job_w) = ch.0.recv() {
@@ -165,7 +224,7 @@ fn submit_loop<S: StoreClient>(
                 Err(_) => break,
             }
         }
-        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
     }
 }
 
@@ -176,7 +235,32 @@ fn add_batch_ddl_jobs<S: StoreClient>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
 ) {
+    // BDR denies storage class interval recalculation, and a denied job fails
+    // its whole batch, so these background jobs are submitted apart from user
+    // DDL.
+    let (recalc_job_ws, other_job_ws) = split_storage_class_interval_recalc_jobs(job_ws);
+    if !recalc_job_ws.is_empty() && !other_job_ws.is_empty() {
+        add_batch_ddl_jobs(other_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+        add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+        return;
+    }
+    if !recalc_job_ws.is_empty() {
+        // Go `SubmitBatch` admits every job the submitter writes. Rust's DDL
+        // builders admit theirs before delivering them; the recalculator's
+        // jobs, built on the owner, are admitted here.
+        let mut job_ws = recalc_job_ws;
+        if let Err(error) = admit_recalc_jobs(opener, timeout, server_state, &mut job_ws) {
+            for job_w in &job_ws {
+                job_w.notify_result(&Err(error.clone()));
+            }
+            return;
+        }
+        insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        return;
+    }
+    job_ws = other_job_ws;
     let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
     if fast_create {
         match merge_create_table_jobs(job_ws) {
@@ -190,6 +274,17 @@ fn add_batch_ddl_jobs<S: StoreClient>(
             }
         }
     }
+    insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+}
+
+/// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
+fn insert_ddl_jobs<S: StoreClient>(
+    mut job_ws: Vec<JobWrapper>,
+    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    timeout: Duration,
+    ddl_job_done_ch_map: &DdlJobDoneChMap,
+) {
     let mut specs: Vec<JobSpec> = job_ws
         .iter_mut()
         .map(|job_w| job_w.spec.clone())
@@ -207,6 +302,46 @@ fn add_batch_ddl_jobs<S: StoreClient>(
     }
 }
 
+/// Go `SubmitBatch`'s per-job admission (`prepare_submit_batch`) for the
+/// storage class interval recalculation jobs, over a snapshot of the current
+/// metadata: a BDR primary denies them with ErrBDRRestrictedDDL.
+fn admit_recalc_jobs<S: StoreClient>(
+    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    timeout: Duration,
+    server_state: &dyn tidb_ddl_serverstate::Syncer,
+    job_ws: &mut [JobWrapper],
+) -> Result<(), ClusterDdlError> {
+    use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
+    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+    let preparation =
+        SessionTransaction::begin(Arc::clone(opener), timeout, crate::real_tikv_ddl::ddl_transaction_options())?;
+    let admitted = (|| {
+        let mut snapshot = SnapshotMetaSnapshot::new(
+            preparation.snapshot().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,
+        );
+        let mut specs: Vec<JobSpec> = job_ws.iter().map(|job_w| job_w.spec.clone()).collect();
+        tidb_ddl_jobsubmit::prepare_submit_batch(
+            &mut snapshot,
+            &mut specs,
+            preparation.start_ts(),
+            server_state.is_upgrading_state(),
+        )?;
+        for (job_w, spec) in job_ws.iter_mut().zip(specs) {
+            job_w.spec = spec;
+        }
+        Ok(())
+    })();
+    let _ = preparation.rollback();
+    admitted
+}
+
+/// Go `splitStorageClassIntervalRecalcJobs`.
+fn split_storage_class_interval_recalc_jobs(job_ws: Vec<JobWrapper>) -> (Vec<JobWrapper>, Vec<JobWrapper>) {
+    job_ws
+        .into_iter()
+        .partition(|job_w| job_w.spec.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL)
+}
+
 /// Go `mergeCreateTableJobs`: the CREATE TABLE jobs of one schema, without
 /// pre-allocated ids or foreign keys, go as CREATE TABLES jobs of up to eight
 /// tables. On error the batch is answered as submitted.
@@ -217,7 +352,10 @@ fn merge_create_table_jobs(
         return Ok(job_ws);
     }
     let mut res_job_ws = Vec::with_capacity(job_ws.len());
-    let mut mergeable: Vec<(String, Vec<JobWrapper>)> = Vec::new();
+    // Go `mergeKey`: the merged job keeps the first job's
+    // `CheckSchemaReadOnly` and `SessionVars`, so both must describe every
+    // CREATE in the batch.
+    let mut mergeable: Vec<((String, bool, Option<String>), Vec<JobWrapper>)> = Vec::new();
     for job_w in job_ws {
         // Jobs with pre-allocated ids are not merged.
         if job_w.spec.job.type_ != ActionType::ACTION_CREATE_TABLE || job_w.spec.id_allocated {
@@ -230,15 +368,23 @@ fn merge_create_table_jobs(
             continue;
         }
         // CreateTables only takes tables of one schema.
-        let schema = job_w.spec.job.schema_name.to_string();
-        match mergeable.iter_mut().find(|(name, _)| *name == schema) {
+        let key = (
+            job_w.spec.job.schema_name.to_string(),
+            job_w.spec.job.check_schema_read_only,
+            job_w
+                .spec
+                .job
+                .get_system_var(tidb_vardef::sysvar::DEFAULT_WEEK_FORMAT)
+                .map(|mode| mode.to_string()),
+        );
+        match mergeable.iter_mut().find(|(other, _)| *other == key) {
             Some((_, jobs)) => jobs.push(job_w),
-            None => mergeable.push((schema, vec![job_w])),
+            None => mergeable.push((key, vec![job_w])),
         }
     }
     const MAX_BATCH_SIZE: usize = 8;
     let mut failure = None;
-    for (schema, jobs) in mergeable {
+    for ((schema, _, _), jobs) in mergeable {
         let total = jobs.len();
         if total <= 1 {
             res_job_ws.extend(jobs);
@@ -369,7 +515,7 @@ mod tests {
     use super::*;
     use tidb_model::{CreateTableArgs, Job, TableInfo};
 
-    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, std::sync::mpsc::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
+    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, crossbeam_channel::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
         let mut info = TableInfo {
             name: tidb_ast::CiString::new(table),
             ..TableInfo::default()
@@ -381,7 +527,7 @@ mod tests {
         job.type_ = ActionType::ACTION_CREATE_TABLE;
         job.schema_name = schema.into();
         job.query = query.into();
-        let (result_ch, result) = channel();
+        let (result_ch, result) = crossbeam_channel::bounded(1);
         (
             JobWrapper {
                 spec: JobSpec {
@@ -465,6 +611,79 @@ mod tests {
         );
     }
 
+    fn merged_groups<K: Ord>(merged: &[JobWrapper], key: impl Fn(&Job) -> K) -> std::collections::BTreeMap<K, Vec<String>> {
+        let mut groups = std::collections::BTreeMap::<K, Vec<String>>::new();
+        for job_w in merged {
+            let names: Vec<String> = match &job_w.spec.args {
+                JobArgsValue::BatchCreateTable(Some(args)) => args
+                    .read()
+                    .tables
+                    .get()
+                    .iter_deref()
+                    .map(|arg| arg.read().table_info.get().unwrap().read().name.lowercase().to_owned())
+                    .collect(),
+                JobArgsValue::CreateTable(Some(args)) => {
+                    vec![args.read().table_info.get().unwrap().read().name.lowercase().to_owned()]
+                }
+                _ => unreachable!(),
+            };
+            let mut names = names;
+            names.sort();
+            groups.entry(key(&job_w.spec.job)).or_default().extend(names);
+        }
+        groups
+    }
+
+    /// Go `TestMergeCreateTableJobs` "week mode is part of the merge key":
+    /// the merged job keeps the first job's `SessionVars`.
+    #[test]
+    fn week_mode_is_part_of_the_merge_key() {
+        let mut job_ws = Vec::new();
+        for (i, mode) in ["", "0", "3", "3"].into_iter().enumerate() {
+            let (mut job_w, _) = create_table("db", &format!("t{i}"), "create table", false);
+            if !mode.is_empty() {
+                job_w.spec.job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
+                    "default_week_format".to_owned(),
+                    mode.into(),
+                )])));
+            }
+            job_ws.push(job_w);
+        }
+        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        assert_eq!(merged.len(), 3);
+        let groups = merged_groups(&merged, |job| {
+            job.get_system_var("default_week_format").map(|mode| mode.to_string()).unwrap_or_default()
+        });
+        assert_eq!(groups[""], ["t0"]);
+        assert_eq!(groups["0"], ["t1"]);
+        assert_eq!(groups["3"], ["t2", "t3"]);
+    }
+
+    /// Go `TestMergeCreateTableJobs` "replica writer bypass is not shared
+    /// across jobs".
+    #[test]
+    fn replica_writer_bypass_is_not_shared_across_jobs() {
+        let mut job_ws = Vec::new();
+        for (i, check) in [false, true, true].into_iter().enumerate() {
+            let (mut job_w, _) = create_table("db", &format!("t{i}"), "create table", false);
+            job_w.spec.job.check_schema_read_only = check;
+            job_ws.push(job_w);
+        }
+        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        assert_eq!(merged.len(), 2);
+        for job_w in &merged {
+            let want = if job_w.spec.job.check_schema_read_only {
+                ActionType::ACTION_CREATE_TABLES
+            } else {
+                ActionType::ACTION_CREATE_TABLE
+            };
+            assert_eq!(job_w.spec.job.type_, want);
+        }
+        let groups = merged_groups(&merged, |job| job.check_schema_read_only);
+        assert_eq!(groups[&false], ["t0"]);
+        assert_eq!(groups[&true], ["t1", "t2"]);
+    }
+
     /// Go `mergeCreateTableJobsOfSameSchema`: two tables of one name refuse
     /// the merge, and the batch is submitted as it came.
     #[test]
@@ -500,5 +719,66 @@ mod tests {
         assert_eq!((first.job_id, first.merged_table_id), (7, Some(100)));
         assert_eq!((second.job_id, second.merged_table_id), (7, Some(101)));
         assert_eq!(first.action, ActionType::ACTION_CREATE_TABLES);
+    }
+
+    fn recalc_spec(id: i64) -> JobSpec {
+        let mut job = Job::default();
+        job.id = id;
+        job.type_ = ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL;
+        JobSpec {
+            job,
+            args: JobArgsValue::ModifyTableEngineAttribute(Some(GoShared::new(
+                tidb_model::ModifyTableEngineAttributeArgs::default(),
+            ))),
+            id_allocated: false,
+        }
+    }
+
+    /// Go `TestSubmitJobWithoutWaitingCleansUpLateAcknowledgement`: a caller
+    /// that leaves after its job was handed to the submitter does not leave
+    /// the job's done signal behind.
+    #[test]
+    fn submit_job_without_waiting_cleans_up_late_acknowledgement() {
+        let (limit_job_ch, receiver) = crossbeam_channel::bounded(1);
+        let submitter = JobSubmitter { limit_job_ch };
+        let done_map = Arc::new(DdlJobDoneChMap::default());
+        let (executor_ctx, _cancel_executor) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let submitted = std::thread::spawn({
+            let done_map = Arc::clone(&done_map);
+            move || submit_job_without_waiting(&submitter, &ctx, &executor_ctx, &done_map, recalc_spec(0)).err()
+        });
+        let job_w = receiver.recv().unwrap();
+        cancel.cancel();
+        assert!(submitted.join().unwrap().is_some(), "the cancelled caller gets an error");
+        // The submitter writes the job and registers its done signal afterwards.
+        let _keep = done_map.register_job_done_channels(&[recalc_spec(1)]);
+        job_w.result_ch[0]
+            .send(Ok(JobSubmitResult {
+                job_id: 1,
+                action: ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
+                merged_table_id: None,
+            }))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while done_map.load(1).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the late acknowledgement removes the done signal");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Go master `splitStorageClassIntervalRecalcJobs` (74567244061): BDR
+    /// denies the recalculation jobs, so they are split from user DDL in
+    /// submission order.
+    #[test]
+    fn storage_class_interval_recalc_jobs_split_from_user_ddl() {
+        let (create, _create_result) = create_table("db", "t1", "create table t1(a int)", false);
+        let (recalc_ch, _recalc_result) = crossbeam_channel::bounded(1);
+        let recalc = JobWrapper { spec: recalc_spec(0), result_ch: vec![recalc_ch] };
+        let (recalc_jobs, other_jobs) = split_storage_class_interval_recalc_jobs(vec![recalc, create]);
+        assert_eq!(recalc_jobs.len(), 1);
+        assert_eq!(recalc_jobs[0].spec.job.type_, ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL);
+        assert_eq!(other_jobs.len(), 1);
+        assert_eq!(other_jobs[0].spec.job.type_, ActionType::ACTION_CREATE_TABLE);
     }
 }

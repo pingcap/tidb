@@ -98,6 +98,10 @@ pub struct HashJoinV2Executor<C> {
     is_ga: bool,
     /// Go `HashJoinV2Exec.stats`.
     stats: Option<super::stats::SharedHashJoinRuntimeStatsV2>,
+    /// Go `HashJoinV2Exec.hashStateStats`.
+    hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
+    /// Go `ProbeWorkers[i].JoinProbe`'s `joinRowCounter`s.
+    joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
     /// Go `HashJoinV2Exec.memTracker`, created by the first Open and kept
     /// on the statement tracker (later Opens reuse it, as Go's `Reset`).
     operator_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -139,6 +143,8 @@ impl<C> HashJoinV2Executor<C> {
             runtime_stats_source: None,
             is_ga: false,
             stats: None,
+            hash_state_stats: None,
+            joined_rows: None,
             operator_tracker: None,
         }
     }
@@ -152,6 +158,17 @@ impl<C> HashJoinV2Executor<C> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             source.register_stats(self.meta.id(), Box::new(stats));
+        }
+        // Go `Close`'s deferred `RegisterStats(e.ID(), e.hashStateStats)`.
+        if let (Some(source), Some(stats)) = (&self.runtime_stats_source, self.hash_state_stats.take()) {
+            source.register_stats(self.meta.id(), tidb_execdetails::RuntimeStats::clone_box(stats.as_ref()));
+        }
+        // Go `Close`'s deferred `w.JoinProbe.registerJoinedRows` per worker.
+        if let (Some(source), Some(slots)) = (&self.runtime_stats_source, self.joined_rows.take()) {
+            for slot in slots.iter() {
+                let rows = *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                source.register_stats(self.meta.id(), Box::new(rows));
+            }
         }
         let probe_index = usize::from(!self.plan.right_as_build_side);
         let mut first_error = None;
@@ -280,6 +297,18 @@ impl<C> HashJoinV2Executor<C> {
             );
             ctx.stats = Some(Arc::clone(&stats));
             self.stats = Some(stats);
+            // Go `OpenSelf`: `e.hashStateStats = NewHashStateRuntimeStats()`.
+            let hash_state = Arc::new(tidb_execdetails::runtime_stats::HashStateRuntimeStats::new());
+            ctx.hash_state_stats = Some(Arc::clone(&hash_state));
+            self.hash_state_stats = Some(hash_state);
+            // Go `OpenSelf`: `w.JoinProbe.resetJoinedRows(e.RuntimeStats() != nil)`.
+            let joined_rows = Arc::new(
+                (0..plan.concurrency)
+                    .map(|_| std::sync::Mutex::new(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default()))
+                    .collect::<Vec<_>>(),
+            );
+            ctx.joined_rows = Some(Arc::clone(&joined_rows));
+            self.joined_rows = Some(joined_rows);
         }
         let operator_tracker = Arc::clone(
             self.operator_tracker
@@ -371,7 +400,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             // fetcher calls Next BEFORE wait4BuildSide. Keep exactly that one
             // chunk (including EOF), and never probe an unfinished table.
             coordinator
-                .submit(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+                .submit(move || {
                     let build_result = recover_worker_panic(|| {
                         let build_context = BuildContext::new(
                             &layout,
@@ -389,7 +418,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                             )
                     });
                     let _ = build_result_tx.send((build_state, build_child, build_result));
-                }))
+                })
                 .map_err(|_| ExecError::internal("hash join build coordinator stopped"))?;
             let probe_result = recover_worker_panic(|| {
                 let fetched = probe.next(&mut first_probe);

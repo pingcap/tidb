@@ -268,6 +268,102 @@ fn test_adaptive_limit_single_read_index_join() {
     let left_plan = rows_text(&mut tk, &format!("explain format = 'brief' {left_join}"));
     assert!(left_plan.contains("Limit(Build)"), "{left_plan}");
     assert!(!rows_text(&mut tk, &format!("explain analyze {left_join}")).contains("adaptive:{"));
+
+    // Go d64475d5ae7 "nested index joins".
+    tk.must_exec("create table adaptive_nested_a (id bigint primary key clustered, keep int not null)");
+    tk.must_exec("create table adaptive_nested_b (id bigint primary key clustered, keep int not null)");
+    // The first join keeps every second outer row and the second join every
+    // third.
+    let a_values: Vec<String> = (101..=228).map(|id| format!("({id},{})", id % 2)).collect();
+    let b_values: Vec<String> = (101..=228).map(|id| format!("({id},{})", id % 3)).collect();
+    tk.must_exec(&format!("insert into adaptive_nested_a values {}", a_values.join(",")));
+    tk.must_exec(&format!("insert into adaptive_nested_b values {}", b_values.join(",")));
+    let nested = |keep: &str, limit: &str| {
+        format!(
+            "select /*+ leading(o, a, b) inl_join(a, b) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = {keep} order by o.id limit {limit}"
+        )
+    };
+    for (keep, limit, rows) in [
+        ("0", "3", Some(vec!["2", "8", "14"])),
+        ("0", "2 offset 20", Some(vec!["122", "128"])),
+        ("0", "100", None),
+        // No row passes the second join, so both joins read their whole
+        // input.
+        ("7", "3", Some(vec![])),
+    ] {
+        let sql = nested(keep, limit);
+        let plan = rows_text(&mut tk, &format!("explain format = 'brief' {sql}"));
+        assert!(plan.contains("IndexJoin(Build)"), "{plan}");
+        assert!(
+            plan.lines().any(|line| line.contains("TableRangeScan") && line.contains("table:o") && line.contains("keep order:true")),
+            "{plan}"
+        );
+        tk.must_exec("set tidb_enable_adaptive_limit_scan = off");
+        let expected = rows_of(&mut tk, &sql);
+        if let Some(rows) = &rows {
+            assert_eq!(expected, *rows, "{sql}");
+        }
+        assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"));
+        tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
+        assert_eq!(rows_of(&mut tk, &sql), expected, "{sql}");
+        // Both the join under the Limit and the join feeding it are admitted.
+        let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+        assert_eq!(outer_only_adaptive_stats(&analyze).len(), 2, "{analyze}");
+    }
+    tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
+    let sql = nested("0", "3");
+    tk.must_exec(&format!("prepare nested_read from '{}'", sql.replace('\'', "''")));
+    for _ in 0..3 {
+        tk.must_query("execute nested_read").check(["2", "8", "14"]);
+    }
+    // The joins below stop early: far fewer outer rows are admitted than the
+    // 128 available.
+    let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+    for (fetched, _) in outer_only_adaptive_stats(&analyze) {
+        assert!(fetched < 64, "{analyze}");
+    }
+    // Every join of a deeper chain is admitted.
+    let three_joins = "select /*+ leading(o, a, b, c) inl_join(a, b, c) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			join adaptive_single_inner c on c.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = 0 order by o.id limit 2";
+    tk.must_exec("set tidb_enable_adaptive_limit_scan = off");
+    let expected = rows_of(&mut tk, three_joins);
+    assert_eq!(expected.len(), 2);
+    tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
+    assert_eq!(rows_of(&mut tk, three_joins), expected);
+    let analyze = rows_text(&mut tk, &format!("explain analyze {three_joins}"));
+    assert_eq!(outer_only_adaptive_stats(&analyze).len(), 3, "{analyze}");
+    // A nested join that does not keep its outer order leaves the whole
+    // chain unchanged.
+    let hash_nested = sql.replacen("inl_join(a, b)", "inl_hash_join(a) inl_join(b)", 1);
+    tk.must_query(&hash_nested).check(["2", "8", "14"]);
+    assert!(!rows_text(&mut tk, &format!("explain analyze {hash_nested}")).contains("adaptive:{"));
+}
+
+/// Go's `adaptive:\{outer:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`
+/// matches: each outer-only join's `(fetched, consumed)`.
+fn outer_only_adaptive_stats(analyze: &str) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    let mut rest = analyze;
+    while let Some(start) = rest.find("adaptive:{outer:") {
+        let text = &rest[start + "adaptive:{outer:".len()..];
+        rest = text;
+        let Some(end) = text.find('}') else { break };
+        let body = &text[..end];
+        let Some((counts, tail)) = body.split_once(", outstanding:") else { continue };
+        let Some((outstanding, blocked)) = tail.split_once(", blocked:") else { continue };
+        let Some((fetched, consumed)) = counts.split_once('/') else { continue };
+        if blocked.is_empty() || outstanding.parse::<u64>().is_err() {
+            continue;
+        }
+        if let (Ok(fetched), Ok(consumed)) = (fetched.parse(), consumed.parse()) {
+            found.push((fetched, consumed));
+        }
+    }
+    found
 }
 
 /// Go `TestAdaptiveLimitDirectIndexLookUpExecution`.

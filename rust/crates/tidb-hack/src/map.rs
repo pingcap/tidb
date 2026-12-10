@@ -595,6 +595,30 @@ where
         }
     }
 
+    /// Looks up `key` by borrowed form, inserting `make_value()` (and owning
+    /// `key` via `make_key`) only on a miss, returning `(&mut V, delta, inserted)`.
+    pub fn get_or_insert_with_borrowed<Q>(
+        &mut self,
+        key: &Q,
+        make_key: impl FnOnce() -> K,
+        make_value: impl FnOnce() -> V,
+    ) -> (&mut V, i64, bool)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.map.hasher().hash_one(key);
+        let next_len = self.map.len() + 1;
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(entry) => (entry.into_mut(), 0, false),
+            RawEntryMut::Vacant(entry) => {
+                let (_, val) = entry.insert_hashed_nocheck(hash, make_key(), make_value());
+                let delta = self.usage.after_insert(next_len);
+                (val, delta, true)
+            }
+        }
+    }
+
     /// Inserts or replaces a value and reports allocation delta and insertion.
     pub fn set_ext(&mut self, key: K, value: V) -> (i64, bool) {
         let used = self.map.len();
@@ -646,6 +670,15 @@ where
     }
 }
 
+impl<K, V> IntoIterator for MemAwareMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = hashbrown::hash_map::IntoIter<K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
+}
+
 fn approx_size(group_size: u64, max_len: u64) -> u64 {
     const RATIO: u64 = 204;
     group_size
@@ -658,6 +691,38 @@ fn approx_size(group_size: u64, max_len: u64) -> u64 {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
+    #[test]
+    fn get_or_insert_with_borrowed_and_into_iter_avoid_redundant_allocs() {
+        let mut map: MemAwareMap<Vec<u8>, i64> = MemAwareMap::new(0);
+        let mut allocs = 0usize;
+        let (v, _delta, inserted) = map.get_or_insert_with_borrowed(
+            b"alpha".as_slice(),
+            || {
+                allocs += 1;
+                b"alpha".to_vec()
+            },
+            || 10,
+        );
+        assert!(inserted);
+        assert_eq!(*v, 10);
+        *v += 5;
+        let (v2, delta2, inserted2) = map.get_or_insert_with_borrowed(
+            b"alpha".as_slice(),
+            || {
+                allocs += 1;
+                b"alpha".to_vec()
+            },
+            || 999,
+        );
+        assert!(!inserted2);
+        assert_eq!(delta2, 0);
+        assert_eq!(*v2, 15);
+        assert_eq!(allocs, 1);
+
+        let entries: Vec<_> = map.into_iter().collect();
+        assert_eq!(entries, vec![(b"alpha".to_vec(), 15)]);
+    }
+
     use super::*;
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

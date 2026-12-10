@@ -340,8 +340,10 @@ impl MaxMin {
             (MaxMinKind::Enum, _) => util::serialize_enum(&Default::default(), buf),
             (MaxMinKind::Set, Some(Datum::Set(value, _))) => util::serialize_set(value, buf),
             (MaxMinKind::Set, _) => util::serialize_set(&Default::default(), buf),
-            // Go's `maxMin4VectorFloat32` has no spill encoding.
-            (MaxMinKind::VectorFloat32, _) => panic!("Not implemented"),
+            // Go `serializePartialResult4MaxMinVectorFloat32` (5d6fdbe6f55):
+            // the length-prefixed vector, Go's zero vector before a row.
+            (MaxMinKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => util::serialize_vector_float32(value, buf),
+            (MaxMinKind::VectorFloat32, _) => util::serialize_vector_float32(&tidb_datatype::VectorFloat32::default(), buf),
         }
     }
 
@@ -376,7 +378,7 @@ impl MaxMin {
             MaxMinKind::JSON => Datum::Json(pab.read_binary_json()),
             MaxMinKind::Enum => Datum::Enum(pab.read_enum(), self.collation),
             MaxMinKind::Set => Datum::Set(pab.read_set(), self.collation),
-            MaxMinKind::VectorFloat32 => panic!("Not implemented"),
+            MaxMinKind::VectorFloat32 => Datum::VectorFloat32(pab.read_vector_float32()),
         }
     }
 

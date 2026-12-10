@@ -444,7 +444,8 @@ pub fn build_brie(
     let invalid = |err: String| DriverError::unsupported(format!("invalid destination URL: {err}"));
     let mut storage_url = tidb_objstore::parse_raw_url(&stmt.storage).map_err(invalid)?;
     match storage_url.scheme.as_slice() {
-        b"s3" => tidb_objstore::extract_query_parameters(
+        // Go 216168c78f8: every S3-like scheme.
+        b"s3" | b"ks3" | b"oss" | b"tos" => tidb_objstore::extract_query_parameters(
             &mut storage_url,
             &mut config.backend_options.s3,
         )

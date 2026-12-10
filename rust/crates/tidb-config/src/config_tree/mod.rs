@@ -37,7 +37,7 @@ pub use helpers::{
 pub use load::{
     initialize_config, is_all_removed_config_items, is_defined, InstanceConfigSection, LoadError,
 };
-pub use log_instance::{FileLogConfig, Instance, Log, RuntimeLogConfig};
+pub use log_instance::{FileLogConfig, Instance, Log, RuntimeLogConfig, LOG_TIMEOUT_ACTION_DISCARD, LOG_TIMEOUT_ACTION_PANIC};
 pub use marshal::{AtomicBool, NullableBool, NB_FALSE, NB_TRUE, NB_UNSET};
 pub use sections::{
     Experimental, IsolationRead, OpenTracing, OpenTracingReporter, OpenTracingSampler,

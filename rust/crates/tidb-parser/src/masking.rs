@@ -22,7 +22,7 @@ use tidb_lexer::{is_reserved, TokenKind};
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn is_create_masking_policy_source_statement(&self) -> bool {
         (self.is_kw("CREATE") && self.is_kw_at(1, "MASKING") && self.is_kw_at(2, "POLICY"))
             || (self.is_kw("CREATE")
@@ -35,7 +35,7 @@ impl Parser {
     pub(crate) fn parse_create_masking_policy_source_statement(&mut self) -> PResult<DdlStmt> {
         self.expect_kw("CREATE")?;
         let or_replace = if self.is_kw("OR") {
-            self.bump();
+            self.advance();
             self.expect_kw("REPLACE")?;
             true
         } else {
@@ -83,7 +83,7 @@ impl Parser {
 
     pub(crate) fn parse_masking_policy_alter_action(&mut self) -> PResult<AlterTableAction> {
         let action = if self.is_kw("ADD") {
-            self.bump();
+            self.advance();
             self.expect_kw("MASKING")?;
             self.expect_kw("POLICY")?;
             let name = self.parse_masking_policy_ident_like()?;
@@ -103,7 +103,7 @@ impl Parser {
                 state,
             }
         } else if self.is_kw("MODIFY") {
-            self.bump();
+            self.advance();
             self.expect_kw("MASKING")?;
             self.expect_kw("POLICY")?;
             let name = self.parse_masking_policy_ident_like()?;
@@ -148,7 +148,7 @@ impl Parser {
         self.expect_kw("RESTRICT")?;
         self.expect_kw("ON")?;
         if self.is_kw("NONE") {
-            self.bump();
+            self.advance();
             return Ok(MaskingPolicyRestrictOps::default());
         }
         self.expect_op("(")?;
@@ -168,7 +168,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         self.expect_op(")")?;
         Ok(operations)
@@ -176,10 +176,10 @@ impl Parser {
 
     fn parse_masking_policy_state_opt(&mut self) -> MaskingPolicyState {
         if self.is_kw("ENABLE") {
-            self.bump();
+            self.advance();
             MaskingPolicyState::Enabled
         } else if self.is_kw("DISABLE") {
-            self.bump();
+            self.advance();
             MaskingPolicyState::Disabled
         } else {
             MaskingPolicyState::ImplicitEnabled
@@ -192,10 +192,10 @@ impl Parser {
     fn parse_masking_policy_ident_like(&mut self) -> PResult<String> {
         let token = self.peek().clone();
         match token.kind {
-            TokenKind::Ident => Ok(self.bump().text),
-            TokenKind::Keyword if !is_reserved(&token.text) => Ok(self.bump().text),
+            TokenKind::Ident => Ok(self.bump().text.into_owned()),
+            TokenKind::Keyword if !is_reserved(&token.text) => Ok(self.bump().text.into_owned()),
             TokenKind::Str => {
-                self.bump();
+                self.advance();
                 Ok(self.decode_string(&token.text))
             }
             _ => Err(self.err_here("expected a masking-policy identifier")),
@@ -208,7 +208,7 @@ impl Parser {
     fn parse_masking_policy_table_name(&mut self) -> PResult<Vec<String>> {
         let mut name = vec![self.parse_masking_policy_ident_like()?];
         if self.is_op(".") {
-            self.bump();
+            self.advance();
             name.push(self.parse_masking_policy_ident_like()?);
         }
         Ok(name)

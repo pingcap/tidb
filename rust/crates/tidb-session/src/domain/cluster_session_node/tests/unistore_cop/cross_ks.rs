@@ -178,7 +178,7 @@ fn test_manager() {
         .get_latest()
         .schema_by_name("test")
         .is_none());
-    runtime.close();
+    runtime.close(None);
     assert_eq!(runtime.coordinator().internal_session_count(), 0);
     rows(&mut ordinary, "select count(1) from mysql.tidb_import_jobs");
 }
@@ -300,7 +300,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .unwrap_err(),
         "context deadline exceeded"
     );
-    runtime.close();
+    runtime.close(None);
 }
 
 /// Go `TestDomainAcquireKSRuntimeHandle`: independently opened named stores,
@@ -340,7 +340,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                 .get_local_server_info();
             info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
             info.static_info.server_id_getter = Some(Arc::new(|| 0));
-            move |ks| {
+            move |_: &tidb_gocontext::Context, ks: &str| {
                 assert_eq!(ks, "ks-runtime-domain");
                 creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::domain::cross_ks::SessionManager::create_session_manager(
@@ -413,8 +413,8 @@ fn test_domain_acquire_ks_runtime_handle() {
         })
         .unwrap();
     pool.put(&session);
-    handle.release();
-    second.release();
+    handle.release(false);
+    second.release(false);
     serving.factory().get_cross_ks_mgr().unwrap().close();
     assert!(pool.get().is_err());
     rows(&mut ordinary, "select count(1) from mysql.tidb_import_jobs");
@@ -433,7 +433,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                 .unwrap()
                 .get_local_server_info();
             info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
-            move |ks| {
+            move |_: &tidb_gocontext::Context, ks: &str| {
                 assert_eq!(ks, "SYSTEM");
                 crate::domain::cross_ks::SessionManager::create_session_manager(
                     "ks-runtime-domain",
@@ -703,7 +703,7 @@ fn test_manager_etcd() {
         .unwrap();
     drop(unblock);
     drop(hook);
-    runtime.close();
+    runtime.close(None);
     assert!(pool.get().is_err());
     assert!(observer.get(server_key.as_bytes()).unwrap().is_none());
     assert!(observer.get(schema_key.as_bytes()).unwrap().is_none());

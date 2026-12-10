@@ -24,6 +24,7 @@ pub fn rows(
     database: String,
     charset: TableCharset,
     placement_policy: Option<&str>,
+    read_only: bool,
     if_not_exists: bool,
     ansi_quotes: bool,
 ) -> Vec<Vec<Datum>> {
@@ -44,6 +45,10 @@ pub fn rows(
         text.push_str(" /*T![placement] PLACEMENT POLICY=");
         text.push_str(&tidb_ddl_build::table_partition::escape_identifier(policy, ansi_quotes));
         text.push_str(" */");
+    }
+    // Go (bf712cf67f6): a read-only database says so.
+    if read_only {
+        text.push_str(" /* READ ONLY = 1 */");
     }
     vec![vec![
         Datum::Bytes(database.into_bytes()),

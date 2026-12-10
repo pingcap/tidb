@@ -44,6 +44,11 @@ pub struct SessionSchemaLeaseChecker {
     /// Go `GetTxnInfoSchema().SchemaMetaVersion()`: the version the
     /// transaction was planned against.
     schema_ver: i64,
+    /// Go `NewSchemaCheckerWithSkippedMDL`'s `skippedMDLTableIDs`
+    /// (fd418040e3b): the non-temporary physical IDs whose MDL lock the
+    /// transaction skipped, which still need commit-time schema-delta
+    /// validation while MDL is enabled.
+    skipped_mdl_table_ids: Vec<i64>,
 }
 
 impl SessionSchemaLeaseChecker {
@@ -51,7 +56,16 @@ impl SessionSchemaLeaseChecker {
         Self {
             validator,
             schema_ver,
+            skipped_mdl_table_ids: Vec::new(),
         }
+    }
+
+    /// Go `NewSchemaCheckerWithSkippedMDL`: the checker of a transaction that
+    /// skipped MDL on `skipped_mdl_table_ids`.
+    #[must_use]
+    pub fn with_skipped_mdl_table_ids(mut self, skipped_mdl_table_ids: Vec<i64>) -> Self {
+        self.skipped_mdl_table_ids = skipped_mdl_table_ids;
+        self
     }
 }
 
@@ -66,7 +80,23 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
         // the same global switch; this node reads it once here for both.
         let mdl_enabled = tidb_vardef::is_mdl_enabled(false);
         self.validator.set_mdl_enabled(mdl_enabled);
-        self.check_at(check_ts, self.schema_ver, Some(related_physical_table_ids.to_vec()), !mdl_enabled)
+        // Go `SetOptionsBeforeCommit` (fd418040e3b): the written IDs retain
+        // the MDL-skipped ones in case MDL is disabled before the check runs;
+        // while MDL is enabled only the skipped ones are checked, by delta.
+        let mut related = related_physical_table_ids.to_vec();
+        for id in &self.skipped_mdl_table_ids {
+            if !related.contains(id) {
+                related.push(*id);
+            }
+        }
+        if mdl_enabled && !self.skipped_mdl_table_ids.is_empty() {
+            return self.check_at(check_ts, self.schema_ver, Some(self.skipped_mdl_table_ids.clone()), true);
+        }
+        self.check_at(check_ts, self.schema_ver, Some(related), !mdl_enabled)
+    }
+
+    fn forces_two_phase_commit(&self) -> bool {
+        !self.skipped_mdl_table_ids.is_empty()
     }
 
     fn check_schema_ver(&self, check_ts: u64, schema_ver: i64) -> Result<(), SchemaLeaseError> {

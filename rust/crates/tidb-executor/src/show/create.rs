@@ -83,6 +83,59 @@ pub fn construct_result_of_show_create_view(view: &crate::ViewDef, ansi_quotes: 
 /// `create table t (a char(255), b int, unique key idx(a(2), b))` prints
 /// ``UNIQUE KEY `idx` (`a`(2),`b`)``, and a prefix covering the whole column
 /// prints no `(n)` at all because the DDL stored none.
+/// Go `formatFullTextIndexField` (dcce6845eaa): an analyzer's SQL name and
+/// its options.
+fn format_full_text_index_field(
+    field: &tidb_model::index::FullTextIndexFieldInfo,
+    no_backslash_escapes: bool,
+) -> String {
+    use tidb_model::index::{full_text_parser_type, FullTextNgramOption};
+    let option = &field.index_field_option;
+    let parser_name = tidb_model::index::full_text_parser_sql_name(&option.analyzer_type);
+    match option.analyzer_type.as_str() {
+        full_text_parser_type::NGRAM_V1 => {
+            let default = FullTextNgramOption {
+                min_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM,
+                max_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM,
+                granularity: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_GRANULARITY.to_owned(),
+                lower_case: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE,
+            };
+            let ngram = option.ngram.as_deref().unwrap_or(&default);
+            let mut result = format!(
+                "{parser_name}(MIN_GRAM = {}, MAX_GRAM = {}, GRANULARITY = '{}'",
+                ngram.min_gram,
+                ngram.max_gram,
+                tidb_hack::go_to_lower(&ngram.granularity)
+            );
+            if !ngram.lower_case {
+                result.push_str(", LOWER_CASE = FALSE");
+            }
+            result + ")"
+        }
+        full_text_parser_type::PATH_HIERARCHY_V1 => {
+            let delimiter = option.path_hierarchy.as_ref().map_or(
+                tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER,
+                |path| path.delimiter.as_str(),
+            );
+            format!(
+                "{parser_name}(DELIMITER = '{}')",
+                format_full_text_delimiter(delimiter, no_backslash_escapes)
+            )
+        }
+        _ => parser_name.to_owned(),
+    }
+}
+
+/// Go `formatFullTextDelimiter`: escapes a PATH_HIERARCHY delimiter
+/// according to the session SQL mode so that the SHOW CREATE output can be
+/// replayed.
+fn format_full_text_delimiter(delimiter: &str, no_backslash_escapes: bool) -> String {
+    if no_backslash_escapes {
+        return delimiter.replace('\'', "''");
+    }
+    tidb_format::output_format(delimiter)
+}
+
 fn index_part_text(
     table: &crate::TableCommon,
     offset: usize,
@@ -311,11 +364,16 @@ pub fn construct_result_of_show_create_table(
     }
 
     // Go `ConstructResultOfShowCreateTable` appends the session's
-    // hypothetical indexes after the public ones, sorted by name.
+    // hypothetical indexes after the public ones, sorted by name, over
+    // `GetHypoIndexTableInfo`'s table: an expression part names a hidden
+    // column the stored table does not hold (c09f6278deb).
     let hypo_indexes = ctx
         .hypo_indexes()
         .map(|hypo| tidb_table::tables::hypo_kv_indexes(hypo, database, table))
         .unwrap_or_default();
+    let hypo_table = ctx
+        .hypo_indexes()
+        .and_then(|hypo| tidb_table::tables::hypo_table(hypo, database, table));
     let indexes = table
         .indexes()
         .iter()
@@ -346,12 +404,32 @@ pub fn construct_result_of_show_create_table(
         } else {
             table.partial_index_condition_string(index.read().id)
         };
+        // Go (dcce6845eaa): a FULLTEXT index with per-column analyzers
+        // prints them after each key part.
+        let full_text_column_syntax = index.read().full_text_info.as_ref().is_some_and(|info| {
+            let info = info.read();
+            info.parser_type.is_empty() && info.index_fields.as_ref().is_some_and(|fields| !fields.is_empty())
+        });
+        let no_backslash_escapes = ctx.sql_mode().no_backslash_escapes;
+        let table = if is_hypo { hypo_table.as_ref().unwrap_or(table) } else { table };
         let columns = index
             .column_offsets
             .iter()
             .enumerate()
             .map(|(position, offset)| {
-                index_part_text(table, *offset, index.prefix_length(position), ansi_quotes)
+                let mut text = index_part_text(table, *offset, index.prefix_length(position), ansi_quotes);
+                if full_text_column_syntax {
+                    let column_id = table.columns()[*offset].read().id;
+                    let full_text_info = index.read().full_text_info.clone().expect("checked above");
+                    let parser_specs = full_text_info
+                        .read()
+                        .index_fields_for_column(column_id)
+                        .iter()
+                        .map(|field| format_full_text_index_field(field, no_backslash_escapes))
+                        .collect::<Vec<_>>();
+                    text = format!("{text} WITH ({})", parser_specs.join(", "));
+                }
+                text
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -387,11 +465,15 @@ pub fn construct_result_of_show_create_table(
         if inverted_info {
             clause.push_str(" USING INVERTED");
         }
-        if let Some(full_text_info) = &full_text_info {
-            clause.push_str(" WITH PARSER ");
-            clause.push_str(tidb_model::index::full_text_parser_sql_name(
-                &full_text_info.read().parser_type,
-            ));
+        if let Some(full_text_info) = full_text_info.as_ref().filter(|_| !full_text_column_syntax) {
+            let column_id = index
+                .column_offsets
+                .first()
+                .map_or(0, |offset| table.columns()[*offset].read().id);
+            if let Some(field) = full_text_info.read().primary_index_field_for_column(column_id) {
+                clause.push_str(" WITH PARSER ");
+                clause.push_str(&format_full_text_index_field(&field, no_backslash_escapes));
+            }
         }
         // Go `show.go`: a partial index prints its stored condition right
         // after the key parts, before the visibility and comment suffixes.
@@ -627,7 +709,6 @@ for foreign_key in table.meta().read().foreign_keys.iter_deref() {
     if table.is_cached() {
         out.push_str(" /* CACHED ON */");
     }
-    out.push_str(&region_split_text(table, ansi_quotes));
     out.push_str(&ttl_clause_text(table));
     // Go prints the affinity level after the TTL block and before the
     // partition clause.
@@ -635,10 +716,13 @@ for foreign_key in table.meta().read().foreign_keys.iter_deref() {
         out.push_str(&format!(" /*T![affinity] AFFINITY='{}' */", affinity.level));
     }
     out.push_str(&partition_clause_text(table, ansi_quotes));
+    // Go `appendRegionSplitPolicies`: "Region split policies follow the
+    // partition clause in the CREATE TABLE grammar".
+    out.push_str(&region_split_text(table, ansi_quotes));
     Ok(out)
 }
 
-/// Go `ShowCreateTable`'s region split policies (`executor/show.go:1435`):
+/// Go `appendRegionSplitPolicies` (`executor/show.go`):
 /// the table's own, then each index's in index order, each on its own line
 /// behind the `region_split` feature comment.
 fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
@@ -665,14 +749,15 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
         let Some(policy) = table.index_split_policy(index.read().id) else {
             continue;
         };
+        // "the primary key branch of the region split policy grammar does
+        // not accept an index name".
         let target = if index.read().name.original() == "PRIMARY" {
-            "PRIMARY KEY"
+            "PRIMARY KEY".to_owned()
         } else {
-            "INDEX"
+            format!("INDEX {}", escape_name(index.read().name.original(), ansi_quotes))
         };
         text.push_str(&format!(
-            "\n/*T![region_split] SPLIT {target} {} {} */",
-            escape_name(index.read().name.original(), ansi_quotes),
+            "\n/*T![region_split] SPLIT {target} {} */",
             bounds(&policy),
         ));
     }
@@ -881,5 +966,68 @@ fn column_charset_clause(
         format!(" COLLATE {collation}")
     } else {
         String::new()
+    }
+}
+
+/// Go `formatFullTextIndexField` / `formatFullTextDelimiter` (dcce6845eaa),
+/// pinned by `index_full_text_ddl_test.go`'s SHOW CREATE text.
+#[cfg(test)]
+mod full_text_index_field_tests {
+    use super::format_full_text_index_field;
+    use tidb_model::index::{
+        full_text_parser_type, FullTextIndexFieldInfo, FullTextIndexFieldOption, FullTextNgramOption,
+        FullTextPathHierarchyOption,
+    };
+
+    fn field(analyzer_type: &str) -> FullTextIndexFieldInfo {
+        FullTextIndexFieldInfo {
+            column_id: 1,
+            index_field_option: FullTextIndexFieldOption {
+                analyzer_type: analyzer_type.to_owned(),
+                enable_bm25: true,
+                ..FullTextIndexFieldOption::default()
+            },
+        }
+    }
+
+    #[test]
+    fn formats_each_analyzer_like_go() {
+        assert_eq!(format_full_text_index_field(&field(full_text_parser_type::STANDARD_V1), false), "STANDARD");
+        assert_eq!(format_full_text_index_field(&field(full_text_parser_type::EXACT_VALUE_V1), false), "EXACT");
+        assert_eq!(format_full_text_index_field(&field("BOGUS"), false), "INVALID");
+
+        let mut ngram = field(full_text_parser_type::NGRAM_V1);
+        // Without stored options, the defaults print.
+        assert_eq!(
+            format_full_text_index_field(&ngram, false),
+            "NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, GRANULARITY = 'word')"
+        );
+        ngram.index_field_option.ngram = Some(Box::new(FullTextNgramOption {
+            min_gram: 2,
+            max_gram: 4,
+            granularity: "WORD".to_owned(),
+            lower_case: true,
+        }));
+        assert_eq!(
+            format_full_text_index_field(&ngram, false),
+            "NGRAM(MIN_GRAM = 2, MAX_GRAM = 4, GRANULARITY = 'word')"
+        );
+        ngram.index_field_option.ngram.as_mut().unwrap().granularity = "CHAR".to_owned();
+        ngram.index_field_option.ngram.as_mut().unwrap().lower_case = false;
+        assert_eq!(
+            format_full_text_index_field(&ngram, false),
+            "NGRAM(MIN_GRAM = 2, MAX_GRAM = 4, GRANULARITY = 'char', LOWER_CASE = FALSE)"
+        );
+
+        let mut path = field(full_text_parser_type::PATH_HIERARCHY_V1);
+        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '/')");
+        path.index_field_option.path_hierarchy =
+            Some(Box::new(FullTextPathHierarchyOption { delimiter: ".".to_owned() }));
+        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '.')");
+        // Go `format.OutputFormat` doubles a quote and escapes a newline;
+        // NO_BACKSLASH_ESCAPES only doubles the quote.
+        path.index_field_option.path_hierarchy.as_mut().unwrap().delimiter = "'\n".to_owned();
+        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '''\\n')");
+        assert_eq!(format_full_text_index_field(&path, true), "PATH_HIERARCHY(DELIMITER = '''\n')");
     }
 }

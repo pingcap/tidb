@@ -673,7 +673,9 @@ pub(super) static ENTRIES: [SysVarDef; 51] = [
     SysVarDef {
         name: "tidb_paging_size_bytes",
         global_config_name: "",
-        scope: 3,
+        // Go master 72f98c5258b: a GLOBAL-only budget every statement reads
+        // when it builds its DistSQL context.
+        scope: 1,
         value: "0",
         var_type: TypeFlag::Unsigned,
         read_only: false,

@@ -107,6 +107,7 @@ const CREATE_MV_FAST: &str = "refresh fast next date_add(now(), interval 1 hour)
 
 #[test]
 fn test_create_materialized_view_build_failure_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return");
     exec_err_contains(&mut tk, &format!("create materialized view mv_fail (a, s, cnt) {CREATE_MV_FAST}"), "");
@@ -121,6 +122,7 @@ fn test_create_materialized_view_build_failure_rollback() {
 
 #[test]
 fn test_create_materialized_view_build_context_canceled_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr",
@@ -134,6 +136,7 @@ fn test_create_materialized_view_build_context_canceled_rollback() {
 
 #[test]
 fn test_create_materialized_view_rollback_ignore_missing_refresh_info_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return");
     let _missing = tidb_failpoint::enable_for_test(
@@ -148,6 +151,7 @@ fn test_create_materialized_view_rollback_ignore_missing_refresh_info_table() {
 
 #[test]
 fn test_create_materialized_view_rollback_refresh_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -199,6 +203,7 @@ fn test_create_materialized_view_rollback_refresh_info_failure_rolls_back_metada
 
 #[test]
 fn test_create_materialized_view_rollback_update_schema_version_failure_retries() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -243,6 +248,7 @@ fn test_create_materialized_view_rollback_update_schema_version_failure_retries(
 
 #[test]
 fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -258,7 +264,7 @@ fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
     let concurrent_update_done = Latch::default();
     let update_once = std::sync::Once::new();
     let _after_rollback = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
+        "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
         {
             let (expected, done) = (Arc::clone(&expected_error_count), concurrent_update_done.clone());
             move |job| {
@@ -322,6 +328,7 @@ fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
 
 #[test]
 fn test_create_materialized_view_refresh_info_upsert_failure_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _upsert = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists",
@@ -349,13 +356,50 @@ fn test_create_materialized_view_refresh_info_upsert_failure_rollback() {
 
 #[test]
 fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) =
         create_fixture("create table t (a int, b int not null)", "insert into t values (1, 10), (1, 5), (null, 7), (null, 3)");
     let _retry = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewPostBuildRetryableErr",
         "1*return(true)",
     );
+    // Go master (5c04db44fbc): a retry reuses a persisted build result, so
+    // drop it once the build is recorded; an imported table without a
+    // durable success result is still unsafe to reuse.
+    let check = std::sync::Mutex::new(new_mview_test_kit(&stack, 2609));
+    // Go master 741a24acaf2: the failed step's job returns to its entry
+    // baseline, so the committed build result, not the job's SnapshotVer,
+    // marks the retry.
+    let build_result_committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _committed = {
+        let committed = std::sync::Arc::clone(&build_result_committed);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit",
+            move |arg| {
+                let call = arg.downcast_mut::<(i64, u64, Option<tidb_terror::MysqlError>)>().unwrap();
+                if call.2.is_none() {
+                    committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+    };
+    let removed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed_seen = std::sync::Arc::clone(&removed);
+    let _remove = tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
+        "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
+        std::sync::Arc::new(move |job: &tidb_model::Job, _: &mut Option<tidb_ddl_build::plan_error::DdlPlanError>| {
+            if job.type_ == tidb_model::ActionType::ACTION_CREATE_MATERIALIZED_VIEW
+                && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
+                && build_result_committed.load(std::sync::atomic::Ordering::SeqCst)
+                && !removed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let sql = format!("delete from mysql.tidb_ddl_reorg where job_id = {}", job.id);
+                assert_eq!(answer(&mut check.lock().unwrap(), &sql), "OK");
+            }
+        }),
+    );
     let error = answer(&mut tk, &format!("create materialized view mv_retry_residual (a, s, cnt) {CREATE_MV_FAST}"));
+    assert!(removed_seen.load(std::sync::atomic::Ordering::SeqCst));
     assert!(error.starts_with("ERR") && error.contains("detected residual build rows on retry"), "{error}");
     assert!(!error.contains("Duplicate entry"), "{error}");
     assert_eq!(answer(&mut tk, "show tables like 'mv_retry_residual'"), "RS:[]");
@@ -365,6 +409,7 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
 
 #[test]
 fn test_create_materialized_view_retry_after_upsert_failure() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _upsert = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists",
@@ -385,6 +430,7 @@ fn test_create_materialized_view_retry_after_upsert_failure() {
 
 #[test]
 fn test_create_materialized_view_history_job_schema_version() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     must_exec_all(&mut tk, &[&format!("create materialized view mv_hist_schema_ver (a, s, cnt) {CREATE_MV_FAST}")]);
     let rows = ddl_job_rows(&mut tk, "admin show ddl jobs where JOB_TYPE='create materialized view'");
@@ -426,6 +472,7 @@ fn ddl_job_state(session: &mut Session, job_id: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_cancel_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let mut tk_cancel = new_mview_test_kit(&stack, 2604);
     let pause = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", "pause");
@@ -444,6 +491,7 @@ fn test_create_materialized_view_cancel_rollback() {
 
 #[test]
 fn test_create_materialized_view_build_read_tsquery_type_alignment() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test", "create table t (a int)", "insert into t values (1)"]);
     assert_eq!(answer(&mut tk, "select * from t"), r#"RS:[["1"]]"#);
@@ -460,6 +508,7 @@ fn test_create_materialized_view_build_read_tsquery_type_alignment() {
 
 #[test]
 fn test_create_materialized_view_success_refresh_info_visibility_before_commit() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let (paused, resume) = (Latch::default(), Latch::default());
     let _after_upsert = tidb_failpoint::enable_call_for_test(
@@ -505,17 +554,23 @@ fn test_create_materialized_view_success_refresh_info_visibility_before_commit()
     // watermark."
     assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["0"]]"#);
     drop(release);
-    let error = ddl.join().unwrap();
-    assert!(error.starts_with("ERR") && error.contains("detected residual build rows on retry"), "{error}");
-    assert!(!error.contains("Duplicate entry"), "{error}");
-    assert_eq!(answer(&mut tk, "show tables like 'mv_upsert_visibility'"), "RS:[]");
-    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_info"), r#"RS:[["0"]]"#);
-    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["0"]]"#);
-    assert_base_without_mviews(&stack, "t");
+    // Go master (5c04db44fbc): the retry reuses the persisted build result.
+    assert_eq!(ddl.join().unwrap(), "OK");
+    assert_eq!(
+        answer(&mut tk, "select a, s, cnt from mv_upsert_visibility order by a"),
+        r#"RS:[["1","15","2"],["2","7","1"]]"#
+    );
+    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_info"), r#"RS:[["1"]]"#);
+    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_fast_refresh_source_info"), r#"RS:[["1"]]"#);
+    let base = latest_table(&stack, "t");
+    assert!(base.materialized_view_base.is_some());
+    assert_ne!(mlog_id(&base), 0);
+    assert_eq!(mview_ids(&base).len(), 1);
 }
 
 #[test]
 fn test_create_materialized_view_pause_and_resume() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let pause = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", "pause");
     let mut tk_ddl = new_mview_test_kit(&stack, 2607);
@@ -553,6 +608,7 @@ fn test_create_materialized_view_pause_and_resume() {
 
 #[test]
 fn test_create_materialized_view_if_not_exists() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // t.Run("existing")
     {
         let (stack, _users, mut tk) = go_master_mview_stack();
@@ -674,6 +730,7 @@ fn test_create_materialized_view_if_not_exists() {
 /// statement's start TS as an unsigned value on the session it runs on.
 #[test]
 fn test_create_materialized_view_build_read_ts_query_type_alignment() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test", "create table t (a int)", "insert into t values (1)"]);
     answer(&mut tk, "select * from t");
@@ -689,4 +746,69 @@ fn test_create_materialized_view_build_read_ts_query_type_alignment() {
     .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], tidb_datatype::Datum::UInt(expected));
+}
+
+/// Go master `TestCreateMaterializedViewRejectsTimeDependentWhere`
+/// (b271b8f858a): a current-time function anywhere in the WHERE clause is
+/// refused, as its result can change between refreshes without any MLog
+/// rows; it stays valid in the refresh schedule.
+#[test]
+fn test_create_materialized_view_rejects_time_dependent_where() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
+    let (stack, _users, _first) = go_master_mview_stack();
+    let mut tk = new_mview_test_kit(&stack, 7810);
+    must_exec_all(&mut tk, &[
+        "set time_zone = '+00:00'",
+        "create table t_mv_time_where (g int not null, deadline datetime(6) not null)",
+        "create materialized view log on t_mv_time_where (g, deadline)",
+        "insert into t_mv_time_where values (1, '2020-01-01 00:00:00')",
+    ]);
+    for (i, predicate) in [
+        "deadline > now()",
+        "deadline > now(6)",
+        "deadline > current_timestamp",
+        "deadline > current_timestamp(6)",
+        "deadline > localtime",
+        "deadline > localtimestamp(6)",
+        "deadline > current_date",
+        "deadline > curdate()",
+        "deadline > utc_date()",
+        "deadline > current_time(6)",
+        "deadline > curtime()",
+        "deadline > utc_time(6)",
+        "deadline > utc_timestamp(6)",
+        "deadline > sysdate(6)",
+        "unix_timestamp() > 0",
+        "tidb_current_tso() > 0",
+        "deadline > tidb_parse_tso(tidb_current_tso())",
+        "deadline > date_add(now(6), interval 1 day)",
+        "deadline > coalesce(now(6), deadline)",
+        "unix_timestamp(deadline) > unix_timestamp(now(6))",
+        "if(1, 1, deadline > now(6)) = 1",
+        "if(1, 1, deadline > tidb_parse_tso(tidb_current_tso())) = 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, message) = query_error(
+            &mut tk,
+            &format!(
+                "create materialized view mv_time_where_{i} (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where {predicate} group by g"
+            ),
+        );
+        assert!(message.contains("WHERE clause must be deterministic"), "{predicate}: {message}");
+    }
+    for predicate in [
+        "deadline > '2000-01-01'",
+        "date_add(deadline, interval 1 day) > '2000-01-01'",
+        "unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
+        "deadline > tidb_parse_tso(404411537129996288)",
+    ] {
+        // Current-time functions remain valid in the refresh schedule.
+        must_exec_all(&mut tk, &[&format!(
+            "create materialized view mv_time_where_ok (g, cnt) refresh fast next date_add(now(), interval 1 hour) as select g, count(*) from t_mv_time_where where {predicate} group by g"
+        )]);
+        assert_eq!(answer(&mut tk, "select * from mv_time_where_ok"), "RS:[[\"1\",\"1\"]]", "{predicate}");
+        must_exec_all(&mut tk, &["drop materialized view mv_time_where_ok"]);
+    }
 }

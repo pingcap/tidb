@@ -117,17 +117,20 @@ fn information_schema_names_are_claimed_case_insensitively() {
             &mut session,
             "select table_name from information_schema.tables where table_schema='TEST' and table_name='T'"
         ),
-        vec![vec![
-            "root",
-            "table:TABLES",
-            "table_name:[\"t\"], table_schema:[\"test\"]"
-        ]]
+        // Go master c4994b2578d: the case-insensitive lookup only selects
+        // candidates; the name predicates stay for a recheck under the
+        // column's collation.
+        vec![
+            vec!["root", "", "Column"],
+            vec!["root", "", "eq(Column, \"T\"), eq(Column, \"TEST\")"],
+            vec!["root", "table:TABLES", "table_name:[\"t\"], table_schema:[\"test\"]"],
+        ]
     );
     assert_eq!(
         row_text(session.run(
             "select table_name from information_schema.tables where table_schema='TEST' and table_name='T'"
         )),
-        vec![vec!["t"]]
+        Vec::<Vec<String>>::new()
     );
     assert_eq!(
         row_text(session.run(
@@ -162,9 +165,27 @@ fn information_schema_names_are_claimed_case_insensitively() {
         // `'t' LIKE 'T'` is false (Go master ece360bd7f5, issue #70825).
         Vec::<Vec<String>>::new()
     );
+    // Numeric ID predicates are enforced exactly by the extractor, so no
+    // Selection rechecks them (gorun-master).
+    assert_eq!(
+        explain(&mut session, "select table_name from information_schema.tables where tidb_table_id = 100"),
+        vec![vec!["root", "table:TABLES", "tidb_table_id:[\"100\"]"]]
+    );
+    assert_eq!(
+        explain(&mut session, "select partition_name from information_schema.partitions where tidb_partition_id = 100"),
+        vec![vec!["root", "table:PARTITIONS", "tidb_partition_id:[\"100\"]"]]
+    );
+    // Go master c4994b2578d: `index_name='IDX1'` is rechecked under the
+    // column's collation too (gorun-master: empty; `'idx1'` finds it).
     assert_eq!(
         row_text(session.run(
             "select index_name from information_schema.statistics where table_schema='test' and table_name like 't' and index_name='IDX1'"
+        )),
+        Vec::<Vec<String>>::new()
+    );
+    assert_eq!(
+        row_text(session.run(
+            "select index_name from information_schema.statistics where table_schema='test' and table_name like 't' and index_name='idx1'"
         )),
         vec![vec!["idx1"]]
     );
@@ -214,4 +235,41 @@ fn a_metric_table_scan_explains_its_prom_ql() {
         "{info}"
     );
     assert!(info.ends_with(", step:1m0s"), "{info}");
+}
+
+/// Go master `TestInfoSchemaDDLJobIDExtractor` (5f929142dfb): a
+/// `job_id >= <integer>` bound is pushed to the DDL history read and shown
+/// as `min_job_id`; every other shape leaves it unbounded, and the
+/// predicate itself stays above the scan (gorun-master).
+#[test]
+fn ddl_jobs_job_id_lower_bound_is_extracted() {
+    let mut session = Session::new();
+    for (condition, min_job_id) in [
+        ("job_id >= 42", 42_i64),
+        ("job_id >= 42 and job_id >= 100", 100),
+        ("job_id >= 9223372036854775807", 9_223_372_036_854_775_807),
+        ("job_id >= -1", 0),
+        ("job_id > 42", 0),
+        ("job_id <= 42", 0),
+        ("abs(job_id) >= 42", 0),
+        ("job_id >= 42 or table_name = 't'", 0),
+        ("table_name = 't'", 0),
+    ] {
+        let plan = explain(&mut session, &format!("select * from information_schema.ddl_jobs where {condition}"));
+        let scan = plan.last().expect("a plan");
+        assert_eq!(scan[1], "table:DDL_JOBS", "{condition}");
+        assert_eq!(
+            scan[2].contains(&format!("min_job_id:{min_job_id}")),
+            min_job_id > 0,
+            "{condition}: {plan:?}"
+        );
+        assert!(min_job_id > 0 || !scan[2].contains("min_job_id"), "{condition}: {plan:?}");
+        assert!(plan.len() > 1, "the predicate stays above the scan: {condition}");
+    }
+    assert_eq!(
+        explain(&mut session, "select * from information_schema.ddl_jobs where job_id >= 42 and table_name = 't'")
+            .last()
+            .unwrap()[2],
+        "table_name:[\"t\"], min_job_id:42"
+    );
 }

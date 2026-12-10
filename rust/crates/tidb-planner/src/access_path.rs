@@ -1008,6 +1008,7 @@ mod enumeration_tests {
         let latest = LatestIndexSchema {
             lazy: None,
             codec: Default::default(),
+            resource_group_burst_limits: BTreeMap::new(),
             schema_meta_version: 8,
             table_indexes: BTreeMap::from([(
                 42,
@@ -1043,6 +1044,7 @@ mod enumeration_tests {
         let latest = LatestIndexSchema {
             lazy: None,
             codec: Default::default(),
+            resource_group_burst_limits: BTreeMap::new(),
             schema_meta_version: 8,
             table_indexes: BTreeMap::from([(42, vec![source.table_indices()[0].clone()])]),
         };
@@ -1086,6 +1088,7 @@ mod enumeration_tests {
         let latest = LatestIndexSchema {
             lazy: None,
             codec: Default::default(),
+            resource_group_burst_limits: BTreeMap::new(),
             schema_meta_version: 8,
             table_indexes: BTreeMap::from([(42, Vec::new())]),
         };

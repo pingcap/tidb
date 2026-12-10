@@ -85,6 +85,19 @@ impl StoreType {
     pub const fn raw(self) -> u8 {
         self.0
     }
+
+    /// The same engine as the runtime statistics' [`crate::store_type::StoreType`]
+    /// (Go has one `kv.StoreType`); a raw value Go does not name is
+    /// `Unspecified`.
+    #[must_use]
+    pub const fn runtime_store_type(self) -> crate::store_type::StoreType {
+        match self.0 {
+            0 => crate::store_type::StoreType::TiKv,
+            1 => crate::store_type::StoreType::TiFlash,
+            2 => crate::store_type::StoreType::TiDb,
+            _ => crate::store_type::StoreType::Unspecified,
+        }
+    }
 }
 
 /// Request type values carried by `Request.Tp`.

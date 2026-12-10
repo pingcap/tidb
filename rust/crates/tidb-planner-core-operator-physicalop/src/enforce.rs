@@ -225,6 +225,7 @@ pub fn enforce_property_in(
         advisory_sort_items: Vec::new(),
         index_join_prop: None,
         partial_order_info: None,
+        skip_scan_info: None,
     };
     let child = task
         .plan()

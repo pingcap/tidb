@@ -50,6 +50,19 @@ pub fn truncate_table_by_name<S: MetaSnapshot>(
         "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
         &mut stored.id.clone(),
     );
+    if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(
+        &schema.go_to_lower(),
+        stored.name.lowercase(),
+    ) {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[format!(
+                "Truncate system table '{}.{}'",
+                schema.go_to_lower(),
+                stored.name.lowercase()
+            )
+            .into()]),
+        ));
+    }
     // Go `TruncateTable` checks under the session's `foreign_key_checks`
     // alone; only the owner's re-check follows `tidb_enable_foreign_key`.
     let fk_check = job_context.foreign_key_checks();
@@ -268,10 +281,10 @@ pub(super) fn on_truncate_table(
         replica.available = false;
     }
     info.id = new_table_id;
-    // Go `updateMaskingPolicyTableIDAfterTruncate`: the policies follow the
-    // table to its new id. Column ids stay the same.
-    super::masking_policy::update_masking_policy_table_id_after_truncate(txn, old_table_id, info.id)
-        .map_err(|error| cancel_ddl_job(active, error))?;
+    // Go master `updateMaskingPolicyTableID`: rebind policies before
+    // publishing replacement placement rules to PD. Column ids stay the
+    // same.
+    super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
     // Go `placement.NewFullTableBundles`: the bundles for the new identity,
     // sent before the version is published; a failure cancels.
     let mut placement_bundles = Vec::new();
@@ -305,14 +318,31 @@ pub(super) fn on_truncate_table(
     {
         return Err(DdlPlanError::Encode("mock update version error".to_owned()));
     }
+    // Go `preSplitAndScatterTable(w.sess.Context, jobCtx.store, tblInfo,
+    // job.GetSystemVars(TiDBScatterRegion))`.
+    if let Some(store) = txn.region_store() {
+        let scatter_scope = active
+            .job
+            .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+            .map(|scope| scope.to_utf8_lossy_go())
+            .unwrap_or_default();
+        crate::pre_split::pre_split_and_scatter(
+            store.as_ref(),
+            &info,
+            &scatter_scope,
+            &crate::pre_split::system_session_zone(),
+        );
+    }
     // Create the new affinity groups first (critical: a failure cancels).
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // replacement groups, including groups PD created before it failed. The
-    // old table's groups stay until this step commits, since a later failure
-    // can still cancel the job and restore the old table;
-    // `cleanup_truncate_table_affinity_groups_after_commit` deletes them.
+    // old table's groups stay until delete-range GC removes them after the
+    // GC safe point, so flashback/recover can retain them (Go master
+    // 6cc48a0c639). The new groups keep the balance policies of the groups
+    // they replace (Go master dae13f380e6).
     if info.affinity.is_some() && super::step_pd_write("AFFINITY")? {
-        crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
+        let inherit_policy_from = crate::ddl_affinity::affinity_policy_sources_of_truncate_table(&stored, &info);
+        crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
     }
     let (schema_version, diff) = update_schema_version(
@@ -397,54 +427,3 @@ fn truncate_table_by_reassign_partition_ids(
     Ok(pids)
 }
 
-/// Go `cleanupTruncateTableAffinityGroupsAfterCommit`: once a TRUNCATE TABLE
-/// job has committed as done, the replaced table's groups go. Best effort:
-/// a failure leaves an unused group on the old table id.
-pub(super) fn cleanup_truncate_table_affinity_groups_after_commit(job: &mut tidb_model::Job) {
-    let Some(new_info) = job
-        .binlog_info
-        .as_ref()
-        .and_then(|binlog| binlog.read().table_info.clone())
-        .map(|info| info.read().clone_like_go())
-    else {
-        return;
-    };
-    if new_info.affinity.is_none() {
-        return;
-    }
-    let args = match tidb_model::get_finished_truncate_table_args(job) {
-        Ok(Some(args)) => args,
-        Ok(None) => return,
-        Err(error) => {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "failed to decode truncate table args for post-commit affinity cleanup",
-                &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                ],
-            );
-            return;
-        }
-    };
-    // TRUNCATE TABLE keeps the affinity level, and the job's table id is the
-    // old table's.
-    let old_info = TableInfo {
-        id: job.table_id,
-        name: new_info.name.clone(),
-        affinity: new_info.affinity.clone(),
-        ..TableInfo::default()
-    };
-    let old_definitions =
-        crate::ddl_affinity::partition_definitions_from_ids(&args.read().old_partition_ids.get().snapshot());
-    if let Err(error) =
-        crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&old_info, Some(&old_definitions))
-    {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "failed to delete old affinity groups from PD",
-            &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(old_info.id)),
-            ],
-        );
-    }
-}

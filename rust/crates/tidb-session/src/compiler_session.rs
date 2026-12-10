@@ -118,6 +118,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::bind_statement_hints(self, stmt)
     }
 
+    fn try_add_extra_limit(&self, stmt: &mut Stmt) {
+        Session::try_add_extra_limit(self, stmt);
+    }
+
     fn explore_plans_for_sql(
         &mut self,
         sql_or_digest: &str,
@@ -184,6 +188,10 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
 impl tidb_planner::optimize::PlanCacheContext for Session {
     fn non_prepared_plan_cache_mut(&mut self) -> &mut tidb_planner::optimize::NonPreparedPlanCache {
         &mut self.non_prepared_plan_cache
+    }
+
+    fn point_plan_key_value(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.point_plan_val.clone()
     }
 
     fn plan_cache_rebuild(&self) -> &tidb_planner::plan_cache::SessionPlanCache {

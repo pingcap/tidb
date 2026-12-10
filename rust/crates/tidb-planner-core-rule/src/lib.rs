@@ -68,54 +68,52 @@ pub mod flags {
     pub const MAX_MIN_ELIMINATE: u64 = 1 << 9;
     /// Go `FlagConstantPropagation`.
     pub const CONSTANT_PROPAGATION: u64 = 1 << 10;
-    /// Go `FlagConvertOuterToInnerJoin`.
-    pub const CONVERT_OUTER_TO_INNER_JOIN: u64 = 1 << 11;
     /// Go `FlagPredicatePushDown`.
-    pub const PREDICATE_PUSH_DOWN: u64 = 1 << 12;
+    pub const PREDICATE_PUSH_DOWN: u64 = 1 << 11;
     /// Go `FlagJoinKeyTypeCast`.
-    pub const JOIN_KEY_TYPE_CAST: u64 = 1 << 13;
+    pub const JOIN_KEY_TYPE_CAST: u64 = 1 << 12;
     /// Go `FlagEliminateOuterJoin`.
-    pub const ELIMINATE_OUTER_JOIN: u64 = 1 << 14;
+    pub const ELIMINATE_OUTER_JOIN: u64 = 1 << 13;
     /// Go `FlagPartitionProcessor`.
-    pub const PARTITION_PROCESSOR: u64 = 1 << 15;
+    pub const PARTITION_PROCESSOR: u64 = 1 << 14;
     /// Go `FlagCollectPredicateColumnsPoint`.
-    pub const COLLECT_PREDICATE_COLUMNS_POINT: u64 = 1 << 16;
+    pub const COLLECT_PREDICATE_COLUMNS_POINT: u64 = 1 << 15;
     /// Go `FlagPushDownAgg`.
-    pub const PUSH_DOWN_AGG: u64 = 1 << 17;
+    pub const PUSH_DOWN_AGG: u64 = 1 << 16;
     /// Go `FlagDeriveTopNFromWindow`.
-    pub const DERIVE_TOPN_FROM_WINDOW: u64 = 1 << 18;
+    pub const DERIVE_TOPN_FROM_WINDOW: u64 = 1 << 17;
     /// Go `FlagPredicateSimplification`.
-    pub const PREDICATE_SIMPLIFICATION: u64 = 1 << 19;
+    pub const PREDICATE_SIMPLIFICATION: u64 = 1 << 18;
     /// Go `FlagPushDownTopN`.
-    pub const PUSH_DOWN_TOPN: u64 = 1 << 20;
+    pub const PUSH_DOWN_TOPN: u64 = 1 << 19;
     /// Go `FlagOrderAwareJoinReorder`.
-    pub const ORDER_AWARE_JOIN_REORDER: u64 = 1 << 21;
+    pub const ORDER_AWARE_JOIN_REORDER: u64 = 1 << 20;
     /// Go `FlagSyncWaitStatsLoadPoint`.
-    pub const SYNC_WAIT_STATS_LOAD_POINT: u64 = 1 << 22;
+    pub const SYNC_WAIT_STATS_LOAD_POINT: u64 = 1 << 21;
     /// Go `FlagJoinReOrder`.
-    pub const JOIN_REORDER: u64 = 1 << 23;
+    pub const JOIN_REORDER: u64 = 1 << 22;
     /// Go `FlagOuterJoinToSemiJoin`.
-    pub const OUTER_JOIN_TO_SEMI_JOIN: u64 = 1 << 24;
+    pub const OUTER_JOIN_TO_SEMI_JOIN: u64 = 1 << 23;
     /// Go `FlagCorrelate`.
-    pub const CORRELATE: u64 = 1 << 25;
+    pub const CORRELATE: u64 = 1 << 24;
     /// Go `FlagPruneColumnsAgain`.
-    pub const PRUNE_COLUMNS_AGAIN: u64 = 1 << 26;
+    pub const PRUNE_COLUMNS_AGAIN: u64 = 1 << 25;
     /// Go `FlagPushDownSequence`.
-    pub const PUSH_DOWN_SEQUENCE: u64 = 1 << 27;
+    pub const PUSH_DOWN_SEQUENCE: u64 = 1 << 26;
     /// Go `FlagEliminateUnionAllDualItem`.
-    pub const ELIMINATE_UNION_ALL_DUAL_ITEM: u64 = 1 << 28;
+    pub const ELIMINATE_UNION_ALL_DUAL_ITEM: u64 = 1 << 27;
     /// Go `FlagEmptySelectionEliminator`.
-    pub const EMPTY_SELECTION_ELIMINATOR: u64 = 1 << 29;
+    pub const EMPTY_SELECTION_ELIMINATOR: u64 = 1 << 28;
     /// Go `FlagResolveExpand`.
-    pub const RESOLVE_EXPAND: u64 = 1 << 30;
+    pub const RESOLVE_EXPAND: u64 = 1 << 29;
     /// Go `FlagFullTextIndexResolveWhere`.
-    pub const FULL_TEXT_INDEX_RESOLVE_WHERE: u64 = 1 << 31;
+    pub const FULL_TEXT_INDEX_RESOLVE_WHERE: u64 = 1 << 30;
     /// Go `FlagFullTextIndexResolveTopN`.
-    pub const FULL_TEXT_INDEX_RESOLVE_TOPN: u64 = 1 << 32;
+    pub const FULL_TEXT_INDEX_RESOLVE_TOPN: u64 = 1 << 31;
     /// Go `FlagFullTextIndexResolveProjection`.
-    pub const FULL_TEXT_INDEX_RESOLVE_PROJECTION: u64 = 1 << 33;
+    pub const FULL_TEXT_INDEX_RESOLVE_PROJECTION: u64 = 1 << 32;
     /// Go `FlagFullTextIndexResolveReject`.
-    pub const FULL_TEXT_INDEX_RESOLVE_REJECT: u64 = 1 << 34;
+    pub const FULL_TEXT_INDEX_RESOLVE_REJECT: u64 = 1 << 33;
 }
 
 /// Go `setPredicatePushDownFlag(u)` (`rule/logical_rules.go:57`), the hook

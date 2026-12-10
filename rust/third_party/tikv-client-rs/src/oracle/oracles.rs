@@ -65,6 +65,12 @@ impl Default for AdaptiveState {
 pub trait PdTimestampSource: Send + Sync + 'static {
     async fn get_timestamp(&self) -> OracleResult<(i64, i64)>;
 
+    /// pd-client `GetTSAsync(ctx).Wait()`, which reissues a request only
+    /// after a leader change or a closed TSO stream.
+    async fn get_timestamp_async(&self) -> OracleResult<(i64, i64)> {
+        self.get_timestamp().await
+    }
+
     async fn get_min_timestamp(&self) -> OracleResult<(i64, i64)>;
 
     async fn set_external_timestamp(&self, timestamp: u64) -> OracleResult<()>;
@@ -92,6 +98,16 @@ impl<P: crate::pd::PdClient> PdTimestampSource for PdClientTimestampSource<P> {
             .client
             .clone()
             .get_timestamp()
+            .await
+            .map_err(|error| Box::new(error) as OracleError)?;
+        Ok((timestamp.physical, timestamp.logical))
+    }
+
+    async fn get_timestamp_async(&self) -> OracleResult<(i64, i64)> {
+        let timestamp = self
+            .client
+            .clone()
+            .get_timestamp_async()
             .await
             .map_err(|error| Box::new(error) as OracleError)?;
         Ok((timestamp.physical, timestamp.logical))
@@ -686,10 +702,17 @@ impl Oracle for PdOracle {
         Ok(timestamp)
     }
 
+    /// client-go `pdOracle.GetTimestampAsync`: the PD client's `GetTSAsync`,
+    /// whose `Wait` records the last timestamp of the scope.
     fn get_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
         let oracle = self.clone();
         let option = option.clone();
-        let task = tokio::spawn(async move { oracle.get_timestamp(&option).await });
+        let task = tokio::spawn(async move {
+            let (physical, logical) = oracle.state.source.get_timestamp_async().await?;
+            let timestamp = super::compose_ts(physical, logical);
+            oracle.set_last_timestamp(timestamp, Self::scope(&option));
+            Ok(timestamp)
+        });
         Box::new(PdFuture(Mutex::new(Some(task))))
     }
 

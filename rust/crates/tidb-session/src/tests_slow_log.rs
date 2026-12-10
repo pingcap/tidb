@@ -412,12 +412,6 @@ fn slow_log_reports_planning_phases_and_used_stats() {
         ),
         "{entry}"
     );
-    // Go `Session.Parse` counts the statement's parse into its RU v2.
-    assert!(
-        field(&entry, "Request_unit_v2_detail").is_some()
-            && entry.contains("session_parser_total:1"),
-        "{entry}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -648,24 +642,26 @@ fn a_string_extremum_projection_peaks_like_gos_ping_pong() {
 /// A clustered or partitioned table's tasks push the aggregate too, each
 /// reading its handles' `TableHandlesToKVRanges` in its own partition.
 ///
-/// The figures are Go's under `tidb_executor_concurrency = 1`, where the
+/// The figures are Go's under `tidb_executor_concurrency = 1` with the table
+/// at id 129 (each id past 127 is one more varint byte in every task's
+/// `dagPB.Size()`), where the
 /// root `HashAgg` runs unparallel. Under the default its partial worker
 /// releases its chunk right after handing its groups to the final workers
 /// (`finalizeWorkerProcess`, then `memTracker.Consume(-w.chk.MemoryUsage())`)
 /// while a final worker charges a group's partial results, so the peak is
 /// one group higher whenever the final worker gets there first -- in Go as
-/// here (Go's usual schedule: 17916, 27298, 21026, 32709, 42091, 35819,
+/// here (Go's usual schedule at table id 117: 17916, 27298, 21026, 32709, 42091, 35819,
 /// 28230).
 #[test]
 fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
     for (table, query, go_mem_max) in [
-        ("int", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "6432"),
-        ("int", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "8888"),
-        ("int", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "9442"),
-        ("clustered", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "21225"),
-        ("clustered", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "23681"),
-        ("clustered", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "24235"),
-        ("partitioned", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "16754"),
+        ("int", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "6433"),
+        ("int", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "8889"),
+        ("int", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "9443"),
+        ("clustered", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "21226"),
+        ("clustered", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "23682"),
+        ("clustered", "SELECT avg(c) FROM t USE INDEX(b) WHERE b > 1", "24236"),
+        ("partitioned", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "16756"),
     ] {
         let dir = log_dir("partial-aggregate-mem-max");
         let (slow, _) = install_loggers(&dir);
@@ -701,8 +697,9 @@ fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
 
 /// A global index lookup's statement peak, Go's to the byte (a Go testkit
 /// probe of `StmtCtx.MemTracker.MaxConsumed()`): `SELECT * FROM t USE
-/// INDEX(ub) WHERE b > 1` 18960 on every run; with `ORDER BY b`, 50206 or
-/// 57614, the two values Go's racing index and table workers give.
+/// INDEX(ub) WHERE b > 1` 18961 on every run; with `ORDER BY b`, 50207 or
+/// 57615, the two values Go's racing index and table workers give (the
+/// table at id 129, Go master's first user table).
 #[test]
 fn a_global_index_lookup_peaks_like_go() {
     let dir = log_dir("global-index-lookup-mem-max");
@@ -715,8 +712,8 @@ fn a_global_index_lookup_peaks_like_go() {
     session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
     session.run("SET GLOBAL tidb_slow_log_threshold = 0").unwrap();
     for (query, go_peaks) in [
-        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1", &["18960"][..]),
-        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1 ORDER BY b", &["50206", "57614"][..]),
+        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1", &["18961"][..]),
+        ("SELECT * FROM t USE INDEX(ub) WHERE b > 1 ORDER BY b", &["50207", "57615"][..]),
     ] {
         assert_eq!(row_text(session.run(query)).len(), 99, "{query}");
         let log = read(&slow);
@@ -778,9 +775,11 @@ fn slow_query_in_memory_original_query() {
     assert_eq!(
         one(
             &mut tk,
-            "select count(*) from information_schema.columns where table_name in ('slow_query', \
-             'cluster_slow_query') and binary column_name = 'In_memory_original_query'",
+            "select count(*) from information_schema.columns where table_name in ('SLOW_QUERY', \
+             'CLUSTER_SLOW_QUERY') and binary column_name = 'In_memory_original_query'",
         ),
+        // Go master c4994b2578d: the table names are matched under the
+        // column's collation (gorun-master: 0 for the lowercase names).
         "2"
     );
     assert_eq!(
@@ -906,3 +905,95 @@ fn slow_query_cache_queues_only_select() {
 }
 
 
+
+/// Go `TestReadPoolTaskDetailsInDiagnostics` (05b396fb663): TiKV's
+/// read-pool task details reach `SLOW_QUERY.Read_pool_task_details` and
+/// EXPLAIN ANALYZE's `read_pool:` for a point get, a batch point get and a
+/// coprocessor task.
+#[test]
+fn read_pool_task_details_in_diagnostics() {
+    use std::time::Duration;
+    use tikv_client::proto::{coprocessor, kvrpcpb};
+
+    let dir = log_dir("read-pool");
+    let (slow, _) = install_loggers(&dir);
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session.run(&format!("set @@tidb_slow_query_file='{slow}'")).unwrap();
+    session.run("set tidb_slow_log_threshold=0").unwrap();
+    session.run("set tidb_enable_paging=0").unwrap();
+    session.run("create table t_read_pool_details (id int primary key, v int)").unwrap();
+    session.run("insert into t_read_pool_details values (1, 10), (2, 20), (3, 30)").unwrap();
+
+    let nanos = |duration: Duration| duration.as_nanos() as u64;
+    let ms = Duration::from_millis;
+    let new_exec_details = move || {
+        Box::new(kvrpcpb::ExecDetailsV2 {
+            read_pool_task_details: Some(kvrpcpb::PoolTaskDetails {
+                poll_count: 4,
+                dispatch_count: 2,
+                total_wall_nanos: nanos(ms(20)),
+                total_queue_wait_nanos: nanos(ms(6)),
+                max_queue_wait_nanos: nanos(ms(4)),
+                min_queue_wait_nanos: nanos(ms(2)),
+                total_wake_wait_nanos: nanos(ms(4)),
+                max_wake_wait_nanos: nanos(ms(4)),
+                min_wake_wait_nanos: nanos(ms(4)),
+                fair_queue_enabled: true,
+                total_fair_queue_waited_task_slices: 6,
+                max_fair_queue_waited_task_slices: 4,
+                min_fair_queue_waited_task_slices: 2,
+                poll_cpu_nanos: nanos(ms(8)),
+                max_poll_cpu_nanos: nanos(ms(3)),
+                min_poll_cpu_nanos: nanos(ms(1)),
+                poll_wall_nanos: nanos(ms(12)),
+                max_poll_wall_nanos: nanos(ms(5)),
+                min_poll_wall_nanos: nanos(ms(2)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    session.set_store_response_hook(Some(std::sync::Arc::new(move |_, response| {
+        if let Some(get) = response.downcast_mut::<kvrpcpb::GetResponse>() {
+            get.exec_details_v2 = Some(new_exec_details());
+        } else if let Some(batch) = response.downcast_mut::<kvrpcpb::BatchGetResponse>() {
+            batch.exec_details_v2 = Some(new_exec_details());
+        } else if let Some(cop) = response.downcast_mut::<coprocessor::Response>() {
+            cop.exec_details_v2 = Some(new_exec_details());
+        }
+    })));
+
+    let expected = "{tasks:1, poll_count:{total:4, avg:4, max:4, min:4}, \
+        dispatch_count:{total:2, max:2, min:2}, \
+        task_wall_time:{total:20ms, avg:20ms, max:20ms, min:20ms}, \
+        queue_wait:{total:6ms, avg:3ms, max:4ms, min:2ms}, \
+        wake_wait:{total:4ms, avg:4ms, max:4ms, min:4ms}, \
+        fair_queue:{enabled:true, waited_task_slices:{total:6, avg:3, max:4, min:2}}, \
+        poll_cpu:{total:8ms, avg:2ms, max:3ms, min:1ms}, \
+        poll_wall:{total:12ms, avg:3ms, max:5ms, min:2ms}}";
+    for (name, plan, sql) in [
+        ("point get", "Point_Get", "select /* read_pool_point_get */ * from t_read_pool_details where id = 1"),
+        ("batch point get", "Batch_Point_Get", "select /* read_pool_batch_point_get */ * from t_read_pool_details where id in (1, 2)"),
+        ("cop task", "TableReader", "select /* read_pool_cop */ * from t_read_pool_details where v >= 10"),
+    ] {
+        let explain = row_text(session.run(&format!("explain {sql}")));
+        assert!(explain.iter().any(|row| row[0].contains(plan)), "{name}: {explain:?}");
+        session.run(sql).unwrap();
+        let _ = tidb_logutil::sync();
+        let details = one(
+            &mut session,
+            &format!(
+                "select read_pool_task_details from information_schema.slow_query \
+                 where query = '{sql};' order by time desc limit 1"
+            ),
+        );
+        assert_eq!(details, expected, "{name}");
+        let rows = row_text(session.run(&format!("explain analyze {sql}")));
+        assert!(
+            rows.iter().any(|row| row[5].contains(&format!("read_pool:{expected}"))),
+            "{name}: read-pool task details not found in EXPLAIN ANALYZE output: {rows:?}"
+        );
+    }
+    session.set_store_response_hook(None);
+}

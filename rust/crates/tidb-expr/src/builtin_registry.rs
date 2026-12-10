@@ -21,7 +21,7 @@
 //! Go's `funcs` maps each name to a `functionClass` whose `getFunction`
 //! performs THREE jobs: arity verification, argument/return type inference,
 //! and collation derivation. This module ports the FIRST of those three
-//! completely and exactly -- [`FUNCTION_CLASSES`] carries all 309 entries of
+//! completely and exactly -- [`FUNCTION_CLASSES`] carries all 314 entries of
 //! the Go map literal with each class's `baseFunctionClass{name, minArgs,
 //! maxArgs}` arity pair, so [`verify_args_by_count`] is a faithful
 //! `VerifyArgsWrapper`.
@@ -230,6 +230,10 @@ static FUNCTION_CLASSES: &[(&str, usize, Option<usize>)] = &[
     ("make_set", 2, None),
     ("makedate", 2, Some(2)),
     ("maketime", 3, Some(3)),
+    ("mask_date", 2, Some(2)),
+    ("mask_full", 1, Some(1)),
+    ("mask_null", 1, Some(1)),
+    ("mask_partial", 4, Some(4)),
     ("match_against", 2, None),
     ("md5", 1, Some(1)),
     ("microsecond", 1, Some(1)),
@@ -495,7 +499,7 @@ mod tests {
         // Go master's `funcs` map literal (`builtin.go`), `default_func`
         // included: its class answers 1305 FUNCTION DEFAULT does not exist
         // when built. SOUNDEX (7844a33138d) is the 310th.
-        assert_eq!(FUNCTION_CLASSES.len(), 310, "Go funcs map has 310 entries");
+        assert_eq!(FUNCTION_CLASSES.len(), 314, "Go funcs map has 314 entries");
     }
 
     /// Spot-checks arities transcribed from Go's `funcs` map literal,

@@ -182,11 +182,11 @@ pub struct BootstrapWrite {
     pub diff: SchemaDiff,
     /// The `mysql.*` tables created, in the order they were written.
     pub created_tables: Vec<TableInfo>,
-    /// The resource-manager write of `doDDLWorks`' `ALTER RESOURCE GROUP
-    /// default BACKGROUND=(TASK_TYPES='stats')` (`onAlterResourceGroup`'s
-    /// `infosync.ModifyResourceGroup`), which the committing caller makes
-    /// before the meta record it pairs with is published.
-    pub resource_group_update: tidb_ddl::cluster_ddl::ResourceGroupUpdate,
+    /// A resource-manager write a bootstrap job made, which the committing
+    /// caller makes before the meta record it pairs with is published. Go
+    /// master's fresh bootstrap makes none (32438d055a8 dropped `doDDLWorks`'
+    /// `ALTER RESOURCE GROUP default BACKGROUND=(TASK_TYPES='stats')`).
+    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
 /// Plans the whole `mysql` schema, its seed rows, and the bootstrap marker.
@@ -245,45 +245,6 @@ pub fn plan_mysql_bootstrap_with_layout<S: MetaSnapshot>(
             jobs::plan(snapshot, start_ts, environment, layout)
         }
     }
-}
-
-/// The `default` group `doDDLWorks`' `ALTER RESOURCE GROUP default
-/// BACKGROUND=(TASK_TYPES='stats')` (`kv.InternalTxnStats`) leaves behind.
-///
-/// Go `executor.AlterResourceGroup` reads the group from the info schema --
-/// meta's unpersisted `defaultRGroupMeta` on a fresh store -- and
-/// `buildResourceGroup` gives it a fresh `Background` whose `JobTypes` are
-/// `["stats"]`, then `Adjust`s; `onAlterResourceGroup` keeps the stored
-/// group's ID, name and state and replaces only its settings. The proto is
-/// `resourcegroup.NewGroupFromOptions` over those settings, which is what
-/// the job sends through `infosync.ModifyResourceGroup`.
-pub(crate) fn bootstrap_default_resource_group() -> Result<
-    (
-        tidb_model::ResourceGroupInfo,
-        tidb_ddl::cluster_ddl::ResourceGroupUpdate,
-    ),
-    BootstrapError,
-> {
-    let mut group = tidb_model::ResourceGroupInfo::default_group();
-    let settings = group
-        .settings
-        .get_or_insert_with(|| Box::new(tidb_model::ResourceGroupSettings::new()));
-    settings.background = Some(tidb_model::ResourceGroupShared::new(
-        tidb_model::ResourceGroupBackgroundSettings {
-            job_types: Some(vec![tidb_kv::INTERNAL_TXN_STATS.to_owned()]),
-            resource_util_limit: 0,
-        },
-    ));
-    settings.adjust();
-    let proto = tidb_ddl_resourcegroup::new_group_from_options(
-        group.name.lowercase(),
-        group.settings.as_deref(),
-    )
-    .map_err(encode_error)?;
-    Ok((
-        group,
-        tidb_ddl::cluster_ddl::ResourceGroupUpdate::Modify(Box::new(proto)),
-    ))
 }
 
 /// Plans the whole `mysql` schema — the named entry point for a caller that
@@ -363,7 +324,38 @@ fn create_tables<T: tidb_meta::transaction::MetaTransaction>(
     Ok(ids)
 }
 
-/// Go `bootstrapSchemas` (`pkg/session/bootstrap.go`), which
+/// Go `checkBootstrapSchemaDeployment` (8ee91eaa0f6): validates the system
+/// schema layout and reports whether a Classic bootstrap already completed.
+pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaTransaction>(
+    m: &tidb_meta::transaction::Mutator<T>,
+) -> Result<bool, String> {
+    let system_db = m
+        .database(tidb_metadef::system::SYSTEM_DATABASE_ID)
+        .map_err(|error| error.to_string())?;
+    let bootstrap_ver = m.get_bootstrap_version().map_err(|error| error.to_string())?;
+    let classic_mysql_db_id = m.get_legacy_system_db_id().map_err(|error| error.to_string())?;
+
+    if system_db.is_none() && bootstrap_ver > 0 && !tidb_config_deploymode::is_starter() {
+        return Err(format!(
+            "the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode=\"starter\"); bootstrap version is {bootstrap_ver}, configured deploy-mode is {:?}",
+            tidb_config_deploymode::get().to_string()
+        ));
+    }
+    if let Some(system_db) = system_db.as_ref().filter(|_| classic_mysql_db_id != 0) {
+        return Err(format!(
+            "both reserved-ID and legacy-ID mysql databases exist: reserved ID {}, legacy ID {classic_mysql_db_id}; resolve the mixed system schema layout before starting NextGen TiDB",
+            system_db.id
+        ));
+    }
+    if classic_mysql_db_id != 0 && bootstrap_ver == 0 {
+        return Err(format!(
+            "interrupted Classic bootstrap detected: mysql database has legacy ID {classic_mysql_db_id} but bootstrap version is 0; complete Classic bootstrap before starting NextGen TiDB"
+        ));
+    }
+    Ok(system_db.is_none() && bootstrap_ver > 0)
+}
+
+/// Go `bootstrapNextGenSchemas` (`pkg/session/bootstrap.go`), which
 /// `bootstrapSessionImpl` runs on the next-gen kernel before `InitDDLTables`
 /// and before any domain starts: `mysql` and `sys` at their reserved ids and
 /// each `versionedBootstrapSchemas` group of `mysql.*` tables the store's
@@ -373,31 +365,50 @@ fn create_tables<T: tidb_meta::transaction::MetaTransaction>(
 /// # Errors
 ///
 /// A table does not build, or the transaction failed.
-pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
+pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
     timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
-    // Go `meta.BaseNextGenBootTableVersion`, then
-    // `MaskingPolicyNextGenBootTableVersion`; this tree's Go has no
-    // materialized-view group.
-    let build = |filter: &dyn Fn(&BootstrapTable) -> bool| {
+    // Go `versionedBootstrapSchemas`: each group at its
+    // `NextGenBootTableVersion`, `sys` with the base group.
+    let build = |version: i64| {
         tidb_metadef::BOOTSTRAP_TABLES
             .iter()
-            .filter(|table| filter(table))
-            .filter(|table| !jobs::MATERIALIZED_VIEW_TABLES.contains(&table.name))
+            .filter(|table| next_gen_boot_table_version(table) == version)
             .map(|table| build_bootstrap_table(table, 0))
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     };
     let versions = [
-        (1, true, build(&|table| table.name != MASKING_POLICY_TABLE).map_err(|e| e.to_string())?),
-        (2, false, build(&|table| table.name == MASKING_POLICY_TABLE).map_err(|e| e.to_string())?),
+        (NextGenBootTableVersion::BASE.0, true, build(NextGenBootTableVersion::BASE.0)?),
+        (NextGenBootTableVersion::MASKING_POLICY.0, false, build(NextGenBootTableVersion::MASKING_POLICY.0)?),
+        (
+            NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0,
+            false,
+            build(NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0)?,
+        ),
+        (NextGenBootTableVersion::MATERIALIZED_VIEW.0, false, build(NextGenBootTableVersion::MATERIALIZED_VIEW.0)?),
+        (
+            NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+            false,
+            build(NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0)?,
+        ),
     ];
     let mut batches = Vec::new();
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
     tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
         batches.clear();
         let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        let classic_bootstrapped = check_bootstrap_schema_deployment(&mutator)
+            .map_err(|error| <tidb_store_driver_txn::meta_txn::MetaTxnError as tidb_kv::NewTxnError>::new_error(&error))?;
+        if classic_bootstrapped {
+            tidb_logutil::bg_logger().info(
+                "skip NextGen schema bootstrap for a cluster already bootstrapped with a non-NextGen binary",
+                &[],
+            );
+            return Ok(());
+        }
         let current = mutator.next_gen_boot_table_version()?.0;
         let mut largest = current;
         for (version, with_sys, tables) in &versions {
@@ -435,6 +446,91 @@ pub fn bootstrap_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
     })
     .map_err(|error| error.to_string())?;
     Ok(batches)
+}
+
+/// Go `createAndSplitTablesIfNotExists`' meta half: `tables` that `database_id`
+/// does not hold yet, at freshly allocated global IDs. A retry must skip the
+/// tables an earlier attempt created, as no version records them. Returns the
+/// IDs whose regions the caller cuts.
+pub(crate) fn create_tables_if_not_exists<T: tidb_meta::transaction::MetaTransaction>(
+    mutator: &tidb_meta::transaction::Mutator<T>,
+    database_id: i64,
+    tables: &[TableInfo],
+) -> Result<Vec<i64>, tidb_meta::MetaError> {
+    let existing = mutator.tables(database_id)?;
+    let mut missing: Vec<TableInfo> = tables
+        .iter()
+        .filter(|table| !existing.iter().any(|held| held.name.lowercase() == table.name.lowercase()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = mutator.gen_global_ids(i32::try_from(missing.len()).unwrap_or(i32::MAX))?;
+    for (table, id) in missing.iter_mut().zip(ids) {
+        table.id = id;
+    }
+    create_tables(mutator, database_id, &missing)
+}
+
+/// Go `version280`, which creates `mysql.tidb_masking_policy`.
+const VERSION280: i64 = 280;
+
+/// Go `initBootstrapDependentTables` (531e40cd259): under the upgrade lock,
+/// the system tables Classic and legacy NextGen upgrade DDL may consult
+/// before reaching their ordinary creation step -- `mysql.tidb_masking_policy`
+/// for an upgrade from below version 280 (after it the table may have been
+/// renamed). Returns the id batches whose regions it owes a split.
+///
+/// # Errors
+///
+/// The table does not build, or the transaction failed.
+pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
+    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    timeout: std::time::Duration,
+    ver: i64,
+) -> Result<Vec<Vec<i64>>, String> {
+    if !needs_bootstrap_dependent_tables(ver) {
+        return Ok(Vec::new());
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError").is_some() {
+        return Err("mock init bootstrap dependent tables error".to_owned());
+    }
+    let tables = masking_policy_tables()?;
+    let mut batches = Vec::new();
+    let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
+    tidb_kv::run_in_new_txn(&ddl_txn_context(), &mut storage, true, |transaction| {
+        batches.clear();
+        let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+        if tidb_config_kerneltype::is_next_gen() && !mutator.is_legacy_next_gen()? {
+            return Ok(());
+        }
+        let database_id = mutator.create_mysql_database_if_not_exists()?;
+        let ids = create_tables_if_not_exists(&mutator, database_id, &tables)?;
+        if !ids.is_empty() {
+            batches.push(ids);
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(batches)
+}
+
+/// Go `initBootstrapDependentTables`' version gate: fresh bootstrap and
+/// native NextGen create the table elsewhere.
+fn needs_bootstrap_dependent_tables(ver: i64) -> bool {
+    ver > 0 && ver < VERSION280 && crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION >= VERSION280
+}
+
+/// Go `systemTablesOfMaskingPolicyNextGenVersion`.
+fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
+    use tidb_meta::transaction::NextGenBootTableVersion;
+    tidb_metadef::BOOTSTRAP_TABLES
+        .iter()
+        .filter(|table| next_gen_boot_table_version(table) == NextGenBootTableVersion::MASKING_POLICY.0)
+        .map(|table| build_bootstrap_table(table, 0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// Go `InitDDLTables` (`pkg/session/session.go`), which every node runs
@@ -514,8 +610,25 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
     Ok(batches)
 }
 
-/// Go `systemTablesOfMaskingPolicyNextGenVersion`'s one table.
-const MASKING_POLICY_TABLE: &str = "tidb_masking_policy";
+/// The Go `versionedBootstrapSchemas` group `table` belongs to, as its
+/// `NextGenBootTableVersion`: `systemTablesOfMaskingPolicyNextGenVersion`,
+/// `...StorageClassTransition...`, `...MaterializedView...`,
+/// `...MaterializedViewRefreshSource...`, else the base group.
+fn next_gen_boot_table_version(table: &BootstrapTable) -> i64 {
+    use tidb_meta::transaction::NextGenBootTableVersion as V;
+    use tidb_metadef::system::*;
+    match table.id {
+        TI_DBMASKING_POLICY_TABLE_ID => V::MASKING_POLICY.0,
+        TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE_ID => V::STORAGE_CLASS_TRANSITION.0,
+        TI_DBMVIEW_REFRESH_INFO_TABLE_ID
+        | TI_DBMLOG_PURGE_INFO_TABLE_ID
+        | TI_DBMVIEW_REFRESH_HIST_TABLE_ID
+        | TI_DBMVIEW_REFRESH_ALERT_TABLE_ID
+        | TI_DBMLOG_PURGE_HIST_TABLE_ID => V::MATERIALIZED_VIEW.0,
+        TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_ID => V::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+        _ => V::BASE.0,
+    }
+}
 
 /// One view Go's bootstrap session creates with `CREATE OR REPLACE VIEW`
 /// (`doDDLWorks`: `metadef.CreateTiDBMDLView`, then
@@ -707,6 +820,121 @@ mod source_tests {
         }
     }
 
+    /// Go `TestBootstrapSchemasDeploymentCheck` (8ee91eaa0f6) under this
+    /// build's deploy mode: the layouts NextGen schema bootstrap accepts,
+    /// skips (a finished Classic bootstrap) or refuses.
+    #[test]
+    fn bootstrap_schemas_deployment_check() {
+        use tidb_meta::transaction::{MemoryTransaction, Mutator};
+        let reserved = tidb_metadef::system::SYSTEM_DATABASE_ID;
+        let current = crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
+        for (name, db_id, legacy_db_id, version, err_msg) in [
+            ("fresh", 0, 0, 0, ""),
+            ("interrupted nextgen bootstrap", reserved, 0, 0, ""),
+            ("bootstrapped nextgen", reserved, 0, current, ""),
+            ("interrupted classic bootstrap", 1, 0, 0, "interrupted Classic bootstrap"),
+            ("interrupted classic bootstrap at scan boundary", 10, 0, 0, "interrupted Classic bootstrap"),
+            ("bootstrapped classic", 1, 0, current, ""),
+            ("positive bootstrap version without mysql", 0, 0, current, ""),
+            ("mixed schemas before bootstrap", reserved, 1, 0, "both reserved-ID and legacy-ID mysql databases"),
+            ("mixed schemas after bootstrap at scan boundary", reserved, 10, current, "both reserved-ID and legacy-ID mysql databases"),
+        ] {
+            let m = Mutator::new(MemoryTransaction::default());
+            // An unrelated early database must not be mistaken for mysql.
+            m.create_sys_database_by_id("other", 2).unwrap();
+            if db_id != 0 {
+                m.create_sys_database_by_id("mysql", db_id).unwrap();
+            }
+            if legacy_db_id != 0 {
+                m.create_sys_database_by_id("mysql", legacy_db_id).unwrap();
+            }
+            m.finish_bootstrap(version).unwrap();
+            let err_msg = if db_id != reserved && version > 0 && !tidb_config_deploymode::is_starter() {
+                r#"the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode="starter")"#
+            } else {
+                err_msg
+            };
+            match check_bootstrap_schema_deployment(&m) {
+                Ok(classic_bootstrapped) => {
+                    assert!(err_msg.is_empty(), "{name}: expected {err_msg}");
+                    assert_eq!(classic_bootstrapped, db_id != reserved && version > 0, "{name}");
+                }
+                Err(error) => assert!(!err_msg.is_empty() && error.contains(err_msg), "{name}: {error}"),
+            }
+        }
+    }
+
+    /// Go `initBootstrapDependentTables` (531e40cd259): only an upgrade from
+    /// below version 280 creates `mysql.tidb_masking_policy` early, at a
+    /// fresh global ID, and a retry skips the table it already created.
+    #[test]
+    fn bootstrap_dependent_tables() {
+        use tidb_meta::transaction::{MemoryTransaction, Mutator};
+        assert!(!needs_bootstrap_dependent_tables(0));
+        assert!(needs_bootstrap_dependent_tables(1));
+        assert!(needs_bootstrap_dependent_tables(VERSION280 - 1));
+        assert!(!needs_bootstrap_dependent_tables(VERSION280));
+
+        let tables = masking_policy_tables().unwrap();
+        assert_eq!(tables.iter().map(|table| table.name.lowercase()).collect::<Vec<_>>(), ["tidb_masking_policy"]);
+        let m = Mutator::new(MemoryTransaction::default());
+        let database_id = m.create_mysql_database_if_not_exists().unwrap();
+        let ids = create_tables_if_not_exists(&m, database_id, &tables).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(!tidb_metadef::system::is_reserved_id(ids[0]), "{ids:?}");
+        assert_eq!(m.tables(database_id).unwrap().iter().map(|table| table.id).collect::<Vec<_>>(), ids);
+        assert!(create_tables_if_not_exists(&m, database_id, &tables).unwrap().is_empty());
+        assert_eq!(m.tables(database_id).unwrap().len(), 1);
+    }
+
+    /// Go `TestVersionedBootstrapSchemas` (`pkg/session/bootstrap_test.go`),
+    /// its kernel-independent half: each `versionedBootstrapSchemas` group
+    /// keeps its tables, the storage-class group is the NextGen-only one,
+    /// versions increase and table ids are unique reserved ids.
+    #[test]
+    fn test_versioned_bootstrap_schemas() {
+        use tidb_meta::transaction::NextGenBootTableVersion as V;
+        use tidb_metadef::{NEXT_GEN_ONLY_BOOTSTRAP_TABLES, RESERVED_GLOBAL_ID_LOWER_BOUND, RESERVED_GLOBAL_ID_UPPER_BOUND};
+        let group = |version: i64| {
+            tidb_metadef::BOOTSTRAP_TABLES
+                .iter()
+                .filter(|table| next_gen_boot_table_version(table) == version)
+                .map(|table| table.name)
+                .collect::<Vec<_>>()
+        };
+        // make sure that later change won't affect existing version schemas.
+        assert_eq!(group(V::BASE.0).len(), 52);
+        assert_eq!(group(V::MASKING_POLICY.0), ["tidb_masking_policy"]);
+        assert_eq!(group(V::STORAGE_CLASS_TRANSITION.0), ["tidb_storage_class_transition_history"]);
+        assert_eq!(NEXT_GEN_ONLY_BOOTSTRAP_TABLES, group(V::STORAGE_CLASS_TRANSITION.0).as_slice());
+        assert_eq!(
+            group(V::MATERIALIZED_VIEW.0),
+            [
+                "tidb_mview_refresh_info",
+                "tidb_mlog_purge_info",
+                "tidb_mview_refresh_hist",
+                "tidb_mview_refresh_alert",
+                "tidb_mlog_purge_hist",
+            ]
+        );
+        assert_eq!(group(V::MATERIALIZED_VIEW_REFRESH_SOURCE.0), ["tidb_mview_fast_refresh_source_info"]);
+
+        let versions = [
+            V::BASE.0,
+            V::MASKING_POLICY.0,
+            V::STORAGE_CLASS_TRANSITION.0,
+            V::MATERIALIZED_VIEW.0,
+            V::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+        ];
+        assert!(versions.windows(2).all(|pair| pair[0] < pair[1]), "{versions:?}");
+        let mut all_table_ids: Vec<i64> = tidb_metadef::BOOTSTRAP_TABLES.iter().map(|table| table.id).collect();
+        for id in &all_table_ids {
+            assert!(*id > RESERVED_GLOBAL_ID_LOWER_BOUND && *id <= RESERVED_GLOBAL_ID_UPPER_BOUND, "{id}");
+        }
+        all_table_ids.sort_unstable();
+        assert!(all_table_ids.windows(2).all(|pair| pair[0] < pair[1]), "duplicate table ids");
+    }
+
     // Go pkg/session/tidb_test.go::TestSchemaCacheSizeVar.
     #[test]
     fn test_schema_cache_size_var() {
@@ -750,13 +978,11 @@ mod source_tests {
     }
 
     /// Go `bootstrap` persists `InitMDLVariableForBootstrap`'s metadata-lock
-    /// flag and `doDDLWorks`' `ALTER RESOURCE GROUP default
-    /// BACKGROUND=(TASK_TYPES='stats')`: the meta record its
-    /// `onAlterResourceGroup` stores and the group it sends to the resource
-    /// manager. The JSON is Go's `json.Marshal` of that group.
+    /// flag; Go master (32438d055a8) no longer alters the default resource
+    /// group, so the bootstrap stores no group record and sends nothing to
+    /// the resource manager.
     #[test]
-    fn bootstrap_persists_default_group_background_and_metadata_lock() {
-        const GO_DEFAULT_GROUP: &str = r#"{"ru_per_sec":2147483647,"priority":8,"cpu_limit":"","io_read_bandwidth":"","io_write_bandwidth":"","burst_limit":-1,"runaway":null,"background":{"job_types":["stats"],"utilization_limit":0},"id":1,"name":{"O":"default","L":"default"},"state":5}"#;
+    fn bootstrap_persists_metadata_lock_and_leaves_the_default_group() {
         let mut snapshot = Snapshot::default();
         let environment = BootstrapEnvironment {
             system_tz: "UTC".to_owned(),
@@ -787,29 +1013,7 @@ mod source_tests {
         };
 
         assert_eq!(stored(key::metadata_lock_kv_key()), vec![b"1".to_vec()]);
-        assert_eq!(
-            stored(key::resource_group_kv_key(1)),
-            vec![value::attach_magic_byte(GO_DEFAULT_GROUP.as_bytes())]
-        );
-        let tidb_ddl::cluster_ddl::ResourceGroupUpdate::Modify(proto) = &write.resource_group_update
-        else {
-            panic!("the bootstrap modifies the resource manager's default group");
-        };
-        assert_eq!(proto.name, "default");
-        assert_eq!(proto.priority, 8);
-        assert_eq!(
-            proto
-                .background_settings
-                .as_ref()
-                .map(|background| background.job_types.clone()),
-            Some(vec!["stats".to_owned()])
-        );
-        let fill_rate = proto
-            .r_u_settings
-            .as_ref()
-            .and_then(|settings| settings.r_u.as_ref())
-            .and_then(|bucket| bucket.settings.as_ref())
-            .map(|settings| (settings.fill_rate, settings.burst_limit));
-        assert_eq!(fill_rate, Some((2_147_483_647, -1)));
+        assert!(stored(key::resource_group_kv_key(1)).is_empty());
+        assert!(write.resource_group_update.is_none());
     }
 }

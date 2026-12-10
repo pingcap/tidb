@@ -141,6 +141,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// and not-yet-supported refusals, and any LIKE / WHERE build error.
     pub fn build_show(&mut self, show: &ShowStmt) -> Result<Plan, PlanError> {
         use ShowStmtType as T;
+        // Go master f8ed56a44b8: the raw import job stats are NextGen-only.
+        if show.tp == T::ImportJobs && show.import_job_raw && !tidb_config_kerneltype::is_next_gen() {
+            return Err(PlanError::from(
+                tidb_dbterror::ERR_NOT_SUPPORTED_YET
+                    .gen_with_stack_by_args(&["SHOW RAW IMPORT JOB(S) in classic kernel".into()]),
+            ));
+        }
         let mut p = LogicalShow::new(self.base(LogicalShow::TYPE), show_contents(show));
         let mut is_view = false;
         let mut is_sequence = false;
@@ -374,6 +381,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             column.unique_id = self.column_ids.alloc();
         }
         let first_name = names.first().map(|name| name.names.column.original.clone());
+        // Go projects the Show's own columns over whatever a WHERE, LIKE or
+        // LIMIT stacked on it (a subquery's join may add columns).
+        let show_columns = schema.columns.clone();
         p.base.base.set_schema(Some(schema));
         p.base.base.set_output_names(names);
         let mut np = LogicalPlan::Show(p);
@@ -401,7 +411,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         if stacked {
             self.opt_flag |= flags::ELIMINATE_PROJECTION;
-            np = self.project_show_columns(np)?;
+            np = self.project_show_columns(np, show_columns)?;
         }
         if matches!(show.tp, T::Variables | T::Status) {
             let order_by = np
@@ -443,14 +453,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
     }
 
-    /// Go `buildShow`'s closing projection: every column of the stacked plan,
-    /// re-exported under a fresh unique id with the plan's output names.
-    fn project_show_columns(&mut self, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        let columns = plan
-            .schema()
-            .map(|schema| schema.columns.clone())
-            .ok_or_else(|| PlanError::internal("a SHOW plan without a schema"))?;
-        let names = plan.output_names().to_vec();
+    /// Go `buildShow`'s closing projection: every column of the Show itself
+    /// (`p.Schema().Columns`), re-exported under a fresh unique id over the
+    /// stacked plan.
+    fn project_show_columns(
+        &mut self,
+        plan: LogicalPlan,
+        columns: Vec<tidb_expr::column::Column>,
+    ) -> Result<LogicalPlan, PlanError> {
+        // Go `proj.SetOutputNames(np.OutputNames())`: the Show's columns lead
+        // the stacked plan's names.
+        let names = plan.output_names().iter().take(columns.len()).cloned().collect();
         let exprs = columns.iter().cloned().map(Expression::Column).collect();
         let mut projected = columns;
         for column in &mut projected {

@@ -49,6 +49,7 @@ pub mod enforce;
 pub mod final_mode_agg;
 pub mod fragment;
 pub mod fk_plan;
+pub mod physical_calc_found_rows;
 pub mod physical_table_reader;
 pub mod pushdown;
 
@@ -194,6 +195,13 @@ impl BasePhysicalPlan {
     #[must_use]
     pub fn child_req_prop(&self, idx: usize) -> Option<&PhysicalProperty> {
         self.children_req_props[idx].as_ref()
+    }
+
+    /// Go `len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil`: the
+    /// first child's required property, if any was recorded.
+    #[must_use]
+    pub fn first_child_req_prop(&self) -> Option<&PhysicalProperty> {
+        self.children_req_props.first().and_then(Option::as_ref)
     }
 
     /// Go `SetChildrenReqProps(reqProps)` (`base_physical_plan.go:356`).
@@ -433,7 +441,8 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
     let mut child_props = vec![child_prop.clone()];
     // lift the recursive check of canPushToCop(tiFlash)
-    if p.base.has_tiflash()
+    if child_prop.skip_scan_info.is_none()
+        && p.base.has_tiflash()
         && tiflash_in_isolation_read
         && child_prop.task_tp != TaskType::Mpp
         && mpp_allowed
@@ -474,6 +483,7 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
     {
         let mut cop_prop = child_prop.clone_essential_fields();
         cop_prop.task_tp = TaskType::CopSingleRead;
+        cop_prop.skip_scan_info = child_prop.skip_scan_info.clone();
         child_props.push(cop_prop);
     }
 
@@ -497,6 +507,15 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
             })
         })
         .collect()
+}
+
+impl PhysicalProjection {
+    /// Go `RequiresSkipScan`: whether the projection was planned over a skip
+    /// scan subtree.
+    #[must_use]
+    pub fn requires_skip_scan(&self) -> bool {
+        self.base.first_child_req_prop().is_some_and(|prop| prop.skip_scan_info.is_some())
+    }
 }
 
 /// Go `physicalop.PhysicalHashJoin`.
@@ -1454,6 +1473,12 @@ pub struct PhysicalTableScan {
     pub keep_order: bool,
     /// Go `Desc`: the scan runs backward.
     pub desc: bool,
+    /// Go `SkipScan`: asks TiKV to skip repeated leading common-handle
+    /// prefixes.
+    pub skip_scan: bool,
+    /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
+    /// skip-scan prefix.
+    pub skip_scan_prefix_column_count: usize,
     /// Go `Ranges`: the scan's key ranges (`ranger.Ranges`). Empty means
     /// the builder predates range filling and reads as the full scan.
     pub ranges: tidb_ranger::types::Ranges,
@@ -2948,6 +2973,11 @@ pub struct PhysicalIndexScan {
     pub keep_order: bool,
     /// Go `Desc`.
     pub desc: bool,
+    /// Go `SkipScan`: asks TiKV to skip repeated leading index-key prefixes.
+    pub skip_scan: bool,
+    /// Go `SkipScanPrefixColumnCount`: the leading key columns of the
+    /// skip-scan prefix.
+    pub skip_scan_prefix_column_count: usize,
     /// Go `Ranges` (`ranger.Ranges`); empty reads as the full range.
     pub ranges: tidb_ranger::types::Ranges,
     /// Go `GroupByColIdxs`; see [`PhysicalTableScan::group_by_col_idxs`].
@@ -3422,8 +3452,11 @@ pub struct PointGetPlan {
 pub struct PointGetPartition {
     /// Explicit PARTITION restrictions, independent of the current key.
     pub names: Vec<String>,
-    /// Current readable partition; `None` means the bound key has no match.
-    pub physical_table_id: Option<i64>,
+    /// Go `PartitionIdx`, set by `PrunePartitions` at execution: the
+    /// readable partition's definition ordinal, `-1` when the bound key has
+    /// no match, unset when pruning picks none (a global index, or a named
+    /// partition the running DDL hides).
+    pub partition_idx: Option<isize>,
 }
 
 /// Go `physicalop.BatchPointGetPlan`: a fixed-shape set of point keys.
@@ -4634,6 +4667,7 @@ pub fn get_stream_aggs(
     skew_ratio: f64,
     prefer_agg_type: u32,
     allow_distinct_agg_push_down: bool,
+    skip_scan_session: &dyn Fn() -> bool,
 ) -> Vec<PhysicalPlan> {
     // TODO: support CopTiFlash task type in stream agg
     if prop.is_flash_prop() {
@@ -4698,12 +4732,22 @@ pub fn get_stream_aggs(
     } else {
         prop.expected_cnt
     };
+    // Go (5d9691285f3): `HasOnlyFullGroupBy() && GetEnableSkipScan()`, the
+    // switch read last because the getter records it as relevant to the plan.
+    let mut enable_skip_scan =
+        !group_by_cols.is_empty() && prop.index_join_prop.is_none() && skip_scan_session();
+    let (mut skip_target, mut skip_desc) = (None, false);
+    if enable_skip_scan {
+        (skip_target, skip_desc, enable_skip_scan) =
+            get_skip_scan_agg_requirement(&agg.agg_funcs, &group_by_cols, desc);
+    }
     let mut stream_aggs = Vec::new();
     for possible in &agg.possible_properties.orders {
         if possible.len() < group_by_cols.len() {
             continue;
         }
-        let child_sort: Vec<tidb_planner_property::SortItem> = possible[..group_by_cols.len()]
+        let group_order = &possible[..group_by_cols.len()];
+        let child_sort: Vec<tidb_planner_property::SortItem> = group_order
             .iter()
             .map(|col| tidb_planner_property::SortItem::new(col.clone(), desc))
             .collect();
@@ -4734,21 +4778,41 @@ pub fn get_stream_aggs(
                 index_join_prop: admit_index_join_prop_for_agg(prop, agg),
                 ..PhysicalProperty::default()
             };
-            let stats = agg
-                .base
-                .base
-                .stats_info()
-                .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-            let mut base =
-                BasePhysicalPlan::new(allocator, "StreamAgg", agg.base.base.query_block_offset());
-            base.base.set_stats(stats);
-            base.base.set_schema(agg.base.base.schema().cloned());
-            base.set_children_req_props(vec![Some(child_prop)]);
-            stream_aggs.push(PhysicalPlan::StreamAgg(PhysicalStreamAgg {
-                base,
-                agg_funcs: agg.agg_funcs.clone(),
-                group_by_items: agg.group_by_items.clone(),
-            }));
+            let make_stream_agg = |child: PhysicalProperty| {
+                let stats = agg
+                    .base
+                    .base
+                    .stats_info()
+                    .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
+                let mut base =
+                    BasePhysicalPlan::new(allocator, "StreamAgg", agg.base.base.query_block_offset());
+                base.base.set_stats(stats);
+                base.base.set_schema(agg.base.base.schema().cloned());
+                base.set_children_req_props(vec![Some(child)]);
+                PhysicalPlan::StreamAgg(PhysicalStreamAgg {
+                    base,
+                    agg_funcs: agg.agg_funcs.clone(),
+                    group_by_items: agg.group_by_items.clone(),
+                })
+            };
+            // Go 5d9691285f3: a second candidate asks its child for a skip
+            // scan over the grouping key, in the direction the aggregates need.
+            let skip_req = enable_skip_scan.then(|| {
+                let mut req = child_prop.clone_essential_fields();
+                req.sort_items = group_order
+                    .iter()
+                    .map(|col| tidb_planner_property::SortItem::new(col.clone(), skip_desc))
+                    .collect();
+                req
+            });
+            stream_aggs.push(make_stream_agg(child_prop));
+            if let Some(mut req) = skip_req {
+                if prop.is_prefix(&req) {
+                    req.skip_scan_info =
+                        Some(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() });
+                    stream_aggs.push(make_stream_agg(req));
+                }
+            }
         }
     }
     // Go appends `getEnforcedStreamAggs` when STREAM_AGG is present. The
@@ -4803,6 +4867,80 @@ pub fn get_stream_aggs(
         }
     }
     stream_aggs
+}
+
+/// Go `getSkipScanAggRequirement` (5d9691285f3): whether the aggregates can
+/// read one representative row per grouping prefix, and if so the target
+/// column after the prefix and the scan direction.
+///
+/// 1. Only MIN, MAX and FIRST_ROW, without DISTINCT or an aggregate ORDER BY.
+/// 2. Each over one non-virtual column.
+/// 3. All arguments outside GROUP BY refer to the same target column.
+/// 4. MIN and MAX on the target cannot be combined.
+/// 5. MIN and MAX on the target cannot use ENUM, SET or TIMESTAMP.
+/// 6. The scan matcher checks the grouping columns form a full-length
+///    leftmost key prefix.
+///
+/// With an index on `(a, b)`, `SELECT a, MIN(b) FROM t GROUP BY a` groups on
+/// `a`, targets `b` and needs an ascending scan. Aggregates on grouping
+/// columns take any representative row: `SELECT a, MIN(a) FROM t GROUP BY a`
+/// has no target and keeps `desc`.
+#[must_use]
+pub fn get_skip_scan_agg_requirement(
+    aggs: &[tidb_expression_aggregation::AggFuncDesc],
+    group_by: &[tidb_expr::column::Column],
+    mut desc: bool,
+) -> (Option<tidb_expr::column::Column>, bool, bool) {
+    use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_FIRST_ROW, AGG_FUNC_MAX, AGG_FUNC_MIN};
+    let mut target: Option<tidb_expr::column::Column> = None;
+    let (mut has_min, mut has_max) = (false, false);
+    for agg in aggs {
+        let name = agg.base.name.as_str();
+        if name != AGG_FUNC_MIN && name != AGG_FUNC_MAX && name != AGG_FUNC_FIRST_ROW {
+            return (None, false, false);
+        }
+        if agg.has_distinct || !agg.order_by_items.is_empty() || agg.base.args.len() != 1 {
+            return (None, false, false);
+        }
+        let Some(col) = agg.base.args[0].as_column() else {
+            return (None, false, false);
+        };
+        if col.virtual_expr.is_some() {
+            return (None, false, false);
+        }
+        if group_by.iter().any(|group| group.unique_id == col.unique_id) {
+            // Aggregates on grouping keys can use any representative row.
+            continue;
+        }
+        if target.as_ref().is_some_and(|target| target.unique_id != col.unique_id) {
+            return (None, false, false);
+        }
+        target = Some(col.clone());
+        if name != AGG_FUNC_FIRST_ROW {
+            // ENUM and SET extrema use name order; TIMESTAMP extrema can
+            // compare local times whose order differs from the UTC index
+            // order at DST transitions.
+            if col.ret_type.as_ref().is_some_and(|tp| {
+                matches!(
+                    tp.code(),
+                    tidb_datatype::FieldTypeCode::Enum
+                        | tidb_datatype::FieldTypeCode::Set
+                        | tidb_datatype::FieldTypeCode::Timestamp
+                )
+            }) {
+                return (None, false, false);
+            }
+            has_min |= name == AGG_FUNC_MIN;
+            has_max |= name == AGG_FUNC_MAX;
+        }
+    }
+    if has_min && has_max {
+        return (None, false, false);
+    }
+    if has_min || has_max {
+        desc = has_max;
+    }
+    (target, desc, true)
 }
 
 /// Go `physicalop.PhysicalWindow` (`physical_window.go:38`).
@@ -5177,6 +5315,8 @@ pub enum PhysicalPlan {
     UnionAll(PhysicalUnionAll),
     /// Go `physicalop.PhysicalSequence`.
     Sequence(PhysicalSequence),
+    /// Go `physicalop.PhysicalCalcFoundRows`.
+    CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows),
     /// Go `physicalop.PhysicalApply`.
     Apply(PhysicalApply),
     /// Go `physicalop.PhysicalTableReader`.
@@ -5260,6 +5400,7 @@ impl PhysicalPlan {
             Self::Lock(op) => &op.base,
             Self::UnionAll(op) => &op.base,
             Self::Sequence(op) => &op.base,
+            Self::CalcFoundRows(op) => &op.base,
             Self::Apply(op) => &op.hash_join.base,
             Self::TableReader(op) => &op.base,
             Self::ExchangeSender(op) => &op.base,
@@ -5310,6 +5451,7 @@ impl PhysicalPlan {
             Self::Lock(op) => &mut op.base,
             Self::UnionAll(op) => &mut op.base,
             Self::Sequence(op) => &mut op.base,
+            Self::CalcFoundRows(op) => &mut op.base,
             Self::Apply(op) => &mut op.hash_join.base,
             Self::TableReader(op) => &mut op.base,
             Self::ExchangeSender(op) => &mut op.base,
@@ -5931,6 +6073,8 @@ impl PhysicalPlan {
                 base: base_of(&op.base),
                 keep_order: op.keep_order,
                 desc: op.desc,
+                skip_scan: op.skip_scan,
+                skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
                 physical_table_id: op.physical_table_id,
                 is_partition: op.is_partition,
                 tbl_col_hists: op.tbl_col_hists.clone(),
@@ -6044,6 +6188,9 @@ impl PhysicalPlan {
             Self::Sequence(op) => Self::Sequence(PhysicalSequence {
                 base: base_of(&op.base),
             }),
+            Self::CalcFoundRows(op) => Self::CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows {
+                base: base_of(&op.base),
+            }),
             Self::Apply(op) => Self::Apply(PhysicalApply {
                 hash_join: PhysicalHashJoin {
                     base: base_of(&op.hash_join.base),
@@ -6114,6 +6261,8 @@ impl PhysicalPlan {
                 index_name: op.index_name.clone(),
                 keep_order: op.keep_order,
                 desc: op.desc,
+                skip_scan: op.skip_scan,
+                skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
                 ranges: op.ranges.clone(),
                 access_condition: op.access_condition.clone(),
                 range_info: op.range_info.clone(),

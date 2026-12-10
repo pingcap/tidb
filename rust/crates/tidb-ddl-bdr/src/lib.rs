@@ -355,6 +355,22 @@ mod tests {
         }
     }
 
+    // Go `TestIsDenied`'s affinity rows (Go master dae13f380e6): ALTER TABLE
+    // ... AFFINITY is safe DDL, AFFINITY_POLICY is unsafe DDL.
+    #[test]
+    fn affinity_actions_follow_go_is_denied() {
+        for (role, action, denied) in [
+            (Some(BdrRole::Primary), ActionType::ACTION_ALTER_TABLE_AFFINITY, false),
+            (Some(BdrRole::Secondary), ActionType::ACTION_ALTER_TABLE_AFFINITY, true),
+            (None, ActionType::ACTION_ALTER_TABLE_AFFINITY, false),
+            (Some(BdrRole::Primary), ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, true),
+            (Some(BdrRole::Secondary), ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, true),
+            (None, ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, false),
+        ] {
+            assert_eq!(is_denied(role, action, None), denied, "{role:?} {action:?}");
+        }
+    }
+
     // Adding a unique index is denied on the primary role even though the
     // action itself is otherwise permitted; nil args skip the check.
     #[test]

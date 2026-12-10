@@ -340,7 +340,7 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
                     "detect aliveness failed, no alive ComputeNode"
                 }
             );
-            if tidb_intest::IN_TEST && retry_num > 3 {
+            if tidb_intest::in_test() && retry_num > 3 {
                 return Err(err_msg.into());
             }
             backoff_tiflash_rpc(&mut fetch_topo_bo, ctx, err_msg).await?;
@@ -374,7 +374,7 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
             .map_err(|error| TopologyError::from(error.to_string()))?;
         let stores = crate::mpp_client::filter_alive_stores(store, &stores, ctx).await;
         if stores.is_empty() {
-            if tidb_intest::IN_TEST {
+            if tidb_intest::in_test() {
                 // To avoid keep retrying, which makes CI slow.
                 return Err("tiflash_compute node is unavailable".into());
             }
@@ -783,7 +783,7 @@ fn can_skip_check_alive_stores(
     retry_num: usize,
     min_replica_num: u64,
 ) -> bool {
-    let mut skip_check = tidb_intest::IN_TEST;
+    let mut skip_check = tidb_intest::in_test();
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash") {
         skip_check = false;
         if val.bool() && retry_num <= 1 {

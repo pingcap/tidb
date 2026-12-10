@@ -1,3 +1,7 @@
+
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;

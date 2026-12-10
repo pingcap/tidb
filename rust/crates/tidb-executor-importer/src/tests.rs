@@ -47,6 +47,23 @@ fn test_init_default_options() {
     assert_eq!(plan.thread_cnt, 5);
 }
 
+/// Go `TestInitOptionsFromQueryPositiveCase` (22958d6535e).
+#[test]
+fn test_init_options_from_query_positive_case() {
+    // all allowed options for import from query: thread, disable_precheck, disk_quota
+    let sql = "import into t from select * from t2 with thread=4, disable_precheck, disk_quota='100gib'";
+    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    assert_eq!(plan.data_source_type, "query");
+    assert_eq!(plan.thread_cnt, 4);
+    assert!(plan.disable_precheck);
+    assert_eq!(plan.disk_quota, 100 << 30);
+
+    // disk_quota alone should work
+    let sql = "import into t from select * from t2 with disk_quota='50gib'";
+    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    assert_eq!(plan.disk_quota, 50 << 30);
+}
+
 /// Go `TestInitOptionsPositiveCase`.
 #[test]
 fn test_init_options_positive_case() {

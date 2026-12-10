@@ -93,7 +93,12 @@ impl LogicalSelection {
     pub fn pull_up_constant_predicates(&self) -> Vec<Expression> {
         self.conditions
             .iter()
-            .filter(|candidate| is_valid_compare_constant_predicate(candidate))
+            // Pull-up copies the predicate, and a Constant may wrap a mutable
+            // deferred expression (86e528b330b).
+            .filter(|candidate| {
+                is_valid_compare_constant_predicate(candidate)
+                    && !tidb_expr::expr_util::predicates::is_mutable_effects_expr(candidate)
+            })
             .cloned()
             .collect()
     }
@@ -226,33 +231,38 @@ impl LogicalSelection {
     }
 }
 
-/// Go `expression.ValidCompareConstantPredicate(evalCtx, candidate)`
-/// (`pkg/expression/util.go`): a binary comparison between exactly one column
-/// and one strict constant.
+/// Go `expression.ValidCompareConstantPredicate` (`constant_propagation.go`):
+/// `[column > | >= | < | <= | = constant]`, either side, whose constant has
+/// the column's collation (`ValidCompareConstantPredicateHelper`), or
+/// (86e528b330b) `[column IN (constant, ...)]` whose every constant has it
+/// (`validInConstantPredicate`).
 #[must_use]
 pub fn is_valid_compare_constant_predicate(candidate: &Expression) -> bool {
     let Expression::ScalarFunction(function) = candidate else {
         return false;
     };
-    if !matches!(
-        function.func_name.lowercase(),
-        "lt" | "le" | "gt" | "ge" | "eq" | "ne"
-    ) {
-        return false;
-    }
+    let collation = |field_type: Option<&tidb_datatype::FieldType>| field_type.map(|field_type| field_type.collation_name().to_owned());
     let args = function.get_args();
-    if args.len() != 2 {
-        return false;
+    match function.func_name.lowercase() {
+        "in" => {
+            let [Expression::Column(column), constants @ ..] = args else {
+                return false;
+            };
+            let column_collation = collation(column.get_static_type());
+            !constants.is_empty()
+                && constants.iter().all(|arg| {
+                    matches!(arg, Expression::Constant(constant) if collation(constant.get_static_type()) == column_collation)
+                })
+        }
+        "gt" | "ge" | "lt" | "le" | "eq" => match args {
+            [Expression::Column(column), Expression::Constant(constant)]
+            | [Expression::Constant(constant), Expression::Column(column)] => {
+                collation(column.get_static_type()) == collation(constant.get_static_type())
+            }
+            _ => false,
+        },
+        _ => false,
     }
-    let column_count = args
-        .iter()
-        .filter(|arg| matches!(arg, Expression::Column(_)))
-        .count();
-    let constant_count = args
-        .iter()
-        .filter(|arg| matches!(arg, Expression::Constant(_)))
-        .count();
-    column_count == 1 && constant_count == 1
 }
 
 impl LogicalSelection {

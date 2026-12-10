@@ -227,7 +227,12 @@ impl std::ops::Deref for PlannerSchemaView {
 #[derive(Debug, Default)]
 pub struct PlannerSchemaImage {
     databases: std::collections::HashSet<String>,
-    pub tables: HashMap<CatalogTableKey, crate::table_source::SourceTable>,
+    tables: HashMap<CatalogTableKey, crate::table_source::SourceTable>,
+    /// The memory schemas' tables (`information_schema`, `metrics_schema`,
+    /// `performance_schema`'s virtual tables): DDL never changes them, so
+    /// every schema version that shares their databases shares this map
+    /// rather than converting hundreds of tables again.
+    memory: Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>>,
     views: HashMap<CatalogTableKey, crate::table_source::SourceView>,
     /// The sequences (Go `TableInfo.IsSequence()`), which a FROM reads as a
     /// one-row dual and so carry no planner table.
@@ -236,6 +241,44 @@ pub struct PlannerSchemaImage {
     /// (Go `temptable.DetachLocalTemporaryTableInfoSchema`), present only
     /// while one is attached.
     detached: Option<Arc<PlannerSchemaImage>>,
+}
+
+impl PlannerSchemaImage {
+    /// The eagerly built table under `key`, a memory table included.
+    #[must_use]
+    pub fn table(&self, key: &CatalogTableKey) -> Option<&crate::table_source::SourceTable> {
+        self.tables.get(key).or_else(|| self.memory.get(key))
+    }
+
+    /// How many tables the image holds eagerly, memory tables included.
+    #[must_use]
+    pub fn table_count(&self) -> usize {
+        self.tables.len() + self.memory.len()
+    }
+
+    /// Whether two images share one memory-table map (built once per set of
+    /// memory databases).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shares_memory_tables_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.memory, &other.memory) && !self.memory.is_empty()
+    }
+
+    fn holds(&self, key: &CatalogTableKey) -> bool {
+        self.table(key).is_some() || self.views.contains_key(key) || self.sequences.contains_key(key)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.memory.is_empty() && self.views.is_empty() && self.sequences.is_empty()
+    }
+}
+
+/// The memory-table part of a [`PlannerSchemaImage`], keyed by the memory
+/// databases it was built from (shared `Arc`s across schema versions).
+#[derive(Debug, Default)]
+pub(crate) struct MemorySchemaPart {
+    databases: Vec<Arc<crate::Database>>,
+    tables: Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>>,
 }
 
 #[derive(Debug)]
@@ -254,28 +297,69 @@ impl LazyPlannerSchema {
     fn new(source: infoschema_v2::InfoSchemaV2) -> Self {
         Self { source, entries: Default::default() }
     }
-    fn get(&self, key: &CatalogTableKey) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
+    fn get_by_strs(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
         self.source.keep_alive();
-        if self.source.table_item_by_name(&key.database, &key.table).is_none() { return Ok(None); }
-        if let Some((_, entry)) = self.entries.get(key) { return Ok(Some(entry)); }
-        {
-            let entry = self.source.table_by_name(&key.database, &key.table, None)?;
-            // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a loaded table in
-            // an intermediate DDL state is not visible to SQL planning.
-            if entry.info.read().state != tidb_model::SchemaState::PUBLIC { return Ok(None); }
-            let db = self.source.schema_by_name(&key.database).expect("table identity owns its schema");
-            let value = match entry.table.as_ref() {
-                TableEntry::Kv(table) => LazySource::Table(kv_source_table(table, db.read().name.original(), db.clone())),
-                TableEntry::View(view) => LazySource::View(crate::table_source::SourceView {
-                    db_name: db.read().name.original().to_owned(), view_name: view.name.clone(), select_sql: view.select_sql.clone(),
-                    table_id: view.id, columns: view.columns.iter().enumerate().map(|(offset, (name, ret_type))| memory_column(offset, name, ret_type)).collect(),
-                    definer_user: view.definer_user.clone(), definer_host: view.definer_host.clone(), security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
-                    ..Default::default()
-                }),
-                TableEntry::Sequence(sequence) => LazySource::Sequence(sequence.name.clone(), sequence.id),
-            };
-            Ok(Some(self.entries.insert(key.clone(), value).1))
+        if let Some((_, entry)) = self.entries.get_by_strs(database, table) {
+            return Ok(Some(entry));
         }
+        if self.source.table_item_by_name(database, table).is_none() {
+            return Ok(None);
+        }
+        let entry = self.source.table_by_name(database, table, None)?;
+        // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a loaded table in
+        // an intermediate DDL state is not visible to SQL planning.
+        if entry.info.read().state != tidb_model::SchemaState::PUBLIC {
+            return Ok(None);
+        }
+        let db = self
+            .source
+            .schema_by_name(database)
+            .expect("table identity owns its schema");
+        let value = match entry.table.as_ref() {
+            TableEntry::Kv(table) => {
+                LazySource::Table(kv_source_table(table, db.read().name.original(), db.clone()))
+            }
+            TableEntry::View(view) => LazySource::View(crate::table_source::SourceView {
+                db_name: db.read().name.original().to_owned(),
+                view_name: view.name.clone(),
+                select_sql: view.select_sql.clone(),
+                table_id: view.id,
+                columns: view
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (name, ret_type))| memory_column(offset, name, ret_type))
+                    .collect(),
+                definer_user: view.definer_user.clone(),
+                definer_host: view.definer_host.clone(),
+                security_definer: view.security.eq_ignore_ascii_case("DEFINER"),
+                ..Default::default()
+            }),
+            TableEntry::Sequence(sequence) => {
+                LazySource::Sequence(sequence.name.clone(), sequence.id)
+            }
+        };
+        Ok(Some(
+            self.entries
+                .insert(
+                    CatalogTableKey {
+                        database: database.to_owned(),
+                        table: table.to_owned(),
+                    },
+                    value,
+                )
+                .1,
+        ))
+    }
+    fn get(
+        &self,
+        key: &CatalogTableKey,
+    ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
+        self.get_by_strs(&key.database, &key.table)
     }
 }
 impl PlannerSchemaView {
@@ -294,18 +378,89 @@ impl PlannerSchemaView {
     /// view or sequence of its name (Go's `SessionExtendedInfoSchema` answers
     /// `TableByName` from `LocalTemporaryTables` first).
     fn lazy_source(&self, image: &PlannerSchemaImage, key: &CatalogTableKey) -> Option<&LazySource> {
-        if image.tables.contains_key(key) || image.views.contains_key(key) || image.sequences.contains_key(key) {
+        if image.holds(key) {
             return None;
         }
         self.lazy.as_ref()?.get(key).ok()?
     }
     fn ensure_loaded(&self, image: &PlannerSchemaImage, key: &CatalogTableKey) -> Result<(), tidb_terror::MysqlError> {
-        if image.tables.contains_key(key) || image.views.contains_key(key) || image.sequences.contains_key(key) { return Ok(()); }
+        if image.holds(key) { return Ok(()); }
         if let Some(lazy) = &self.lazy { lazy.get(key).map_err(|e| e.to_mysql_error())?; }
         Ok(())
     }
+    #[inline]
+    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(s.go_to_lower())
+        }
+    }
+
+    fn try_find_table_in<'a>(
+        &'a self,
+        image: &'a PlannerSchemaImage,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&'a crate::table_source::SourceTable>, tidb_terror::MysqlError> {
+        let db_l = Self::lower_cow(db);
+        let tbl_l = Self::lower_cow(table);
+        if !image.is_empty() {
+            let key = CatalogTableKey {
+                database: db_l.as_ref().to_owned(),
+                table: tbl_l.as_ref().to_owned(),
+            };
+            if let Some(t) = image.table(&key) {
+                return Ok(Some(t));
+            }
+            if image.views.contains_key(&key) || image.sequences.contains_key(&key) {
+                return Ok(None);
+            }
+        }
+        if let Some(lazy) = &self.lazy {
+            if let Some(LazySource::Table(t)) = lazy
+                .get_by_strs(&db_l, &tbl_l)
+                .map_err(|e| e.to_mysql_error())?
+            {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_find_view_in<'a>(
+        &'a self,
+        image: &'a PlannerSchemaImage,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&'a crate::table_source::SourceView>, tidb_terror::MysqlError> {
+        let db_l = Self::lower_cow(db);
+        let tbl_l = Self::lower_cow(table);
+        if !image.is_empty() {
+            let key = CatalogTableKey {
+                database: db_l.as_ref().to_owned(),
+                table: tbl_l.as_ref().to_owned(),
+            };
+            if let Some(v) = image.views.get(&key) {
+                return Ok(Some(v));
+            }
+            if image.table(&key).is_some() || image.sequences.contains_key(&key) {
+                return Ok(None);
+            }
+        }
+        if let Some(lazy) = &self.lazy {
+            if let Some(LazySource::View(v)) = lazy
+                .get_by_strs(&db_l, &tbl_l)
+                .map_err(|e| e.to_mysql_error())?
+            {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
     fn find_table<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceTable> {
-        image.tables.get(key).or_else(|| match self.lazy_source(image, key)? { LazySource::Table(table) => Some(table), _ => None })
+        image.table(key).or_else(|| match self.lazy_source(image, key)? { LazySource::Table(table) => Some(table), _ => None })
     }
     fn find_view<'a>(&'a self, image: &'a PlannerSchemaImage, key: &CatalogTableKey) -> Option<&'a crate::table_source::SourceView> {
         image.views.get(key).or_else(|| match self.lazy_source(image, key)? { LazySource::View(view) => Some(view), _ => None })
@@ -317,16 +472,13 @@ impl PlannerSchemaView {
 
 impl crate::table_source::TableSource for PlannerCatalog {
     fn try_find_table(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(&self.view.image, &CatalogTableKey::new(db, table))?;
-        Ok(self.find_table(db, table))
+        self.view.try_find_table_in(&self.view.image, db, table)
     }
     fn try_find_view(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceView>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(&self.view.image, &CatalogTableKey::new(db, table))?;
-        Ok(self.find_view(db, table))
+        self.view.try_find_view_in(&self.view.image, db, table)
     }
     fn try_find_table_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&crate::table_source::SourceTable>, tidb_terror::MysqlError> {
-        self.view.ensure_loaded(self.view.detached(), &CatalogTableKey::new(db, table))?;
-        Ok(self.find_table_ignoring_local_temporary(db, table))
+        self.view.try_find_table_in(self.view.detached(), db, table)
     }
 
     fn current_database(&self) -> &str {
@@ -367,13 +519,30 @@ impl crate::table_source::TableSource for PlannerCatalog {
         let Some(hypo) = self.hypo_indexes.as_deref() else {
             return Vec::new();
         };
-        if self.find_table(db_name, table_name).is_none() {
+        // Go `getPossibleAccessPaths`: the indexes of
+        // `GetHypoIndexTableInfo`, their parts pointing at the hidden
+        // columns of the table EXPLAIN plans.
+        let Some(info) = self.find_table(db_name, table_name).and_then(|table| table.table_info.clone()) else {
             return Vec::new();
-        }
-        hypo.table_indexes(db_name, table_name)
-            .into_iter()
-            .map(|index| tidb_model::GoShared::new(index.clone()))
-            .collect()
+        };
+        let (_, indexes) = hypo.table_info_for(db_name, &info.read());
+        indexes.into_iter().map(tidb_model::GoShared::new).collect()
+    }
+
+    fn hypo_source_table(
+        &self,
+        db_name: &str,
+        table: &crate::table_source::SourceTable,
+    ) -> Option<crate::table_source::SourceTable> {
+        let hypo = self.hypo_indexes.as_deref()?;
+        let info = table.table_info.as_ref()?;
+        let (hypo_info, _) = hypo.table_info_for(db_name, &info.read());
+        let common = tidb_table::table_from_meta::table_from_meta(
+            &hypo_info?,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .ok()?;
+        Some(kv_source_table(&std::sync::Arc::new(common), db_name, table.db_info.clone()?))
     }
 
     fn uses_hypo_tiflash_replicas(&self, db_name: &str, table_name: &str) -> bool {
@@ -495,21 +664,45 @@ impl SessionExtendedInfoSchema {
     /// Builds the view, with the session's LOCAL temporary tables resolving
     /// first when `with_local_temporary` (Go's `SessionExtendedInfoSchema`),
     /// or without them (its `DetachLocalTemporaryTableInfoSchema`).
-    fn build_planner_schema_view(&self, with_local_temporary: bool) -> PlannerSchemaImage {
-        use crate::table_source::{SourceTable, SourceView};
+    /// The memory schemas' tables, converted once per set of memory
+    /// databases: a schema version that shares them (every DDL leaves them
+    /// alone) shares the map instead of converting them again.
+    fn memory_planner_tables(&self) -> Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>> {
+        use crate::table_source::SourceTable;
 
-        let databases = self.schema.databases.keys().cloned().collect();
-        let mut tables = HashMap::new();
-        let mut views = HashMap::new();
-        let mut sequences = HashMap::new();
+        let is_memory_database = |name: &str| {
+            name.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
+                || name.go_lower_eq(crate::metricsschema::METRICS_SCHEMA)
+                || name.go_lower_eq("performance_schema")
+        };
+        let mut memory_databases: Vec<(&String, &Arc<crate::Database>)> = self
+            .schema
+            .databases
+            .iter()
+            .filter(|(_, database)| is_memory_database(&database.name()))
+            .collect();
+        memory_databases.sort_unstable_by_key(|(_, database)| Arc::as_ptr(database) as usize);
+        let mut cache = self
+            .schema
+            .memory_planner_part
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.databases.len() == memory_databases.len()
+            && cache
+                .databases
+                .iter()
+                .zip(&memory_databases)
+                .all(|(cached, (_, database))| Arc::ptr_eq(cached, database))
+        {
+            return Arc::clone(&cache.tables);
+        }
         // A memory table's ID is Go's `TableInfo.ID` where the schema has one
         // (`information_schema`'s `tableIDMap`), and otherwise a negative id
         // fixed by its schema and name: two views of one catalog must agree
         // on which table an id names, so it cannot follow hash-map order.
-        let mut memory_tables: Vec<(String, String)> = self
-            .schema.databases
-            .values()
-            .flat_map(|database| {
+        let mut memory_tables: Vec<(String, String)> = memory_databases
+            .iter()
+            .flat_map(|(_, database)| {
                 database.tables.keys().filter_map(move |name| {
                     is_virtual_schema_table(&database.name(), name)
                         .then(|| (database.name().go_to_lower(), name.go_to_lower()))
@@ -528,6 +721,75 @@ impl SessionExtendedInfoSchema {
                 .binary_search(&key)
                 .map_or(0, |index| index as i64)
         };
+        let mut tables = HashMap::new();
+        for (database_key, database) in &memory_databases {
+            let resolve_db_info = database.info.clone();
+            for (entry_name, entry) in &database.tables {
+                // Go plans every `information_schema` and
+                // `performance_schema` table as a memory table
+                // (`buildDataSource`'s `LogicalMemTable`). The stored
+                // objects here carry the schema SHOW and DESCRIBE answer
+                // from; a plan reads one through a `MemTableScan` of the
+                // rows the session generates for the statement. Planned
+                // as stored tables, all the `information_schema` ones
+                // shared table ID 0, so a scan read whichever table that
+                // ID found.
+                let TableEntry::Kv(table) = &**entry else {
+                    continue;
+                };
+                if !is_virtual_schema_table(&database.name(), entry_name) {
+                    continue;
+                }
+                let table_name = if database
+                    .name()
+                    .go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
+                {
+                    crate::infoschema_meta::canonical_table_name(entry_name)
+                        .map_or_else(|| entry_name.clone(), str::to_owned)
+                } else {
+                    table.name().clone()
+                };
+                let table_id = if table.table_id() != 0 {
+                    table.table_id()
+                } else {
+                    memory_table_id(&database.name(), entry_name)
+                };
+                let mut source_table = SourceTable {
+                    is_memory_table: true,
+                    db_name: database.name(),
+                    physical_table_id: table_id,
+                    columns: self.memory_columns(table),
+                    ..SourceTable::default()
+                };
+                // A memory table has no stored `TableInfo`; the one
+                // `attach_resolve_metadata` synthesizes carries these.
+                source_table.set_table_id(table_id);
+                source_table.set_table_name(table_name);
+                mark_cluster_table(&mut source_table, &database.name(), entry_name);
+                source_table.attach_resolve_metadata(resolve_db_info.clone(), None);
+                // The owning catalog already stores Go-folded keys.
+                tables.insert(
+                    CatalogTableKey { database: (*database_key).clone(), table: entry_name.clone() },
+                    source_table,
+                );
+            }
+        }
+        let tables = Arc::new(tables);
+        *cache = MemorySchemaPart {
+            databases: memory_databases.into_iter().map(|(_, database)| Arc::clone(database)).collect(),
+            tables: Arc::clone(&tables),
+        };
+        tables
+    }
+
+    fn build_planner_schema_view(&self, with_local_temporary: bool) -> PlannerSchemaImage {
+        use crate::table_source::SourceView;
+
+        let databases = self.schema.databases.keys().cloned().collect();
+        let memory = self.memory_planner_tables();
+        let mut tables = HashMap::new();
+        let mut views = HashMap::new();
+        let mut sequences = HashMap::new();
         for (database_key, database) in self.schema.databases.iter() {
             let resolve_db_info = database.info.clone();
             for (entry_name, entry) in &database.tables {
@@ -538,47 +800,8 @@ impl SessionExtendedInfoSchema {
                     table: entry_name.clone(),
                 };
                 match &**entry {
-                    // Go plans every `information_schema` and
-                    // `performance_schema` table as a memory table
-                    // (`buildDataSource`'s `LogicalMemTable`). The stored
-                    // objects here carry the schema SHOW and DESCRIBE answer
-                    // from; a plan reads one through a `MemTableScan` of the
-                    // rows the session generates for the statement. Planned
-                    // as stored tables, all the `information_schema` ones
-                    // shared table ID 0, so a scan read whichever table that
-                    // ID found.
-                    TableEntry::Kv(table)
-                        if is_virtual_schema_table(&database.name(), entry_name) =>
-                    {
-                        let table_name = if database
-                            .name()
-                            .go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
-                        {
-                            crate::infoschema_meta::canonical_table_name(entry_name)
-                                .map_or_else(|| entry_name.clone(), str::to_owned)
-                        } else {
-                            table.name().clone()
-                        };
-                        let table_id = if table.table_id() != 0 {
-                            table.table_id()
-                        } else {
-                            memory_table_id(&database.name(), entry_name)
-                        };
-                        let mut source_table = SourceTable {
-                            is_memory_table: true,
-                            db_name: database.name(),
-                            physical_table_id: table_id,
-                            columns: self.memory_columns(table),
-                            ..SourceTable::default()
-                        };
-                        // A memory table has no stored `TableInfo`; the one
-                        // `attach_resolve_metadata` synthesizes carries these.
-                        source_table.set_table_id(table_id);
-                        source_table.set_table_name(table_name);
-                        mark_cluster_table(&mut source_table, &database.name(), entry_name);
-                        source_table.attach_resolve_metadata(resolve_db_info.clone(), None);
-                        tables.insert(key(), source_table);
-                    }
+                    // In `memory`.
+                    TableEntry::Kv(_) if is_virtual_schema_table(&database.name(), entry_name) => {}
                     TableEntry::Kv(table) => {
                         tables.insert(
                             key(),
@@ -650,6 +873,7 @@ impl SessionExtendedInfoSchema {
         PlannerSchemaImage {
             databases,
             tables,
+            memory,
             views,
             sequences,
             detached,
@@ -678,6 +902,13 @@ impl SessionExtendedInfoSchema {
                 table_indexes,
                 lazy: self.v2().cloned(),
                 codec: Arc::new(self.tidb_decode_key_snapshot()),
+                resource_group_burst_limits: self
+                    .resource_groups()
+                    .filter_map(|group| {
+                        let settings = group.settings.as_ref()?;
+                        Some((group.name.lowercase().to_owned(), settings.get_burst_limit_adjusted()))
+                    })
+                    .collect(),
             })
         }))
     }

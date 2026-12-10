@@ -45,6 +45,28 @@ use super::types::{Range, Ranges};
 /// Go `validInterval`: encode both ends the way [`Range::encode`] does and
 /// keep the interval only when `low < high`.
 fn valid_interval(low: &Point, high: &Point) -> Result<bool, PointBuilderError> {
+    // Fast path for same-kind integer bounds: `encode_key` maps `Int(v)` to
+    // `[INT_FLAG, (v as u64 ^ (1 << 63)).to_be_bytes()]` and `UInt(v)` to
+    // `[UINT_FLAG, v.to_be_bytes()]`, and `prefix_next` increments the 9-byte
+    // big-endian value by 1, matching unsigned 128-bit ordering without heap
+    // allocation or codec work.
+    match (&low.value, &high.value) {
+        (Datum::Int(a), Datum::Int(b)) => {
+            let l = u128::from((*a as u64) ^ (1u64 << 63)) + u128::from(low.excl);
+            let r = u128::from((*b as u64) ^ (1u64 << 63)) + u128::from(!high.excl);
+            return Ok(l < r);
+        }
+        (Datum::UInt(a), Datum::UInt(b)) => {
+            let l = u128::from(*a) + u128::from(low.excl);
+            let r = u128::from(*b) + u128::from(!high.excl);
+            return Ok(l < r);
+        }
+        _ => {}
+    }
+    valid_interval_encoded(low, high)
+}
+
+fn valid_interval_encoded(low: &Point, high: &Point) -> Result<bool, PointBuilderError> {
     let mut l = tidb_codec::encode_key(std::slice::from_ref(&low.value))
         .map_err(|error| PointBuilderError::Unsupported(error.to_string()))?;
     if low.excl {
@@ -74,37 +96,46 @@ fn convert_points_in_place(
     } else {
         (Datum::Int(i64::MIN), Datum::Int(i64::MAX))
     };
-    let mut kept: Vec<Point> = Vec::with_capacity(range_points.len());
-    let mut j = 0;
-    while j + 1 < range_points.len() {
-        let mut start_point = range_points[j].clone();
-        convert_point_in_place(&mut start_point, new_tp, evaluator, skip_plan_cache_reason)?;
+    let len = range_points.len();
+    let mut read = 0;
+    let mut write = 0;
+    while read + 1 < len {
+        convert_point_in_place(
+            &mut range_points[read],
+            new_tp,
+            evaluator,
+            skip_plan_cache_reason,
+        )?;
         if table_range {
-            if matches!(start_point.value, Datum::Null) {
-                start_point.value = min_value.clone();
-                start_point.excl = false;
-            } else if matches!(start_point.value, Datum::MinNotNull) {
-                start_point.value = min_value.clone();
+            if matches!(range_points[read].value, Datum::Null) {
+                range_points[read].value = min_value.clone();
+                range_points[read].excl = false;
+            } else if matches!(range_points[read].value, Datum::MinNotNull) {
+                range_points[read].value = min_value.clone();
             }
         }
-        let mut end_point = range_points[j + 1].clone();
-        convert_point_in_place(&mut end_point, new_tp, evaluator, skip_plan_cache_reason)?;
-        if table_range && matches!(end_point.value, Datum::MaxValue) {
-            end_point.value = max_value.clone();
+        convert_point_in_place(
+            &mut range_points[read + 1],
+            new_tp,
+            evaluator,
+            skip_plan_cache_reason,
+        )?;
+        if table_range && matches!(range_points[read + 1].value, Datum::MaxValue) {
+            range_points[read + 1].value = max_value.clone();
         }
-        j += 2;
-        if skip_null && matches!(end_point.value, Datum::Null) {
-            continue;
+        let keep = !(skip_null && matches!(range_points[read + 1].value, Datum::Null))
+            && valid_interval(&range_points[read], &range_points[read + 1])?;
+        if keep {
+            if write != read {
+                range_points.swap(write, read);
+                range_points.swap(write + 1, read + 1);
+            }
+            write += 2;
         }
-        let interval_valid = valid_interval(&start_point, &end_point)?;
-        if !interval_valid {
-            continue;
-        }
-        kept.push(start_point);
-        kept.push(end_point);
+        read += 2;
     }
-    range_points.clear();
-    Ok(kept)
+    range_points.truncate(write);
+    Ok(range_points)
 }
 
 /// This port's stand-in for Go's `unsafe.Sizeof`-based point estimate
@@ -223,16 +254,15 @@ pub fn points_2_ranges(
     }
     let mut ranges = Ranges::with_capacity(range_points.len() / 2);
     let collator = new_tp.collation();
-    let mut i = 0;
-    while i + 1 < range_points.len() {
+    let mut iter = range_points.into_iter();
+    while let (Some(low), Some(high)) = (iter.next(), iter.next()) {
         ranges.push(Range {
-            low_val: vec![range_points[i].value.clone()].into(),
-            low_exclude: range_points[i].excl,
-            high_val: vec![range_points[i + 1].value.clone()].into(),
-            high_exclude: range_points[i + 1].excl,
+            low_val: vec![low.value].into(),
+            low_exclude: low.excl,
+            high_val: vec![high.value].into(),
+            high_exclude: high.excl,
             collators: vec![collator],
         });
-        i += 2;
     }
     Ok((ranges, RangeFallback::None))
 }
@@ -260,16 +290,15 @@ pub fn points_2_table_ranges(
     }
     let mut ranges = Ranges::with_capacity(range_points.len() / 2);
     let collator = new_tp.collation();
-    let mut i = 0;
-    while i + 1 < range_points.len() {
+    let mut iter = range_points.into_iter();
+    while let (Some(low), Some(high)) = (iter.next(), iter.next()) {
         ranges.push(Range {
-            low_val: vec![range_points[i].value.clone()].into(),
-            low_exclude: range_points[i].excl,
-            high_val: vec![range_points[i + 1].value.clone()].into(),
-            high_exclude: range_points[i + 1].excl,
+            low_val: vec![low.value].into(),
+            low_exclude: low.excl,
+            high_val: vec![high.value].into(),
+            high_exclude: high.excl,
             collators: vec![collator],
         });
-        i += 2;
     }
     Ok((ranges, RangeFallback::None))
 }
@@ -1377,5 +1406,64 @@ mod tests {
 
         let year = FieldType::new(FieldTypeCode::Year);
         assert_eq!(new_field_type(&year).code(), FieldTypeCode::Year);
+    }
+}
+
+
+#[cfg(test)]
+mod valid_interval_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn valid_interval_int_and_uint_match_key_encoding() {
+        let int_vals = [i64::MIN, i64::MIN + 1, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX];
+        for &a in &int_vals {
+            for &b in &int_vals {
+                for low_excl in [false, true] {
+                    for high_excl in [false, true] {
+                        let low = Point {
+                            value: Datum::Int(a),
+                            excl: low_excl,
+                            start: true,
+                        };
+                        let high = Point {
+                            value: Datum::Int(b),
+                            excl: high_excl,
+                            start: false,
+                        };
+                        assert_eq!(
+                            valid_interval(&low, &high).unwrap(),
+                            valid_interval_encoded(&low, &high).unwrap(),
+                            "Int({a})..Int({b}) excl=({low_excl},{high_excl})"
+                        );
+                    }
+                }
+            }
+        }
+
+        let uint_vals = [0u64, 1, 2, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX - 1, u64::MAX];
+        for &a in &uint_vals {
+            for &b in &uint_vals {
+                for low_excl in [false, true] {
+                    for high_excl in [false, true] {
+                        let low = Point {
+                            value: Datum::UInt(a),
+                            excl: low_excl,
+                            start: true,
+                        };
+                        let high = Point {
+                            value: Datum::UInt(b),
+                            excl: high_excl,
+                            start: false,
+                        };
+                        assert_eq!(
+                            valid_interval(&low, &high).unwrap(),
+                            valid_interval_encoded(&low, &high).unwrap(),
+                            "UInt({a})..UInt({b}) excl=({low_excl},{high_excl})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -333,3 +333,99 @@ fn window_columns_in_an_aggregated_query_need_justifying() {
         Vec::<Vec<String>>::new()
     );
 }
+
+/// Go `TestIndexAdvisorRunFor`'s RETURN RESULT half (Go ebf1b032a5e): the
+/// statement answers RUN's rows and refuses what RUN refuses.
+#[test]
+fn return_result_answers_like_run() {
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session.run("create table t1 (a int, b int, c int)").unwrap();
+    session.run("create table t2 (a int, b int, c int)").unwrap();
+    assert_eq!(
+        rows(&mut session, r#"recommend index return result for "select * from t1 where a=1;select * from t2 where b=1""#).len(),
+        2
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            r#"recommend index return result for "select * from t1 where a=1;select * from t2 where b=1" with max_num_index=1"#
+        )
+        .len(),
+        1
+    );
+    for sql in [";", "xxx", ";;;", ";;xx;"] {
+        let _ = error(&mut session, &format!("recommend index return result for '{sql}'"));
+    }
+    let _ = error(&mut session, "recommend index return result for 'select a from t1' with timeout='xxx'");
+}
+
+/// Go `TestIndexAdvisorStorage` (Go ebf1b032a5e): RETURN RESULT persists
+/// neither recommendations, options nor column usage, and the analysis of
+/// RUN records no column usage either; RUN still stores its results.
+#[test]
+fn return_result_persists_nothing() {
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session.run("create table t (a int, b int, c int, d varchar(32))").unwrap();
+    let q = "select index_columns, index_details->'$.Reason' from mysql.index_advisor_results";
+    let sorted = |session: &mut Session, sql: &str| {
+        let mut found = rows(session, sql);
+        found.sort();
+        found
+    };
+
+    let results = rows(&mut session, r#"recommend index return result for "select a from t where a=1""#);
+    assert_eq!(results.len(), 1);
+    assert!(rows(&mut session, q).is_empty());
+    // Cost estimation must not enqueue column usage for a later background write.
+    session.dump_col_stats_usage_for_test();
+    assert!(rows(&mut session, "select * from mysql.column_stats_usage").is_empty());
+
+    assert_eq!(rows(&mut session, r#"recommend index run for "select a from t where a=1""#), results);
+    assert_eq!(
+        sorted(&mut session, q),
+        [["a", "\"Column [a] appear in Equal or Range Predicate clause(s) in query: select `a` from `test` . `t` where `a` = ?\""]]
+    );
+    session.dump_col_stats_usage_for_test();
+    assert!(rows(&mut session, "select * from mysql.column_stats_usage").is_empty());
+
+    // Detect both new inserts and upserts, even if two calls finish in the same second.
+    session
+        .run("update mysql.index_advisor_results set updated_at='2000-01-01', index_details='{}'")
+        .unwrap();
+    let stored = rows(&mut session, "select * from mysql.index_advisor_results order by id");
+    rows(&mut session, "select a from t where a=1");
+    session.dump_col_stats_usage_for_test();
+    session.run("update mysql.column_stats_usage set last_used_at='2000-01-01'").unwrap();
+    let usage = rows(&mut session, "select * from mysql.column_stats_usage order by table_id, column_id");
+    assert!(!usage.is_empty());
+    let options = rows(&mut session, "select * from mysql.tidb_kernel_options order by module, name");
+    assert_eq!(rows(&mut session, r#"recommend index return result for "select a from t where a=1""#), results);
+    assert_eq!(
+        rows(&mut session, r#"recommend index return result for "select b from t where b=1" with max_num_index=1"#).len(),
+        1
+    );
+    assert_eq!(rows(&mut session, "select * from mysql.index_advisor_results order by id"), stored);
+    assert_eq!(rows(&mut session, "select * from mysql.tidb_kernel_options order by module, name"), options);
+    session.dump_col_stats_usage_for_test();
+    assert_eq!(rows(&mut session, "select * from mysql.column_stats_usage order by table_id, column_id"), usage);
+}
+
+/// Go `TestIndexAdvisorEmptyResult` (indexadvisor_sql_test.go, Go
+/// ebf1b032a5e): RETURN RESULT answers no rows and the same "no beneficial
+/// index" warning as RUN.
+#[test]
+fn return_result_keeps_run_s_empty_result_warning() {
+    let mut session = Session::new();
+    session.run("use test").unwrap();
+    session.run("create table t (a int, b int, c int, key(a, b, c))").unwrap();
+    assert!(rows(&mut session, "recommend index run for 'select * from t where a=1 and b=1 and c=1'").is_empty());
+    let warnings = rows(&mut session, "show warnings");
+    assert_eq!(
+        warnings,
+        [["Warning", "1105", " Considered 3 indexable columns(test.t.a, test.t.b, test.t.c), 3 or more index candidates(test.t(a), test.t(b), test.t(c)), no sufficiently beneficial indexes were found."]]
+    );
+    assert!(rows(&mut session, "recommend index return result for 'select * from t where a=1 and b=1 and c=1'").is_empty());
+    assert_eq!(rows(&mut session, "show warnings"), warnings);
+}

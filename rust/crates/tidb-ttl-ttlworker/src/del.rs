@@ -239,7 +239,7 @@ impl TtlDeleteTask {
                 left_rows = rest;
             }
 
-            let sql = match build_delete_sql(&self.tbl, del_batch, self.expire.unix()) {
+            let sql = match build_delete_sql(&self.tbl, del_batch, &self.expire) {
                 Ok(sql) => sql,
                 Err(err) => {
                     self.statistics.inc_error_rows(del_batch.len());

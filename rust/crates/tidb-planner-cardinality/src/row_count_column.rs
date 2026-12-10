@@ -288,8 +288,10 @@ pub fn pseudo_row_count_with_partial_stats(
         max_count += correlated_selectivity * table_row_count;
     }
     total_count = clamp_value(total_count, 1.0, table_row_count);
+    // Go master 2698c93765f: disjoint ranges can share a histogram bucket's
+    // skew allowance.
     PartialStatsRowCount {
         total_count,
-        max_count,
+        max_count: go_min(max_count, table_row_count),
     }
 }

@@ -135,10 +135,16 @@ pub trait QuerySession {
     /// warning buffer.
     fn record_parse_failure(&mut self, _error: &SqlQueryError) {}
 
-    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)` answering
-    /// `StmtActionRetryReady` for a statement that failed before any of its
-    /// rows reached the client. Default: never.
-    fn retry_after_query_error(&mut self, _code: u16) -> bool {
+    /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`, which the
+    /// connection asks for every failed statement: `Ok(true)` for
+    /// `StmtActionRetryReady`, or the classification's own error. Default:
+    /// never retry.
+    fn retry_after_query_error(&mut self, _error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        Ok(false)
+    }
+
+    /// Go `RetryInfo.Retrying`.
+    fn retrying(&self) -> bool {
         false
     }
 

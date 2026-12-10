@@ -5,7 +5,7 @@
 //! waiting and whose `recvLoop` pairs each response with the oldest pending
 //! batch, in order.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -156,9 +156,10 @@ static STREAM_ID_ALLOC: AtomicI32 = AtomicI32::new(0);
 
 /// Go `tsoStream`.
 pub(crate) struct TsoStream {
-    server_url: String,
+    server_url: Arc<str>,
     /// Go `streamID`: `<serverURL>-<n>`.
-    pub(crate) stream_id: String,
+    pub(crate) stream_id: Arc<str>,
+    ongoing_gauge: prometheus::Gauge,
     outbound: mpsc::UnboundedSender<WireRequest>,
     pending_requests: mpsc::Sender<BatchedRequests>,
     /// The stream's own ctx, distinct from its connection ctx (Go derives one
@@ -167,7 +168,9 @@ pub(crate) struct TsoStream {
     state: AtomicI32,
     stopped_with_err: Mutex<Option<Error>>,
     estimated_latency_micros: AtomicU64,
-    ongoing_requests: AtomicI32,
+    /// Go `evicted`: set before the connection manager cancels the stream
+    /// for evicting it, so its pending requests fail with a retryable error.
+    evicted: AtomicBool,
     recv_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -179,23 +182,29 @@ impl TsoStream {
         channel: Channel,
         forwarded_host: Option<String>,
     ) -> Arc<Self> {
-        let stream_id = format!(
+        let stream_id: Arc<str> = format!(
             "{}-{}",
             server_url,
             STREAM_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1
-        );
+        )
+        .into();
+        let ongoing_gauge = crate::pd::metrics::global_metrics()
+            .ongoing_request_count_gauge
+            .with_label_values(&[stream_id.as_ref()]);
         let (outbound, outbound_rx) = mpsc::unbounded_channel();
         let (pending_requests, pending_rx) = mpsc::channel(MAX_PENDING_REQUESTS_IN_TSO_STREAM);
+        let server_url_arc: Arc<str> = Arc::from(server_url.as_str());
         let stream = Arc::new(Self {
-            server_url: server_url.clone(),
+            server_url: server_url_arc,
             stream_id,
+            ongoing_gauge,
             outbound,
             pending_requests,
             cancel: ctx.child(),
             state: AtomicI32::new(STREAM_STATE_IDLE),
             stopped_with_err: Mutex::new(None),
             estimated_latency_micros: AtomicU64::new(0),
-            ongoing_requests: AtomicI32::new(0),
+            evicted: AtomicBool::new(false),
             recv_loop: Mutex::new(None),
         });
         let responses = open_responses(
@@ -214,6 +223,10 @@ impl TsoStream {
     /// Go `getServerURL`.
     pub(crate) fn server_url(&self) -> &str {
         &self.server_url
+    }
+
+    pub(crate) fn server_url_arc(&self) -> Arc<str> {
+        Arc::clone(&self.server_url)
     }
 
     /// Go `processRequests`: put the batch in `pendingRequests` and send it,
@@ -238,7 +251,7 @@ impl TsoStream {
                 self.state.store(prev_state, Ordering::Release);
                 let err = self.get_recv_error();
                 log::info!(
-                    stream = self.stream_id.as_str(),
+                    stream = self.stream_id.as_ref(),
                     error:% = err.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string);
                     "sending to closed tsoStream"
                 );
@@ -251,11 +264,11 @@ impl TsoStream {
                 return Err((err, callback));
             }
             STREAM_STATE_SENDING => {
-                log::error!(stream = self.stream_id.as_str(); "unexpected concurrent sending on tsoStream");
+                log::error!(stream = self.stream_id.as_ref(); "unexpected concurrent sending on tsoStream");
                 panic!("unexpected concurrent sending on tsoStream");
             }
             state => {
-                log::error!(stream = self.stream_id.as_str(), state = state; "unknown tsoStream state");
+                log::error!(stream = self.stream_id.as_ref(), state = state; "unknown tsoStream state");
                 panic!("unknown tsoStream state");
             }
         }
@@ -275,6 +288,7 @@ impl TsoStream {
                 callback,
             ));
         }
+        self.ongoing_gauge.inc();
         self.state.store(prev_state, Ordering::Release);
 
         if let Err(error) = self.outbound.send(WireRequest {
@@ -285,7 +299,7 @@ impl TsoStream {
         }) {
             // The batch is already pending; the receive loop cancels it.
             log::warn!(
-                stream = self.stream_id.as_str(),
+                stream = self.stream_id.as_ref(),
                 error:% = error;
                 "failed to send RPC request through tsoStream"
             );
@@ -297,12 +311,23 @@ impl TsoStream {
                 .tso_batch_send_latency
                 .observe(batch_start_time.elapsed().as_secs_f64());
         }
-        let ongoing = self.ongoing_requests.fetch_add(1, Ordering::AcqRel) + 1;
-        metrics
-            .ongoing_request_count_gauge
-            .with_label_values(&[&self.stream_id])
-            .set(f64::from(ongoing));
         Ok(())
+    }
+
+    /// Go `markEvicted`: the connection manager evicts the stream; call it
+    /// before canceling the stream.
+    pub(crate) fn mark_evicted(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+
+    /// Go `canceledErr`: the error that finishes the pending requests once
+    /// the stream is canceled. An evicted stream fails them with
+    /// `ErrClientTSOStreamClosed`, which callers retry as a leader change.
+    fn canceled_err(&self) -> Error {
+        if self.evicted.load(Ordering::Acquire) {
+            return errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into();
+        }
+        Error::ContextCanceled
     }
 
     /// Go `EstimatedRPCLatency`: at least 100us.
@@ -438,15 +463,15 @@ async fn recv_loop(
                 Ok(responses) => responses,
                 Err(status) => break 'recv Error::GrpcAPI(status),
             },
-            _ = stream.cancel.cancelled() => break 'recv Error::ContextCanceled,
+            _ = stream.cancel.cancelled() => break 'recv stream.canceled_err(),
         };
         loop {
             if stream.cancel.is_cancelled() {
-                break 'recv Error::ContextCanceled;
+                break 'recv stream.canceled_err();
             }
             let received = tokio::select! {
                 received = responses.next() => received,
-                _ = stream.cancel.cancelled() => break 'recv Error::ContextCanceled,
+                _ = stream.cancel.cancelled() => break 'recv stream.canceled_err(),
             };
             // A successful Recv implies a pending batch.
             current_req = pending_requests.try_recv().ok();
@@ -472,6 +497,18 @@ async fn recv_loop(
                             .request_failed_duration_tso
                             .observe(latency.as_secs_f64());
                     }
+                    // `evicted` is set before the stream is canceled, but the
+                    // transport may report the cancellation first, so an
+                    // evicted stream's cancellation error also counts as
+                    // closed.
+                    if stream.evicted.load(Ordering::Acquire)
+                        && (stream.cancel.is_cancelled() || status.code() == tonic::Code::Cancelled)
+                    {
+                        break 'recv errs::ERR_CLIENT_TSO_STREAM_CLOSED
+                            .error()
+                            .with_stack()
+                            .into();
+                    }
                     break 'recv Error::GrpcAPI(status);
                 }
                 Some(Ok(result)) => result,
@@ -496,12 +533,8 @@ async fn recv_loop(
                 current_req = Some(request);
                 break 'recv errs::ERR_TSO_LENGTH.error().with_stack().into();
             }
+            stream.ongoing_gauge.dec();
             (request.callback)(result, request.req_keyspace_group_id, None);
-            let ongoing = stream.ongoing_requests.fetch_sub(1, Ordering::AcqRel) - 1;
-            metrics
-                .ongoing_request_count_gauge
-                .with_label_values(&[&stream.stream_id])
-                .set(f64::from(ongoing));
         }
     };
 
@@ -526,17 +559,17 @@ async fn recv_loop(
             Ok(_) => break,
             Err(STREAM_STATE_SENDING) => std::hint::spin_loop(),
             Err(STREAM_STATE_CLOSING) => {
-                log::warn!(stream = stream.stream_id.as_str(); "unexpected double closing of tsoStream");
+                log::warn!(stream = stream.stream_id.as_ref(); "unexpected double closing of tsoStream");
                 break;
             }
             Err(state) => {
-                log::error!(stream = stream.stream_id.as_str(), state = state; "unknown tsoStream state");
+                log::error!(stream = stream.stream_id.as_ref(), state = state; "unknown tsoStream state");
                 break;
             }
         }
     }
     log::info!(
-        stream = stream.stream_id.as_str(),
+        stream = stream.stream_id.as_ref(),
         error:% = message;
         "tsoStream.recvLoop ended"
     );
@@ -548,11 +581,13 @@ async fn recv_loop(
             Some(dup_error(&finish_with_err)),
         );
     }
-    stream.ongoing_requests.store(0, Ordering::Release);
-    metrics
+    stream.ongoing_gauge.set(0.0);
+    let _ = metrics
         .ongoing_request_count_gauge
-        .with_label_values(&[&stream.stream_id])
-        .set(0.0);
+        .remove_label_values(&[stream.stream_id.as_ref()]);
+    let _ = metrics
+        .estimate_tso_latency_gauge
+        .remove_label_values(&[stream.stream_id.as_ref()]);
 }
 
 const FILTER_CUTOFF_FREQ: f64 = 1.0;

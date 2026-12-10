@@ -150,7 +150,6 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         index_cop_count_and_rows: Mutex::new((0, 0)),
         mem_tracker: tidb_memory::Tracker::new(-1, -1),
         table_reader_meta: int_meta(),
-        table_reader_ruv2: None,
         stats: None,
         index: tidb_model::IndexInfo::default(),
         check_index_value: None,

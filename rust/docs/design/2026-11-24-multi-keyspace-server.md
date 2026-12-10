@@ -1110,7 +1110,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 
 <!-- BEGIN generated: vardef classification -->
 
-93 statics: 55 global (54 kept per keyspace so far), 30 instance, 8 internal.
+98 statics: 57 global (56 kept per keyspace so far), 32 instance, 9 internal.
 
 | Static | System variable | Registry scope | Class | Per keyspace | Governs |
 | --- | --- | --- | --- | --- | --- |
@@ -1125,8 +1125,11 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `WORKLOAD_BASED_LEARNING_INTERVAL` | -- | -- | internal | -- | no system variable |
 | `ENABLE_FAST_CREATE_TABLE` | `tidb_enable_fast_create_table` | GLOBAL | global | yes | the keyspace's DDL submission |
 | `IS_SAND_BOX_MODE_ENABLED` | -- | -- | internal | -- | process config (`security.disconnect-on-expired-password`) |
+| `STORAGE_CLASS_INTERVAL_RECALC_PERIOD` | `tidb_storage_class_interval_recalc_period` | GLOBAL | instance | -- | the DDL owner's storage-class recalculation loop, which reads it outside any keyspace |
+| `SYS_VAR_CACHE_LOADED` | -- | -- | internal | -- | whether a system variable cache has loaded |
 | `TABLE_CACHE_LEASE` | `tidb_table_cache_lease` | GLOBAL | global | yes | the keyspace's cached tables |
 | `ANALYZE_DEFAULT_NUM_BUCKETS` | `tidb_analyze_default_num_buckets` | GLOBAL | global | yes | the keyspace's statistics |
+| `ANALYZE_SAMPLED_NDV_THRESHOLD` | `tidb_analyze_sampled_ndv_threshold` | GLOBAL | global | yes | the keyspace's statistics |
 | `ANALYZE_DEFAULT_NUM_TOP_N` | `tidb_analyze_default_num_topn` | GLOBAL | global | yes | the keyspace's statistics |
 | `STATS_CACHE_MEM_QUOTA` | `tidb_stats_cache_mem_quota` | GLOBAL \| INSTANCE | instance | -- | process memory |
 | `MEMORY_USAGE_ALARM_RATIO` | `tidb_memory_usage_alarm_ratio` | GLOBAL | instance | -- | process memory |
@@ -1153,6 +1156,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `TTL_SCAN_WORKER_COUNT` | `tidb_ttl_scan_worker_count` | GLOBAL | global | yes | the keyspace's TTL jobs |
 | `TTL_DELETE_WORKER_COUNT` | `tidb_ttl_delete_worker_count` | GLOBAL | global | yes | the keyspace's TTL jobs |
 | `TTL_RUNNING_TASKS` | `tidb_ttl_running_tasks` | GLOBAL | global | yes | the keyspace's TTL jobs |
+| `TTL_ENABLE_INDEX_SCAN` | `tidb_ttl_enable_index_scan` | GLOBAL | global | yes | the keyspace's TTL jobs |
 | `ENABLE_INSTANCE_PLAN_CACHE` | `tidb_enable_instance_plan_cache` | GLOBAL | instance | -- | the process's plan cache |
 | `INSTANCE_PLAN_CACHE_MAX_MEM_SIZE` | `tidb_instance_plan_cache_max_size` | GLOBAL | instance | -- | process memory |
 | `INSTANCE_PLAN_CACHE_RESERVED_PERCENTAGE` | `tidb_instance_plan_cache_reserved_percentage` | GLOBAL | instance | -- | process memory |
@@ -1167,6 +1171,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO` | `tidb_cb_pd_metadata_error_rate_threshold_ratio` | GLOBAL | instance | -- | the PD client |
 | `RUN_AUTO_ANALYZE` | `tidb_enable_auto_analyze` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE` | `tidb_enable_auto_analyze_priority_queue` | GLOBAL | global | yes | the keyspace's auto-analyze |
+| `GC_MAX_WAIT_TIME` | `tidb_gc_max_wait_time` | GLOBAL | instance | -- | the min-start-ts reports' reader cutoff, read outside any keyspace |
 | `AUTO_ANALYZE_CONCURRENCY` | `tidb_auto_analyze_concurrency` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `ENABLE_RESOURCE_CONTROL` | `tidb_enable_resource_control` | GLOBAL | instance | -- | the process TiKV client's resource-control switch |
 | `MAX_USER_CONNECTIONS_VALUE` | `max_user_connections` | GLOBAL | global | yes | the keyspace's accounts |
@@ -1197,7 +1202,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `MEM_QUOTA_BINDING_CACHE` | `tidb_mem_quota_binding_cache` | GLOBAL \| INSTANCE | instance | -- | process memory |
 | `STATS_LOAD_SYNC_WAIT` | `tidb_stats_load_sync_wait` | GLOBAL \| SESSION | global | yes | the keyspace's statistics |
 | `QUERY_LOG_MAX_LEN` | `tidb_query_log_max_len` | GLOBAL | instance | -- | the process's log |
-| `PAGING_SIZE_BYTES` | `tidb_paging_size_bytes` | GLOBAL \| SESSION | global | yes | the keyspace's coprocessor requests |
+| `PAGING_SIZE_BYTES` | `tidb_paging_size_bytes` | GLOBAL | global | yes | the keyspace's coprocessor requests |
 | `EXPENSIVE_QUERY_TIME_THRESHOLD` | `tidb_expensive_query_time_threshold` | INSTANCE | instance | -- | Go `ScopeInstance`: the process's watchdog |
 | `EXPENSIVE_TXN_TIME_THRESHOLD` | `tidb_expensive_txn_time_threshold` | INSTANCE | instance | -- | Go `ScopeInstance`: the process's watchdog |
 | `ENABLE_P_PROF_SQLCPU` | `tidb_pprof_sql_cpu` | INSTANCE | instance | -- | Go `ScopeInstance`: the process's profiler |
@@ -1235,7 +1240,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 
 <!-- BEGIN generated: set-global hook destinations -->
 
-145 variables with a `SetGlobal` hook: 55 keyspace, 90 process.
+149 variables with a `SetGlobal` hook: 57 keyspace, 92 process.
 
 | System variable | Registry scope | Hook writes | Class |
 | --- | --- | --- | --- |
@@ -1274,6 +1279,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_analyze_column_options` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_analyze_default_num_buckets` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_analyze_default_num_topn` | GLOBAL | the keyspace vardef snapshot | keyspace |
+| `tidb_analyze_sampled_ndv_threshold` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_auto_analyze_concurrency` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_cb_pd_metadata_error_rate_threshold_ratio` | GLOBAL | the process vardef static `CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO` | process |
 | `tidb_check_mb4_value_in_utf8` | INSTANCE | the process configuration | process |
@@ -1314,6 +1320,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_expensive_txn_time_threshold` | INSTANCE | the process vardef static `EXPENSIVE_TXN_TIME_THRESHOLD` | process |
 | `tidb_external_ts` | GLOBAL | the PD external timestamp, which is cluster-scoped, not keyspace-scoped | process |
 | `tidb_force_priority` | INSTANCE | the process vardef static `FORCE_PRIORITY` | process |
+| `tidb_gc_max_wait_time` | GLOBAL | the process min-start-ts reader cutoff | process |
 | `tidb_general_log` | INSTANCE | the process vardef static `PROCESS_GENERAL_LOG` | process |
 | `tidb_generate_binary_plan` | GLOBAL | the process log and trace | process |
 | `tidb_gogc_tuner_max_value` | GLOBAL | the process memory tuner and arbitrator | process |
@@ -1334,7 +1341,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_memory_usage_alarm_keep_record_num` | GLOBAL | the process vardef static `MEMORY_USAGE_ALARM_KEEP_RECORD_NUM` | process |
 | `tidb_memory_usage_alarm_ratio` | GLOBAL | the process vardef static `MEMORY_USAGE_ALARM_RATIO` | process |
 | `tidb_mlog_log_slow_purge` | GLOBAL | the keyspace vardef snapshot | keyspace |
-| `tidb_paging_size_bytes` | GLOBAL \| SESSION | the keyspace vardef snapshot | keyspace |
+| `tidb_paging_size_bytes` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_partition_prune_mode` | GLOBAL \| SESSION | none: a statement warning | keyspace |
 | `tidb_persist_analyze_options` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_pprof_sql_cpu` | INSTANCE | the process vardef static `ENABLE_P_PROF_SQLCPU` | process |
@@ -1362,6 +1369,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_stmt_summary_max_stmt_count` | GLOBAL \| INSTANCE | the process statement summary | process |
 | `tidb_stmt_summary_persist_evicted` | GLOBAL | the process statement summary | process |
 | `tidb_stmt_summary_refresh_interval` | GLOBAL | the process statement summary | process |
+| `tidb_storage_class_interval_recalc_period` | GLOBAL | the process storage-class recalculation period | process |
 | `tidb_store_limit` | GLOBAL | the process TiKV client | process |
 | `tidb_table_cache_lease` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_top_sql_max_meta_count` | GLOBAL | the process Top SQL collector | process |
@@ -1372,6 +1380,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_ttl_delete_batch_size` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ttl_delete_rate_limit` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ttl_delete_worker_count` | GLOBAL | the keyspace vardef snapshot | keyspace |
+| `tidb_ttl_enable_index_scan` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ttl_job_enable` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ttl_job_schedule_window_end_time` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ttl_job_schedule_window_start_time` | GLOBAL | the keyspace vardef snapshot | keyspace |

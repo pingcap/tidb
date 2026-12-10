@@ -77,12 +77,45 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_current_user(&self) -> Option<String> {
         None
     }
+    /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
+    /// authenticated session explicitly granted
+    /// `RESTRICTED_REPLICA_WRITER_ADMIN`; SUPER and internal sessions do not
+    /// imply it.
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        false
+    }
+    /// Go `privilege.CanWriteReadOnlySchema` (bf712cf67f6): the explicit
+    /// grant, or a trusted internal operation's bypass scoped to `database`.
+    fn can_write_read_only_schema(&self, _database: &str) -> bool {
+        self.has_explicit_replica_writer_admin()
+    }
+    /// Go `privilege.GetPrivilegeManager(ctx).RequestDynamicVerification(
+    /// activeRoles, privilege, false)`; `None` where the session has no
+    /// privilege manager (internal and bootstrap sessions).
+    fn request_dynamic_verification(&self, _privilege: &str) -> Option<bool> {
+        None
+    }
+    /// Go `privilege.GetPrivilegeManager(ctx).RequestVerification(
+    /// activeRoles, database, table, "", privilege)`; `None` where the
+    /// session has no privilege manager.
+    fn request_verification(
+        &self,
+        _database: &str,
+        _table: &str,
+        _privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        None
+    }
     /// The connection's `(charset, collation)`.
     fn connection_charset_info(&self) -> (&str, &str);
     /// The session time zone.
     fn session_zone(&self) -> tidb_datatype::SessionTimeZone;
     /// The `LIKE` escape a pattern without `ESCAPE` uses.
     fn like_default_escape(&self) -> u8;
+    /// Go `EvalContext.GetDefaultWeekFormatMode`: `default_week_format`.
+    fn default_week_format(&self) -> i64 {
+        0
+    }
     /// `default_collation_for_utf8mb4`.
     fn default_collation_for_utf8mb4(&self) -> &str;
     /// Go `StatementContext.AppendWarning`.
@@ -97,14 +130,16 @@ pub trait DdlSessionContext: Send + Sync {
     /// TiFlash replica in `SessionVars.HypoTiFlashReplicas`, by lowercase
     /// schema and table name.
     fn set_hypo_tiflash_replica(&self, schema: &str, table: &str, add: bool);
-    /// Go `addHypoIndexIntoCtx`: `index` joins `SessionVars.HypoIndexes`
-    /// under the lowercase schema and table name; a name already there is
-    /// Go's "conflict hypo index name" error.
+    /// Go `addHypoIndexIntoCtx`: `index` and the hidden columns its
+    /// expression parts name join `SessionVars.HypoIndexes` under the
+    /// lowercase schema and table name; a name already there is Go's
+    /// "conflict hypo index name" error.
     fn add_hypo_index(
         &self,
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError>;
     /// Go `dropHypoIndexFromCtx`: 1091 for a missing index unless
     /// `if_exists`.
@@ -145,6 +180,27 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn ddl_current_user(&self) -> Option<String> {
         (**self).ddl_current_user()
+    }
+
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        (**self).has_explicit_replica_writer_admin()
+    }
+
+    fn can_write_read_only_schema(&self, database: &str) -> bool {
+        (**self).can_write_read_only_schema(database)
+    }
+
+    fn request_dynamic_verification(&self, privilege: &str) -> Option<bool> {
+        (**self).request_dynamic_verification(privilege)
+    }
+
+    fn request_verification(
+        &self,
+        database: &str,
+        table: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        (**self).request_verification(database, table, privilege)
     }
 
     fn enable_row_level_checksum(&self) -> bool {
@@ -231,6 +287,10 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).like_default_escape()
     }
 
+    fn default_week_format(&self) -> i64 {
+        (**self).default_week_format()
+    }
+
     fn default_collation_for_utf8mb4(&self) -> &str {
         (**self).default_collation_for_utf8mb4()
     }
@@ -260,8 +320,9 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
-        (**self).add_hypo_index(schema, table, index)
+        (**self).add_hypo_index(schema, table, index, hidden_columns)
     }
 
     fn drop_hypo_index(

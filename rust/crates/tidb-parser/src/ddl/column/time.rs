@@ -25,7 +25,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses and canonicalizes a column `DEFAULT` expression according to
     /// Go's `parseColumnOptions` DDL-only contract.
     ///
@@ -41,7 +41,7 @@ impl Parser {
             && !self.is_op_at(1, "(")
         {
             Expr::Func {
-                name: self.bump().text,
+                name: self.bump().text.into_owned(),
                 args: Vec::new(),
                 origin_position: 0,
             }
@@ -87,13 +87,13 @@ impl Parser {
                 self.err_here("expected a NOW-family or CURDATE-family ON UPDATE expression")
             );
         };
-        self.bump();
+        self.advance();
 
         let mut args = Vec::new();
         if self.is_op("(") {
-            self.bump();
+            self.advance();
             if accepts_fraction && self.peek().kind == TokenKind::IntLit {
-                args.push(Expr::Int(self.bump().text));
+                args.push(Expr::Int(self.bump().text.into_owned()));
             }
             self.expect_op(")")?;
         } else if requires_parens {

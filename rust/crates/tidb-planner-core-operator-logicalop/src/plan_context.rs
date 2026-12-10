@@ -166,9 +166,6 @@ pub struct RuleContext<'a> {
     /// Go `StatementContext.GetUsedStatsInfo(true)`'s `RecordUsedItemStatus`, reached
     /// from the statistics derivation (`recordUsedItemStatsStatus`).
     pub used_stats_recorder: Option<&'a dyn UsedStatsRecorder>,
-    /// Go `SessionVars.RUV2Metrics`, which the statistics derivation counts
-    /// its access paths into (`AddPlanDeriveStatsPaths`).
-    pub ruv2_metrics: Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
     /// Go `StmtCtx`, as `deriveStats4DataSource` writes it: the heuristic
     /// selection note and `SetIndexForce`.
     pub derive_stats_sink: Option<&'a dyn DeriveStatsSink>,

@@ -125,6 +125,11 @@
 #![allow(clippy::field_reassign_with_default)]
 #![allow(clippy::result_large_err)]
 
+// Tests run on jemalloc, as TiDB's binaries do.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 pub mod async_util;
 pub mod backoff;
 pub mod error;
@@ -210,7 +215,9 @@ pub use util::RuDetails;
 pub use crate::backoff::Backoff;
 #[doc(inline)]
 pub use crate::interceptor::{
-    chain_rpc_interceptors, get_rpc_interceptor_from_ctx, new_rpc_interceptor, with_rpc_interceptor, MockInterceptorManager, RpcDispatchResult,
+    chain_rpc_interceptors, get_rpc_interceptor_from_ctx, new_rpc_interceptor,
+    new_rpc_interceptor_with_passthrough, with_rpc_interceptor, MockInterceptorManager,
+    RpcDispatchResult,
     RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext,
 };
 #[doc(inline)]

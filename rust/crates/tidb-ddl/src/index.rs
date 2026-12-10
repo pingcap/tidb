@@ -543,6 +543,10 @@ pub(crate) fn is_retryable_error(
     {
         return true;
     }
+    // Go master d3b9f7c29b2: ingest leader changes (`common.IsRetryableError`).
+    if tidb_lightning_common::is_retryable_error(error) {
+        return true;
+    }
     let mut cause = error;
     while let Some(source) = cause.source() {
         cause = source;
@@ -658,5 +662,35 @@ mod pd_retry_tests {
         }
         let unrelated = pd_errs::ERR_CLIENT_PROTO_UNMARSHAL.error();
         assert!(!super::is_retryable_error(&unrelated, false), "{unrelated}");
+    }
+}
+
+/// Go master `TestIsRetryableError`'s "ingest transient errors are
+/// retryable for DDL" (d3b9f7c29b2).
+#[cfg(test)]
+mod ingest_retry_tests {
+    use std::sync::Arc;
+    use tidb_ingestor_errdef as errdef;
+
+    #[test]
+    fn ingest_transient_errors_are_retryable_for_ddl() {
+        let limit = 512;
+        for error in [
+            errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[1_i64.into()]),
+            errdef::ERR_KV_NOT_LEADER.gen_with_stack("not leader"),
+            errdef::ERR_KV_REGION_NOT_FOUND.gen_with_stack("region not found"),
+            errdef::ERR_KV_EPOCH_NOT_MATCH.gen_with_stack("epoch mismatch"),
+        ] {
+            assert!(super::is_retryable_error(&error, false), "{error}");
+            let wrapped = tidb_terror::annotate(Arc::new(error.clone()), "wrapped");
+            assert!(super::is_retryable_error(&wrapped, false), "{error}");
+            let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(error.clone());
+            assert!(crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit), "{error}");
+            assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, limit - 1, limit), "{error}");
+        }
+        let disk_full = errdef::ERR_KV_DISK_FULL.gen_with_stack("store disk full");
+        assert!(!super::is_retryable_error(&disk_full, false));
+        let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(disk_full);
+        assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit));
     }
 }

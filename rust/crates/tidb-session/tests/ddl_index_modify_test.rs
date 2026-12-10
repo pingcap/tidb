@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 /// the ADD INDEX's analyze finished does not run the analyze again.
 #[test]
 fn test_analyze_owner_resign_no_re_run() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_millis(600));
     tk.must_exec("use test");
     tk.must_exec("set @@tidb_stats_update_during_ddl = 1");
     tk.must_exec("drop table if exists t_analyze_owner_resign");

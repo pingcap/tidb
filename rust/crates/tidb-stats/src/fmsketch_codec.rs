@@ -17,12 +17,15 @@
 use chrono::TimeZone;
 use tidb_datatype::Datum;
 
+use crate::fmsketch::NdvCounts;
 use crate::{hash_bytes, FmSketch, MAX_SKETCH_SIZE};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FmSketchProto {
     pub mask: u64,
     pub hashset: Vec<u64>,
+    /// tipb `multi_hashset`: the hashes a sampled sketch saw more than once.
+    pub multi_hashset: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +33,19 @@ pub enum FmSketchCodecError {
     Truncated,
     VarintOverflow,
     InvalidWireType,
+    /// Go "unsupported sampled NDV sketch format".
+    UnsupportedSampledFormat,
+    /// Go "invalid sampled NDV sketch payload".
+    InvalidSampledPayload,
 }
+
+/// Go `sampledFMSketchMarker`: the zero byte, an invalid protobuf tag, so
+/// legacy decoders reject a sampled sketch.
+const SAMPLED_FM_SKETCH_MARKER: u8 = 0;
+/// Go `sampledFMSketchVersion`.
+const SAMPLED_FM_SKETCH_VERSION: u8 = 1;
+/// Go `sampledFMSketchHeaderSize`.
+const SAMPLED_FM_SKETCH_HEADER_SIZE: usize = 2;
 
 fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
     while value >= 0x80 {
@@ -94,10 +109,12 @@ fn skip_field(
     Ok(())
 }
 
+/// Go `FMSketchToProto`: a sampled sketch's hashes seen more than once go
+/// to `multi_hashset`.
 pub fn fm_sketch_to_proto(sketch: Option<&FmSketch>) -> FmSketchProto {
-    sketch.map_or_else(FmSketchProto::default, |sketch| FmSketchProto {
-        mask: sketch.mask(),
-        hashset: sketch.sorted_hashes(),
+    sketch.map_or_else(FmSketchProto::default, |sketch| {
+        let (hashset, multi_hashset) = sketch.sorted_hashes_by_repeat();
+        FmSketchProto { mask: sketch.mask(), hashset, multi_hashset }
     })
 }
 
@@ -227,22 +244,149 @@ pub fn insert_row_value_with_error_policy<TZ: TimeZone + 'static, E>(
 
 #[must_use]
 pub fn encode_fm_sketch(sketch: Option<&FmSketch>) -> Option<Vec<u8>> {
-    let proto = fm_sketch_to_proto(Some(sketch?));
+    let sketch = sketch?;
+    if let Some(counts) = sketch.ndv_counts() {
+        return Some(encode_sampled(sketch, counts));
+    }
+    Some(marshal_fm_sketch_proto(&fm_sketch_to_proto(Some(sketch))))
+}
+
+/// tipb `FMSketch.Marshal`.
+fn marshal_fm_sketch_proto(proto: &FmSketchProto) -> Vec<u8> {
     let mut output = Vec::new();
     // Current generated tipb marks Mask non-nullable and always writes it.
     output.push(0x08);
     encode_varint(proto.mask, &mut output);
-    for hash in proto.hashset {
+    for hash in &proto.hashset {
         output.push(0x10);
-        encode_varint(hash, &mut output);
+        encode_varint(*hash, &mut output);
     }
-    Some(output)
+    for hash in &proto.multi_hashset {
+        output.push(0x18);
+        encode_varint(*hash, &mut output);
+    }
+    output
+}
+
+/// Go `encodeSampled` (6e7213df1bb): the marker, the version, then a
+/// `RowSampleCollector` with the counts and the one sketch.
+fn encode_sampled(sketch: &FmSketch, counts: NdvCounts) -> Vec<u8> {
+    let mut output = vec![SAMPLED_FM_SKETCH_MARKER, SAMPLED_FM_SKETCH_VERSION];
+    // null_counts = 2, count = 3, fm_sketch = 4, ndv_sample_count = 8.
+    output.push(0x10);
+    encode_varint(counts.nulls as u64, &mut output);
+    output.push(0x18);
+    encode_varint(counts.rows as u64, &mut output);
+    let nested = marshal_fm_sketch_proto(&fm_sketch_to_proto(Some(sketch)));
+    output.push(0x22);
+    encode_varint(nested.len() as u64, &mut output);
+    output.extend_from_slice(&nested);
+    output.push(0x40);
+    encode_varint(counts.samples as u64, &mut output);
+    output
+}
+
+/// Reads a repeated varint field, packed or not.
+fn read_repeated_varint(
+    wire: u64,
+    input: &[u8],
+    cursor: &mut usize,
+    out: &mut Vec<u64>,
+) -> Result<(), FmSketchCodecError> {
+    match wire {
+        0 => out.push(read_varint(input, cursor)?),
+        2 => {
+            let length = usize::try_from(read_varint(input, cursor)?)
+                .map_err(|_| FmSketchCodecError::VarintOverflow)?;
+            let end = cursor
+                .checked_add(length)
+                .filter(|end| *end <= input.len())
+                .ok_or(FmSketchCodecError::Truncated)?;
+            while *cursor < end {
+                out.push(read_varint(&input[..end], cursor)?);
+            }
+        }
+        _ => return Err(FmSketchCodecError::InvalidWireType),
+    }
+    Ok(())
+}
+
+/// tipb `FMSketch.Unmarshal`.
+fn unmarshal_fm_sketch_proto(data: &[u8]) -> Result<FmSketchProto, FmSketchCodecError> {
+    let mut cursor = 0;
+    let mut proto = FmSketchProto::default();
+    while cursor < data.len() {
+        let tag = read_varint(data, &mut cursor)?;
+        let field_number = tag >> 3;
+        let wire = tag & 7;
+        if field_number == 0 || i32::try_from(field_number).is_err() {
+            return Err(FmSketchCodecError::InvalidWireType);
+        }
+        match field_number {
+            1 if wire == 0 => proto.mask = read_varint(data, &mut cursor)?,
+            1 => return Err(FmSketchCodecError::InvalidWireType),
+            2 => read_repeated_varint(wire, data, &mut cursor, &mut proto.hashset)?,
+            3 => read_repeated_varint(wire, data, &mut cursor, &mut proto.multi_hashset)?,
+            _ => skip_field(field_number, wire, data, &mut cursor)?,
+        }
+    }
+    Ok(proto)
+}
+
+/// Go `decodeSampledFMSketch`.
+fn decode_sampled_fm_sketch(data: &[u8]) -> Result<FmSketch, FmSketchCodecError> {
+    if data.len() < SAMPLED_FM_SKETCH_HEADER_SIZE || data[1] != SAMPLED_FM_SKETCH_VERSION {
+        return Err(FmSketchCodecError::UnsupportedSampledFormat);
+    }
+    let data = &data[SAMPLED_FM_SKETCH_HEADER_SIZE..];
+    let (mut cursor, mut count, mut samples) = (0, 0_i64, None);
+    let (mut null_counts, mut sketches) = (Vec::new(), Vec::new());
+    while cursor < data.len() {
+        let tag = read_varint(data, &mut cursor)?;
+        let field_number = tag >> 3;
+        let wire = tag & 7;
+        if field_number == 0 || i32::try_from(field_number).is_err() {
+            return Err(FmSketchCodecError::InvalidWireType);
+        }
+        match (field_number, wire) {
+            (2, _) => read_repeated_varint(wire, data, &mut cursor, &mut null_counts)?,
+            (3, 0) => count = read_varint(data, &mut cursor)? as i64,
+            (4, 2) => {
+                let length = usize::try_from(read_varint(data, &mut cursor)?)
+                    .map_err(|_| FmSketchCodecError::VarintOverflow)?;
+                let end = cursor
+                    .checked_add(length)
+                    .filter(|end| *end <= data.len())
+                    .ok_or(FmSketchCodecError::Truncated)?;
+                sketches.push(unmarshal_fm_sketch_proto(&data[cursor..end])?);
+                cursor = end;
+            }
+            (8, 0) => samples = Some(read_varint(data, &mut cursor)? as i64),
+            (3 | 4 | 8, _) => return Err(FmSketchCodecError::InvalidWireType),
+            _ => skip_field(field_number, wire, data, &mut cursor)?,
+        }
+    }
+    // Protobuf decoding can succeed with missing fields. This envelope
+    // requires exactly one sketch and its sample and NULL counts.
+    let (Some(samples), [sketch], [nulls]) = (samples, sketches.as_slice(), null_counts.as_slice()) else {
+        return Err(FmSketchCodecError::InvalidSampledPayload);
+    };
+    Ok(FmSketch::new_sampled(
+        sketch.mask,
+        &sketch.hashset,
+        &sketch.multi_hashset,
+        NdvCounts { rows: count, samples, nulls: *nulls as i64 },
+    ))
 }
 
 pub fn decode_fm_sketch(data: Option<&[u8]>) -> Result<Option<FmSketch>, FmSketchCodecError> {
     let Some(data) = data else {
         return Ok(None);
     };
+    // Sampled sketches start with zero, an invalid protobuf tag.
+    if data.first() == Some(&SAMPLED_FM_SKETCH_MARKER) {
+        return decode_sampled_fm_sketch(data).map(Some);
+    }
     let mut cursor = 0;
     let mut proto = FmSketchProto::default();
     while cursor < data.len() {

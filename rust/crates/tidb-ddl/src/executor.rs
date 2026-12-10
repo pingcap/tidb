@@ -657,7 +657,7 @@ fn after_create_tables<S: StoreClient>(
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
-                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope);
+                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope, &context.session_zone());
             }
         } else {
             let store = tidb_store_driver_txn::meta_txn::MetaStore::new(
@@ -786,10 +786,20 @@ pub trait ExecutorStore {
 
     /// Go `e.uuid`, the DDL's owner-manager id.
     fn uuid(&self) -> &str;
+
+    /// The internal sessions the executor's own restricted SQL runs on (Go
+    /// `ctx.GetRestrictedSQLExecutor()`); `None` where no node is bound.
+    fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+        None
+    }
 }
 
 impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     type Snapshot = SnapshotMetaSnapshot;
+
+    fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
+        self.scheduler.session_pool.sess_pool()
+    }
 
     fn with_meta(
         &self,
@@ -838,6 +848,9 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 // persistent job is submitted. Local temporary-table DDL
                 // submits no job and remains available.
                 check_user_ddl_job_allowed(context, spec.job.type_)?;
+                let mut spec = spec;
+                add_default_week_format(&mut spec, context);
+                mark_check_schema_read_only(&mut spec, context);
                 let spec = match capture_job_for_test(spec) {
                     Ok(()) => {
                         return Ok(ClusterDdlReport::AlreadySatisfied {
@@ -1364,6 +1377,22 @@ pub fn alter_schema<E: ExecutorStore>(
             )
         })?;
     }
+    if let Some(read_only) = options.read_only {
+        report = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+            crate::cluster_ddl::alter_schema::modify_schema_read_only_state(
+                snapshot,
+                &name,
+                read_only,
+                // Go `TxnCtx.StartTS`: a DDL statement here runs outside a
+                // session transaction, so no transaction of its own is
+                // excluded from the drain.
+                0,
+                context.as_ref(),
+                start_ts,
+                upgrading,
+            )
+        })?;
+    }
     Ok(report)
 }
 
@@ -1408,9 +1437,6 @@ pub fn create_index<E: ExecutorStore>(
     let store_count = executor.store_count();
     executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-        let mut has_null = |schema: &str, table: &tidb_model::TableInfo, column_id: i64| {
-            executor.has_null_value(schema, table, column_id)
-        };
         let built = crate::cluster_ddl::create_index_job(
             snapshot,
             &catalog,
@@ -1419,7 +1445,6 @@ pub fn create_index<E: ExecutorStore>(
             false,
             context,
             store_count,
-            &mut has_null,
         )?;
         crate::cluster_ddl::submit_built_job(snapshot, built, start_ts, upgrading)
     })
@@ -1546,6 +1571,7 @@ fn alter_table_allowing<E: ExecutorStore>(
     if let [tidb_ast::AlterTableAction::MaskingPolicy(action)] = statement.actions.as_slice() {
         let job = super::executor_masking::alter_table_masking_policy_job(
             &catalog,
+            executor.sess_pool(),
             &statement,
             action,
             current_db,
@@ -1867,7 +1893,13 @@ pub fn create_masking_policy<E: ExecutorStore>(
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
     let Some(job) =
-        super::executor_masking::create_masking_policy_job(&catalog, stmt, current_db, context)
+        super::executor_masking::create_masking_policy_job(
+            &catalog,
+            executor.sess_pool(),
+            stmt,
+            current_db,
+            context,
+        )
             .map_err(mysql_query_error)?
     else {
         return Ok(ClusterDdlReport::AlreadySatisfied {
@@ -1916,4 +1948,50 @@ pub fn capture_ddl_job_for_test<R>(run: impl FnOnce() -> R) -> (R, Option<crate:
     let out = run();
     let job = CAPTURED_JOB.with(|slot| slot.borrow_mut().take().flatten());
     (out, job)
+}
+
+/// Go `DoDDLJobWrapper` (3189a0ef128): the submitting session's week mode,
+/// for DDL replay consumers, which apply it before replaying the unchanged
+/// `job.Query`.
+fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+    let job = &mut spec.job;
+    if job.session_vars.is_none() {
+        job.session_vars = Some(tidb_model::GoShared::new(std::collections::BTreeMap::new()));
+    }
+    job.add_system_var(
+        tidb_vardef::sysvar::DEFAULT_WEEK_FORMAT,
+        context.default_week_format().to_string(),
+    );
+}
+
+/// Go `DoDDLJobWrapper`'s `job.CheckSchemaReadOnly` (bf712cf67f6): a job can
+/// wait behind a read-only transition after its SQL passed preprocessing,
+/// so the submitter's bypass decision is persisted for the owner, which
+/// rechecks the job's exclusive databases before its first step.
+fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+    use tidb_model::ActionType;
+    let job = &mut spec.job;
+    job.check_schema_read_only = !matches!(
+        job.type_,
+        ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+            | ActionType::ACTION_CREATE_SCHEMA
+            | ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS
+            | ActionType::ACTION_UNLOCK_TABLE
+    ) && !context.has_explicit_replica_writer_admin();
+    if job.check_schema_read_only {
+        job.check_schema_read_only = job.get_involving_schema_info().snapshot().iter().any(|target| {
+            target.mode == tidb_model::InvolvingSchemaInfoMode::EXCLUSIVE
+                && target.database.to_string() != tidb_model::job::INVOLVING_NONE
+                && !context.can_write_read_only_schema(&target.database.to_string())
+        });
+    }
+    if job.type_ == ActionType::ACTION_ALTER_TABLE_MODE {
+        if let tidb_model::JobArgsValue::AlterTableMode(Some(args)) = &spec.args {
+            if args.read().table_mode.get() == tidb_model::TableMode::NORMAL {
+                // Completing an authorized import only publishes operational
+                // metadata.
+                spec.job.check_schema_read_only = false;
+            }
+        }
+    }
 }

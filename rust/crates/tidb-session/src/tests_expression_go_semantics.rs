@@ -720,3 +720,57 @@ fn test_regexp_numeric_result_coercibility() {
         );
     }
 }
+
+/// Go 786bc8f76fd (`builtinInet6AtonSig`): an address `net.ParseIP` rejects
+/// -- the empty string too -- is NULL with warning 1411 in a SELECT and an
+/// error in a strict INSERT, on the row and the vectorized path; a mapped
+/// IPv4 address keeps a zero prefix. Values from gorun-master.
+#[test]
+fn inet6_aton_invalid_input_warns_null() {
+    let mut session = Session::new();
+    let run = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
+    for (input, warning) in [("'bad'", "'bad'"), ("''", "''")] {
+        assert_eq!(run(&mut session, &format!("SELECT HEX(INET6_ATON({input}))")), vec![vec!["NULL"]]);
+        assert_eq!(
+            crate::tests_support::warnings_of(&session),
+            vec![(1411, format!("Incorrect string value: {warning} for function inet6_aton"))]
+        );
+    }
+    session.run("CREATE TABLE t (id INT, a VARCHAR(50))").unwrap();
+    session
+        .run("INSERT INTO t VALUES (1, '2001:db8::1'), (2, '::ffff:192.0.2.1'), (3, 'bad'), (4, '192.0.2.2')")
+        .unwrap();
+    assert_eq!(
+        run(&mut session, "SELECT id, HEX(INET6_ATON(a)) FROM t ORDER BY id"),
+        vec![
+            vec!["1", "20010DB8000000000000000000000001"],
+            vec!["2", "00000000000000000000FFFFC0000201"],
+            vec!["3", "NULL"],
+            vec!["4", "C0000202"],
+        ]
+    );
+    assert_eq!(
+        crate::tests_support::warnings_of(&session),
+        vec![(1411, "Incorrect string value: 'bad' for function inet6_aton".to_owned())]
+    );
+    session.run("CREATE TABLE u (b VARBINARY(16))").unwrap();
+    for sql in ["INSERT INTO u VALUES (INET6_ATON('bad'))", "INSERT INTO u SELECT INET6_ATON(a) FROM t"] {
+        assert_eq!(session.run(sql).unwrap_err().to_mysql_error().code, 1411, "{sql}");
+    }
+}
+
+/// Go `ResetContextOfStmt`'s `default` branch ignores truncation for SET
+/// (gorun-master: no warning, `@a` = 1, `@b` = 3, `@c` NULL).
+#[test]
+fn set_ignores_truncation_like_go() {
+    let mut session = Session::new();
+    for (sql, var, want) in [
+        ("set @a = cast('1a' as signed)", "@a", "1"),
+        ("set @b = 1 + '2x'", "@b", "3"),
+        ("set @c = inet6_aton('')", "@c", "NULL"),
+    ] {
+        session.run(sql).unwrap();
+        assert!(warnings_of(&session).is_empty(), "{sql}: {:?}", warnings_of(&session));
+        assert_eq!(row_text(session.run(&format!("select {var}"))), [[want]], "{sql}");
+    }
+}

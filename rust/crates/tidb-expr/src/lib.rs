@@ -53,6 +53,7 @@ pub use builtin_ext::misc::{
     EncodeKeyFromRowFn,
 };
 pub mod builtin_json;
+mod builtin_masking;
 pub mod builtin_other;
 mod builtin_regexp;
 pub mod builtin_string;
@@ -68,6 +69,7 @@ mod builtin_miscellaneous;
 pub mod builtin_op;
 pub mod builtin_registry;
 pub mod cast;
+pub use builtin_ext::json::binary_json_error;
 pub use cast::{convert_json_2_tp, err_invalid_json_for_func_index};
 mod coerce;
 pub mod collation_derive;

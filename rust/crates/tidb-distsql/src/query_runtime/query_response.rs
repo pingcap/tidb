@@ -41,7 +41,17 @@ pub struct QuerySelectResult<R: QueryResponse> {
     time_zone: SessionTimeZone,
     warnings: WarningCollector,
     runtime_stats_collector_enabled: Option<bool>,
+    raw_runtime_stats: Option<RawRuntimeStats>,
     closed: bool,
+}
+
+/// Go `selectResult`'s raw-response statistics (`collectExecDetailsForRaw`):
+/// the statement's collector, the `rootPlanID` they are attributed to, and
+/// `scanDetailForRaw`, the request's merged scan details.
+struct RawRuntimeStats {
+    source: std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+    root_plan_id: i64,
+    scan_detail: tikv_client::util::ScanDetail,
 }
 
 impl<R: QueryResponse> QuerySelectResult<R> {
@@ -60,7 +70,48 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             time_zone,
             warnings,
             runtime_stats_collector_enabled,
+            raw_runtime_stats: None,
             closed: false,
+        }
+    }
+
+    /// Go `distsql.Analyze`'s `collectExecDetailsForRaw: collectExecutionInfo`
+    /// with `ctx: dctx` and `rootPlanID: planID`: the raw responses' statistics
+    /// are recorded on `source`'s collector for `root_plan_id`.
+    #[must_use]
+    pub(super) fn with_raw_runtime_stats(
+        mut self,
+        source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        root_plan_id: i64,
+    ) -> Self {
+        self.raw_runtime_stats = source.map(|source| RawRuntimeStats {
+            source,
+            root_plan_id,
+            scan_detail: tikv_client::util::ScanDetail::default(),
+        });
+        self
+    }
+
+    /// Go `selectResult.recordCopRuntimeStatsForRaw`: one response's
+    /// coprocessor statistics, without decoding it, attributed to the root
+    /// plan.
+    fn record_cop_runtime_stats_for_raw(&mut self, runtime: &tidb_kv::ResponseRuntimeStats) {
+        let store_type = self.metadata.store_type.runtime_store_type();
+        let Some(raw) = &mut self.raw_runtime_stats else {
+            return;
+        };
+        if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
+            coll.record_cop_stats(
+                raw.root_plan_id,
+                store_type,
+                runtime.scan_detail.as_ref(),
+                runtime.time_detail,
+                runtime.read_pool_task_details.as_ref(),
+                None,
+            );
+        }
+        if let Some(scan_detail) = &runtime.scan_detail {
+            raw.scan_detail.merge(scan_detail);
         }
     }
 
@@ -89,7 +140,12 @@ impl<R: QueryResponse> QuerySelectResult<R> {
         match response.next() {
             // Raw consumers own their copy; the shared buffer stays with
             // the select path, which decodes from it without copying.
-            Ok(Some(subset)) => Ok(Some(subset.data.to_vec())),
+            Ok(Some(subset)) => {
+                if let Some(runtime) = &subset.runtime {
+                    self.record_cop_runtime_stats_for_raw(runtime);
+                }
+                Ok(Some(subset.data.to_vec()))
+            }
             Ok(None) => {
                 self.close()?;
                 Ok(None)
@@ -142,10 +198,25 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             return Ok(());
         }
         self.closed = true;
-        match &mut self.response {
+        let closed = match &mut self.response {
             Some(response) => response.close(),
             None => Ok(()),
+        };
+        // Go `selectResult.close`: one logical Analyze request's scan-byte
+        // estimate, from its merged raw scan details.
+        if let Some(raw) = &self.raw_runtime_stats {
+            if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
+                if let Some(scan_bytes) = tidb_execdetails::runtime_stats::estimate_scan_bytes(
+                    raw.scan_detail.total_keys,
+                    raw.scan_detail.processed_keys,
+                    raw.scan_detail.processed_keys_size,
+                    raw.scan_detail.total_keys_size,
+                ) {
+                    coll.record_analyze_scan_bytes(raw.root_plan_id, scan_bytes);
+                }
+            }
         }
+        closed
     }
 
     /// Reports whether this result has closed or transferred its response.

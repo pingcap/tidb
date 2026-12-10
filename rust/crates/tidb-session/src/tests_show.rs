@@ -2860,6 +2860,15 @@ fn performance_schema_tables_answer_as_go() {
             &mut session,
             "select count(*) from information_schema.columns where table_schema = 'performance_schema'"
         ),
+        // Go master c4994b2578d rechecks the name under the column's
+        // collation (gorun-master: 0, and 419 for `PERFORMANCE_SCHEMA`).
+        [["0"]]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "select count(*) from information_schema.columns where table_schema = 'PERFORMANCE_SCHEMA'"
+        ),
         [["419"]]
     );
     assert_eq!(
@@ -3206,6 +3215,12 @@ fn show_where_reads_subqueries_as_a_selection() {
             "show columns from t where field in (select 'b')"
         ),
         ["b"]
+    );
+    // Go's closing projection keeps the Show's own six columns: the
+    // subquery's join column does not leak into the result.
+    assert_eq!(
+        row_text(session.run("show columns from t where field in (select 'b') and true")),
+        [["b", "int", "YES", "", "NULL", ""]]
     );
     assert!(fields(
         &mut session,

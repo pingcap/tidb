@@ -185,6 +185,37 @@ pub(super) fn query_escape(s: &[u8]) -> String {
     out
 }
 
+/// Go `url.PathEscape`: escapes a path segment, keeping the unreserved
+/// characters and the sub-delimiters Go's `encodePathSegment` keeps.
+pub(super) fn path_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &c in s.as_bytes() {
+        match c {
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b','
+            | b':'
+            | b';'
+            | b'='
+            | b'@' => out.push(c as char),
+            _ => {
+                out.push('%');
+                out.push(UPPER_HEX[(c >> 4) as usize] as char);
+                out.push(UPPER_HEX[(c & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 /// Go `%q` applied to a byte slice (`strconv.Quote(string(b))`).
 pub(super) fn go_quote(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + 2);

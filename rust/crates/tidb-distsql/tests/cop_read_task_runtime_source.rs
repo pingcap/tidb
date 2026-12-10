@@ -128,7 +128,8 @@ fn checked_tasks_share_ema_and_publish_only_to_their_ordered_channels() {
     assert_eq!(accepted.logical_task_id, 1);
     assert_eq!(accepted.next_attempt_id, None);
     assert_eq!(runtime.predicted_read_bytes(), 4096);
-    assert_eq!(runtime.task_predicted_read_bytes(2), Some(4096));
+    // Go `predictedReadBytes`: row-count paging alone sends no hint.
+    assert_eq!(runtime.task_predicted_read_bytes(2), Some(0));
     assert_eq!(
         runtime.next_response(1).map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"region-1".to_vec().into()))
@@ -711,4 +712,22 @@ fn backpressure_rejects_before_cache_or_paging_mutation() {
     );
     runtime.cache().unwrap().wait();
     assert!(runtime.cache().unwrap().get(&failed_key).is_some());
+}
+
+/// Go `copIteratorWorker.predictedReadBytes` (ab7d93b603b, b8214940378): with
+/// a byte budget the hint starts at zero -- a budget bounds a page and is no
+/// prediction -- and then follows the shared EMA of observed pages, row-count
+/// paging or not.
+#[test]
+fn the_pre_charge_hint_needs_a_byte_budget_and_starts_at_zero() {
+    let mut metadata = metadata(vec![range("a", "z")]);
+    metadata.paging.enabled = false;
+    metadata.paging.size_bytes = 4 * 1024 * 1024;
+    let mut runtime = prepare(&metadata, &[topology(1, "a", "m"), topology(2, "m", "z")], None).unwrap();
+    assert_eq!(runtime.task_predicted_read_bytes(1), Some(0), "nothing observed yet");
+    runtime
+        .accept_response(1, response("region-1", "a", "m", 4096), None, Duration::from_secs(100))
+        .unwrap();
+    assert_eq!(runtime.task_predicted_read_bytes(2), Some(4096));
+    assert_eq!(runtime.task_predicted_read_bytes(99), None);
 }

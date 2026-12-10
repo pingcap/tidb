@@ -46,8 +46,7 @@
 //! module and drive these production types.
 //!
 //! The detached execution-context wrapper is retired; Go `RURuntimeStats`
-//! lives in `crate::ruv2_metrics` and is registered here as a
-//! [`RuntimeStats`]. Percentile aggregation uses
+//! is [`RuRuntimeStats`]. Percentile aggregation uses
 //! the algorithm and defaults of the pinned `github.com/influxdata/tdigest`
 //! dependency. Shared runtime-statistics
 //! state retains Go's mutex/atomic synchronization.
@@ -681,11 +680,30 @@ pub struct CopRuntimeStats {
     pub(crate) scan_detail: CopScanDetail,
     /// Go `CopRuntimeStats.timeDetail`.
     pub(crate) time_detail: CopTimeDetail,
+    /// Go `CopRuntimeStats.readPoolTaskDetails`.
+    read_pool_task_details: Option<tikv_client::util::PoolTaskDetails>,
     /// Go `CopRuntimeStats.storeType`.
     store_type: StoreType,
+    /// Go `CopRuntimeStats.summaryRows`: a checked evidence path for
+    /// consumers that must tell a missing execution summary from an observed
+    /// zero; the basic stats stay unchanged for EXPLAIN formatting.
+    summary_rows: i64,
+    /// Go `CopRuntimeStats.summaryCount`.
+    summary_count: u64,
 }
 
 impl CopRuntimeStats {
+    /// Go `CopRuntimeStats.recordSummaryEvidence`. The response owner
+    /// validates every required summary field before recording any plan in
+    /// the response; `merge_exec_summary` relies on the same contract.
+    #[expect(clippy::cast_possible_wrap, reason = "Go int64(summary.GetNumProducedRows())")]
+    fn record_summary_evidence(&mut self, summary: &ExecutorExecutionSummary) {
+        self.summary_rows = self
+            .summary_rows
+            .wrapping_add(summary.num_produced_rows.unwrap_or_default() as i64);
+        self.summary_count = self.summary_count.wrapping_add(1);
+    }
+
     /// Go `CopRuntimeStats.GetActRows`: total rows.
     #[must_use]
     pub fn get_act_rows(&self) -> i64 {
@@ -778,6 +796,9 @@ impl CopRuntimeStats {
                     buf.push_str(", ");
                     buf.push_str(&time_detail_str);
                 }
+            }
+            if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+                write!(buf, ", read_pool:{details}").expect("writing to String");
             }
         }
         buf
@@ -976,13 +997,118 @@ impl RootRuntimeStats {
 }
 
 #[derive(Default)]
-struct RuntimeStatsCollInner {
+pub(crate) struct RuntimeStatsCollInner {
     /// Go `RuntimeStatsColl.rootStats`.
     root_stats: HashMap<i64, Arc<Mutex<RootRuntimeStats>>>,
     /// Go `RuntimeStatsColl.copStats`.
     cop_stats: HashMap<i64, Arc<Mutex<CopRuntimeStats>>>,
+    /// Go `RuntimeStatsColl.analyzeScanBytes`.
+    analyze_scan_bytes: HashMap<i64, f64>,
+    /// Go `RuntimeStatsColl.tiFlashExecutionUnits`.
+    pub(crate) tiflash_execution_units: HashMap<i64, crate::tiflash_execution_units::TiFlashExecutionUnits>,
+    /// Go `RuntimeStatsColl.copResponseSummaryExpected`.
+    cop_response_summary_expected: HashMap<i64, CopResponseSummaryExpectation>,
     /// Go `RuntimeStatsColl.stmtCopStats`.
     stmt_cop_stats: StmtCopRuntimeStats,
+}
+
+/// Go `copResponseSummaryExpectation`.
+#[derive(Clone, Copy, Debug, Default)]
+struct CopResponseSummaryExpectation {
+    count: u64,
+    invalid: bool,
+}
+
+/// Go `RootRowsSnapshot`: a value-only copy of one root operator's row
+/// evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootRowsSnapshot {
+    /// Go `RootRowsSnapshot.Rows`.
+    pub rows: i64,
+    observed: bool,
+    invalid: bool,
+}
+
+impl RootRowsSnapshot {
+    /// Go `RootRowsSnapshot.Observed`: at least one executor `Next` call
+    /// recorded rows.
+    #[must_use]
+    pub fn observed(&self) -> bool {
+        !self.invalid && self.rows >= 0 && self.observed
+    }
+
+    /// Go `RootRowsSnapshot.Invalid`: malformed row or record counters.
+    #[must_use]
+    pub fn invalid(&self) -> bool {
+        self.invalid || self.rows < 0
+    }
+}
+
+/// Go `CopRowsSnapshot`: a value-only copy of TiKV execution-summary
+/// evidence. `expected_summaries` counts received responses that should
+/// contain this plan's summary; it is response-summary coverage, not
+/// physical-attempt coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopRowsSnapshot {
+    /// Go `CopRowsSnapshot.Rows`.
+    pub rows: i64,
+    /// Go `CopRowsSnapshot.ObservedSummaries`.
+    pub observed_summaries: u64,
+    /// Go `CopRowsSnapshot.ExpectedSummaries`.
+    pub expected_summaries: u64,
+    /// Go `CopRowsSnapshot.Invalid`.
+    pub invalid: bool,
+}
+
+impl CopRowsSnapshot {
+    /// Go `CopRowsSnapshot.Complete`: every received-response expectation
+    /// has one valid execution summary. A real zero has equal positive
+    /// counts and `rows == 0`.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.observed() && self.observed_summaries == self.expected_summaries
+    }
+
+    /// Go `CopRowsSnapshot.Observed`: at least one valid response summary
+    /// can contribute rows. Missing summary slots stay visible through
+    /// [`Self::complete`] and are skipped; contradictory counts and negative
+    /// rows are not usable.
+    #[must_use]
+    pub fn observed(&self) -> bool {
+        !self.invalid
+            && self.rows >= 0
+            && self.expected_summaries > 0
+            && self.observed_summaries > 0
+            && self.observed_summaries <= self.expected_summaries
+    }
+}
+
+/// Go `EstimateScanBytes`: prefers backend-reported total bytes for one
+/// logical scan request and falls back to the processed-byte ratio when the
+/// total is zero. Run it before merging independent requests: the fallback
+/// is not linear.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "Go float64(int64) conversions")]
+pub fn estimate_scan_bytes(
+    total_keys: i64,
+    processed_keys: i64,
+    processed_bytes: i64,
+    total_bytes: i64,
+) -> Option<f64> {
+    if total_keys < 0 || processed_keys < 0 || processed_bytes < 0 || total_bytes < 0 {
+        return None;
+    }
+    if total_bytes > 0 {
+        return Some(total_bytes as f64);
+    }
+    if processed_keys == 0 {
+        return (processed_bytes == 0).then_some(0.0);
+    }
+    if total_keys == 0 || processed_bytes == 0 {
+        return None;
+    }
+    let scan_bytes = processed_bytes as f64 / processed_keys as f64 * total_keys as f64;
+    (scan_bytes >= 0.0 && scan_bytes.is_finite()).then_some(scan_bytes)
 }
 
 /// Go `RuntimeStatsColl`: mutex-protected executor runtime statistics.
@@ -1004,12 +1130,60 @@ impl RuntimeStatsColl {
                     .expect("RuntimeStatsColl mutex poisoned");
                 inner.root_stats.clear();
                 inner.cop_stats.clear();
+                inner.tiflash_execution_units.clear();
+                inner.analyze_scan_bytes.clear();
+                inner.cop_response_summary_expected.clear();
                 RuntimeStatsColl {
                     inner: Mutex::new(inner),
                 }
             }
             None => RuntimeStatsColl::default(),
         }
+    }
+
+    /// Clears all collected stats in place so a uniquely owned `Arc<RuntimeStatsColl>`
+    /// can be reused by the next statement on the same session.
+    pub fn reset(&self) {
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        inner.root_stats.clear();
+        inner.cop_stats.clear();
+        inner.tiflash_execution_units.clear();
+        inner.analyze_scan_bytes.clear();
+        inner.cop_response_summary_expected.clear();
+        inner.stmt_cop_stats = StmtCopRuntimeStats::default();
+    }
+
+    /// Go's `e.mu.Lock()` for same-package files.
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, RuntimeStatsCollInner> {
+        self.inner.lock().expect("RuntimeStatsColl mutex poisoned")
+    }
+
+    /// Go `RuntimeStatsColl.RecordAnalyzeScanBytes`: adds one logical
+    /// ANALYZE request's scan-byte estimate.
+    pub fn record_analyze_scan_bytes(&self, plan_id: i64, scan_bytes: f64) {
+        if plan_id <= 0 || scan_bytes < 0.0 || !scan_bytes.is_finite() {
+            return;
+        }
+        *self
+            .inner
+            .lock()
+            .expect("RuntimeStatsColl mutex poisoned")
+            .analyze_scan_bytes
+            .entry(plan_id)
+            .or_default() += scan_bytes;
+    }
+
+    /// Go `RuntimeStatsColl.GetAnalyzeScanBytes`: the statement total
+    /// accumulated from logical ANALYZE requests before their scan-detail
+    /// fields were flattened together.
+    #[must_use]
+    pub fn get_analyze_scan_bytes(&self, plan_id: i64) -> Option<f64> {
+        self.inner
+            .lock()
+            .expect("RuntimeStatsColl mutex poisoned")
+            .analyze_scan_bytes
+            .get(&plan_id)
+            .copied()
     }
 
     /// Go `RuntimeStatsColl.RegisterStats`: registers a group stat for an
@@ -1088,6 +1262,137 @@ impl RuntimeStatsColl {
             .clone()
     }
 
+    /// Go `RuntimeStatsColl.GetRootStatsIfExists`: the existing root stats,
+    /// without creating an empty entry.
+    #[must_use]
+    pub fn get_root_stats_if_exists(&self, plan_id: i64) -> Option<Arc<Mutex<RootRuntimeStats>>> {
+        self.inner
+            .lock()
+            .expect("RuntimeStatsColl mutex poisoned")
+            .root_stats
+            .get(&plan_id)
+            .cloned()
+    }
+
+    /// Go `RuntimeStatsColl.GetRootRowsSnapshot`: scalar evidence, without
+    /// creating a root-stats entry or exposing the live basic stats.
+    #[must_use]
+    pub fn get_root_rows_snapshot(&self, plan_id: i64) -> RootRowsSnapshot {
+        let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let Some(root) = inner.root_stats.get(&plan_id) else {
+            return RootRowsSnapshot::default();
+        };
+        let root = root.lock().expect("RootRuntimeStats mutex poisoned");
+        let Some(basic) = &root.basic else {
+            return RootRowsSnapshot::default();
+        };
+        let rows = basic.rows.load(Ordering::SeqCst);
+        let records = basic.loops.load(Ordering::SeqCst);
+        RootRowsSnapshot {
+            rows,
+            observed: records > 0,
+            invalid: rows < 0 || records < 0,
+        }
+    }
+
+    /// Go `RuntimeStatsColl.RecordExpectedCopResponseSummaries`: the summary
+    /// slots owned by one consumed TiKV response. It runs before the returned
+    /// summary slice is validated, so missing or mismatched summaries stay
+    /// observable.
+    pub fn record_expected_cop_response_summaries(&self, plan_ids: &[i64]) {
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        for &plan_id in plan_ids {
+            if plan_id <= 0 {
+                continue;
+            }
+            let expectation = inner.cop_response_summary_expected.entry(plan_id).or_default();
+            expectation.count = expectation.count.wrapping_add(1);
+        }
+    }
+
+    /// Go `RuntimeStatsColl.InvalidateCopResponseSummaries`: marks every
+    /// summary slot of one malformed response vector unusable.
+    pub fn invalidate_cop_response_summaries(&self, plan_ids: &[i64]) {
+        let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        for &plan_id in plan_ids {
+            if plan_id <= 0 {
+                continue;
+            }
+            inner
+                .cop_response_summary_expected
+                .entry(plan_id)
+                .or_default()
+                .invalid = true;
+        }
+    }
+
+    /// Go `RuntimeStatsColl.GetCopRowsSnapshot`: checked row and
+    /// response-summary evidence for one cop plan.
+    #[must_use]
+    pub fn get_cop_rows_snapshot(&self, plan_id: i64) -> CopRowsSnapshot {
+        let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let expectation = inner
+            .cop_response_summary_expected
+            .get(&plan_id)
+            .copied()
+            .unwrap_or_default();
+        let mut snapshot = CopRowsSnapshot {
+            expected_summaries: expectation.count,
+            invalid: expectation.invalid,
+            ..CopRowsSnapshot::default()
+        };
+        if let Some(stats) = inner.cop_stats.get(&plan_id) {
+            let stats = stats.lock().expect("CopRuntimeStats mutex poisoned");
+            snapshot.rows = stats.summary_rows;
+            snapshot.observed_summaries = stats.summary_count;
+            snapshot.invalid =
+                snapshot.invalid || snapshot.observed_summaries > snapshot.expected_summaries;
+        }
+        snapshot
+    }
+
+    /// The first registered group stat of type `T` for `plan_id`.
+    fn root_group<T: RuntimeStats, R>(&self, plan_id: i64, read: impl FnOnce(&T) -> R) -> Option<R> {
+        let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let root = inner.root_stats.get(&plan_id)?;
+        let root = root.lock().expect("RootRuntimeStats mutex poisoned");
+        root.group_rss
+            .iter()
+            .find_map(|stats| stats.as_any().downcast_ref::<T>())
+            .map(read)
+    }
+
+    /// Go `RuntimeStatsColl.GetRootWriteCPUWork`: a scalar snapshot; `None`
+    /// is missing evidence, unlike zero work.
+    #[must_use]
+    pub fn get_root_write_cpu_work(&self, plan_id: i64) -> Option<f64> {
+        self.root_group(plan_id, |stats: &WriteRuntimeStats| stats.cpu_work)
+    }
+
+    /// Go `RuntimeStatsColl.GetRootJoinedRows`: candidate pairs; `None` is
+    /// missing evidence, unlike zero.
+    #[must_use]
+    pub fn get_root_joined_rows(&self, plan_id: i64) -> Option<i64> {
+        self.root_group(plan_id, |stats: &JoinedRowsRuntimeStats| stats.rows)
+    }
+
+    /// Go `RuntimeStatsColl.GetRootHashStateRowsSnapshot`: the typed
+    /// hash-state provider's scalar snapshot.
+    #[must_use]
+    pub fn get_root_hash_state_rows_snapshot(&self, plan_id: i64) -> Option<HashStateRowsSnapshot> {
+        self.root_group(plan_id, HashStateRuntimeStats::hash_state_rows_snapshot)
+    }
+
+    /// Go `RuntimeStatsColl.GetCopScanDetail`: a value snapshot of the scan
+    /// detail collected for one cop plan.
+    #[must_use]
+    pub fn get_cop_scan_detail(&self, plan_id: i64) -> Option<CopScanDetail> {
+        let inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
+        let stats = inner.cop_stats.get(&plan_id)?;
+        let scan_detail = stats.lock().expect("CopRuntimeStats mutex poisoned").scan_detail.clone();
+        Some(scan_detail)
+    }
+
     /// Go `RuntimeStatsColl.GetPlanActRows`: the actual rows of the plan.
     #[must_use]
     pub fn get_plan_act_rows(&self, plan_id: i64) -> i64 {
@@ -1136,6 +1441,7 @@ impl RuntimeStatsColl {
         store_type: StoreType,
         scan: Option<&CopScanDetail>,
         time: CopTimeDetail,
+        read_pool_task_details: Option<&tikv_client::util::PoolTaskDetails>,
         summary: Option<&ExecutorExecutionSummary>,
     ) -> i64 {
         let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
@@ -1158,6 +1464,10 @@ impl RuntimeStatsColl {
             inner.cop_stats.insert(plan_id, created.clone());
             created
         };
+        crate::exec_details::merge_read_pool_task_details(
+            &mut cop_stats.lock().expect("CopRuntimeStats mutex poisoned").read_pool_task_details,
+            read_pool_task_details,
+        );
         if let Some(summary) = summary {
             // For a TiFlash cop response the summary carries an executor
             // id; a valid one overwrites the plan id.
@@ -1176,11 +1486,11 @@ impl RuntimeStatsColl {
                         .clone();
                 }
             }
-            cop_stats
-                .lock()
-                .expect("CopRuntimeStats mutex poisoned")
-                .stats
-                .merge_exec_summary(summary);
+            {
+                let mut cop = cop_stats.lock().expect("CopRuntimeStats mutex poisoned");
+                cop.record_summary_evidence(summary);
+                cop.stats.merge_exec_summary(summary);
+            }
             inner.stmt_cop_stats.merge_exec_summary(summary);
         }
         plan_id
@@ -1209,11 +1519,11 @@ impl RuntimeStatsColl {
                 }))
             })
             .clone();
-        cop_stats
-            .lock()
-            .expect("CopRuntimeStats mutex poisoned")
-            .stats
-            .merge_exec_summary(summary);
+        {
+            let mut cop = cop_stats.lock().expect("CopRuntimeStats mutex poisoned");
+            cop.record_summary_evidence(summary);
+            cop.stats.merge_exec_summary(summary);
+        }
         inner.stmt_cop_stats.merge_exec_summary(summary);
         plan_id
     }
@@ -1279,7 +1589,7 @@ impl RuntimeStatsColl {
 
 /// Go `getPlanIDFromExecutionSummary`: parses the plan id off the summary's
 /// executor id (the digits after the last `_`).
-fn get_plan_id_from_execution_summary(summary: &ExecutorExecutionSummary) -> Option<i64> {
+pub(crate) fn get_plan_id_from_execution_summary(summary: &ExecutorExecutionSummary) -> Option<i64> {
     let executor_id = summary.executor_id.as_deref().unwrap_or_default();
     if executor_id.is_empty() {
         return None;
@@ -1678,6 +1988,7 @@ mod tests {
             Some(&scan_detail),
             CopTimeDetail::default(),
             None,
+            None,
         );
         assert!(stats.exists_cop_stats(table_scan_id));
 
@@ -1714,6 +2025,49 @@ mod tests {
         assert_eq!("", zero_scan_detail.to_string());
         assert_eq!("", CopTimeDetail::default().to_string());
         assert_eq!("", zero_cop_stats.string());
+
+        // checked summary rows and coverage
+        {
+            let coverage = RuntimeStatsColl::new(None);
+            coverage.record_expected_cop_response_summaries(&[agg_id]);
+            coverage.record_expected_cop_response_summaries(&[agg_id]);
+            assert!(!coverage.get_cop_rows_snapshot(agg_id).observed());
+            coverage.record_one_cop_task(agg_id, StoreType::TiKv, &mock_executor_execution_summary(1, 0, 1));
+            let snapshot = coverage.get_cop_rows_snapshot(agg_id);
+            assert_eq!(snapshot.observed_summaries, 1);
+            assert_eq!(snapshot.expected_summaries, 2);
+            assert!(snapshot.observed());
+            assert!(!snapshot.complete());
+
+            coverage.record_one_cop_task(agg_id, StoreType::TiKv, &mock_executor_execution_summary(1, 0, 1));
+            let snapshot = coverage.get_cop_rows_snapshot(agg_id);
+            assert!(snapshot.observed());
+            assert!(snapshot.complete());
+            assert_eq!(snapshot.rows, 0);
+
+            coverage.record_expected_cop_response_summaries(&[agg_id]);
+            coverage.record_one_cop_task(agg_id, StoreType::TiKv, &mock_executor_execution_summary(1, 7, 1));
+            let snapshot = coverage.get_cop_rows_snapshot(agg_id);
+            assert!(snapshot.complete());
+            assert_eq!(snapshot.rows, 7);
+            assert_eq!(snapshot.observed_summaries, 3);
+        }
+
+        // reported scan bytes
+        for counts in [[10, 2, 6], [10, 0, 0], [0, 0, 0]] {
+            assert_eq!(super::estimate_scan_bytes(counts[0], counts[1], counts[2], 123), Some(123.0));
+        }
+        assert_eq!(super::estimate_scan_bytes(10, 2, 6, -1), None);
+
+        let first_estimate = super::estimate_scan_bytes(10, 1, 100, 0).unwrap();
+        let second_estimate = super::estimate_scan_bytes(9, 9, 9, 0).unwrap();
+        assert_eq!(super::estimate_scan_bytes(10, 0, 0, 0), Some(0.0));
+        assert_eq!(super::estimate_scan_bytes(10, 0, 1, 0), None);
+        stats.record_analyze_scan_bytes(table_reader_id, first_estimate);
+        stats.record_analyze_scan_bytes(table_reader_id, second_estimate);
+        let total_estimate = stats.get_analyze_scan_bytes(table_reader_id).unwrap();
+        assert!((total_estimate - 1009.0).abs() < 1e-9);
+        assert_eq!(stats.get_analyze_scan_bytes(999), None);
     }
 
     /// Port of Go `TestCopRuntimeStats2` (`execdetails_test.go`): the
@@ -1748,6 +2102,7 @@ mod tests {
             Some(&scan_detail),
             CopTimeDetail::default(),
             None,
+            None,
         );
         for _ in 0..1005 {
             stats.record_cop_stats(
@@ -1755,6 +2110,7 @@ mod tests {
                 StoreType::TiKv,
                 Some(&scan_detail),
                 time_detail.clone(),
+                None,
                 Some(&mock_executor_execution_summary(2, 2, 2)),
             );
         }
@@ -2009,6 +2365,117 @@ mod tests {
                 .expect("RootRuntimeStats mutex poisoned")
                 .string()
         );
+
+        let rows = stmt_stats.get_root_rows_snapshot(pid);
+        assert!(rows.observed());
+        assert_eq!(rows.rows, 50);
+
+        // zero versus missing root rows
+        {
+            let coll = RuntimeStatsColl::new(None);
+            let basic = coll.get_basic_runtime_stats(99, true).unwrap();
+            assert!(!coll.get_root_rows_snapshot(99).observed());
+            basic.set_row_num(0);
+            assert!(!coll.get_root_rows_snapshot(99).observed());
+            basic.record(StdDuration::ZERO, 0);
+            let zero_rows = coll.get_root_rows_snapshot(99);
+            assert!(zero_rows.observed());
+            assert_eq!(zero_rows.rows, 0);
+        }
+
+        // write CPU work snapshot
+        {
+            let coll = RuntimeStatsColl::new(None);
+            assert_eq!(coll.get_root_write_cpu_work(99), None);
+            let stats = WriteRuntimeStats::default();
+            coll.register_stats(99, Box::new(stats));
+            assert_eq!(coll.get_root_write_cpu_work(99), Some(0.0));
+            let mut cloned = stats;
+            cloned.cpu_work = 6.0;
+            assert_eq!(stats.cpu_work, 0.0);
+            coll.register_stats(99, Box::new(cloned));
+            coll.register_stats(99, Box::new(WriteRuntimeStats { cpu_work: 3.0 }));
+            assert_eq!(coll.get_root_write_cpu_work(99), Some(9.0));
+            assert!(stats.string().is_empty());
+        }
+
+        // joined rows across workers and opens
+        {
+            let coll = RuntimeStatsColl::new(None);
+            assert_eq!(coll.get_root_joined_rows(1), None);
+            let first = JoinedRowsRuntimeStats::default();
+            coll.register_stats(1, Box::new(first));
+            assert_eq!(coll.get_root_joined_rows(1), Some(0));
+            let mut second = JoinedRowsRuntimeStats::default();
+            second.add_rows(3);
+            let cloned = second;
+            second.add_rows(2);
+            assert_eq!(cloned.rows, 3);
+            coll.register_stats(1, Box::new(second));
+            coll.register_stats(1, Box::new(cloned));
+            coll.register_stats(1, Box::new(JoinedRowsRuntimeStats::default()));
+            assert_eq!(coll.get_root_joined_rows(1), Some(8));
+            assert!(first.string().is_empty());
+            assert_ne!(first.tp(), HashStateRuntimeStats::new().tp());
+
+            let mut overflow = JoinedRowsRuntimeStats { rows: i64::MAX };
+            overflow.add_rows(1);
+            overflow.add_rows(1);
+            assert_eq!(overflow.rows, -1);
+            coll.register_stats(1, Box::new(overflow));
+            coll.register_stats(1, Box::new(JoinedRowsRuntimeStats { rows: 1 }));
+            assert_eq!(coll.get_root_joined_rows(1), Some(-1));
+        }
+
+        // accumulated hash construction
+        {
+            let state = HashStateRuntimeStats::new();
+            assert!(!state.hash_state_rows_snapshot().invalid());
+            assert_eq!(state.hash_state_rows_snapshot().rows, 0);
+            assert!(state.string().is_empty());
+
+            let mut merged = state.clone_box();
+            let second = HashStateRuntimeStats::new();
+            second.add_rows(3);
+            second.add_rows(2);
+            merged.merge(&second);
+            let merged_rows = |merged: &Box<dyn RuntimeStats>| {
+                merged.as_any().downcast_ref::<HashStateRuntimeStats>().unwrap().hash_state_rows_snapshot()
+            };
+            assert_eq!(merged_rows(&merged).rows, 5);
+            assert_eq!(state.hash_state_rows_snapshot().rows, 0, "Clone must not share the counter");
+
+            // A later execution that builds nothing must retain earlier work.
+            merged.merge(&HashStateRuntimeStats::new());
+            assert_eq!(merged_rows(&merged).rows, 5);
+            assert!(!merged_rows(&merged).invalid());
+
+            let concurrent = Arc::new(HashStateRuntimeStats::new());
+            let workers: Vec<_> = (0..32)
+                .map(|_| {
+                    let concurrent = Arc::clone(&concurrent);
+                    std::thread::spawn(move || concurrent.add_rows(1))
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            assert_eq!(concurrent.hash_state_rows_snapshot().rows, 32);
+
+            // Overflow must stay invalid through further additions and merges.
+            concurrent.add_rows(1 << 63);
+            concurrent.add_rows(u64::MAX);
+            assert!(concurrent.hash_state_rows_snapshot().invalid());
+            merged.merge(concurrent.as_ref());
+            merged.merge(&second);
+            assert!(merged_rows(&merged).invalid());
+
+            let max_rows = HashStateRuntimeStats::new();
+            max_rows.add_rows((1 << 63) - 1);
+            assert!(!max_rows.hash_state_rows_snapshot().invalid());
+            max_rows.add_rows(1);
+            assert!(max_rows.hash_state_rows_snapshot().invalid());
+        }
     }
 
     /// Port of Go `TestFormatDurationForExplain` (`execdetails_test.go`):
@@ -2127,6 +2594,16 @@ pub trait ExecutorRuntimeStatsSource: Send + Sync {
         plan_id
     }
 
+    /// Go `RuntimeStatsColl.RecordTiFlashExecutionSummaries`: one consumed
+    /// MPP response's or one task report's raw statement-RU evidence.
+    fn record_tiflash_execution_summaries(&self, _plan_ids: &[i64], _summaries: &[ExecutorExecutionSummary]) {}
+
+    /// The statement's `*RuntimeStatsColl` itself, which statement RU reads
+    /// its evidence from; `None` for other sources.
+    fn runtime_stats_coll(&self) -> Option<&RuntimeStatsColl> {
+        None
+    }
+
     /// Go `RuntimeStatsColl.GetPlanActRows`: the rows the root executors of
     /// `plan_id` returned, `None` when the source keeps no root stats.
     fn plan_act_rows(&self, _plan_id: i64) -> Option<i64> {
@@ -2169,6 +2646,14 @@ impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
         summary: &ExecutorExecutionSummary,
     ) -> i64 {
         RuntimeStatsColl::record_one_cop_task(self, plan_id, store_type, summary)
+    }
+
+    fn record_tiflash_execution_summaries(&self, plan_ids: &[i64], summaries: &[ExecutorExecutionSummary]) {
+        RuntimeStatsColl::record_tiflash_execution_summaries(self, plan_ids, summaries);
+    }
+
+    fn runtime_stats_coll(&self) -> Option<&RuntimeStatsColl> {
+        Some(self)
     }
 
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>> {
@@ -2223,3 +2708,273 @@ impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
     }
 }
 
+
+/// Go `WriteRuntimeStats`: processed DML work for one executor `Open`
+/// lifecycle. The executor owns it until `Close` registers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WriteRuntimeStats {
+    /// Go `WriteRuntimeStats.CPUWork`.
+    pub cpu_work: f64,
+}
+
+impl RuntimeStats for WriteRuntimeStats {
+    /// Go `WriteRuntimeStats.String`: the typed accounting evidence stays
+    /// out of textual execution details.
+    fn string(&self) -> String {
+        String::new()
+    }
+
+    fn merge(&mut self, other: &dyn RuntimeStats) {
+        if let Some(other) = other.as_any().downcast_ref::<Self>() {
+            self.cpu_work += other.cpu_work;
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn RuntimeStats> {
+        Box::new(*self)
+    }
+
+    fn tp(&self) -> i32 {
+        crate::TP_WRITE_RUNTIME_STATS
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `JoinedRowsRuntimeStats`: candidate pairs processed before other
+/// conditions. Null-extension rows and pairs a semi join short-circuits
+/// past are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JoinedRowsRuntimeStats {
+    /// Go `JoinedRowsRuntimeStats.Rows`; negative is the overflow sentinel.
+    pub rows: i64,
+}
+
+impl JoinedRowsRuntimeStats {
+    /// Go `JoinedRowsRuntimeStats.AddRows`: keeps a negative overflow
+    /// sentinel through later updates.
+    pub fn add_rows(&mut self, rows: i64) {
+        if self.rows < 0 || rows < 0 || rows > i64::MAX - self.rows {
+            self.rows = -1;
+            return;
+        }
+        self.rows += rows;
+    }
+}
+
+impl RuntimeStats for JoinedRowsRuntimeStats {
+    /// Go `JoinedRowsRuntimeStats.String`: accounting evidence stays out of
+    /// EXPLAIN runtime-stat rendering.
+    fn string(&self) -> String {
+        String::new()
+    }
+
+    fn merge(&mut self, other: &dyn RuntimeStats) {
+        if let Some(other) = other.as_any().downcast_ref::<Self>() {
+            self.add_rows(other.rows);
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn RuntimeStats> {
+        Box::new(*self)
+    }
+
+    fn tp(&self) -> i32 {
+        crate::TP_JOINED_ROWS_RUNTIME_STATS
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `HashStateRowsSnapshot`: a value-only snapshot of entries admitted to
+/// lookup/group structures, read after statement teardown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HashStateRowsSnapshot {
+    /// Go `HashStateRowsSnapshot.Rows`.
+    pub rows: i64,
+}
+
+impl HashStateRowsSnapshot {
+    /// Go `HashStateRowsSnapshot.Invalid`: an overflowed row count.
+    #[must_use]
+    pub fn invalid(&self) -> bool {
+        self.rows < 0
+    }
+}
+
+/// Go `HashStateRuntimeStats`: constructed hash entries for one root
+/// executor `Open`; display-neutral, merged across repeated executions.
+#[derive(Debug, Default)]
+pub struct HashStateRuntimeStats {
+    rows: AtomicI64,
+}
+
+impl HashStateRuntimeStats {
+    /// Go `NewHashStateRuntimeStats`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Go `HashStateRuntimeStats.AddRows`: records constructed lookup/group
+    /// entries, spill/restore rounds included; a negative sentinel keeps
+    /// overflow through later updates.
+    #[expect(clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "Go uint64/int64 conversions after the range check")]
+    pub fn add_rows(&self, rows: u64) {
+        let mut current = self.rows.load(Ordering::SeqCst);
+        loop {
+            if current < 0 {
+                return;
+            }
+            let next = if rows <= (i64::MAX - current) as u64 { current + rows as i64 } else { -1 };
+            match self.rows.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Go `HashStateRuntimeStats.HashStateRowsSnapshot`.
+    #[must_use]
+    pub fn hash_state_rows_snapshot(&self) -> HashStateRowsSnapshot {
+        HashStateRowsSnapshot { rows: self.rows.load(Ordering::SeqCst) }
+    }
+}
+
+impl RuntimeStats for HashStateRuntimeStats {
+    /// Go `HashStateRuntimeStats.String`: typed evidence stays out of
+    /// EXPLAIN runtime-stat rendering.
+    fn string(&self) -> String {
+        String::new()
+    }
+
+    #[expect(clippy::cast_sign_loss, reason = "Go uint64(snapshot.Rows) of a valid snapshot")]
+    fn merge(&mut self, other: &dyn RuntimeStats) {
+        if let Some(other) = other.as_any().downcast_ref::<Self>() {
+            let snapshot = other.hash_state_rows_snapshot();
+            if snapshot.invalid() {
+                self.rows.store(-1, Ordering::SeqCst);
+            } else {
+                self.add_rows(snapshot.rows as u64);
+            }
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn RuntimeStats> {
+        Box::new(Self { rows: AtomicI64::new(self.rows.load(Ordering::SeqCst)) })
+    }
+
+    fn tp(&self) -> i32 {
+        crate::TP_HASH_STATE_RUNTIME_STATS
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `ExplainRURuntimeStats`: per-operator RU values for
+/// `EXPLAIN ANALYZE FORMAT='ru'`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExplainRuRuntimeStats {
+    /// Go `ExplainRURuntimeStats.SelfRU`.
+    pub self_ru: f64,
+    /// Go `ExplainRURuntimeStats.CumRU`.
+    pub cum_ru: f64,
+}
+
+impl RuntimeStats for ExplainRuRuntimeStats {
+    /// Go `ExplainRURuntimeStats.String`.
+    fn string(&self) -> String {
+        if self.self_ru == 0.0 && self.cum_ru == 0.0 {
+            return String::new();
+        }
+        format!(
+            "selfRU:{}, cumRU:{}",
+            tidb_goruntime::go_strconv::format_float(self.self_ru, b'f', 2, 64),
+            tidb_goruntime::go_strconv::format_float(self.cum_ru, b'f', 2, 64)
+        )
+    }
+
+    fn merge(&mut self, other: &dyn RuntimeStats) {
+        if let Some(other) = other.as_any().downcast_ref::<Self>() {
+            self.self_ru += other.self_ru;
+            self.cum_ru += other.cum_ru;
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn RuntimeStats> {
+        Box::new(*self)
+    }
+
+    fn tp(&self) -> i32 {
+        crate::TP_EXPLAIN_RU_RUNTIME_STATS
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Go `RURuntimeStats`: wraps RU v1 details for EXPLAIN output.
+#[derive(Debug, Default)]
+pub struct RuRuntimeStats {
+    /// Go's embedded `*util.RUDetails`.
+    pub ru_details: Option<tikv_client::RuDetails>,
+}
+
+impl RuRuntimeStats {
+    /// Go `RURuntimeStats.String`.
+    #[must_use]
+    pub fn string(&self) -> String {
+        let Some(details) = &self.ru_details else {
+            return String::new();
+        };
+        format!(
+            "RU:{}",
+            tidb_goruntime::go_strconv::format_float(details.read_ru() + details.write_ru(), b'f', 2, 64)
+        )
+    }
+
+    /// Go `RURuntimeStats.Clone`.
+    #[must_use]
+    pub fn clone_stats(&self) -> Self {
+        Self { ru_details: self.ru_details.as_ref().map(tikv_client::RuDetails::cloned) }
+    }
+
+    /// Go `RURuntimeStats.Merge`.
+    pub fn merge(&mut self, other: &Self) {
+        match (&self.ru_details, &other.ru_details) {
+            (Some(details), Some(other)) => details.merge(other),
+            (None, Some(other)) => self.ru_details = Some(other.cloned()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod ru_runtime_stats_tests {
+    use super::RuRuntimeStats;
+
+    // Go TestRURuntimeStatsStringV1.
+    #[test]
+    fn test_ru_runtime_stats_string_v1() {
+        let stats = RuRuntimeStats {
+            ru_details: Some(tikv_client::RuDetails::new_with(10.5, 20.3, std::time::Duration::ZERO)),
+        };
+        // v1: shows RRU + WRU
+        assert_eq!(stats.string(), "RU:30.80");
+    }
+
+    // Go TestRURuntimeStatsStringV1NilDetails.
+    #[test]
+    fn test_ru_runtime_stats_string_v1_nil_details() {
+        let stats = RuRuntimeStats::default();
+        // v1 with nil RUDetails returns empty
+        assert_eq!(stats.string(), "");
+    }
+}

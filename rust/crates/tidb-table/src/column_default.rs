@@ -766,6 +766,20 @@ pub fn build_with_current_database(
         // Preprocess has already refused it as a column's LAST default
         // (`isInvalidDefaultValue`, 1067); an earlier one is overwritten.
     }
+    // Go `SetDefaultValue` (7237eb9cbb2): a temporal column's default goes
+    // through `GetTimeValue`, which leaves a column name unevaluated, and the
+    // name is then refused. Any other column evaluates it first
+    // (`EvalSimpleAst`: 1054 'expression').
+    if matches!(expr, Expr::Column(_))
+        && matches!(
+            field_type.code(),
+            FieldTypeCode::Timestamp | FieldTypeCode::Datetime | FieldTypeCode::Date
+        )
+    {
+        return Err(MysqlError::unknown(
+            "column name is not yet supported as a default value",
+        ));
+    }
     fold(expr).map(ColumnDefault::Value)
 }
 

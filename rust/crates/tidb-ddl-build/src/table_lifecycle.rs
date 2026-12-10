@@ -38,7 +38,9 @@ pub fn check_drop_object(
 ) -> Result<bool, MysqlError> {
     let schema_key = schema.go_to_lower();
     let name_key = name.go_to_lower();
-    if schema_key == "workload_schema"
+    // Go `isUndroppableTable`.
+    if crate::ddl_executor::is_system_table_in_next_gen(&schema_key, &name_key)
+        || schema_key == "workload_schema"
         || (schema_key == "mysql"
             && matches!(
                 name_key.as_str(),

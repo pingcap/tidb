@@ -72,6 +72,9 @@ pub struct ProbeWorkerV2 {
     stats: Option<(super::stats::SharedHashJoinRuntimeStatsV2, std::time::Instant)>,
     /// Go `runJoinWorker`'s `probeTime`.
     probe_time: std::cell::Cell<std::time::Duration>,
+    /// This worker's `joinRowCounter` slot (Go `JoinProbe.joinedRows`),
+    /// when runtime stats are collected.
+    joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
 }
 
 enum Stop {
@@ -135,6 +138,7 @@ impl ProbeWorkerV2 {
                 scan_ready,
                 stats: None,
                 probe_time: std::cell::Cell::new(std::time::Duration::ZERO),
+                joined_rows: None,
             },
             ProbeWorkerPorts {
                 input: input_tx,
@@ -155,6 +159,29 @@ impl ProbeWorkerV2 {
     ) -> Self {
         self.stats = stats;
         self
+    }
+
+    /// The worker's `joinRowCounter` slot among the executor's.
+    #[must_use]
+    pub fn with_joined_rows(
+        mut self,
+        joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
+    ) -> Self {
+        self.joined_rows = joined_rows;
+        self
+    }
+
+    /// Moves the probe's counted candidate pairs into this worker's slot.
+    /// Go publishes a probe batch's count even when residual evaluation
+    /// fails or the query is killed, so this runs after every probe call.
+    fn drain_joined_rows(&self, probe: &mut dyn ProbeV2) {
+        let rows = probe.take_joined_rows();
+        if let Some((slots, id)) = &self.joined_rows {
+            slots[*id]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add_rows(rows);
+        }
     }
 
     pub fn run(self, probe: &mut dyn ProbeV2, memory: &StatementMemory) {
@@ -332,7 +359,9 @@ impl ProbeWorkerV2 {
                 }
                 while !probe.is_current_chunk_probe_done() {
                     self.checkpoint(memory)?;
-                    probe.probe(&mut output, memory.sql_killer())?;
+                    let probed = probe.probe(&mut output, memory.sql_killer());
+                    self.drain_joined_rows(probe);
+                    probed?;
                     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic");
                     if output.is_full() {
                         let wait_started = std::time::Instant::now();

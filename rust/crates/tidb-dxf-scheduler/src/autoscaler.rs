@@ -116,7 +116,7 @@ pub fn get_exec_cpu_node(ctx: &tidb_gocontext::Context) -> tidb_dxf_storage::Res
     let mgr = match tidb_dxf_storage::get_dxf_svc_task_mgr() {
         Ok(mgr) => mgr,
         Err(error) => {
-            if tidb_intest::IN_TEST {
+            if tidb_intest::in_test() {
                 tidb_logutil::bg_logger()
                     .warn("failed to get DXFSvcTaskMgr in test mode, returning default CPU count", &[]);
                 return Ok(tidb_cpu::get_cpu_count() as isize);

@@ -1,0 +1,153 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Statement RU through the session's terminal (Go
+//! `statement_ru_plan_walk_integration_test.go`, which like these runs only
+//! under the NextGen kernel: `--features tidb-config-kerneltype/nextgen`).
+
+use crate::Session;
+
+fn run(session: &mut Session, sql: &str) {
+    session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+}
+
+/// The statement RU the last statement left in `LastQueryInfo`.
+fn last_statement_ru(session: &Session) -> f64 {
+    session.vars.last_query_info.ru_v2_consumption
+}
+
+// Go `TestStatementRU*`: a finished read, write and COMMIT each reach the
+// terminal with their RU.
+#[test]
+fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Go: "statement RU collection requires NextGen".
+        return;
+    }
+    let mut session = Session::new();
+    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+
+    let total_before = tidb_metrics::ru_v2::RUV2_TOTAL.get();
+    run(&mut session, "insert into t values (1, 10), (2, 20), (3, 30)");
+    let insert_ru = last_statement_ru(&session);
+    assert!(insert_ru > 0.0, "insert {insert_ru}");
+
+    run(&mut session, "select * from t where b > 5");
+    let select_ru = last_statement_ru(&session);
+    assert!(select_ru > 0.0, "select {select_ru}");
+    assert!(tidb_metrics::ru_v2::RUV2_TOTAL.get() >= total_before + insert_ru + select_ru - 1e-9);
+
+    // Go: UniStore Get responses carry no scan details, so a point lookup's
+    // scan evidence is incomplete and its RU is not calculated...
+    run(&mut session, "select * from t where a = 2");
+    assert_eq!(last_statement_ru(&session), 0.0, "point get without scan details");
+    // ...until the response hook supplies them (Go
+    // TestStatementRUWrappedStatements' `responseHook`).
+    session.set_store_response_hook(Some(std::sync::Arc::new(|_, response| {
+        if let Some(get) = response.downcast_mut::<tikv_client::proto::kvrpcpb::GetResponse>() {
+            get.exec_details_v2 = Some(Box::new(tikv_client::proto::kvrpcpb::ExecDetailsV2 {
+                scan_detail_v2: Some(tikv_client::proto::kvrpcpb::ScanDetailV2 {
+                    total_versions: 2,
+                    processed_versions: 1,
+                    processed_versions_size: 37,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        }
+    })));
+    run(&mut session, "select * from t where a = 2");
+    let point_ru = last_statement_ru(&session);
+    session.set_store_response_hook(None);
+    assert!(point_ru > 0.0, "point get {point_ru}");
+
+    run(&mut session, "begin");
+    run(&mut session, "update t set b = b + 1 where a = 1");
+    run(&mut session, "commit");
+
+    // Go TestStatementRUWrappedStatements "prepared analyze": ANALYZE is
+    // eligible and reports under its own statement type.
+    let analyze_before = tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get();
+    run(&mut session, "analyze table t");
+    assert!(last_statement_ru(&session) > 0.0, "analyze");
+    assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get() > analyze_before);
+
+    // The explicit transaction's write units are accounted on COMMIT.
+    let commit_before = tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get();
+    run(&mut session, "begin");
+    run(&mut session, "update t set b = b + 1 where a = 2");
+    run(&mut session, "commit");
+    assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get() > commit_before);
+}
+
+/// Go `tests/integrationtest/r/executor/ru_write_units.result`: the
+/// replay cannot compare EXPLAIN ANALYZE rows, so the recorded RU rows are
+/// pinned here.
+#[test]
+fn explain_analyze_ru_format_matches_go_recording() {
+    let mut session = Session::new();
+    let rows = |session: &mut Session, sql: &str| -> Vec<String> {
+        let (columns, rows) = crate::tests_support::query_rows(session, sql);
+        assert_eq!(columns, ["id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"], "{sql}");
+        rows.iter()
+            .map(|row| {
+                row.iter()
+                    .map(|datum| match datum {
+                        tidb_datatype::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                        other => panic!("{sql}: {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect()
+    };
+    run(&mut session, "create table ru_write_units (id int primary key, v varchar(10000))");
+    for (sql, want) in [
+        (
+            "explain analyze format='ru' select 1",
+            &["Projection_3\troot\t1\t10.00\t11.00\t100.00%\t", "\u{2514}\u{2500}TableDual_4\troot\t1\t1.00\t1.00\t9.09%\t"][..],
+        ),
+        (
+            "explain analyze format='ru' insert into ru_write_units values (1, repeat('x', 10000))",
+            &["Insert_1\troot\t0\t10090.00\t10090.00\t100.00%\t"][..],
+        ),
+        (
+            "explain analyze format='ru' update ru_write_units set v = 'short' where id = 1",
+            &["Update_3\troot\t0\t87.00\t88.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t1\t1.00\t1.00\t1.14%\t"][..],
+        ),
+        (
+            "explain analyze format='ru' delete from ru_write_units where id = 1",
+            &["Delete_2\troot\t0\t66.00\t67.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t1\t1.00\t1.00\t1.49%\t"][..],
+        ),
+        (
+            "explain analyze format='ru' update ru_write_units set v = 'none' where id = 99",
+            &["Update_3\troot\t0\t52.00\t53.00\t100.00%\t", "\u{2514}\u{2500}Point_Get_1\troot\t0\t1.00\t1.00\t1.89%\t"][..],
+        ),
+    ] {
+        assert_eq!(rows(&mut session, sql), want, "{sql}");
+    }
+    // An explicit transaction's write payload is not committed yet.
+    run(&mut session, "begin");
+    assert_eq!(
+        rows(&mut session, "explain analyze format='ru' insert into ru_write_units values (2, 'explicit')"),
+        ["Insert_1\troot\t0\t46.00\t46.00\t100.00%\t"]
+    );
+    run(&mut session, "commit");
+    // Go `buildExplainPlan`.
+    let error = session.run("explain format='ru' select 1").unwrap_err();
+    assert!(
+        format!("{error:?}").contains("'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'"),
+        "{error:?}"
+    );
+}

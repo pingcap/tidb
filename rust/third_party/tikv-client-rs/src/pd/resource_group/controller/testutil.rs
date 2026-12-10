@@ -14,7 +14,6 @@ pub struct TestRequestInfo {
     pub(crate) num_replicas: i64,
     pub(crate) store_id: u64,
     pub(crate) access_type: AccessLocationType,
-    pub(crate) request_source: String,
     pub(crate) predicted_read_bytes: u64,
     pub(crate) is_cop: bool,
 }
@@ -55,9 +54,6 @@ impl RequestInfo for TestRequestInfo {
     }
     fn access_location_type(&self) -> AccessLocationType {
         self.access_type
-    }
-    fn request_source(&self) -> &str {
-        &self.request_source
     }
     fn predicted_read_bytes(&self) -> u64 {
         self.predicted_read_bytes

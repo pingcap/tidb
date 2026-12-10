@@ -23,12 +23,12 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_create_procedure(&mut self) -> PResult<CreateProcedureStmt> {
         self.expect_kw("CREATE")?;
         self.expect_kw("PROCEDURE")?;
         let if_not_exists = if self.is_kw("IF") {
-            self.bump();
+            self.advance();
             self.expect_kw("NOT")?;
             self.expect_kw("EXISTS")?;
             true
@@ -41,14 +41,14 @@ impl Parser {
         if !self.is_op(")") {
             loop {
                 let mode = if self.is_kw("INOUT") {
-                    self.bump();
+                    self.advance();
                     ProcedureParameterMode::InOut
                 } else if self.is_kw("OUT") {
-                    self.bump();
+                    self.advance();
                     ProcedureParameterMode::Out
                 } else {
                     if self.is_kw("IN") {
-                        self.bump();
+                        self.advance();
                     }
                     ProcedureParameterMode::In
                 };
@@ -58,7 +58,7 @@ impl Parser {
                 if !self.is_op(",") {
                     break;
                 }
-                self.bump();
+                self.advance();
             }
         }
         self.expect_op(")")?;
@@ -86,7 +86,7 @@ impl Parser {
         self.expect_kw("DROP")?;
         self.expect_kw("PROCEDURE")?;
         let if_exists = if self.is_kw("IF") {
-            self.bump();
+            self.advance();
             self.expect_kw("EXISTS")?;
             true
         } else {
@@ -115,31 +115,31 @@ impl Parser {
             return self.parse_procedure_repeat();
         }
         if self.is_kw("OPEN") {
-            self.bump();
+            self.advance();
             return Ok(ProcedureStatement::OpenCursor(
                 self.parse_name_or_keyword()?,
             ));
         }
         if self.is_kw("CLOSE") {
-            self.bump();
+            self.advance();
             return Ok(ProcedureStatement::CloseCursor(
                 self.parse_name_or_keyword()?,
             ));
         }
         if self.is_kw("FETCH") {
-            self.bump();
+            self.advance();
             let cursor = self.parse_name_or_keyword()?;
             self.expect_kw("INTO")?;
             let mut variables = vec![self.parse_name_or_keyword()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 variables.push(self.parse_name_or_keyword()?);
             }
             return Ok(ProcedureStatement::FetchInto { cursor, variables });
         }
         if self.is_kw("LEAVE") || self.is_kw("ITERATE") {
             let leave = self.is_kw("LEAVE");
-            self.bump();
+            self.advance();
             return Ok(ProcedureStatement::Jump {
                 leave,
                 name: self.parse_name_or_keyword()?,
@@ -183,12 +183,12 @@ impl Parser {
             } else {
                 ProcedureHandlerAction::Exit
             };
-            self.bump();
+            self.advance();
             self.expect_kw("HANDLER")?;
             self.expect_kw("FOR")?;
             let mut conditions = vec![self.parse_procedure_handler_condition()?];
             while self.is_op(",") {
-                self.bump();
+                self.advance();
                 conditions.push(self.parse_procedure_handler_condition()?);
             }
             let body = Box::new(self.parse_procedure_statement()?);
@@ -201,7 +201,7 @@ impl Parser {
 
         let first_name = self.parse_name_or_keyword()?;
         if self.is_kw("CURSOR") {
-            self.bump();
+            self.advance();
             self.expect_kw("FOR")?;
             return Ok(ProcedureDeclaration::Cursor {
                 name: first_name,
@@ -210,12 +210,12 @@ impl Parser {
         }
         let mut names = vec![first_name];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             names.push(self.parse_name_or_keyword()?);
         }
         let ty = self.parse_column_type()?;
         let default = if self.is_kw("DEFAULT") {
-            self.bump();
+            self.advance();
             Some(Box::new(self.parse_expr(prec::NONE)?))
         } else {
             None
@@ -233,7 +233,7 @@ impl Parser {
             return Ok(ProcedureHandlerCondition::ErrorCode(code));
         }
         if self.is_kw("SQLSTATE") {
-            self.bump();
+            self.advance();
             let token = self.bump();
             if token.kind != TokenKind::Str {
                 return Err(self.err_here("expected SQLSTATE string"));
@@ -243,16 +243,16 @@ impl Parser {
             ));
         }
         if self.is_kw("SQLWARNING") {
-            self.bump();
+            self.advance();
             return Ok(ProcedureHandlerCondition::SqlWarning);
         }
         if self.is_kw("NOT") {
-            self.bump();
+            self.advance();
             self.expect_kw("FOUND")?;
             return Ok(ProcedureHandlerCondition::NotFound);
         }
         if self.is_kw("SQLEXCEPTION") {
-            self.bump();
+            self.advance();
             return Ok(ProcedureHandlerCondition::SqlException);
         }
         Err(self.err_here("expected procedure handler condition"))
@@ -269,10 +269,10 @@ impl Parser {
             if !self.is_kw("ELSEIF") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         let else_statements = if self.is_kw("ELSE") {
-            self.bump();
+            self.advance();
             self.parse_procedure_list_until(&["END"])?
         } else {
             Vec::new()
@@ -294,7 +294,7 @@ impl Parser {
         };
         let mut when = Vec::new();
         while self.is_kw("WHEN") {
-            self.bump();
+            self.advance();
             let expression = self.parse_expr(prec::NONE)?;
             self.expect_kw("THEN")?;
             let statements = self.parse_procedure_list_until(&["WHEN", "ELSE", "END"])?;
@@ -304,7 +304,7 @@ impl Parser {
             });
         }
         let else_statements = if self.is_kw("ELSE") {
-            self.bump();
+            self.advance();
             self.parse_procedure_list_until(&["END"])?
         } else {
             Vec::new()

@@ -133,6 +133,28 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         self.current_user_name().map(str::to_owned)
     }
 
+    fn has_explicit_replica_writer_admin(&self) -> bool {
+        self.can_write_read_only_schema(None)
+    }
+
+    fn can_write_read_only_schema(&self, database: &str) -> bool {
+        StmtContext::can_write_read_only_schema(self, Some(database))
+    }
+
+    fn request_dynamic_verification(&self, privilege: &str) -> Option<bool> {
+        self.dynamic_privilege().map(|check| check(privilege, false))
+    }
+
+    fn request_verification(
+        &self,
+        database: &str,
+        table: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool> {
+        self.session_privilege()
+            .map(|check| check(database, table, "", privilege))
+    }
+
     fn ddl_login_user(&self) -> Option<(String, String)> {
         let (user, host) = self.login_user_name()?.split_once('@')?;
         Some((user.to_owned(), host.to_owned()))
@@ -148,6 +170,10 @@ impl crate::session_context::DdlSessionContext for StmtContext {
 
     fn like_default_escape(&self) -> u8 {
         StmtContext::like_default_escape(self)
+    }
+
+    fn default_week_format(&self) -> i64 {
+        tidb_exprctx::Columns::default_week_format(self)
     }
 
     fn default_collation_for_utf8mb4(&self) -> &str {
@@ -175,8 +201,9 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         schema: &str,
         table: &str,
         index: tidb_model::index::IndexInfo,
+        hidden_columns: Vec<tidb_model::ColumnInfo>,
     ) -> Result<(), tidb_terror::MysqlError> {
-        StmtContext::add_hypo_index(self, schema, table, index)
+        StmtContext::add_hypo_index(self, schema, table, index, hidden_columns)
     }
 
     fn drop_hypo_index(

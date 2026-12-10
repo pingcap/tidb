@@ -166,8 +166,9 @@ pub struct StorageClassTransitRule {
     pub tier: String,
     /// Days after which the transition happens.
     pub after_days: u64,
-    /// Extra seconds after which the transition happens.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Extra seconds after which the transition happens. Go master
+    /// (c767f6fd8c0) marshals it even when zero: "CSE requires after_seconds
+    /// to be present even for days-only rules."
     pub after_seconds: u64,
 }
 
@@ -184,10 +185,6 @@ impl_go_json_merge_object!(StorageClassTransitRule, destination, map, key, {
 });
 
 impl_go_json_deserialize!(StorageClassTransitRule);
-
-fn is_zero(v: &u64) -> bool {
-    *v == 0
-}
 
 impl StorageClassTransitRule {
     /// Go `TotalSeconds`: total seconds until the transition.
@@ -238,6 +235,16 @@ pub fn build_storage_class_string(tier: &str, transitions: &[StorageClassTransit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `TestStorageClassTransitionsJSONIncludesAfterSeconds`.
+    #[test]
+    fn storage_class_transitions_json_includes_after_seconds() {
+        for seconds in [0u64, 17] {
+            let rules = [StorageClassTransitRule { tier: "IA".to_owned(), after_days: 30, after_seconds: seconds }];
+            let json = String::from_utf8(crate::serde_helpers::to_go_json(&rules).unwrap()).unwrap();
+            assert_eq!(json, format!(r#"[{{"tier":"IA","after_days":30,"after_seconds":{seconds}}}]"#));
+        }
+    }
 
     #[test]
     fn parse_empty_and_valid() {
@@ -514,12 +521,12 @@ mod tests {
         assert!(s.contains("\"tier\":\"STANDARD\""));
         assert!(s.contains("\"transitions\""));
         assert!(s.contains("\"tier\":\"IA\""));
-        // after_seconds == 0 is omitted (omitempty).
-        assert!(!s.contains("after_seconds"));
+        // Go master (c767f6fd8c0) marshals after_seconds even when zero.
+        assert!(s.contains("\"after_seconds\":0"));
 
         assert_eq!(
             build_storage_class_string("<&>", &[StorageClassTransitRule::default()]),
-            r#"{"tier":"\u003c\u0026\u003e","transitions":[{"tier":"","after_days":0}]}"#
+            r#"{"tier":"\u003c\u0026\u003e","transitions":[{"tier":"","after_days":0,"after_seconds":0}]}"#
         );
     }
 }

@@ -500,27 +500,10 @@ impl SchemaChangeEvent {
         }
     }
 
-    /// Go `NewDropSchemaEvent`, including its deliberately small payload.
-    pub fn drop_schema(database: &DBInfo, tables: &[TableInfo]) -> Self {
-        let tables = tables
-            .iter()
-            .map(|table| MiniTableInfoForSchemaEvent {
-                id: table.id,
-                name: table.name.clone(),
-                partitions: table
-                    .partition
-                    .as_ref()
-                    .map(|partition| {
-                        partition.read().definitions.map_visible(|definition| {
-                            MiniPartitionInfoForSchemaEvent {
-                                id: definition.id,
-                                name: definition.name.clone(),
-                            }
-                        })
-                    })
-                    .unwrap_or_default(),
-            })
-            .collect();
+    /// Go `NewDropSchemaEvent`: a drop schema event from already-extracted
+    /// table information, a deliberately small payload.
+    pub fn drop_schema(database: &DBInfo, tables: &[MiniTableInfoForSchemaEvent]) -> Self {
+        let tables = tables.to_vec();
         Self {
             inner: JsonSchemaChangeEvent {
                 action_type: ActionType::ACTION_DROP_SCHEMA,
@@ -651,6 +634,29 @@ pub struct MiniTableInfoForSchemaEvent {
     /// Physical partitions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<MiniPartitionInfoForSchemaEvent>,
+}
+
+impl MiniTableInfoForSchemaEvent {
+    /// Go `NewMiniTableInfoForSchemaEvent`.
+    #[must_use]
+    pub fn new(table: &TableInfo) -> Self {
+        Self {
+            id: table.id,
+            name: table.name.clone(),
+            partitions: table
+                .partition
+                .as_ref()
+                .map(|partition| {
+                    partition.read().definitions.map_visible(|definition| {
+                        MiniPartitionInfoForSchemaEvent {
+                            id: definition.id,
+                            name: definition.name.clone(),
+                        }
+                    })
+                })
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Go `MiniPartitionInfoForSchemaEvent`.
@@ -911,7 +917,10 @@ mod tests {
         let event = round_trip(SchemaChangeEvent::flashback_cluster());
         assert_eq!(event.action_type(), ActionType::ACTION_FLASHBACK_CLUSTER);
 
-        let event = round_trip(SchemaChangeEvent::drop_schema(&database, &[table(10)]));
+        let event = round_trip(SchemaChangeEvent::drop_schema(
+            &database,
+            &[MiniTableInfoForSchemaEvent::new(&table(10))],
+        ));
         assert_eq!(event.get_drop_schema_info().id, 13);
         assert_eq!(event.get_drop_schema_info().tables[0].id, 10);
     }

@@ -817,3 +817,126 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     }
     assert_eq!(controller.snapshot().lookup_outstanding_at_stop, reserved as u64);
 }
+
+/// Go `TestAdaptiveLimitControllerNestedJoin` (d64475d5ae7).
+#[test]
+fn test_adaptive_limit_controller_nested_join() {
+    let config = AdaptiveLimitConfig {
+        demand_rows: 10,
+        initial_outer_window: 10,
+        max_outer_window: 1000,
+        ..AdaptiveLimitConfig::default()
+    };
+    let admit = |controller: &AdaptiveLimitController, rows: usize| {
+        let (reserved, ok) = reserve_outer_for_test(controller, 1000);
+        assert!(ok);
+        assert_eq!(reserved, rows);
+        controller.commit_outer(reserved, reserved);
+    };
+    let parent = Arc::new(AdaptiveLimitController::new_outer_join(config));
+    let nested = AdaptiveLimitController::new_nested_join(config, &parent);
+    assert!(!nested.has_lookup_stage());
+    assert_eq!(nested.snapshot().outer_window, 10);
+
+    // The nested join outputs more rows than the LIMIT without stopping
+    // itself, and sizes its window from its own yield and the parent's window.
+    admit(&nested, 10);
+    nested.observe_join_progress(10, 5);
+    let snapshot = nested.snapshot();
+    assert!(!snapshot.stopped);
+    assert_eq!(snapshot.outer_window, 20);
+    admit(&nested, 20);
+    nested.observe_join_progress(20, 10);
+    assert!(!nested.snapshot().stopped);
+    assert_eq!(nested.snapshot().output_rows, 15);
+
+    // A low yield in the parent grows its window, and the nested window
+    // follows.
+    admit(&parent, 10);
+    parent.observe_join_progress(10, 1);
+    assert_eq!(parent.snapshot().outer_window, 20);
+    assert_eq!(nested.snapshot().outer_window, 40);
+
+    // A blocked nested reserver is released when the parent reaches the LIMIT.
+    admit(&nested, 40);
+    let (done_tx, done) = mpsc::channel();
+    {
+        let nested = Arc::clone(&nested);
+        std::thread::spawn(move || {
+            let result = nested.reserve_outer(&Context::background(), 1000);
+            done_tx.send(result.map_or(true, |(_, ok)| ok)).unwrap();
+        });
+    }
+    admit(&parent, 20);
+    parent.observe_join_progress(20, 9);
+    assert!(parent.snapshot().stopped);
+    assert!(!done.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert!(nested.snapshot().stopped);
+
+    // Reset restores both controllers.
+    parent.reset();
+    assert!(!nested.snapshot().stopped);
+    assert_eq!(nested.snapshot().outer_window, 10);
+    assert_eq!(nested.snapshot().output_rows, 0);
+    admit(&nested, 10);
+
+    // Stop on the parent also stops the nested controller.
+    parent.stop();
+    assert!(nested.snapshot().stopped);
+
+    // Three joins.
+    let top = Arc::new(AdaptiveLimitController::new_outer_join(config));
+    let middle = AdaptiveLimitController::new_nested_join(config, &top);
+    let bottom = AdaptiveLimitController::new_nested_join(config, &middle);
+    // Both nested joins keep half of their input. A window grows at most
+    // once per round of newly consumed input, so each join consumes more
+    // input after its first growth.
+    admit(&bottom, 10);
+    bottom.observe_join_progress(10, 5);
+    admit(&bottom, 20);
+    bottom.observe_join_progress(20, 10);
+    assert_eq!(bottom.snapshot().outer_window, 20);
+    admit(&middle, 10);
+    middle.observe_join_progress(10, 5);
+    assert_eq!(middle.snapshot().outer_window, 20);
+    assert_eq!(bottom.snapshot().outer_window, 40);
+    admit(&bottom, 40);
+    bottom.observe_join_progress(40, 20);
+    admit(&middle, 20);
+    middle.observe_join_progress(20, 10);
+    assert_eq!(middle.snapshot().outer_window, 20);
+    assert_eq!(bottom.snapshot().outer_window, 40);
+    // Growth at the top reaches the bottom join with no further progress in
+    // the middle join.
+    admit(&top, 10);
+    top.observe_join_progress(10, 1);
+    assert_eq!(top.snapshot().outer_window, 20);
+    assert_eq!(middle.snapshot().outer_window, 40);
+    assert_eq!(bottom.snapshot().outer_window, 80);
+    // A report that arrives after a newer one is ignored.
+    bottom.observe_parent_window(1, 1);
+    assert_eq!(bottom.snapshot().outer_window, 80);
+    top.stop();
+    assert!(middle.snapshot().stopped);
+    assert!(bottom.snapshot().stopped);
+    top.reset();
+    assert!(!bottom.snapshot().stopped);
+    assert_eq!(bottom.snapshot().outer_window, 10);
+
+    // A parent that is already stopped starts its nested controller stopped.
+    let stopped = AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
+        demand_rows: 0,
+        initial_outer_window: 1,
+        max_outer_window: 1,
+        ..AdaptiveLimitConfig::default()
+    });
+    let nested_of_stopped = AdaptiveLimitController::new_nested_join(
+        AdaptiveLimitConfig {
+            initial_outer_window: 1,
+            max_outer_window: 1,
+            ..AdaptiveLimitConfig::default()
+        },
+        &stopped,
+    );
+    assert!(nested_of_stopped.snapshot().stopped);
+}

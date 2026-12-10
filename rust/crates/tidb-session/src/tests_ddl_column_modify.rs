@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 /// Go `TestModifyColumnReorgCheckpoint`.
 #[test]
 fn test_modify_column_reorg_checkpoint() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_millis(600));
     tk.must_exec("use test");
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test");
@@ -56,4 +56,67 @@ fn test_modify_column_reorg_checkpoint() {
     assert_eq!(range_cnts.len(), 2, "{range_cnts:?}");
     // Verify if the checkpoint is progressing.
     assert!(range_cnts[1] < range_cnts[0], "{range_cnts:?}");
+}
+
+/// Go `TestModifyColumnResumeLegacyReorgStageAfterOwnerChange` (40314ab235e),
+/// on one node: a MODIFY COLUMN job written before staged reorg reaches
+/// WRITE_REORGANIZATION with no `reorg_meta.stage`. The worker picks the stage
+/// from the job's reorg checkpoint (an index checkpoint of the single
+/// changing index resumes recreating it, anything else updates the column)
+/// and forces transactional backfill, so the data and index come out whole.
+#[test]
+fn test_modify_column_resume_legacy_reorg_stage() {
+    use tidb_model::reorg::ReorgStage;
+    for (name, stage, before_backfill) in [
+        ("column", ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN, false),
+        ("index", ReorgStage::MODIFY_COLUMN_RECREATE_INDEX, false),
+        ("beforeBackfillWithFastReorg", ReorgStage::MODIFY_COLUMN_UPDATE_COLUMN, true),
+    ] {
+        let domain = crate::domain::mock_store::MockStoreDomain::create().expect("boot the mock store");
+        let mut tk = TestKit::from_session(domain.new_session().expect("a session"));
+        tk.must_exec("use test");
+        tk.must_exec("create table t (id int primary key, b varchar(16), key idx(b))");
+        let mut expected_rows = Vec::new();
+        for i in 0..10 {
+            let id = i * 10000;
+            tk.must_exec(&format!("insert into t values ({id}, '{id}')"));
+            expected_rows.push(format!("{id} {id}"));
+        }
+        tk.must_query("split table t between (0) and (100000) regions 10").check(["10 1"]);
+
+        let stripped = Arc::new(AtomicBool::new(false));
+        let hook_stripped = Arc::clone(&stripped);
+        let hook_domain = Arc::clone(&domain);
+        let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().expect("the step's job");
+            let Some(meta) = job.reorg_meta.clone() else { return };
+            if job.type_ != tidb_model::ActionType::ACTION_MODIFY_COLUMN
+                || job.schema_state != tidb_model::SchemaState::WRITE_REORGANIZATION
+                || meta.read().stage != stage
+                || (job.snapshot_version == 0) != before_backfill
+                || hook_stripped.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            // Rewrite the job as a legacy one: no stage, and before its first
+            // reorg step a fast reorg inherited from a multi-schema parent.
+            let mut patch = "json_remove(cast(convert(job_meta using utf8mb4) as json), '$.reorg_meta.stage')".to_owned();
+            {
+                let mut meta = meta.write();
+                meta.stage = ReorgStage::NONE;
+                if before_backfill {
+                    meta.is_fast_reorg = true;
+                    meta.reorg_type = tidb_model::ReorgType::NONE;
+                    patch = format!("json_set(json_remove({patch}, '$.reorg_meta.reorg_tp'), '$.reorg_meta.is_fast_reorg', true)");
+                }
+            }
+            let mut admin = TestKit::from_session(hook_domain.new_session().expect("a second session"));
+            admin.must_exec(&format!("update mysql.tidb_ddl_job set job_meta = {patch} where job_id = {}", job.id));
+        });
+        tk.must_exec("alter table t modify column b int");
+        assert!(stripped.load(Ordering::SeqCst), "{name}: the job never reached the checkpoint");
+        tk.must_query("select id, b from t order by id").check(expected_rows.clone());
+        tk.must_query("select id, b from t force index(idx) order by id").check(expected_rows.clone());
+        tk.must_exec("admin check table t");
+    }
 }

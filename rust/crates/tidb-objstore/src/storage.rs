@@ -44,6 +44,13 @@ pub fn new(ctx: &Context, backend: &StorageBackend, opts: Option<&Options>) -> R
         Some(Backend::S3(s3)) if s3.provider == tidb_objstore_s3like::OSS_PROVIDER => {
             Ok(Arc::new(crate::ossstore::new_oss_storage(ctx, s3, opts)?))
         }
+        // Go `tosstore.NewTOSStorage` (51945ff0b92), the native Volcengine
+        // TOS client, is not ported (registered): the S3 client would speak
+        // to TOS's native endpoint, so the backend is refused.
+        Some(Backend::S3(s3)) if s3.provider == tidb_objstore_s3like::TOS_PROVIDER => Err(berrors::annotate(
+            berrors::ERR_STORAGE_INVALID_CONFIG,
+            "storage tos (native Volcengine TOS) is not supported yet",
+        )),
         Some(Backend::S3(s3)) => Ok(Arc::new(crate::cloud::new_s3_storage(ctx, s3, opts)?)),
         Some(Backend::Noop(_)) => Ok(Arc::new(crate::noop::NoopStorage)),
         Some(Backend::Gcs(gcs)) => Ok(Arc::new(crate::cloud::new_gcs_storage(ctx, gcs, opts)?)),

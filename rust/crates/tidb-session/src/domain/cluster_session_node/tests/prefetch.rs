@@ -208,3 +208,72 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
         assert!(text(&mut session, &format!("select * from {table}")).is_empty(), "{table}");
     }
 }
+
+/// Go `handleQuery` over one COM_QUERY, answering the last statement's
+/// rows as text.
+fn query_text(session: &mut crate::Session, query: &str) -> Vec<Vec<String>> {
+    let statements = session.split_statements(query, true).unwrap();
+    session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
+    let mut answers = Vec::new();
+    for (index, statement) in statements.iter().enumerate() {
+        session.set_point_plan_value(Some(index));
+        answers.push(text(session, statement).join(","));
+    }
+    session.set_point_plan_value(None);
+    vec![answers]
+}
+
+/// Go `TestNonPreparedPlanCacheMultiStatements` (Go 9abd970a126): the
+/// statements of one multi-statement query use the non-prepared plan cache
+/// like standalone ones, and the flag does not leak to the next query.
+#[test]
+fn non_prepared_plan_cache_multi_statements() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "CREATE TABLE test (id INT, value INT)");
+    rows(&mut session, "INSERT INTO test VALUES (1, 5)");
+    rows(&mut session, "SET tidb_enable_non_prepared_plan_cache = ON");
+
+    // Non-prepared plan cache works for standalone statements.
+    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 6"), [["5"]]);
+    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 7"), [["5"]]);
+    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+
+    // The same cacheable statement shape can use the non-prepared plan cache
+    // when it is sent as part of one multi-statement request.
+    assert_eq!(
+        query_text(&mut session, "SELECT value FROM test WHERE value < 8; SELECT value FROM test WHERE value < 9"),
+        [["5", "5"]]
+    );
+    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+
+    // The multi-statement flag must not leak to the next request.
+    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 10"), [["5"]]);
+    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+}
+
+/// Go `TestNonPreparedPlanCacheMultiStatementsPointGet` (Go 9abd970a126): a
+/// multi-statement query inside a transaction prebuilds a PointGet plan for
+/// each statement; plans holding literal values stay out of the
+/// parameterized cache.
+#[test]
+fn non_prepared_plan_cache_multi_statements_point_get() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "CREATE TABLE test (id INT PRIMARY KEY, value INT)");
+    rows(&mut session, "INSERT INTO test VALUES (1, 10), (2, 20)");
+    rows(&mut session, "SET tidb_enable_non_prepared_plan_cache = ON");
+    rows(&mut session, "BEGIN OPTIMISTIC");
+
+    // Activate the transaction so the following multi-statement request
+    // prebuilds a PointGet plan for each statement.
+    assert_eq!(query_text(&mut session, "SELECT COUNT(*) FROM test"), [["2"]]);
+    assert_eq!(
+        query_text(&mut session, "SELECT value FROM test WHERE id = 1; SELECT value FROM test WHERE id = 2"),
+        [["10", "20"]]
+    );
+    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["0"]]);
+    rows(&mut session, "ROLLBACK");
+}

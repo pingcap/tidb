@@ -36,10 +36,55 @@ pub fn info_syncer_pd_http_client(
         .with_resp_handler(handler)
 }
 
-/// Go infosync `pdResponseHandler`: a 200 answer decodes into the result; a
-/// 404 or 412 answer is no error and leaves the result's zero value; any
-/// other status is `ErrHTTPServiceError` carrying the body, without the
-/// status.
+/// Go infosync `pdHTTPStatusError` (`error.go`, 727915525b9): the handler's
+/// error with the HTTP status of PD's answer. Its text is the wrapped
+/// error's, `ErrHTTPServiceError` carrying PD's body.
+#[derive(Debug)]
+pub struct PdHttpStatusError {
+    /// Go `HTTPStatusCode()`.
+    pub status_code: u16,
+    /// The wrapped error's text (Go `Unwrap` / `Cause`).
+    pub message: String,
+}
+
+impl std::fmt::Display for PdHttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PdHttpStatusError {}
+
+/// The status-carrying error the info syncer's handler returned through
+/// the PD client, if `error` is one.
+#[must_use]
+pub fn pd_http_status_error(error: &tikv_client::Error) -> Option<&PdHttpStatusError> {
+    match error {
+        tikv_client::Error::External(source) => source.downcast_ref::<PdHttpStatusError>(),
+        _ => None,
+    }
+}
+
+/// Go `isAffinityGroupAPIPath`.
+fn is_affinity_group_api_path(request_path: &str) -> bool {
+    const AFFINITY_GROUPS: &str = tikv_client::pd_http::AFFINITY_GROUPS;
+    request_path == AFFINITY_GROUPS
+        || request_path.ends_with(AFFINITY_GROUPS)
+        || request_path.contains(&format!("{AFFINITY_GROUPS}/"))
+}
+
+/// Go `resp.Request.URL.Path` of a request URL.
+fn url_path(url: &str) -> &str {
+    let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = without_scheme.find('/').map_or("", |start| &without_scheme[start..]);
+    path.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// Go infosync `pdResponseHandler`: a 200 answer decodes into the result;
+/// outside the affinity group API a 404 or 412 answer is no error and leaves
+/// the result's zero value (placement and the other PD callers rely on
+/// that); any other answer is `ErrHTTPServiceError` carrying the body, with
+/// the status ([`PdHttpStatusError`]).
 fn pd_response_handler(
     resp: tikv_client::pd_http::HttpResponse,
     res: Option<&mut dyn tikv_client::pd_http::ResponseTarget>,
@@ -64,14 +109,15 @@ fn pd_response_handler(
             ),
         ],
     );
-    if resp.status_code != 404 && resp.status_code != 412 {
-        return Err(tikv_client::Error::StringError(format!(
-            "{}{}",
-            http_service_error_prefix(),
-            String::from_utf8_lossy(&resp.body)
-        )));
+    if !is_affinity_group_api_path(url_path(&resp.request.url))
+        && (resp.status_code == 404 || resp.status_code == 412)
+    {
+        return Ok(());
     }
-    Ok(())
+    Err(tikv_client::Error::External(Box::new(PdHttpStatusError {
+        status_code: resp.status_code,
+        message: format!("{}{}", http_service_error_prefix(), String::from_utf8_lossy(&resp.body)),
+    })))
 }
 
 // Go `ErrHTTPServiceError.FastGen("%s", body)`'s text before the body.
@@ -174,5 +220,52 @@ mod tests {
         assert_eq!(error.to_sql_error().code, 8243);
         assert_eq!(error.message(), "rule not found");
         assert!(http_service_error("connection refused").is_none());
+    }
+
+    fn response(status_code: u16, path: &str, body: &str) -> tikv_client::pd_http::HttpResponse {
+        tikv_client::pd_http::HttpResponse {
+            status_code,
+            status: status_code.to_string(),
+            headers: Default::default(),
+            body: body.as_bytes().to_vec(),
+            request: tikv_client::pd_http::HttpRequest {
+                method: "POST".parse().unwrap(),
+                url: format!("http://pd{path}"),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+        }
+    }
+
+    /// Go `TestAffinityCreatePDHTTPStatus`'s gateway paths: a 404 or 412 of
+    /// the affinity group API is an error with the status.
+    #[test]
+    fn affinity_paths_keep_not_found_status() {
+        let affinity = tikv_client::pd_http::AFFINITY_GROUPS;
+        for path in [format!("/gateway{affinity}"), format!("/gateway{affinity}/policies"), format!("{affinity}?ids=g1")] {
+            for status in [404, 412] {
+                let error = pd_response_handler(response(status, &path, "group already exists"), None).unwrap_err();
+                assert_eq!(error.to_string(), "[domain:8243]group already exists", "{path} {status}");
+                let status_error = pd_http_status_error(&error).expect("the status-carrying error");
+                assert_eq!(status_error.status_code, status, "{path}");
+                assert!(http_service_error(&error.to_string()).is_some());
+            }
+        }
+    }
+
+    /// Go `TestPDResponseHandlerPlacementCompatibility`: outside the affinity
+    /// API a 404 or 412 is no error; a 400 is `ErrHTTPServiceError`.
+    #[test]
+    fn placement_keeps_legacy_not_found_handling() {
+        for status in [404, 412, 400] {
+            let result = pd_response_handler(response(status, "/pd/api/v1/config/placement-rule", "placement rule error"), None);
+            if status == 400 {
+                let error = result.unwrap_err();
+                assert_eq!(error.to_string(), "[domain:8243]placement rule error");
+                assert_eq!(http_service_error(&error.to_string()).unwrap().to_sql_error().code, 8243);
+            } else {
+                result.unwrap();
+            }
+        }
     }
 }

@@ -105,9 +105,13 @@ pub struct Log {
     /// Deprecated record-plan-in-slow-log.
     #[serde(rename = "record-plan-in-slow-log")]
     pub record_plan_in_slow_log: u32,
-    /// Panic if a log write hangs this many seconds.
+    /// Timeout is the maximum seconds allowed for a log write/sync operation.
     #[serde(rename = "timeout")]
     pub timeout: i64,
+    /// TimeoutAction controls the action when log write/sync timeout occurs.
+    /// Valid values: panic, discard (Go 9763d73e48b).
+    #[serde(rename = "timeout-action")]
+    pub timeout_action: String,
 }
 
 /// Runtime log configuration produced by Go `Log.ToLogConfig`.
@@ -129,6 +133,8 @@ pub struct RuntimeLogConfig {
     pub disable_error_verbose: bool,
     /// Fatal log-write timeout in seconds.
     pub timeout: i64,
+    /// The log write/sync timeout action (`panic` or `discard`).
+    pub timeout_action: String,
 }
 
 impl Default for Log {
@@ -153,9 +159,15 @@ impl Default for Log {
             slow_threshold: DEFAULT_SLOW_THRESHOLD,
             record_plan_in_slow_log: DEFAULT_RECORD_PLAN_IN_SLOW_LOG,
             timeout: 0,
+            timeout_action: crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned(),
         }
     }
 }
+
+/// pingcap/log `LogTimeoutActionPanic`.
+pub const LOG_TIMEOUT_ACTION_PANIC: &str = "panic";
+/// pingcap/log `LogTimeoutActionDiscard`.
+pub const LOG_TIMEOUT_ACTION_DISCARD: &str = "discard";
 
 impl Log {
     /// Go `getDisableTimestamp`.
@@ -191,6 +203,7 @@ impl Log {
             disable_timestamp: self.get_disable_timestamp(),
             disable_error_verbose: self.get_disable_error_stack(),
             timeout: self.timeout,
+            timeout_action: self.timeout_action.clone(),
         }
     }
 }

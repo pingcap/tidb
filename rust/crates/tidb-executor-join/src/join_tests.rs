@@ -1155,3 +1155,121 @@ fn an_outer_task_charges_its_outer_match() {
     assert_eq!(outer.settle_bytes(), chunk_bytes + 3);
     assert!(!outer.outer_matched(1));
 }
+
+/// Go `innerResultExecutor`: an inner reader whose `Next` the test drives
+/// and whose closes it counts.
+struct InnerResultExecutor {
+    meta: ExecutorMeta,
+    next: Box<dyn FnMut(&mut Chunk) -> Result<(), ExecError> + Send>,
+    close_count: usize,
+}
+
+impl Executor for InnerResultExecutor {
+    fn open(&mut self) -> Result<(), ExecError> {
+        Ok(())
+    }
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        req.reset();
+        (self.next)(req)
+    }
+    fn close(&mut self) -> Result<(), ExecError> {
+        self.close_count += 1;
+        Ok(())
+    }
+    fn schema(&self) -> &Schema {
+        self.meta.schema()
+    }
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.meta.ret_field_types()
+    }
+    fn init_cap(&self) -> usize {
+        self.meta.init_cap()
+    }
+    fn max_chunk_size(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+    fn new_chunk(&self) -> Chunk {
+        self.meta.new_chunk()
+    }
+}
+
+/// Go `TestIndexJoinInnerResultCleanup` (a2fb1922c5d): the inner executor
+/// is closed once whether the fetch panics on OOM, fails or reaches EOF; a
+/// bounded window keeps it open for the next batch until EOF. (Go's
+/// `canceled` case has no counterpart: this fetch has no context.)
+#[test]
+fn index_join_inner_result_cleanup() {
+    for mode in ["oom", "error", "eof", "batch"] {
+        let tracker = Tracker::new(-1, -1);
+        let shared = IndexTaskShared {
+            build_lookup_map: false,
+            lookup_charges: true,
+            vectorized: true,
+            probe_plan: IndexProbePlan::new(&[], Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            outer_is_left: true,
+            keys: Vec::new(),
+            ctx: NoColumns,
+            outer_types: Vec::new(),
+            inner_types: vec![FieldType::new(FieldTypeCode::LongLong)],
+            inner_not_null: Vec::new(),
+            init_cap: 32,
+            max_chunk_size: 32,
+            tracker: Arc::clone(&tracker),
+            memory: StatementMemory::default(),
+            stats: None,
+            inner_opened: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut next_calls = 0;
+        let panic_tracker = Arc::clone(&tracker);
+        let mut inner = InnerResultExecutor {
+            meta: ExecutorMeta::new(schema_with_types(&[FieldType::new(FieldTypeCode::LongLong)]), 0, 32, 32),
+            next: Box::new(move |chk| {
+                next_calls += 1;
+                if mode == "error" {
+                    return Err(ExecError::internal("inner next failed"));
+                }
+                if next_calls == 1 {
+                    chk.append_int64(0, 1);
+                    if mode == "oom" {
+                        panic_tracker.set_bytes_limit(1);
+                        panic_tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(
+                            Arc::new(tidb_sqlkiller::SqlKiller::default()),
+                        ))));
+                    }
+                }
+                Ok(())
+            }),
+            close_count: 0,
+        };
+        let max_rows = (mode == "batch").then_some(1);
+        match mode {
+            "oom" => {
+                // The real List.add -> Tracker.consume -> PanicOnExceed path.
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = fetch_index_inner(&shared, &mut inner, max_rows, None);
+                }));
+                assert!(panicked.is_err(), "{mode}");
+            }
+            "error" => {
+                let err = fetch_index_inner(&shared, &mut inner, max_rows, None).err().unwrap();
+                assert!(format!("{err:?}").contains("inner next failed"), "{mode}: {err:?}");
+            }
+            "batch" => {
+                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
+                assert!(!done, "{mode}");
+                assert_eq!(inner.close_count, 0, "{mode}");
+                assert_eq!(window.rows.len(), 1, "{mode}");
+                // A bounded fetch retains the reader for the next batch until EOF.
+                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, Some(window)).unwrap();
+                assert!(done, "{mode}");
+                assert_eq!(window.rows.len(), 0, "{mode}");
+            }
+            _ => {
+                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
+                assert!(done, "{mode}");
+                assert_eq!(window.rows.len(), 1, "{mode}");
+            }
+        }
+        assert_eq!(inner.close_count, 1, "{mode}");
+    }
+}

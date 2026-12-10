@@ -92,23 +92,32 @@ impl PendingQuery {
         result.and(finished)
     }
 
+    /// Materializes the statement's rows through [`StatementRecordSet::next`],
+    /// whose EOF publishes the found rows (Go `recordSet.Next`), then
+    /// finishes it. The caller publishes the statement's completion.
     fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
-        S::observe_execute_duration(
-            self.execute_opened_at.elapsed().as_secs_f64(),
-            false,
+        session.set_last_result_names(
+            self.record_set.output_names().to_vec(),
+            self.record_set.current_db(),
         );
-        let Self {
-            record_set,
-            context,
-            transaction_end,
-            execute_opened_at: _,
-        } = self;
-        session.set_last_result_names(record_set.output_names().to_vec(), record_set.current_db());
-        let result = record_set.collect();
-        context.drain_fold_warnings();
-        session.drain_eval_warnings(&context);
-        let finished = transaction_end.finish(session);
-        let (columns, rows) = result?;
+        let columns = self.record_set.columns().to_vec();
+        let types: Vec<_> = columns.iter().map(|(_, ty)| ty.clone()).collect();
+        let mut record_set = StatementRecordSet::new(self);
+        let mut req = record_set.new_chunk();
+        let mut rows = Vec::new();
+        let drained = loop {
+            if let Err(error) = record_set.next(session, &mut req) {
+                break Err(error);
+            }
+            if req.num_rows() == 0 {
+                break Ok(());
+            }
+            for index in 0..req.num_rows() {
+                rows.push(req.get_row(index).get_datum_row(&types));
+            }
+        };
+        let finished = record_set.finish(session);
+        drained?;
         finished?;
         Ok(StmtOutput::Rows { columns, rows })
     }
@@ -214,9 +223,21 @@ impl StatementRecordSet {
         match &result {
             // Go chunkRowRecordSet does not update LastFoundRows while replaying retained rows.
             Ok(()) if retained => {}
+            // Go `recordSet.Next`: an empty chunk after a successful read is
+            // EOF, which publishes the root executor's total, else the rows
+            // returned.
             Ok(()) if req.num_rows() == 0 => {
                 self.exhausted = true;
-                session.session_vars_mut().last_found_rows = self.found_rows;
+                self.query.context.record_statement_ru_root_eof();
+                if let Some(total) = self
+                    .query
+                    .record_set
+                    .found_rows()
+                    .or_else(|| self.query.context.found_rows())
+                {
+                    self.found_rows = total;
+                }
+                session.set_found_rows(self.found_rows);
             }
             Ok(()) => self.found_rows += req.num_rows() as u64,
             Err(error) => {
@@ -235,6 +256,9 @@ impl StatementRecordSet {
             loop {
                 self.query.record_set.next(&mut req)?;
                 if req.num_rows() == 0 {
+                    // Go `runPessimisticSelectForUpdate`: the returned record
+                    // set only drains buffered rows; execution ends here.
+                    self.query.context.record_statement_ru_root_eof();
                     break;
                 }
                 let next = req.renew(req.required_rows());
@@ -337,10 +361,6 @@ impl<S: RecordSetSession> SessionRecordSet<'_, S> {
     pub fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.session.add_write_sql_resp_duration(duration);
     }
-    /// See `RecordSetSession::add_result_chunk_cells`.
-    pub fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.session.add_result_chunk_cells(cells);
-    }
     /// Publishes completion once.
     pub fn close(&mut self) -> Result<(), DriverError> {
         self.state.close(self.session)
@@ -367,10 +387,11 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn set_last_result_names(&mut self, names: Vec<tidb_datatype::FieldNameMetadata>, current_db: &str);
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
+    /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and
+    /// `LastFoundRows = rows` unless `StmtCtx.PreserveFoundRows`.
+    fn set_found_rows(&mut self, rows: u64);
     /// Go `StmtCtx`'s write-response phase duration.
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration);
-    /// The cells the result writer sent, for the statement's observation.
-    fn add_result_chunk_cells(&mut self, cells: i64);
     /// Go `ExecStmt.finishExecutor`'s run observation.
     fn observe_execute_duration(seconds: f64, internal: bool);
 }

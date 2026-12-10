@@ -78,6 +78,10 @@ impl AdminStmt {
             | Self::ShowDdlJobQueries(_)
             | Self::ShowNextRowId(_)
             | Self::Show(_) => true,
+            Self::RecommendIndex(recommend) => matches!(
+                recommend.as_ref(),
+                crate::RecommendIndexStmt::Run { .. } | crate::RecommendIndexStmt::ReturnResult { .. }
+            ),
             _ => false,
         }
     }
@@ -131,7 +135,7 @@ pub fn redact_url(value: &str) -> String {
         scheme = "s3".to_owned();
     });
     let query_keys: &[(&str, bool)] = match identifier_to_lower(&scheme).as_str() {
-        "s3" | "ks3" | "oss" => &[
+        "s3" | "ks3" | "oss" | "tos" => &[
             // Endpoints can embed userinfo or signed query credentials.
             ("endpoint", true),
             ("region", false),

@@ -79,6 +79,48 @@ use crate::status_endpoint_claim::{
 
 use tidb_ddl_util::DDL_OWNER_KEY;
 
+/// Go `infosync.globalInfoSyncer`'s server-info half: the syncer of the
+/// process's node domain, installed as Go's `GlobalInfoSyncerInit` does.
+static GLOBAL_SYNCER: std::sync::RwLock<Option<Arc<Syncer>>> = std::sync::RwLock::new(None);
+
+/// Installs (or, with `None`, clears) the process's global server-info
+/// syncer (Go `GlobalInfoSyncerInit` / `setGlobalInfoSyncer`).
+pub fn set_global_syncer(syncer: Option<Arc<Syncer>>) {
+    *GLOBAL_SYNCER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = syncer;
+}
+
+/// Every server's info through the process's global syncer, the seam Go's
+/// `infosync.GetAllServerInfo` reads through `getGlobalInfoSyncer()`.
+///
+/// # Errors
+///
+/// Go `getGlobalInfoSyncer`'s "infoSyncer is not initialized" before a
+/// node installs one, or the syncer's own read error.
+pub fn get_all_server_info_global() -> Result<HashMap<String, ServerInfo>, String> {
+    let syncer = GLOBAL_SYNCER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or_else(|| "infoSyncer is not initialized".to_owned())?;
+    syncer.get_all_server_info()
+}
+
+/// This node's server info through the process's global syncer, the seam Go's
+/// `infosync.GetServerInfo` reads.
+///
+/// # Errors
+///
+/// Go `getGlobalInfoSyncer`'s "infoSyncer is not initialized" before a node
+/// installs one.
+pub fn get_server_info_global() -> Result<ServerInfo, String> {
+    let syncer = GLOBAL_SYNCER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .ok_or_else(|| "infoSyncer is not initialized".to_owned())?;
+    Ok(syncer.get_local_server_info())
+}
+
 /// Go `owner.DeleteOwnerKeyByID`: deletes the campaign key under
 /// `owner_path` whose owner ID is `id`.
 fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {
@@ -722,6 +764,9 @@ pub fn server_info_from_config(
                 git_hash: git_hash.to_owned(),
             },
             server_id_getter,
+            schema_read_only: true,
+            gc_affinity_groups: true,
+            storage_class_interval: true,
             ..crate::serverinfo::StaticInfo::default()
         },
         dynamic_info: crate::serverinfo::DynamicInfo {
@@ -1534,6 +1579,10 @@ mod tests {
         let info = server_info_from_config("1", &config, "", None, 0);
         assert_eq!(info.static_info.start_timestamp, 1_282_967_700);
         assert_eq!(info.dynamic_info.labels, HashMap::from([("foo".to_owned(), "bar".to_owned())]));
+        assert!(info.static_info.schema_read_only);
+        // Go master 6cc48a0c639: the GC worker deletes retired affinity groups.
+        assert!(info.static_info.gc_affinity_groups);
+        assert!(info.static_info.storage_class_interval);
     }
 
     /// Go `TestAssumedServerInfoSyncer`.

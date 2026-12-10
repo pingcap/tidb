@@ -23,7 +23,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(super) fn parse_optional_index_name(&mut self) -> PResult<Option<String>> {
         // Go consumes every `isIdentLike` token as the optional name first.
         // Thus `INDEX TYPE (a)` names the index `type`; a method needs the
@@ -38,19 +38,19 @@ impl Parser {
     pub(crate) fn parse_create_index(&mut self) -> PResult<CreateIndexStmt> {
         self.expect_kw("CREATE")?;
         let kind = if self.is_kw("UNIQUE") {
-            self.bump();
+            self.advance();
             IndexKind::Unique
         } else if self.is_kw("FULLTEXT") {
-            self.bump();
+            self.advance();
             IndexKind::Fulltext
         } else if self.is_kw("SPATIAL") {
-            self.bump();
+            self.advance();
             IndexKind::Spatial
         } else if self.is_kw("VECTOR") {
-            self.bump();
+            self.advance();
             IndexKind::Vector
         } else if self.is_kw("COLUMNAR") {
-            self.bump();
+            self.advance();
             IndexKind::Columnar
         } else {
             IndexKind::Ordinary
@@ -90,7 +90,7 @@ impl Parser {
     /// Parses `USING`/`TYPE` index methods in either CREATE INDEX position.
     fn parse_optional_index_type(&mut self) -> PResult<Option<IndexType>> {
         if self.is_kw("USING") || self.is_kw("TYPE") {
-            self.bump();
+            self.advance();
             Ok(Some(self.parse_index_type()?))
         } else {
             Ok(None)
@@ -114,7 +114,7 @@ impl Parser {
         } else {
             return Err(self.err_here("expected index type"));
         };
-        self.bump();
+        self.advance();
         Ok(index_type)
     }
 
@@ -125,18 +125,18 @@ impl Parser {
         let mut options = IndexOptions::default();
         loop {
             if self.is_kw("USING") || self.is_kw("TYPE") {
-                self.bump();
+                self.advance();
                 options.index_type = Some(self.parse_index_type()?);
             } else if self.is_kw("KEY_BLOCK_SIZE") {
-                self.bump();
+                self.advance();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 let token = self.peek().clone();
                 if token.kind != TokenKind::IntLit {
                     return Err(self.err_here("expected KEY_BLOCK_SIZE integer"));
                 }
-                self.bump();
+                self.advance();
                 options.key_block_size = Some(
                     token
                         .text
@@ -144,37 +144,37 @@ impl Parser {
                         .map_err(|_| self.err_here("KEY_BLOCK_SIZE out of range"))?,
                 );
             } else if self.is_kw("ADD_COLUMNAR_REPLICA_ON_DEMAND") {
-                self.bump();
+                self.advance();
                 options.add_columnar_replica_on_demand = 1;
             } else if self.is_kw("COMMENT") {
-                self.bump();
+                self.advance();
                 options.comment = Some(self.parse_string_literal("expected index comment")?);
             } else if self.is_kw("WITH") {
-                self.bump();
+                self.advance();
                 self.expect_kw("PARSER")?;
                 options.parser_name = Some(self.parse_non_string_ident_like_name()?);
                 self.warn_near_next(
                     "The WITH PARASER clause is parsed but ignored by all storage engines.",
                 );
             } else if self.is_kw("VISIBLE") {
-                self.bump();
+                self.advance();
                 options.visibility = Some(IndexVisibility::Visible);
             } else if self.is_kw("INVISIBLE") {
-                self.bump();
+                self.advance();
                 options.visibility = Some(IndexVisibility::Invisible);
             } else if self.is_kw("CLUSTERED") {
-                self.bump();
+                self.advance();
                 options.primary_key_storage = Some(PrimaryKeyStorage::Clustered);
             } else if self.is_kw("NONCLUSTERED") {
-                self.bump();
+                self.advance();
                 options.primary_key_storage = Some(PrimaryKeyStorage::NonClustered);
             } else if self.is_kw("PRE_SPLIT_REGIONS") {
-                self.bump();
+                self.advance();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 options.pre_split_regions = Some(if self.is_op("(") {
-                    self.bump();
+                    self.advance();
                     let split = self.parse_split_option()?;
                     self.expect_op(")")?;
                     IndexPreSplitRegions::Boundaries(split)
@@ -183,7 +183,7 @@ impl Parser {
                     if token.kind != TokenKind::IntLit {
                         return Err(self.err_here("expected PRE_SPLIT_REGIONS integer"));
                     }
-                    self.bump();
+                    self.advance();
                     IndexPreSplitRegions::Count(
                         token
                             .text
@@ -192,18 +192,18 @@ impl Parser {
                     )
                 });
             } else if self.is_kw("WHERE") {
-                self.bump();
+                self.advance();
                 options.condition = Some(self.parse_expr(prec::NONE)?);
             } else if self.is_kw("GLOBAL") {
-                self.bump();
+                self.advance();
                 options.global = true;
             } else if self.is_kw("LOCAL") {
-                self.bump();
+                self.advance();
                 options.global = false;
             } else if self.is_kw("SECONDARY_ENGINE_ATTRIBUTE") {
-                self.bump();
+                self.advance();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 options.secondary_engine_attribute =
                     Some(self.parse_string_literal("expected SECONDARY_ENGINE_ATTRIBUTE string")?);
@@ -219,41 +219,41 @@ impl Parser {
         let mut online = IndexOnlineDdl::default();
         for _ in 0..2 {
             if self.is_kw("LOCK") {
-                self.bump();
+                self.advance();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 if self.is_kw("DEFAULT") {
-                    self.bump();
+                    self.advance();
                     online.lock = None;
                 } else if self.is_kw("NONE") {
-                    self.bump();
+                    self.advance();
                     online.lock = Some(IndexLock::None);
                 } else if self.is_kw("SHARED") {
-                    self.bump();
+                    self.advance();
                     online.lock = Some(IndexLock::Shared);
                 } else if self.is_kw("EXCLUSIVE") {
-                    self.bump();
+                    self.advance();
                     online.lock = Some(IndexLock::Exclusive);
                 } else {
                     return Err(self.err_here("expected LOCK mode"));
                 }
             } else if self.is_kw("ALGORITHM") {
-                self.bump();
+                self.advance();
                 if self.is_op("=") {
-                    self.bump();
+                    self.advance();
                 }
                 if self.is_kw("DEFAULT") {
-                    self.bump();
+                    self.advance();
                     online.algorithm = None;
                 } else if self.is_kw("COPY") {
-                    self.bump();
+                    self.advance();
                     online.algorithm = Some(IndexAlgorithm::Copy);
                 } else if self.is_kw("INPLACE") {
-                    self.bump();
+                    self.advance();
                     online.algorithm = Some(IndexAlgorithm::Inplace);
                 } else if self.is_kw("INSTANT") {
-                    self.bump();
+                    self.advance();
                     online.algorithm = Some(IndexAlgorithm::Instant);
                 } else {
                     return Err(self.err_here("expected ALGORITHM mode"));
@@ -328,15 +328,15 @@ impl Parser {
             None
         };
         let match_type = if self.is_kw("MATCH") {
-            self.bump();
+            self.advance();
             let match_type = if self.is_kw("FULL") {
-                self.bump();
+                self.advance();
                 MatchType::Full
             } else if self.is_kw("PARTIAL") {
-                self.bump();
+                self.advance();
                 MatchType::Partial
             } else if self.is_kw("SIMPLE") {
-                self.bump();
+                self.advance();
                 MatchType::Simple
             } else {
                 // Go's `parseReferenceDef` consumes MATCH and only assigns a
@@ -357,13 +357,13 @@ impl Parser {
         let mut has_on_delete = false;
         let mut has_on_update = false;
         while self.is_kw("ON") && (self.is_kw_at(1, "DELETE") || self.is_kw_at(1, "UPDATE")) {
-            self.bump();
+            self.advance();
             if self.is_kw("DELETE") {
                 if has_on_delete {
                     return Err(self.err_here("duplicate ON DELETE"));
                 }
                 has_on_delete = true;
-                self.bump();
+                self.advance();
                 let action = self.parse_referential_action()?;
                 on_delete = (action != ReferOptionType::NoOption).then_some(action);
             } else if self.is_kw("UPDATE") {
@@ -371,7 +371,7 @@ impl Parser {
                     return Err(self.err_here("duplicate ON UPDATE"));
                 }
                 has_on_update = true;
-                self.bump();
+                self.advance();
                 let action = self.parse_referential_action()?;
                 on_update = (action != ReferOptionType::NoOption).then_some(action);
             }
@@ -395,14 +395,14 @@ impl Parser {
         let mut parts = Vec::new();
         loop {
             let mut part = if self.is_op("(") {
-                self.bump();
+                self.advance();
                 let expr = self.parse_expr(prec::NONE)?;
                 self.expect_op(")")?;
                 IndexPart::Expr { expr, desc: false }
             } else {
                 let name = self.parse_ident_like_name()?;
                 let prefix_len = if self.is_op("(") {
-                    self.bump();
+                    self.advance();
                     let token = self.bump();
                     let prefix_len = token
                         .text
@@ -420,19 +420,19 @@ impl Parser {
                 }
             };
             if self.is_kw("DESC") {
-                self.bump();
+                self.advance();
                 match &mut part {
                     IndexPart::Column { desc, .. } | IndexPart::Expr { desc, .. } => *desc = true,
                 }
             } else if self.is_kw("ASC") {
                 // Go parses ASC but restores the default direction silently.
-                self.bump();
+                self.advance();
             }
             parts.push(part);
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         self.expect_op(")")?;
         Ok(parts)
@@ -442,18 +442,18 @@ impl Parser {
     /// right after the `DELETE`/`UPDATE` keyword.
     pub(super) fn parse_referential_action(&mut self) -> PResult<ReferOptionType> {
         if self.is_kw("CASCADE") {
-            self.bump();
+            self.advance();
             Ok(ReferOptionType::Cascade)
         } else if self.is_kw("RESTRICT") {
-            self.bump();
+            self.advance();
             Ok(ReferOptionType::Restrict)
         } else if self.is_kw("SET") {
-            self.bump();
+            self.advance();
             if self.is_kw("NULL") {
-                self.bump();
+                self.advance();
                 Ok(ReferOptionType::SetNull)
             } else if self.is_kw("DEFAULT") {
-                self.bump();
+                self.advance();
                 self.warn_near_next(
                     "The SET DEFAULT clause is parsed but ignored by all storage engines.",
                 );
@@ -462,11 +462,11 @@ impl Parser {
                 Ok(ReferOptionType::NoOption)
             }
         } else if self.is_kw("NO") {
-            self.bump();
+            self.advance();
             // Go's `parseReferAction` treats ACTION as optional after NO;
             // both spellings restore canonically as NO ACTION.
             if self.is_kw("ACTION") {
-                self.bump();
+                self.advance();
             }
             Ok(ReferOptionType::NoAction)
         } else {

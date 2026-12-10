@@ -202,10 +202,14 @@ fn index_join_covering_rows_match_master_with_prefix_filters_and_outer_nulls() {
         "INSERT INTO i VALUES(1,NULL,10),(1,'abz',11),(3,NULL,30),(3,'aba',31),(3,'abb',32)",
     ]);
     let cases = [
-        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o LEFT JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NULL", &["1 10", "3 30", "3 30", "9 NULL", "NULL NULL"][..], false),
-        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NOT NULL", &["1 11", "3 31", "3 31", "3 32", "3 32"][..], false),
-        ("SELECT /*+ INL_JOIN(i) */ o.k,i.a FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NOT NULL", &["1 abz", "3 aba", "3 aba", "3 abb", "3 abb"][..], false),
-        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.b>10", &["1 11", "3 30", "3 30", "3 31", "3 31", "3 32", "3 32"][..], true),
+        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o LEFT JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NULL", &["1 10", "3 30", "3 30", "9 NULL", "NULL NULL"][..], Some(false)),
+        // Go master b7007a1a7ef refreshes IsSingleScan after the last column
+        // pruning: `i.a IS NOT NULL` is covered by the prefix, so the
+        // committed inner side reads the index alone; under the dirty
+        // transaction's UnionScan it still looks the rows up (gorun-master).
+        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NOT NULL", &["1 11", "3 31", "3 31", "3 32", "3 32"][..], None),
+        ("SELECT /*+ INL_JOIN(i) */ o.k,i.a FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NOT NULL", &["1 abz", "3 aba", "3 aba", "3 abb", "3 abb"][..], Some(false)),
+        ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.b>10", &["1 11", "3 30", "3 30", "3 31", "3 31", "3 32", "3 32"][..], Some(true)),
     ];
     for dirty in [false, true] {
         if dirty {
@@ -214,7 +218,7 @@ fn index_join_covering_rows_match_master_with_prefix_filters_and_outer_nulls() {
         for (sql, expected, covering) in cases {
             assert_eq!(sorted(&mut tk, sql), expected, "{sql} dirty={dirty}");
             let text = plan_lines(&mut tk, sql).join(" ");
-            assert_eq!(text.contains("IndexReader"), covering, "{sql}: {text}");
+            assert_eq!(text.contains("IndexReader"), covering.unwrap_or(!dirty), "{sql} dirty={dirty}: {text}");
         }
     }
     rows(&mut tk, "ROLLBACK");

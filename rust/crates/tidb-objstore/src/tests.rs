@@ -209,13 +209,14 @@ fn test_format_backend_url() {
         "local:///tmp/file"
     );
     assert_eq!(url(Backend::Noop(Noop {})), "noop:///");
-    use tidb_objstore_s3like::{KS3_SDK_PROVIDER, OSS_PROVIDER};
+    use tidb_objstore_s3like::{KS3_SDK_PROVIDER, OSS_PROVIDER, TOS_PROVIDER};
     for (provider, scheme, parsed_provider) in [
         ("", "s3", ""),
         ("aws", "s3", ""),
         ("unknown", "s3", ""),
         (OSS_PROVIDER, "oss", OSS_PROVIDER),
         (KS3_SDK_PROVIDER, "ks3", KS3_SDK_PROVIDER),
+        (TOS_PROVIDER, "tos", TOS_PROVIDER),
     ] {
         let s3 = S3 {
             bucket: "bucket".into(),
@@ -1099,5 +1100,30 @@ fn test_malformed_s3_backend_does_not_leak_credentials() {
             assert!(err.contains("ErrStorageInvalidConfig"), "{provider:?} {endpoint:?}: {err}");
             assert_eq!(original, backend, "invalid configuration must not mutate the backend");
         }
+    }
+}
+
+// Go 216168c78f8 (`TestIsS3Like`).
+#[test]
+fn is_s3_like_names_every_s3_like_scheme() {
+    for (raw, want) in [("s3://b/p", true), ("ks3://b/p", true), ("oss://b/p", true), ("tos://b/p", true), ("gcs://b/p", false), ("local:///p", false)] {
+        assert_eq!(crate::is_s3_like(&crate::parse_raw_url(raw).unwrap()), want, "{raw}");
+    }
+}
+
+/// Go 51945ff0b92's `TestParseBackend` force-path-style cases: Volcengine
+/// takes virtual-hosted style unless the URL forces path style, and `tos://`
+/// never takes path style.
+#[test]
+fn tos_and_volcengine_force_path_style_like_go() {
+    for (uri, want) in [
+        ("s3://bucket?provider=volcengine", false),
+        ("s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force-path-style=true", true),
+        ("s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force_path_style=true", true),
+        ("tos://bucket?provider=aws&force-path-style=true&sse-kms-context=%7B%7D", false),
+    ] {
+        let backend = parse_backend(uri, None).unwrap();
+        let Some(Backend::S3(s3)) = backend.backend else { panic!("{uri}: an S3 backend") };
+        assert_eq!(s3.force_path_style, want, "{uri}");
     }
 }

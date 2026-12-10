@@ -80,6 +80,8 @@ set_global! {
     set_tidb_ttl_delete_worker_count => |vd, s| if let Ok(v) = s.parse::<i64>() {
         vd.ttl_delete_worker_count().store(v as i32, SeqCst);
     };
+    // Go master c5c97d97a64.
+    set_tidb_ttl_enable_index_scan => |vd, s| vd.ttl_enable_index_scan().store(on(s), SeqCst);
     set_tidb_ttl_running_tasks => |vd, s| if let Ok(v) = s.parse::<i64>() {
         vd.ttl_running_tasks().store(v as i32, SeqCst);
     };
@@ -185,6 +187,7 @@ get_global! { |vd|
     get_tidb_ttl_scan_worker_count => vd.ttl_scan_worker_count().load(SeqCst).to_string();
     get_tidb_ttl_delete_worker_count => vd.ttl_delete_worker_count().load(SeqCst).to_string();
     get_tidb_ttl_running_tasks => vd.ttl_running_tasks().load(SeqCst).to_string();
+    get_tidb_ttl_enable_index_scan => on_off(vd.ttl_enable_index_scan().load(SeqCst));
     get_tidb_enable_foreign_key => on_off(vd.enable_foreign_key().load(SeqCst));
     get_tidb_enable_row_level_checksum => on_off(vd.enable_row_level_checksum().load(SeqCst));
     get_tidb_enable_check_constraint => on_off(vd.enable_check_constraint().load(SeqCst));
@@ -393,6 +396,12 @@ set_global! {
     set_tidb_analyze_default_num_top_n => |vd, s| if let Ok(v) = s.parse::<u64>() {
         vd.analyze_default_num_top_n().store(v, SeqCst);
     };
+    // Go `TiDBAnalyzeSampledNDVThreshold`:
+    // `AnalyzeSampledNDVThreshold.Store(TidbOptInt64(val, def))`.
+    set_tidb_analyze_sampled_ndv_threshold => |vd, s| vd.analyze_sampled_ndv_threshold().store(
+        crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD),
+        SeqCst,
+    );
     set_tidb_enable_auto_analyze_priority_queue => |vd, s| {
         vd.enable_auto_analyze_priority_queue().store(on(s), SeqCst);
     };
@@ -410,6 +419,7 @@ set_global! {
 get_global! { |vd|
     get_tidb_analyze_default_num_buckets => vd.analyze_default_num_buckets().load(SeqCst).to_string();
     get_tidb_analyze_default_num_top_n => vd.analyze_default_num_top_n().load(SeqCst).to_string();
+    get_tidb_analyze_sampled_ndv_threshold => vd.analyze_sampled_ndv_threshold().load(SeqCst).to_string();
     get_tidb_enable_auto_analyze_priority_queue => on_off(vd.enable_auto_analyze_priority_queue().load(SeqCst));
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
     get_tidb_enable_metadata_lock => on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
@@ -607,6 +617,11 @@ set_global! {
     };
     set_tidb_advancer_check_point_lag_limit => |vd, s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
         vd.advancer_check_point_lag_limit().store(d, SeqCst);
+    };
+    // Go master (74567244061) returns the parse error; the value is already
+    // validated as a duration.
+    set_tidb_storage_class_interval_recalc_period => |vd, s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
+        tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.store(d, SeqCst);
     };
     // Go also resets the session's `TxnScope` to global on ON -> OFF; this
     // port has no local transaction scope.

@@ -295,6 +295,7 @@ pub fn prune_indexes_by_where_and_order(
     let mut multi_value_paths = Vec::new();
     let mut index_merge_paths = Vec::new();
     let mut preferred = Vec::new();
+    let mut partial_indexes = Vec::new();
     let prefer_merge =
         !source.index_merge_hints.is_empty() || prefer_index_merge_by_fix_control;
     let has_specified_indexes = source
@@ -312,6 +313,9 @@ pub fn prune_indexes_by_where_and_order(
                 }
                 if path.forced {
                     return paths.to_vec();
+                }
+                if !metadata.read().condition_expr_string.is_empty() {
+                    partial_indexes.push(path);
                 }
                 let Some(scored) = score_index_path(source, path, &interesting_ids, &discounted)
                 else {
@@ -350,16 +354,34 @@ pub fn prune_indexes_by_where_and_order(
     let mut result = table_paths;
     result.extend(multi_value_paths);
     let non_regular_path_count = result.len();
+    let index_merge_path_count = index_merge_paths.len();
     result.extend(index_merge_paths);
     let maximum = (threshold.max(0) as usize).max(DEFAULT_MAX_INDEXES);
     result.extend(select_indexes(preferred, maximum, only_prune_zero_score));
+
+    // Go (15c040c615d): "Index membership can filter rows even when the key
+    // covers no additional interesting columns. Use spare slots for such
+    // paths after ranking keys, so the predicate cannot displace a more
+    // selective index."
+    let ranked_path_count = result.len();
+    let limit = non_regular_path_count + index_merge_path_count + maximum;
+    for path in partial_indexes {
+        if !only_prune_zero_score && result.len() >= limit {
+            break;
+        }
+        let id = path.index_info().map(|index| index.read().id);
+        let kept = result.iter().any(|kept| kept.index_info().map(|index| index.read().id) == id);
+        if !kept && path.index_info().is_some_and(|index| source.has_matched_not_null_non_key_predicate(&index.read())) {
+            result.push(path.clone());
+        }
+    }
 
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune", &mut result);
 
     // Go's two safety checks retain the original list when pruning would
     // leave nothing, or only table/MV paths because no regular index scored.
-    if result.is_empty()
-        || (result.len() == non_regular_path_count && !has_preferred && discounted.is_empty())
+    if ranked_path_count == 0
+        || (ranked_path_count == non_regular_path_count && !has_preferred && discounted.is_empty())
     {
         return paths.to_vec();
     }

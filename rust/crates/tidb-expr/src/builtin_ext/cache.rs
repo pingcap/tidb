@@ -19,7 +19,7 @@
 //! read lock keeps the ordinary per-row hit path cheap; the write lock is the
 //! once-only construction path used by concurrent evaluators.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug)]
 struct CacheItem<T> {
@@ -30,13 +30,15 @@ struct CacheItem<T> {
 /// A single context-keyed lazy value, matching Go's `builtinFuncCache[T]`.
 #[derive(Debug)]
 pub(crate) struct BuiltinFuncCache<T> {
-    cached: RwLock<Option<CacheItem<T>>>,
+    // Go stores each cache on its owning builtin signature. Keep the lock and
+    // its entry out of expressions whose signature never uses this cache.
+    cached: OnceLock<Box<RwLock<Option<CacheItem<T>>>>>,
 }
 
 impl<T> Default for BuiltinFuncCache<T> {
     fn default() -> Self {
         Self {
-            cached: RwLock::new(None),
+            cached: OnceLock::new(),
         }
     }
 }
@@ -52,6 +54,7 @@ impl<T> BuiltinFuncCache<T> {
     /// Returns the value for `context_id` without initializing the cache.
     pub(crate) fn get_cache(&self, context_id: u64) -> Option<Arc<T>> {
         self.cached
+            .get()?
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -72,6 +75,7 @@ impl<T> BuiltinFuncCache<T> {
 
         let mut cached = self
             .cached
+            .get_or_init(Box::default)
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(item) = cached.as_ref().filter(|item| item.context_id == context_id) {

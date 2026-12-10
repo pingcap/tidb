@@ -1158,7 +1158,7 @@ where
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None).await
+    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
 }
 
 /// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
@@ -1170,6 +1170,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    predicted_read_bytes: u64,
 ) -> crate::Result<(Req::Response, Option<String>)>
 where
     PdC: crate::pd::PdClient,
@@ -1193,32 +1194,25 @@ where
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         );
     }
-    let address = std::sync::Arc::new(Mutex::new(None::<String>));
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
-    let mut interceptors = caller_interceptor.unwrap_or_default();
-    let recorded = std::sync::Arc::clone(&address);
-    interceptors.link(crate::interceptor::new_rpc_interceptor(
-        "send-req-ctx-address",
-        move |target, _request, next| {
-            *recorded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.to_owned());
-            Box::pin(next())
-                as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-        },
-    ));
-    let plan = crate::request::PlanBuilder::new(pd_client, keyspace, request)
-        .rpc_interceptor(interceptors)
+    // client-go `tikvrpc.Request.PredictedReadBytes`: the caller's read-size
+    // hint, which resource control pre-charges (`MakeRequestInfo`).
+    let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
         .region_request_runtime_stats(stats)
+        .predicted_read_bytes(predicted_read_bytes);
+    if let Some(interceptors) = caller_interceptor {
+        builder = builder.rpc_interceptor(interceptors);
+    }
+    let plan = builder
         .retry_region_request(crate::request::plan::SenderBackoffer::new(
             backoffer,
             cancellation,
         ))
         .plan();
     // This sender owns the plan and backoffer for the lifetime of the call.
-    let mut responses = Box::pin(plan.execute_once()).await?;
+    let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
     let response = match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response?,
         _ => {
@@ -1227,10 +1221,6 @@ where
             ))
         }
     };
-    let address = address
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
     Ok((response, address))
 }
 
@@ -1440,6 +1430,39 @@ mod send_req_tests {
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 2);
         // client-go passes `bo` by pointer: the sender's sleep is the caller's.
         assert!(backoffer.lock().await.total_sleep_ms() > 0);
+    }
+
+    /// client-go sends with `s.client.SendRequest(bo.GetCtx(), ...)`; a
+    /// transport that finds that ctx past its deadline (unistore's
+    /// `<-ctx.Done()`) answers `ctx.Err()`. `onSendFail`'s backoff then ends
+    /// with the ctx, and `SendReqCtx` answers the send's own error.
+    #[tokio::test]
+    async fn a_send_past_the_backoffers_deadline_answers_the_ctx_error() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match crate::async_util::rpc_cancellation().and_then(|ctx| ctx.err()) {
+                    Some(error) => Err(error),
+                    None => Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>),
+                }
+            },
+        )));
+        let scope = crate::async_util::Cancellation::default()
+            .with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(20));
+        let error = send_req(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(scope, 20_000))),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::ContextDeadlineExceeded), "{error:?}");
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 1);
     }
 
     /// client-go runs the ctx's interceptors (`WithRPCInterceptor` on
@@ -1672,5 +1695,101 @@ mod send_req_tests {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].region.start_key, b"t2896");
         assert_eq!(installed[0].region.end_key, b"tBC");
+    }
+
+    #[tokio::test]
+    async fn send_req_ctx_records_target_across_interceptor_modes() {
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let bo = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
+        ));
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            bo,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target without interceptor");
+
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let invoked_c = Arc::clone(&invoked);
+        let passthrough = crate::interceptor::new_rpc_interceptor_with_passthrough(
+            "noop-passthrough",
+            || true,
+            move |_target, _req, next| {
+                invoked_c.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(next())
+            },
+        );
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(passthrough);
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target with passthrough interceptor");
+        assert_eq!(invoked.load(AtomicOrdering::SeqCst), 0);
+
+        let (pd, _) = client(move |_| coprocessor::Response::default());
+        let invoked_c = Arc::clone(&invoked);
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(crate::interceptor::new_rpc_interceptor(
+            "active-forward",
+            move |_target, _req, next| {
+                invoked_c.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(next())
+            },
+        ));
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(target.is_some(), "expected target with forwarding interceptor");
+        assert_eq!(invoked.load(AtomicOrdering::SeqCst), 1);
+
+        let (pd, sent) = client(move |_| coprocessor::Response::default());
+        let mut chain = crate::interceptor::RpcInterceptorChain::new();
+        chain.link(crate::interceptor::new_rpc_interceptor(
+            "active-short-circuit",
+            move |_target, _req, _next| {
+                Box::pin(async {
+                    Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
+                })
+            },
+        ));
+        let backoffer =
+            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
+                .with_rpc_interceptor(chain);
+        let (_, target) = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(backoffer)),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
     }
 }

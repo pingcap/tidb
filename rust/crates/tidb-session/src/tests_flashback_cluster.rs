@@ -648,3 +648,810 @@ fn flashback_resumed_without_a_pd_schedule_record_hands_off_without_writing() {
         }
     }
 }
+
+const PARTITIONS: &str =
+    "partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)";
+
+/// Go `truncateAffinityPDClient` as `TestFlashbackClusterWithAffinityChanges`
+/// drives it: the mock manager behind PD's affinity API, with the scripted
+/// failures and the read counters.
+#[derive(Default)]
+struct FlashbackAffinityPdClient {
+    manager: tidb_domain_affinity::MockManager,
+    fail_delete: std::sync::atomic::AtomicBool,
+    fail_affinity_api: std::sync::atomic::AtomicBool,
+    /// Go `unsupportedAffinityAPI`: the affinity API answers like a PD
+    /// without it.
+    unsupported_affinity_api: std::sync::atomic::AtomicBool,
+    fail_503_reads: std::sync::atomic::AtomicI64,
+    get_calls: std::sync::atomic::AtomicI64,
+    get_prefix_calls: std::sync::atomic::AtomicI64,
+}
+
+impl FlashbackAffinityPdClient {
+    /// Go `affinityAPIError`.
+    fn affinity_api_error(&self) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        use std::sync::atomic::Ordering;
+        if self.unsupported_affinity_api.load(Ordering::SeqCst) {
+            return Err(tidb_domain_affinity::PdHttpError::Message(
+                "request pd http api failed with status: '404 Not Found', body: 'route not found'".to_owned(),
+            ));
+        }
+        if !self.fail_affinity_api.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(tidb_domain_affinity::PdHttpError::Message(
+            "request pd http api failed: context deadline exceeded".to_owned(),
+        ))
+    }
+
+    /// Go `readAPIError`.
+    fn read_api_error(&self) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        use std::sync::atomic::Ordering;
+        if self
+            .fail_503_reads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |rem| (rem > 0).then(|| rem - 1))
+            .is_ok()
+        {
+            return Err(tidb_domain_affinity::PdHttpError::Message(
+                "request pd http api failed with status: '503 Service Unavailable', body: 'injected transient read failure'"
+                    .to_owned(),
+            ));
+        }
+        self.affinity_api_error()
+    }
+}
+
+impl tidb_domain_affinity::PdAffinityClient for FlashbackAffinityPdClient {
+    fn create_affinity_groups(
+        &self,
+        groups: &tidb_domain_affinity::AffinityGroups,
+        _: bool,
+        inherit_policy_from: &std::collections::BTreeMap<String, String>,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
+        self.manager.create_replacement_affinity_groups_if_not_exists(groups, inherit_policy_from)?;
+        let ids: Vec<String> = groups.keys().cloned().collect();
+        self.manager.get_affinity_groups(&ids)
+    }
+
+    fn get_affinity_groups(
+        &self,
+        ids: &[String],
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
+        self.get_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.read_api_error()?;
+        self.manager.get_affinity_groups(ids)
+    }
+
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
+        self.get_prefix_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.read_api_error()?;
+        self.manager.get_affinity_groups_by_prefix(prefix)
+    }
+
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
+        self.manager.update_affinity_group_policies(ids, policy)?;
+        self.manager.get_affinity_groups(ids)
+    }
+
+    fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
+        self.affinity_api_error()?;
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(tidb_domain_affinity::PdHttpError::Message(
+                "injected affinity deletion failure".to_owned(),
+            ));
+        }
+        self.manager.delete_affinity_groups(ids)
+    }
+}
+
+/// A mock store session whose PD affinity API is `cli`, Go
+/// `affinity.InitManager(cli)` with its cleanup, `MockGC` (emulator GC off,
+/// the safe point 48 hours back) and `mockFlashbackTest`.
+struct AffinityFlashbackTest {
+    domain: Arc<crate::domain::mock_store::MockStoreDomain>,
+    session: Session,
+    cli: Arc<FlashbackAffinityPdClient>,
+    _mock_flashback: tidb_failpoint::Guard,
+    /// Go `MockGC`'s `originGC`.
+    origin_gc: bool,
+}
+
+impl Drop for AffinityFlashbackTest {
+    fn drop(&mut self) {
+        tidb_domain_affinity::init_manager(None);
+        // Go `MockGC`'s `resetGC`.
+        if self.origin_gc {
+            tidb_ddl_util::emulator_gc_enable();
+        } else {
+            tidb_ddl_util::emulator_gc_disable();
+        }
+    }
+}
+
+fn set_gc_safe_point(session: &mut Session, at: chrono::DateTime<chrono::Local>) {
+    let at = at.format("%Y%m%d-%H:%M:%S%.3f %z").to_string();
+    exec(
+        session,
+        &format!(
+            "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('tikv_gc_safe_point', '{at}', '')
+			       ON DUPLICATE KEY
+			       UPDATE variable_value = '{at}'"
+        ),
+    );
+}
+
+fn new_affinity_flashback_test() -> AffinityFlashbackTest {
+    let domain = crate::domain::mock_store::MockStoreDomain::create()
+        .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
+    let mut session = domain.new_session().unwrap_or_else(|error| panic!("open a mock store session: {error}"));
+    let cli = Arc::new(FlashbackAffinityPdClient::default());
+    tidb_domain_affinity::init_manager(Some(Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>));
+    // Go `MockGC`: disable emulator GC, otherwise it deletes the table
+    // records (and the pending mysql.gc_delete_range rows) as soon as
+    // possible after DROP TABLE.
+    let origin_gc = tidb_ddl_util::is_emulator_gc_enable();
+    tidb_ddl_util::emulator_gc_disable();
+    exec(&mut session, "delete from mysql.tidb where variable_name in ( 'tikv_gc_safe_point','tikv_gc_enable' )");
+    set_gc_safe_point(&mut session, chrono::Local::now() - chrono::Duration::hours(48));
+    let mock_flashback =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest", "return(true)");
+    AffinityFlashbackTest { domain, session, cli, _mock_flashback: mock_flashback, origin_gc }
+}
+
+/// Go `testfailpoint.Enable(t, ".../injectSafeTS", ...)` ten seconds after `ts`.
+fn inject_safe_ts(ts: u64) -> tidb_failpoint::Guard {
+    let inject_safe_ts = ((physical(ts) + 10_000) as u64) << 18;
+    tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/injectSafeTS", &format!("return({inject_safe_ts})"))
+}
+
+/// Go `tk.ExecToErr`: the error's message, if any.
+fn exec_to_err(session: &mut Session, sql: &str) -> Option<String> {
+    session.run(sql).err().map(|error| error.to_mysql_error().message)
+}
+
+fn require_error_contains(error: Option<String>, want: &str) {
+    let error = error.unwrap_or_else(|| panic!("expected an error containing {want:?}"));
+    assert!(error.contains(want), "{error:?} does not contain {want:?}");
+}
+
+impl AffinityFlashbackTest {
+    /// Go `flashbackAfterFn`.
+    fn flashback_after_fn(&mut self, f: impl FnOnce(&mut Self)) -> Option<String> {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let ts = get_timestamp(&mut self.session);
+        let _safe_ts = inject_safe_ts(ts);
+        f(self);
+        exec_to_err(&mut self.session, &flashback_to(ts))
+    }
+
+    /// Go `flashbackAfter`.
+    fn flashback_after(&mut self, ddls: &[&str]) -> Option<String> {
+        self.flashback_after_fn(|test| {
+            for ddl in ddls {
+                exec(&mut test.session, ddl);
+            }
+        })
+    }
+
+    fn exec(&mut self, sql: &str) {
+        exec(&mut self.session, sql);
+    }
+
+    fn table_id(&mut self, schema: &str, table: &str) -> i64 {
+        rows(
+            &mut self.session,
+            &format!(
+                "select tidb_table_id from information_schema.tables where table_schema='{schema}' and table_name='{table}'"
+            ),
+        )
+        .remove(0)
+        .remove(0)
+        .parse()
+        .unwrap()
+    }
+
+    /// Go `tableGroupID`.
+    fn table_group_id(&mut self, schema: &str, table: &str) -> String {
+        tidb_ddl::ddl_affinity::get_table_affinity_group_id(self.table_id(schema, table))
+    }
+
+    /// The group IDs of a partitioned table's first two partitions.
+    fn partition_group_ids(&mut self, schema: &str, table: &str) -> (String, String) {
+        let table_id = self.table_id(schema, table);
+        let ids: Vec<i64> = rows(
+            &mut self.session,
+            &format!(
+                "select tidb_partition_id from information_schema.partitions where table_schema='{schema}' and table_name='{table}' order by partition_ordinal_position"
+            ),
+        )
+        .into_iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect();
+        (
+            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id, ids[0]),
+            tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id, ids[1]),
+        )
+    }
+
+    fn load(counter: &std::sync::atomic::AtomicI64) -> i64 {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set(flag: &std::sync::atomic::AtomicBool, value: bool) {
+        flag.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Runs `f` on the meta of a new transaction on the store.
+    fn in_meta_txn(
+        &self,
+        f: impl FnMut(&tidb_meta::transaction::Mutator<&mut dyn tidb_meta::transaction::MetaTransaction>) -> tidb_meta::Result<()>,
+    ) {
+        let mut f = f;
+        self.domain
+            .factory()
+            .meta_store
+            .get()
+            .unwrap()
+            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
+                let meta = tidb_meta::transaction::Mutator::new(txn);
+                f(&meta)
+            })
+            .unwrap();
+    }
+
+    /// The latest `drop schema` job's ID from `admin show ddl jobs`.
+    fn latest_drop_schema_job_id(&mut self) -> i64 {
+        rows(&mut self.session, "admin show ddl jobs 1 where job_type='drop schema'").remove(0).remove(0).parse().unwrap()
+    }
+
+    /// Go `rewriteLatestDropSchemaAsLegacy`.
+    fn rewrite_latest_drop_schema_as_legacy(&mut self, version: tidb_model::JobVersion) {
+        let job_id = self.latest_drop_schema_job_id();
+        self.in_meta_txn(|meta| {
+            let mut job: Job = meta.get_history_ddl_job(job_id)?.expect("the drop schema job's history");
+            let args = tidb_model::get_finished_drop_schema_args(&mut job)
+                .unwrap()
+                .map(|args| args.read().clone())
+                .unwrap_or_default();
+            job.version = version;
+            job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropSchemaArgs {
+                all_dropped_table_ids: args.all_dropped_table_ids,
+                has_affinity_tables: tidb_model::GoField::new(None),
+                ..Default::default()
+            })));
+            meta.add_history_ddl_job(&mut job, true)
+        });
+    }
+}
+
+/// Go `TestFlashbackClusterWithAffinityChanges` (8430b212fe5).
+#[test]
+fn flashback_cluster_with_affinity_changes_like_go() {
+    let mut test = new_affinity_flashback_test();
+    let cli = Arc::clone(&test.cli);
+    test.exec("use test");
+    test.exec("create table t(a int) affinity = 'table'");
+    test.exec("create table tp(a int) affinity = 'partition' partition by hash(a) partitions 2");
+    test.exec("create table t_plain(a int)");
+    const ERR_MSG: &str = "Detected affinity changes of table";
+
+    // When no DDL ran since the flashback point, skip affinity metadata and PD checks.
+    AffinityFlashbackTest::set(&cli.fail_affinity_api, true);
+    assert_eq!(test.flashback_after(&["insert into t values (1)"]), None);
+    AffinityFlashbackTest::set(&cli.fail_affinity_api, false);
+    assert_eq!(AffinityFlashbackTest::load(&cli.get_calls), 0);
+    assert_eq!(AffinityFlashbackTest::load(&cli.get_prefix_calls), 0);
+
+    // DDL that creates or replaces affinity groups.
+    require_error_contains(test.flashback_after(&["create table t1(a int) affinity = 'table'"]), ERR_MSG);
+    // Rejecting flashback on affinity mismatch must restore cluster sysvars.
+    assert_eq!(rows(&mut test.session, "select @@global.tidb_super_read_only"), [["0"]]);
+    assert_eq!(
+        rows(&mut test.session, "select variable_value from mysql.tidb where variable_name = 'tikv_gc_enable'"),
+        [["true"]]
+    );
+    require_error_contains(test.flashback_after(&["alter table t_plain affinity = 'table'"]), ERR_MSG);
+    require_error_contains(test.flashback_after(&["alter table tp truncate partition p0"]), ERR_MSG);
+    require_error_contains(test.flashback_after(&["truncate table t"]), ERR_MSG);
+
+    // A table that existed at the flashback point and was only dropped keeps
+    // its group in PD until GC, and the pending cleanup is rolled back with
+    // it. Transient PD 503 responses during verification are retried.
+    cli.fail_503_reads.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(test.flashback_after(&["drop table t1"]), None);
+    assert_eq!(AffinityFlashbackTest::load(&cli.fail_503_reads), 0);
+
+    // ALTER TABLE ... AFFINITY = '' deletes groups from PD immediately
+    // without mysql.gc_delete_range: removing affinity that existed at the
+    // flashback point must reject, whereas enabling and clearing affinity
+    // after the flashback point leaves no PD group behind.
+    require_error_contains(
+        test.flashback_after(&["alter table t_plain affinity = ''"]),
+        "Detected affinity changes of table test.t_plain",
+    );
+    assert_eq!(
+        test.flashback_after(&[
+            "create table t_toggle(a int) affinity = 'table'",
+            "alter table t_toggle affinity = ''",
+            "drop table t_toggle",
+        ]),
+        None
+    );
+
+    // A table created and dropped again leaves a group in PD, and flashback
+    // would roll back the only record that cleans it up.
+    require_error_contains(
+        test.flashback_after(&["create table t3(a int) affinity = 'table'", "drop table t3"]),
+        "still waiting for cleanup",
+    );
+    // A group that cannot be read must not count as absent.
+    AffinityFlashbackTest::set(&cli.unsupported_affinity_api, true);
+    require_error_contains(
+        test.flashback_after(&["create table t3b(a int) affinity = 'table'", "drop table t3b"]),
+        "cannot verify affinity groups in PD",
+    );
+    AffinityFlashbackTest::set(&cli.unsupported_affinity_api, false);
+
+    // DROP DATABASE of a database with affinity tables enumerates the groups
+    // through PD, rejecting both orphaned groups and unreadable PD states.
+    test.exec("create database db_aff");
+    require_error_contains(
+        test.flashback_after(&["create table db_aff.x(a int) affinity = 'table'", "drop database db_aff"]),
+        "still waiting for cleanup",
+    );
+    test.exec("create database db_aff_404");
+    AffinityFlashbackTest::set(&cli.unsupported_affinity_api, true);
+    require_error_contains(
+        test.flashback_after(&["create table db_aff_404.x(a int) affinity = 'table'", "drop database db_aff_404"]),
+        "cannot verify affinity groups in PD",
+    );
+    AffinityFlashbackTest::set(&cli.unsupported_affinity_api, false);
+
+    // If ALTER TABLE ... AFFINITY = '' failed its best-effort PD delete and a
+    // subsequent DROP DATABASE still records HasAffinityTables = true because
+    // of another affinity table, delete-range GC would clean up the leftover
+    // group via AllDroppedTableIDs (including partitions dropped after
+    // clearing affinity). Flashback must reject while rolling back
+    // gc_delete_range would lose that cleanup entry.
+    test.exec("create database db_leftover");
+    test.exec("create table db_leftover.t1(a int) affinity = 'table'");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let leftover_ts = get_timestamp(&mut test.session);
+    let safe_ts = inject_safe_ts(leftover_ts);
+    test.exec("create table db_leftover.t2(a int) affinity = 'table'");
+    let t2_group = test.table_group_id("db_leftover", "t2");
+    AffinityFlashbackTest::set(&cli.fail_delete, true);
+    test.exec("alter table db_leftover.t2 affinity = ''");
+    AffinityFlashbackTest::set(&cli.fail_delete, false);
+    test.exec("drop database db_leftover");
+    let leftover_error = exec_to_err(&mut test.session, &flashback_to(leftover_ts));
+    require_error_contains(leftover_error.clone(), &format!("Detected affinity group {t2_group} dropped during"));
+    require_error_contains(leftover_error, "still waiting for cleanup");
+    tidb_domain_affinity::delete_groups(&[t2_group]).unwrap();
+    assert_eq!(exec_to_err(&mut test.session, &flashback_to(leftover_ts)), None);
+    drop(safe_ts);
+
+    test.exec("create database db_leftover_part");
+    test.exec("create table db_leftover_part.t1(a int) affinity = 'table'");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let leftover_part_ts = get_timestamp(&mut test.session);
+    let safe_ts = inject_safe_ts(leftover_part_ts);
+    test.exec(&format!("create table db_leftover_part.tp(a int) affinity = 'partition' {PARTITIONS}"));
+    let (p0_group, p1_group) = test.partition_group_ids("db_leftover_part", "tp");
+    AffinityFlashbackTest::set(&cli.fail_delete, true);
+    test.exec("alter table db_leftover_part.tp affinity = ''");
+    AffinityFlashbackTest::set(&cli.fail_delete, false);
+    tidb_domain_affinity::delete_groups(&[p1_group]).unwrap();
+    test.exec("alter table db_leftover_part.tp drop partition p0");
+    test.exec("drop database db_leftover_part");
+    let leftover_part_error = exec_to_err(&mut test.session, &flashback_to(leftover_part_ts));
+    require_error_contains(leftover_part_error.clone(), &format!("Detected affinity group {p0_group} dropped during"));
+    require_error_contains(leftover_part_error, "still waiting for cleanup");
+    tidb_domain_affinity::delete_groups(&[p0_group]).unwrap();
+    assert_eq!(exec_to_err(&mut test.session, &flashback_to(leftover_part_ts)), None);
+    drop(safe_ts);
+
+    // The cleanup entry of a table dropped before the flashback point stays,
+    // so the flashback does not need PD, and neither does DROP DATABASE of a
+    // database without affinity tables.
+    test.exec("create table t6(a int) affinity = 'table'");
+    test.exec("drop table t6");
+    test.exec("create database db_old");
+    test.exec("create table db_old.z(a int) affinity = 'table'");
+    test.exec("drop database db_old");
+    test.exec("create database db_plain");
+    test.exec("create table db_plain.y(a int)");
+    AffinityFlashbackTest::set(&cli.fail_affinity_api, true);
+    assert_eq!(test.flashback_after(&["drop database db_plain"]), None);
+    AffinityFlashbackTest::set(&cli.fail_affinity_api, false);
+
+    for (i, version) in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2].into_iter().enumerate() {
+        // A genuinely plain legacy DROP DATABASE (HasAffinityTables == nil)
+        // probes PD once by prefix to check for earlier failed-delete
+        // leftovers, treats an older PD's unsupported affinity endpoint (404)
+        // as empty, and still fails closed on transient/timeout PD errors.
+        let db_name = format!("db_legacy_plain_{i}");
+        test.exec(&format!("create database {db_name}"));
+        test.exec(&format!("create table {db_name}.y(a int)"));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let plain_ts = get_timestamp(&mut test.session);
+        let safe_ts = inject_safe_ts(plain_ts);
+        test.exec(&format!("drop database {db_name}"));
+        test.rewrite_latest_drop_schema_as_legacy(version);
+        let plain_sql = flashback_to(plain_ts);
+
+        let get_before = AffinityFlashbackTest::load(&cli.get_calls);
+        let prefix_before = AffinityFlashbackTest::load(&cli.get_prefix_calls);
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, true);
+        assert_eq!(exec_to_err(&mut test.session, &plain_sql), None);
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, false);
+        assert_eq!(AffinityFlashbackTest::load(&cli.get_calls), get_before);
+        assert_eq!(AffinityFlashbackTest::load(&cli.get_prefix_calls), prefix_before + 1);
+
+        AffinityFlashbackTest::set(&cli.fail_affinity_api, true);
+        require_error_contains(exec_to_err(&mut test.session, &plain_sql), "cannot verify affinity groups in PD");
+        AffinityFlashbackTest::set(&cli.fail_affinity_api, false);
+        drop(safe_ts);
+
+        // When a plain legacy DROP DATABASE coexists with a retired affinity
+        // table on an older PD (404), flashback must still fail closed after
+        // a single prefix request without issuing a second ID-based PD call.
+        let coexist_db = format!("db_legacy_plain_coexist_{i}");
+        let coexist_tbl = format!("t_legacy_coexist_{i}");
+        test.exec(&format!("create database {coexist_db}"));
+        test.exec(&format!("create table {coexist_db}.y(a int)"));
+        test.exec(&format!("create table test.{coexist_tbl}(a int) affinity = 'table'"));
+        let get_before = AffinityFlashbackTest::load(&cli.get_calls);
+        let prefix_before = AffinityFlashbackTest::load(&cli.get_prefix_calls);
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, true);
+        let error = test.flashback_after_fn(|test| {
+            test.exec(&format!("drop database {coexist_db}"));
+            test.rewrite_latest_drop_schema_as_legacy(version);
+            test.exec(&format!("drop table test.{coexist_tbl}"));
+        });
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, false);
+        require_error_contains(error, "cannot verify affinity groups in PD");
+        assert_eq!(AffinityFlashbackTest::load(&cli.get_calls), get_before);
+        assert_eq!(AffinityFlashbackTest::load(&cli.get_prefix_calls), prefix_before + 1);
+
+        // A legacy DROP DATABASE whose pre-drop metadata still had an
+        // affinity table rejects both an existing PD group and an unsupported
+        // PD (404).
+        let aff_db = format!("db_legacy_aff_{i}");
+        test.exec(&format!("create database {aff_db}"));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let aff_ts = get_timestamp(&mut test.session);
+        let safe_ts = inject_safe_ts(aff_ts);
+        test.exec(&format!("create table {aff_db}.x(a int) affinity = 'table'"));
+        test.exec(&format!("drop database {aff_db}"));
+        test.rewrite_latest_drop_schema_as_legacy(version);
+        let aff_sql = flashback_to(aff_ts);
+        require_error_contains(exec_to_err(&mut test.session, &aff_sql), "still waiting for cleanup");
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, true);
+        require_error_contains(exec_to_err(&mut test.session, &aff_sql), "cannot verify affinity groups in PD");
+        AffinityFlashbackTest::set(&cli.unsupported_affinity_api, false);
+        drop(safe_ts);
+
+        // A legacy DROP DATABASE (HasAffinityTables == nil) without any
+        // remaining affinity table must still catch a leftover PD group whose
+        // post-commit delete failed after clearing affinity, whether that
+        // clear occurred after or before flashbackTS.
+        for pre_restore in [false, true] {
+            let suffix = if pre_restore { "pre" } else { "post" };
+            let leftover_legacy_db = format!("db_legacy_leftover_{suffix}_{i}");
+            test.exec(&format!("create database {leftover_legacy_db}"));
+            let mut legacy_leftover_ts = 0;
+            if !pre_restore {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                legacy_leftover_ts = get_timestamp(&mut test.session);
+            }
+            test.exec(&format!("create table {leftover_legacy_db}.t(a int) affinity = 'table'"));
+            let lt_group = test.table_group_id(&leftover_legacy_db, "t");
+            AffinityFlashbackTest::set(&cli.fail_delete, true);
+            test.exec(&format!("alter table {leftover_legacy_db}.t affinity = ''"));
+            AffinityFlashbackTest::set(&cli.fail_delete, false);
+            if pre_restore {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                legacy_leftover_ts = get_timestamp(&mut test.session);
+            }
+            let safe_ts = inject_safe_ts(legacy_leftover_ts);
+            test.exec(&format!("drop database {leftover_legacy_db}"));
+            test.rewrite_latest_drop_schema_as_legacy(version);
+            let legacy_leftover_sql = flashback_to(legacy_leftover_ts);
+            let legacy_leftover_error = exec_to_err(&mut test.session, &legacy_leftover_sql);
+            require_error_contains(
+                legacy_leftover_error.clone(),
+                &format!("Detected affinity group {lt_group} dropped during"),
+            );
+            require_error_contains(legacy_leftover_error, "still waiting for cleanup");
+            tidb_domain_affinity::delete_groups(&[lt_group]).unwrap();
+            assert_eq!(exec_to_err(&mut test.session, &legacy_leftover_sql), None);
+            drop(safe_ts);
+
+            let leftover_legacy_part_db = format!("db_legacy_leftover_part_{suffix}_{i}");
+            test.exec(&format!("create database {leftover_legacy_part_db}"));
+            let mut legacy_part_ts = 0;
+            if !pre_restore {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                legacy_part_ts = get_timestamp(&mut test.session);
+            }
+            test.exec(&format!("create table {leftover_legacy_part_db}.tp(a int) affinity = 'partition' {PARTITIONS}"));
+            let (lp0_group, lp1_group) = test.partition_group_ids(&leftover_legacy_part_db, "tp");
+            AffinityFlashbackTest::set(&cli.fail_delete, true);
+            test.exec(&format!("alter table {leftover_legacy_part_db}.tp affinity = ''"));
+            AffinityFlashbackTest::set(&cli.fail_delete, false);
+            tidb_domain_affinity::delete_groups(&[lp1_group]).unwrap();
+            test.exec(&format!("alter table {leftover_legacy_part_db}.tp drop partition p0"));
+            if pre_restore {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                legacy_part_ts = get_timestamp(&mut test.session);
+            }
+            let safe_ts = inject_safe_ts(legacy_part_ts);
+            test.exec(&format!("drop database {leftover_legacy_part_db}"));
+            test.rewrite_latest_drop_schema_as_legacy(version);
+            let legacy_part_sql = flashback_to(legacy_part_ts);
+            let legacy_part_error = exec_to_err(&mut test.session, &legacy_part_sql);
+            require_error_contains(legacy_part_error.clone(), &format!("Detected affinity group {lp0_group} dropped during"));
+            require_error_contains(legacy_part_error, "still waiting for cleanup");
+            tidb_domain_affinity::delete_groups(&[lp0_group]).unwrap();
+            assert_eq!(exec_to_err(&mut test.session, &legacy_part_sql), None);
+            drop(safe_ts);
+        }
+    }
+
+    // An earlier TRUNCATE PARTITION keeps its cleanup entry for the old
+    // partition group in jobsBefore (marking it covered), while a later DROP
+    // DATABASE queries PD once by prefix and reuses that snapshot for
+    // retired checks without a second ID-based request.
+    test.exec("create database db_part");
+    test.exec("create table db_part.p(a int) affinity = 'partition' partition by hash(a) partitions 2");
+    test.exec("alter table db_part.p truncate partition p0");
+    let get_before = AffinityFlashbackTest::load(&cli.get_calls);
+    let prefix_before = AffinityFlashbackTest::load(&cli.get_prefix_calls);
+    assert_eq!(test.flashback_after(&["drop database db_part"]), None);
+    assert_eq!(AffinityFlashbackTest::load(&cli.get_calls), get_before);
+    assert_eq!(AffinityFlashbackTest::load(&cli.get_prefix_calls), prefix_before + 1);
+
+    // Recycle-bin interactions across flashbackTS:
+    // 1. Recovering a dropped affinity table without re-dropping leaves an
+    //    active group in now \ before and is rejected, whereas recovering and
+    //    re-dropping while its PD group still exists restores the original
+    //    cleanup entry and remains safe.
+    test.exec("create table t_re_drop(a int) affinity = 'table'");
+    test.exec("drop table t_re_drop");
+    require_error_contains(
+        test.flashback_after(&["flashback table t_re_drop"]),
+        "Detected affinity changes of table test.t_re_drop",
+    );
+    test.exec("drop table t_re_drop");
+    assert_eq!(test.flashback_after(&["flashback table t_re_drop", "drop table t_re_drop"]), None);
+    // 2. Recovering a recycle-bin table or database and stripping its
+    //    affinity deletes the PD group that post-flashback recovery would
+    //    expect.
+    test.exec("create table t_rec_strip(a int) affinity = 'table'");
+    test.exec("drop table t_rec_strip");
+    require_error_contains(
+        test.flashback_after(&["flashback table t_rec_strip", "alter table t_rec_strip affinity = ''"]),
+        "Detected affinity changes of table test.t_rec_strip",
+    );
+    test.exec("create database db_rec_strip");
+    test.exec("create table db_rec_strip.t_aff(a int) affinity = 'table'");
+    test.exec("drop database db_rec_strip");
+    require_error_contains(
+        test.flashback_after(&["flashback database db_rec_strip", "alter table db_rec_strip.t_aff affinity = ''"]),
+        "Detected affinity changes of table db_rec_strip.t_aff",
+    );
+    test.exec("create table t_trunc_rec(a int) affinity = 'table'");
+    test.exec("truncate table t_trunc_rec");
+    let trunc_job_id = rows(
+        &mut test.session,
+        "admin show ddl jobs 1 where table_name='t_trunc_rec' and job_type='truncate table'",
+    )
+    .remove(0)
+    .remove(0);
+    require_error_contains(
+        test.flashback_after(&[
+            "rename table t_trunc_rec to t_trunc_rec_cur",
+            &format!("recover table by job {trunc_job_id}"),
+            "alter table t_trunc_rec affinity = ''",
+        ]),
+        "Detected affinity changes of table test.t_trunc_rec",
+    );
+    // 3. Recovering a dropped database that already had a leftover PD group
+    //    (table-level or dropped partition) from a failed affinity-clear
+    //    delete and re-dropping it without changing affinity (including
+    //    truncating a plain partition on the recovered table) still restores
+    //    the original DROP DATABASE cleanup entry covering that leftover
+    //    group.
+    test.exec("create database db_rec_leftover");
+    test.exec("create table db_rec_leftover.t_aff(a int) affinity = 'table'");
+    test.exec("create table db_rec_leftover.t_leftover(a int) affinity = 'table'");
+    test.exec(&format!("create table db_rec_leftover.tp_leftover(a int) affinity = 'partition' {PARTITIONS}"));
+    let rec_t_leftover_group = test.table_group_id("db_rec_leftover", "t_leftover");
+    let (rec_p0_group, rec_p1_group) = test.partition_group_ids("db_rec_leftover", "tp_leftover");
+    AffinityFlashbackTest::set(&cli.fail_delete, true);
+    test.exec("alter table db_rec_leftover.t_leftover affinity = ''");
+    test.exec("alter table db_rec_leftover.tp_leftover affinity = ''");
+    AffinityFlashbackTest::set(&cli.fail_delete, false);
+    tidb_domain_affinity::delete_groups(&[rec_p1_group]).unwrap();
+    test.exec("alter table db_rec_leftover.tp_leftover drop partition p0");
+    test.exec("drop database db_rec_leftover");
+    let leftover_existing =
+        tidb_domain_affinity::get_existing_groups(&[rec_t_leftover_group.clone(), rec_p0_group.clone()]).unwrap();
+    assert!(leftover_existing.contains_key(&rec_t_leftover_group));
+    assert!(leftover_existing.contains_key(&rec_p0_group));
+    assert_eq!(
+        test.flashback_after(&[
+            "flashback database db_rec_leftover",
+            "alter table db_rec_leftover.tp_leftover truncate partition p1",
+            "drop database db_rec_leftover",
+        ]),
+        None
+    );
+    // 4. Recovering a dropped database, creating a new PD group after the
+    //    restore point (via ALTER TABLE ... AFFINITY or TRUNCATE PARTITION),
+    //    and dropping the database again must not treat the pre-flashback
+    //    DROP DATABASE as covering the newly created PD group.
+    test.exec("create database db_rec_add");
+    test.exec("create table db_rec_add.t_aff(a int) affinity = 'table'");
+    test.exec("create table db_rec_add.t_plain(a int)");
+    test.exec("drop database db_rec_add");
+    require_error_contains(
+        test.flashback_after(&[
+            "flashback database db_rec_add",
+            "alter table db_rec_add.t_plain affinity = 'table'",
+            "drop database db_rec_add",
+        ]),
+        "still waiting for cleanup",
+    );
+
+    test.exec("create database db_rec_add_leftover");
+    test.exec("create table db_rec_add_leftover.t_aff(a int) affinity = 'table'");
+    test.exec("create table db_rec_add_leftover.t_plain(a int)");
+    test.exec("drop database db_rec_add_leftover");
+    let fail_delete = Arc::clone(&cli);
+    require_error_contains(
+        test.flashback_after_fn(|test| {
+            test.exec("flashback database db_rec_add_leftover");
+            test.exec("alter table db_rec_add_leftover.t_plain affinity = 'table'");
+            AffinityFlashbackTest::set(&fail_delete.fail_delete, true);
+            test.exec("alter table db_rec_add_leftover.t_plain affinity = ''");
+            AffinityFlashbackTest::set(&fail_delete.fail_delete, false);
+            test.exec("drop database db_rec_add_leftover");
+        }),
+        "still waiting for cleanup",
+    );
+
+    test.exec("create database db_rec_plain_alter_trunc");
+    test.exec("create table db_rec_plain_alter_trunc.t_aff(a int) affinity = 'table'");
+    test.exec(&format!("create table db_rec_plain_alter_trunc.tp(a int) {PARTITIONS}"));
+    test.exec("drop database db_rec_plain_alter_trunc");
+    require_error_contains(
+        test.flashback_after_fn(|test| {
+            test.exec("flashback database db_rec_plain_alter_trunc");
+            test.exec("alter table db_rec_plain_alter_trunc.tp affinity = 'partition'");
+            test.exec("alter table db_rec_plain_alter_trunc.tp truncate partition p1");
+            AffinityFlashbackTest::set(&fail_delete.fail_delete, true);
+            test.exec("alter table db_rec_plain_alter_trunc.tp affinity = ''");
+            AffinityFlashbackTest::set(&fail_delete.fail_delete, false);
+            test.exec("drop database db_rec_plain_alter_trunc");
+        }),
+        "still waiting for cleanup",
+    );
+
+    test.exec("create database db_rec_trunc_part");
+    test.exec("create table db_rec_trunc_part.tp(a int) affinity = 'partition' partition by hash(a) partitions 2");
+    test.exec("drop database db_rec_trunc_part");
+    require_error_contains(
+        test.flashback_after(&[
+            "flashback database db_rec_trunc_part",
+            "alter table db_rec_trunc_part.tp truncate partition p0",
+            "drop database db_rec_trunc_part",
+        ]),
+        "still waiting for cleanup",
+    );
+
+    // The group of a table at the flashback point is already gone from PD,
+    // as when GC ran or an older TiDB deleted it at DROP.
+    test.exec("create table t4(a int) affinity = 'table'");
+    let t4_group = test.table_group_id("test", "t4");
+    require_error_contains(
+        test.flashback_after_fn(|test| {
+            test.exec("drop table t4");
+            tidb_domain_affinity::delete_groups(&[t4_group]).unwrap();
+        }),
+        ERR_MSG,
+    );
+
+    // DDL that keeps the expected groups does not block flashback.
+    assert_eq!(test.flashback_after(&["alter table tp add column b int"]), None);
+    assert_eq!(test.flashback_after(&["create table t2(a int)"]), None);
+    // Go's last case, `alter table tp affinity_policy = 'fixed'`, waits for
+    // the statement's grammar (register row dae13f380e6).
+}
+
+/// Go `TestFlashbackClusterWithAffinityChanges`'s "missing pre-drop
+/// metadata": missing pre-drop database metadata fails closed instead of
+/// treating a legacy dropped database as having no affinity tables.
+#[test]
+fn flashback_cluster_with_affinity_missing_pre_drop_metadata_like_go() {
+    let mut test = new_affinity_flashback_test();
+    test.exec("create database db_missing_meta");
+    test.exec("create table db_missing_meta.x(a int) affinity = 'table'");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let ts = get_timestamp(&mut test.session);
+    let _safe_ts = inject_safe_ts(ts);
+    test.exec("drop database db_missing_meta");
+    let job_id = test.latest_drop_schema_job_id();
+    test.in_meta_txn(|meta| {
+        let mut job: Job = meta.get_history_ddl_job(job_id)?.expect("the drop schema job's history");
+        let args = tidb_model::get_finished_drop_schema_args(&mut job)
+            .unwrap()
+            .map(|args| args.read().clone())
+            .unwrap_or_default();
+        let version = job.binlog_info.as_ref().unwrap().read().schema_version;
+        let mut diff = meta.schema_diff(version)?.expect("the drop schema diff");
+        const MISSING_SCHEMA_ID: i64 = 1 << 40;
+        job.schema_id = MISSING_SCHEMA_ID;
+        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropSchemaArgs {
+            all_dropped_table_ids: args.all_dropped_table_ids,
+            has_affinity_tables: tidb_model::GoField::new(None),
+            ..Default::default()
+        })));
+        diff.schema_id = MISSING_SCHEMA_ID;
+        meta.set_schema_diff(&diff)?;
+        meta.add_history_ddl_job(&mut job, true)
+    });
+    require_error_contains(
+        exec_to_err(&mut test.session, &flashback_to(ts)),
+        "schema metadata missing before drop database job",
+    );
+}
+
+/// Go `TestFlashbackClusterWithAffinityChanges`'s "expired gc safe point
+/// drop": a pre-flashback dropped affinity table whose cleanup row was
+/// already collected by GC past the safe point (!stayed && expired) must not
+/// falsely reject flashback when another unrelated DDL runs.
+#[test]
+fn flashback_cluster_with_affinity_expired_gc_safe_point_drop_like_go() {
+    let mut test = new_affinity_flashback_test();
+    test.exec("use test");
+    test.exec("create table t_gc_expired(a int) affinity = 'table'");
+    let group_id = test.table_group_id("test", "t_gc_expired");
+    test.exec("drop table t_gc_expired");
+    let drop_job_id = rows(
+        &mut test.session,
+        "admin show ddl jobs 1 where table_name='t_gc_expired' and job_type='drop table'",
+    )
+    .remove(0)
+    .remove(0);
+
+    // Advance the safe point past the drop job, then take flashbackTS after
+    // it while the delete-range row is still pending, then simulate GC
+    // completing it.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    set_gc_safe_point(&mut test.session, chrono::Local::now());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let ts = get_timestamp(&mut test.session);
+    let _safe_ts = inject_safe_ts(ts);
+
+    test.exec(&format!("delete from mysql.gc_delete_range where job_id = {drop_job_id}"));
+    tidb_domain_affinity::delete_groups(&[group_id]).unwrap();
+    test.exec("create table t_unrelated(a int)");
+
+    assert_eq!(exec_to_err(&mut test.session, &flashback_to(ts)), None);
+}
+

@@ -156,6 +156,9 @@ pub struct DispatchContext<'a> {
     pub hash_join_concurrency: usize,
     /// Go `SessionVars.InRestrictedSQL`, which the test failpoints skip.
     pub in_restricted_sql: bool,
+    /// Go `StmtCtx.InExplainStmt && !StmtCtx.InExplainAnalyzeStmt`: a plain
+    /// EXPLAIN, which never executes the plan it builds.
+    pub in_plain_explain: bool,
     /// Resolved session settings for the shuffle rewrite.
     pub shuffle_options: crate::shuffle_optimize::ShuffleOptions,
     /// Go `SessionVars.RiskGroupNDVSkewRatio` for cardinality estimates.
@@ -171,6 +174,10 @@ pub struct DispatchContext<'a> {
     pub apply_cache_capacity: i64,
     /// Go Fix44855's separate NDV upper bound, disabled by default.
     pub index_join_row_count_upper_bound: bool,
+    /// Go Fix44855's rows-after-access floor for a probe whose ranges use
+    /// only some of the join keys (19a41f0d4a3), enabled unless the fix is
+    /// explicitly OFF.
+    pub index_join_access_rows_floor: bool,
     /// Whether normal optimization may convert scans to PointGet/BatchPointGet.
     /// Go fix 52592 disables both conversions when enabled by the session.
     pub enable_point_get_conversion: bool,
@@ -217,6 +224,11 @@ pub struct DispatchContext<'a> {
     pub partial_ordered_index_for_topn: bool,
     /// Go SessionVars.OptPrefixIndexSingleScan.
     pub opt_prefix_index_single_scan: bool,
+    /// Go `SessionVars.EnableSkipScan` (`tidb_opt_enable_skip_scan`), read
+    /// through [`Self::get_enable_skip_scan`] as Go's `GetEnableSkipScan`.
+    pub enable_skip_scan: bool,
+    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
+    pub only_full_group_by: bool,
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     pub txn_is_explicit: bool,
     /// Go `SessionVars.GetIsolationReadEngines()`.
@@ -291,6 +303,7 @@ impl<'a> DispatchContext<'a> {
             // Go `vardef.DefOptLimitPushDownThreshold`.
             limit_push_down_threshold: 5_000,
             enable_paging: true,
+            in_plain_explain: false,
             hash_join_concurrency: 5,
             in_restricted_sql: false,
             shuffle_options: Default::default(),
@@ -299,6 +312,7 @@ impl<'a> DispatchContext<'a> {
             disable_hash_join: false,
             apply_cache_capacity: 0,
             index_join_row_count_upper_bound: false,
+            index_join_access_rows_floor: true,
             enable_point_get_conversion: true,
             index_join_skyline_threshold: 1_000.0,
             range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
@@ -322,6 +336,8 @@ impl<'a> DispatchContext<'a> {
             tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE.to_owned(),
             partial_ordered_index_for_topn: false,
             opt_prefix_index_single_scan: true,
+            enable_skip_scan: false,
+            only_full_group_by: true,
             txn_is_explicit: false,
             isolation_read: crate::access_path::IsolationRead::default(),
             mpp_warning_sink: None,
@@ -541,6 +557,14 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
+    /// The same context in a plain EXPLAIN (Go `StmtCtx.InExplainStmt &&
+    /// !InExplainAnalyzeStmt`).
+    #[must_use]
+    pub const fn with_plain_explain(mut self, in_plain_explain: bool) -> Self {
+        self.in_plain_explain = in_plain_explain;
+        self
+    }
+
     /// The same context with the session's coprocessor-paging switch.
     #[must_use]
     pub const fn with_paging(mut self, enable: bool) -> Self {
@@ -578,6 +602,14 @@ impl<'a> DispatchContext<'a> {
     #[must_use]
     pub const fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
         self.apply_cache_capacity = capacity;
+        self
+    }
+
+    /// Uses the session's Fix44855 value with the access-rows floor's
+    /// default (true).
+    #[must_use]
+    pub const fn with_index_join_access_rows_floor(mut self, enabled: bool) -> Self {
+        self.index_join_access_rows_floor = enabled;
         self
     }
 
@@ -709,6 +741,22 @@ impl<'a> DispatchContext<'a> {
     pub const fn with_opt_prefix_index_single_scan(mut self, enabled: bool) -> Self {
         self.opt_prefix_index_single_scan = enabled;
         self
+    }
+
+    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`.
+    #[must_use]
+    pub const fn with_skip_scan_session(mut self, enable_skip_scan: bool, only_full_group_by: bool) -> Self {
+        self.enable_skip_scan = enable_skip_scan;
+        self.only_full_group_by = only_full_group_by;
+        self
+    }
+
+    /// Go `SessionVars.GetEnableSkipScan`: the switch, recorded as relevant
+    /// to the plan.
+    #[must_use]
+    pub fn get_enable_skip_scan(&self) -> bool {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        self.enable_skip_scan
     }
 
     /// Installs the session state `findBestTask4LogicalDataSource` reads for
@@ -1027,6 +1075,7 @@ fn exhaust_physical_plans(
                 ctx.skew_ratio,
                 prefer_agg_type,
                 ctx.allow_distinct_agg_push_down,
+                &|| ctx.only_full_group_by && ctx.get_enable_skip_scan(),
             );
             if !stream_aggs.is_empty() && prefer_stream {
                 return Ok((vec![stream_aggs], true));
@@ -1066,6 +1115,25 @@ fn exhaust_physical_plans(
                     .cloned()
             };
             let mut joins = Vec::new();
+            // Go master (e510c50c933): neither a full outer join nor a
+            // null-aware join has a merge join; MERGE_JOIN is reported as
+            // inapplicable past the MPP early returns, before `getHashJoins`.
+            if (op.join_type == tidb_planner_core_base::LogicalJoinType::FullOuter || op.is_naaj())
+                && !(prop.index_join_prop.is_none() && prop.is_flash_prop())
+                && op.prefer_any(&[join_hint_flags::MERGE_JOIN])
+            {
+                if let Some(sink) = ctx.mpp_warning_sink {
+                    let tables = op.hint_info.as_ref().map(|hints| {
+                        hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
+                    });
+                    let tables = tables.flatten().unwrap_or_default();
+                    sink.set_hint_warning(&format!(
+                        "Optimizer Hint {} or {} is inapplicable",
+                        tidb_hint::restore_2_join_hint("merge_join", &tables),
+                        tidb_hint::restore_2_join_hint("tidb_smj", &tables),
+                    ));
+                }
+            }
             // Go `getHashJoins` resolves the hash-join hints (warning as it
             // drops them) each time the join is enumerated under a property
             // it reaches: past the MPP early returns, asking for no order.
@@ -1135,25 +1203,12 @@ fn exhaust_physical_plans(
                     probe,
                 )
             });
-            // Go master: "Since full outer join does not support merge join,
-            // report the merge-join hint here while leaving index-join-family
-            // hints to that path."
-            if op.join_type == tidb_planner_core_base::LogicalJoinType::FullOuter
-                && !hash_hints.forced
-                && op.prefer_any(&[join_hint_flags::MERGE_JOIN])
-            {
-                if let Some(sink) = ctx.mpp_warning_sink {
-                    let tables = op.hint_info.as_ref().map(|hints| {
-                        hints.canonical.as_ref().map(|canonical| canonical.read().unwrap().sort_merge_join.clone())
-                    });
-                    let tables = tables.flatten().unwrap_or_default();
-                    sink.set_hint_warning(&format!(
-                        "Optimizer Hint {} or {} is inapplicable",
-                        tidb_hint::restore_2_join_hint("merge_join", &tables),
-                        tidb_hint::restore_2_join_hint("tidb_smj", &tables),
-                    ));
-                }
-            }
+            // Go `GetMergeJoin`: "Extracting the join's FDs walks both
+            // children and, for a DataSource, every column and unique index of
+            // the table, which is costly for wide tables. ... compute them
+            // lazily, at most once per call."
+            let constant_cols = std::cell::OnceCell::new();
+            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd().constant_cols()).clone();
             let all_join_candidates = crate::find_best_task::exhaust_join(
                 &reduced,
                 prop,
@@ -1162,6 +1217,7 @@ fn exhaust_physical_plans(
                 skip_hash_join,
                 hash_hints.forced,
                 index_join_scan_ratio_pruned,
+                &get_constant_cols,
             );
             let (hash_candidates, other_candidates): (Vec<_>, Vec<_>) = all_join_candidates
                 .into_iter()
@@ -1173,10 +1229,12 @@ fn exhaust_physical_plans(
                 // hints are applied after the children are optimized
                 // (`preferIndexJoinFamily`), so its inner task is still built.
                 let filtered = match &strategy {
-                    // Go: `if !forced && shouldSkipHashJoin { return nil }`,
-                    // after the hash joins were constructed (ids spent).
+                    // Go: `if !forced && shouldSkipHashJoin && !p.IsNAAJ()
+                    // { return nil }`, after the hash joins were constructed
+                    // (ids spent): hash join is the only implementation of a
+                    // null-aware join (e510c50c933).
                     JoinStrategy::Hash(_) => {
-                        if !hash_hints.forced && hash_hints.skip {
+                        if !hash_hints.forced && hash_hints.skip && !op.is_naaj() {
                             let _ = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
                                 ctx.allocator,
                                 op.base.base.tp(),
@@ -1223,12 +1281,26 @@ fn exhaust_physical_plans(
                         0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
                     );
                     if prop.expected_cnt < join_rows {
+                        // Go master 8a7de761279: a semi/anti-semi join acts as
+                        // a filter on its outer side, so its ordered children
+                        // take the ordering penalty even when the parent (a
+                        // bare LIMIT) requires no order.
+                        let apply_ordering_penalty = !prop.is_sort_item_empty()
+                            || matches!(
+                                op.join_type,
+                                tidb_planner_core_base::LogicalJoinType::Semi
+                                    | tidb_planner_core_base::LogicalJoinType::AntiSemi
+                            );
                         for (child_prop, child) in child_props.iter_mut().zip(plan.children()) {
                             let child_rows = child.stats_info().map_or(
                                 0.0, tidb_planner_property::stats_info::StatsInfo::row_count,
                             );
                             child_prop.expected_cnt = calc_child_expected_cnt(
-                                prop, child_rows, join_rows, ctx.ordering_index_selectivity_ratio,
+                                prop.expected_cnt,
+                                apply_ordering_penalty,
+                                child_rows,
+                                join_rows,
+                                ctx.ordering_index_selectivity_ratio,
                             );
                         }
                     }
@@ -1288,7 +1360,8 @@ fn exhaust_physical_plans(
                         .stats_info()
                         .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
                     child_props[*outer_idx].expected_cnt = calc_child_expected_cnt(
-                        prop,
+                        prop.expected_cnt,
+                        !prop.is_sort_item_empty(),
                         outer_rows,
                         join_rows,
                         ctx.ordering_index_selectivity_ratio,
@@ -1575,7 +1648,7 @@ fn exhaust_physical_plans(
                 f64::MAX
             } else {
                 calc_child_expected_cnt(
-                    prop, outer_rows, apply_rows, ctx.ordering_index_selectivity_ratio,
+                    prop.expected_cnt, true, outer_rows, apply_rows, ctx.ordering_index_selectivity_ratio,
                 )
             };
             let outer_prop = PhysicalProperty {
@@ -1592,6 +1665,7 @@ fn exhaust_physical_plans(
                 advisory_sort_items: Vec::new(),
                 index_join_prop: None,
                 partial_order_info: prop.partial_order_info.clone(),
+                skip_scan_info: None,
             };
             let inner_prop = PhysicalProperty {
                 cte_producer_status: prop.cte_producer_status,
@@ -1926,6 +2000,16 @@ fn find_best_task_uncached(
     ctx: &mut DispatchContext<'_>,
     ge: Option<GroupExpressionRef<'_>>,
 ) -> Result<Task, PlanError> {
+    // Go `physicalop.FindBestTask` (5d9691285f3): a skip-scan request reaches
+    // only a DataSource, through projections, with nothing to enforce.
+    if prop.skip_scan_info.is_some()
+        && (prop.can_add_enforcer
+            || prop.index_join_prop.is_some()
+            || prop.is_sort_item_empty()
+            || !matches!(plan, LogicalPlan::DataSource(_) | LogicalPlan::Projection(_)))
+    {
+        return Ok(Task::invalid_task());
+    }
     match plan {
         LogicalPlan::TableDual(op) => {
             return Ok(tidb_planner_core_operator_physicalop::find_best_task_4_logical_table_dual(
@@ -2018,7 +2102,8 @@ fn find_best_task_uncached(
     // here: `LogicalExpand` hands its child an MPP property whenever the
     // session allows MPP, and Go enumerates that child's physical candidates
     // (allocating their plan ids) before the source finds no replica.
-    if prop.task_tp != TaskType::Root && !prop.is_flash_prop() {
+    // A skip-scan request passes through: its projection asks a cop child.
+    if prop.task_tp != TaskType::Root && !prop.is_flash_prop() && prop.skip_scan_info.is_none() {
         return Ok(Task::invalid_task());
     }
 
@@ -2030,8 +2115,13 @@ fn find_best_task_uncached(
     // operator-specific `admitIndexJoinProp(s)` functions then decide which
     // child may inherit it.
     new_prop.index_join_prop = prop.index_join_prop.clone();
+    // Enumeration still uses the same request and needs its scan constraints.
+    new_prop.skip_scan_info = prop.skip_scan_info.clone();
     let (mut plans_fits_prop, hint_works_with_prop) = exhaust_physical_plans(plan, &new_prop, ctx)?;
-    if !hint_works_with_prop && !new_prop.is_sort_item_empty() && new_prop.index_join_prop.is_none()
+    if !hint_works_with_prop
+        && !new_prop.is_sort_item_empty()
+        && new_prop.index_join_prop.is_none()
+        && new_prop.skip_scan_info.is_none()
     {
         can_add_enforcer = true;
     }
@@ -2207,6 +2297,10 @@ pub(super) struct OrderMatch {
     pub result: tidb_planner_property::PhysicalPropMatchResult,
     pub group_by_col_idxs: Vec<usize>,
     pub grouped_ranges: Vec<tidb_ranger::types::Ranges>,
+    /// Go `matchProperty`'s second answer (dbbbaf900ca): the index columns
+    /// satisfying the sort items, in sort-item order; empty for a failed
+    /// match and for the integer-handle path.
+    pub matched_cols: Vec<tidb_expr::column::Column>,
 }
 
 impl OrderMatch {
@@ -2214,6 +2308,7 @@ impl OrderMatch {
         result: tidb_planner_property::PhysicalPropMatchResult::NotMatched,
         group_by_col_idxs: Vec::new(),
         grouped_ranges: Vec::new(),
+        matched_cols: Vec::new(),
     };
 
     pub(super) fn matched(&self) -> bool {
@@ -2234,16 +2329,16 @@ fn match_sort_items(
     if columns.len() < prop.sort_items.len() {
         return OrderMatch::NOT_MATCHED;
     }
+    let mut matched_cols = Vec::with_capacity(prop.sort_items.len());
     let mut group_by_col_idxs = Vec::new();
     let mut col_idx = 0;
     for item in &prop.sort_items {
         let mut found = false;
         while let Some((column, length)) = columns.get(col_idx) {
             // Case 1: the index column satisfies this sort item.
-            if *length == tidb_datatype::UNSPECIFIED_LENGTH
-                && column.unique_id == item.col.unique_id
-            {
+            if *length == tidb_datatype::UNSPECIFIED_LENGTH && sort_item_matches_index_column(&item.col, column) {
                 found = true;
+                matched_cols.push(column.clone());
                 col_idx += 1;
                 break;
             }
@@ -2275,23 +2370,50 @@ fn match_sort_items(
             return OrderMatch::NOT_MATCHED;
         }
     }
-    let matched = || OrderMatch {
-        result: tidb_planner_property::PhysicalPropMatchResult::Matched,
-        group_by_col_idxs: Vec::new(),
-        grouped_ranges: Vec::new(),
-    };
     if group_by_col_idxs.is_empty() {
-        return matched();
+        return OrderMatch {
+            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
+            group_by_col_idxs: Vec::new(),
+            grouped_ranges: Vec::new(),
+            matched_cols,
+        };
     }
     match property_range_groups(ranges.map_or(&[][..], |ranges| &ranges[..]), &group_by_col_idxs) {
         None => OrderMatch::NOT_MATCHED,
-        Some(groups) if groups.is_empty() => matched(),
+        Some(groups) if groups.is_empty() => OrderMatch {
+            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
+            group_by_col_idxs: Vec::new(),
+            grouped_ranges: Vec::new(),
+            matched_cols,
+        },
         Some(grouped_ranges) => OrderMatch {
             result: tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort,
             group_by_col_idxs,
             grouped_ranges,
+            matched_cols,
         },
     }
+}
+
+/// Go `matchProperty`'s Case 1 test (dbbbaf900ca): the index column is the
+/// sort column, or -- `EqualByExprAndID`, since several expression indexes
+/// repeating one expression each own a hidden generated column and the sort
+/// item was substituted with only one of them -- a generated column of the
+/// same expression with the same nullability (INSERT IGNORE can coerce NULL
+/// to a zero value in a NOT NULL generated column, so equal expressions
+/// alone do not guarantee equal ordering).
+pub(super) fn sort_item_matches_index_column(
+    sort_col: &tidb_expr::column::Column,
+    index_col: &tidb_expr::column::Column,
+) -> bool {
+    let not_null = |column: &tidb_expr::column::Column| {
+        column
+            .ret_type
+            .as_ref()
+            .is_some_and(|field_type| field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+    };
+    sort_col.unique_id == index_col.unique_id
+        || (not_null(sort_col) == not_null(index_col) && sort_col.equal_by_expr_and_id_column(index_col))
 }
 
 /// Go `GroupRangesByCols` plus `matchProperty`'s `maxGroupCount`: the range
@@ -2377,10 +2499,12 @@ pub(super) fn table_path_matches_order(
         if item.col.unique_id != pk_col.unique_id {
             return OrderMatch::NOT_MATCHED;
         }
+        // Go: the integer-handle path returns no column mapping.
         return OrderMatch {
             result: tidb_planner_property::PhysicalPropMatchResult::Matched,
             group_by_col_idxs: Vec::new(),
             grouped_ranges: Vec::new(),
+            matched_cols: Vec::new(),
         };
     }
     let (all_same, _) = prop.all_same_order();
@@ -2674,6 +2798,56 @@ pub(super) fn match_partial_order_property(
         prefix_col: Some(prefix_col),
         prefix_len: usize::try_from(prefix_len).ok()?,
     })
+}
+
+/// Go `indexJoinProbeAccessRowsFloor` (19a41f0d4a3): a lower bound on the
+/// rows-after-access of an index join probe-side scan, or 0 when no
+/// adjustment applies. The row count passed to the inner scan tasks is
+/// derived from the join output cardinality, which accounts for ALL
+/// equality join conditions. When the chosen path builds ranges from only a
+/// subset of the join keys, the remaining equality conditions are evaluated
+/// at the join rather than at the scan, so each probe still reads every row
+/// matching the used key prefix: approximately (total row count / NDV of
+/// the used EQ columns).
+fn index_join_probe_access_rows_floor(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
+    result: Option<&IndexJoinPathResult>,
+    ctx: &DispatchContext<'_>,
+) -> f64 {
+    let Some(result) = result else {
+        return 0.0;
+    };
+    let Some(table_stats) = ds.table_stats.as_ref() else {
+        return 0.0;
+    };
+    if result.eq_used_cols_ndv <= 0.0 {
+        return 0.0;
+    }
+    // A range on the last used column narrows the scan beyond the EQ prefix,
+    // so the EQ-prefix NDV would overestimate the scanned rows.
+    if result.core.last_col_is_range || result.core.last_col_manager.is_some() {
+        return 0.0;
+    }
+    let mut used_keys = std::collections::BTreeSet::new();
+    for (idx_off, key_off) in result.core.idx_off2_key_off.iter().enumerate() {
+        if idx_off >= result.core.used_cols_len {
+            break;
+        }
+        if *key_off >= 0 {
+            used_keys.insert(*key_off);
+        }
+    }
+    if used_keys.len() >= runtime.inner_join_keys.len() {
+        return 0.0;
+    }
+    // This adjustment shares the Fix44855 switch with the NDV-based upper
+    // bound, but defaults to ON: setting 44855:OFF disables both.
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+    if !ctx.index_join_access_rows_floor {
+        return 0.0;
+    }
+    table_stats.row_count() / result.eq_used_cols_ndv
 }
 
 /// Go `indexJoinPathResult`: one inner path's index-join build together with
@@ -3730,6 +3904,27 @@ fn find_best_task_4_logical_data_source_paths(
         ));
         return Ok(Task::Root(root));
     }
+    // Go `skylinePruning` (5d9691285f3): a skip-scan request needs a plain
+    // TiKV read of an analyzed table, priced at the grouping prefix's NDV.
+    let skip_scan_ndv = if prop.skip_scan_info.is_some() {
+        if prop.is_flash_prop()
+            || ds.is_for_update_read
+            || ds.sample_info.is_some()
+            || ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0
+            || !ds.all_conds.is_empty()
+            || !ds.pushed_down_conds.is_empty()
+            || !ctx.isolation_read.tikv
+        {
+            return Ok(Task::invalid_task());
+        }
+        let ndv = super::skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
+        if !(ndv > 0.0) {
+            return Ok(Task::invalid_task());
+        }
+        Some(ndv)
+    } else {
+        None
+    };
     // Per-path admission, the shape of Go's candidate loop: an empty
     // property admits every path unordered; a required order admits the
     // paths that MATCH it — the int-handle arm for the table path
@@ -3755,6 +3950,8 @@ fn find_best_task_4_logical_data_source_paths(
     let mut ordinary_paths = possible_paths
         .into_iter()
         .filter(|path| path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty())
+        // Go `skylinePruning`: a skip-scan request keeps the matching paths.
+        .filter(|path| skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
         .collect::<Vec<_>>();
     let preparation = super::candidate_preparation::prepare_access_paths(
         ds, &ordinary_paths, prop, ctx, table_pseudo,
@@ -3783,7 +3980,8 @@ fn find_best_task_4_logical_data_source_paths(
     if let Some(preparation) = preparation {
         ordinary_paths = preparation.paths;
         empty_range = preparation.empty_range;
-        if !empty_range {
+        // Range pruning applies to ordinary index scans.
+        if !empty_range && skip_scan_ndv.is_none() {
             pruned_paths = super::candidate::append_pruned_range_candidates(ds, &ordinary_paths, ctx);
             ordinary_paths.extend(pruned_paths.iter());
         }
@@ -4025,6 +4223,17 @@ fn find_best_task_4_logical_data_source_paths(
                         1.0
                     };
                     let mut runtime_rows = output_rows / probe_selectivity;
+                    // The ranges only encode the join keys this path can use;
+                    // equality conditions on the remaining join keys are
+                    // evaluated at the join, so the scan reads at least the
+                    // rows matching the used prefix. The int handle is a
+                    // single-column unique key, so no floor applies to it.
+                    runtime_rows = runtime_rows.max(index_join_probe_access_rows_floor(
+                        ds,
+                        runtime,
+                        index_join_result.as_ref(),
+                        ctx,
+                    ));
                     // "For IntHandle (integer primary key), it's always a
                     // unique match."
                     if index_join_result.as_ref().is_none_or(|result| result.max_one_row) {
@@ -4073,13 +4282,16 @@ fn find_best_task_4_logical_data_source_paths(
                             .iter()
                             .all(|range| range.low_val.len() == index.read().columns.len())
                 });
-                // Go `isPointGetConvertableSchema`: every column must be public,
-                // and the extra partition-id column a lock or union scan adds
-                // carries no public state, so it forbids the conversion.
-                let convertable_schema = !ds
-                    .columns
-                    .iter()
-                    .any(|column| column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID);
+                // Go `isPointGetConvertableSchema(ds, len(path.Ranges) == 1)`:
+                // every column must be public. The extra partition-id column
+                // a lock or union scan adds carries no public state; a single
+                // point read supplies it from its key (e5c382810a7), a batch
+                // cannot.
+                let convertable_schema = ranges.len() == 1
+                    || !ds
+                        .columns
+                        .iter()
+                        .any(|column| column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID);
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
                     && convertable_schema
@@ -4087,8 +4299,15 @@ fn find_best_task_4_logical_data_source_paths(
                     && !accesses_extra_commit_ts_column(ds)
                     && point_handle_ok
                     // Go disallows ordinary partitioned batches in dynamic
-                    // prune mode, including an explicit PARTITION(p).
-                    && (ranges.len() == 1 || ds.dynamic_partition_access.is_none())
+                    // prune mode, including an explicit PARTITION(p), and
+                    // without a HASH/KEY column under static pruning.
+                    && ds.table_info.as_ref().is_none_or(|table| {
+                        crate::point_get_plan::partitioned_batch_point_get_allowed(
+                            &table.read(),
+                            ranges.len(),
+                            ds.dynamic_partition_access.is_some(),
+                        )
+                    })
                     && !ranges.is_empty()
                     && ranges.iter().all(|range| {
                         !range.low_exclude
@@ -4110,7 +4329,12 @@ fn find_best_task_4_logical_data_source_paths(
                         },
                         ds.base.base.query_block_offset(),
                     );
-                    point_base.base.set_schema(ds.base.base.schema().cloned());
+                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
+                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
+                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
+                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
+                        schema
+                    }));
                     // Go caps PointGet at one row and BatchPointGet at the
                     // number of point ranges (convertToBatchPointGet).
                     point_base.base.set_stats(
@@ -4131,21 +4355,21 @@ fn find_best_task_4_logical_data_source_paths(
                         ranges.first().map_or(0, |range| range.low_val.len()),
                         ranges.len(),
                     );
+                    // Go `PointGetPlan.PrunePartitions` picks the partition
+                    // at execution, including `_tidb_rowid` + one named
+                    // partition (which a running DDL may hide).
+                    let routed_partition = !ds.partition_definition_ids().is_empty()
+                        && ds.physical_table_id == ds.table_id()
+                        && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
-                            table_id: if ds.pk_is_handle() || common_handle.is_some() {
-                                ds.physical_table_id
-                            } else {
-                                explicit_physical_id.unwrap_or(ds.physical_table_id)
-                            },
-                            partition: (!ds.partition_definition_ids().is_empty()
-                                && ds.physical_table_id == ds.table_id()
-                                && (ds.pk_is_handle() || common_handle.is_some()))
+                            table_id: ds.physical_table_id,
+                            partition: routed_partition
                             .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                                 names: ds.partition_names.clone(),
-                                physical_table_id: None,
+                                partition_idx: None,
                             }),
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
@@ -4181,9 +4405,8 @@ fn find_best_task_4_logical_data_source_paths(
                             "Selection",
                             ds.base.base.query_block_offset(),
                         );
-                        selection_base
-                            .base
-                            .set_schema(ds.base.base.schema().cloned());
+                        // Go's Selection reports its child's (expanded) schema.
+                        selection_base.base.set_schema(point.schema().cloned());
                         // Go reuses the datasource's final filtered profile;
                         // residual conditions have already contributed to it.
                         selection_base.base.set_stats(
@@ -4330,6 +4553,8 @@ fn find_best_task_4_logical_data_source_paths(
                         scan_kind,
                         tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                     )),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 });
                 let table_plan = if table_filters.is_empty() {
                     scan
@@ -4551,6 +4776,8 @@ fn find_best_task_4_logical_data_source_paths(
                         scan_kind,
                         tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                     )),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 };
                 // Go `convertToTableScan`'s MPP arm: the vector index the
                 // property matched answers the TopN's ANN query, so the scan
@@ -4844,6 +5071,14 @@ fn find_best_task_4_logical_data_source_paths(
                             ctx.opt_prefix_index_single_scan,
                         )
                     });
+                // Go `skylinePruning` / `getIndexCandidate` (15c040c615d):
+                // a partial index's `IS NOT NULL` predicate, whose column
+                // nothing else reads, is guaranteed by index membership, so
+                // the path is covered: a single scan over the reader schema
+                // without that column and without its table filter. IndexJoin
+                // and IndexMerge keep the shared path and its residual filter.
+                let not_null_reader_schema = filled_path.and_then(|path| ds.not_null_index_schema(path));
+                let single_scan = single_scan || not_null_reader_schema.is_some();
                 // Go `convertToIndexScan`: a single-scan index read cannot
                 // return the commit timestamp.
                 if single_scan && accesses_extra_commit_ts_column(ds) {
@@ -4870,6 +5105,7 @@ fn find_best_task_4_logical_data_source_paths(
                     && partial_order_match.is_none()
                     && !path.forced
                     && !single_scan
+                    && not_null_reader_schema.is_none()
                 {
                     continue 'paths;
                 }
@@ -4934,7 +5170,7 @@ fn find_best_task_4_logical_data_source_paths(
                     }
                 };
                 let mut index_schema = super::index_merge_union::index_scan_schema(
-                    ds, source_index, schema_path, ctx, !single_scan,
+                    ds, source_index, schema_path, ctx, !single_scan, not_null_reader_schema.as_ref(),
                 )?;
                 // Go `convertToIndexScan` (`find_best_task.go:2692`): a
                 // keep-order lookup on a dynamically pruned partitioned table
@@ -4963,18 +5199,18 @@ fn find_best_task_4_logical_data_source_paths(
                 // as the ordinary root Selection above it.
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
-                    && (ds.partition_definition_ids().is_empty()
-                        || ds.physical_table_id != ds.table_id()
-                        // A GLOBAL index is stored in the logical table's
-                        // keyspace and carries each row's partition ID, so a
-                        // unique-key point read does not need static pruning
-                        // to choose one physical table first.
-                        || source_index.read().global
-                        // Go `find_best_task.go:2214`: a partitioned table
-                        // still converts, one range at a time (a batch
-                        // needs a hash/key column and static pruning). The
-                        // executor routes the key to its partition.
-                        || ranges.len() == 1)
+                    // Go `convertToPointGet`: a partitioned table converts
+                    // one range (the executor routes the key to its
+                    // partition, a global index carries it), and a batch
+                    // only under static pruning on a HASH/KEY column -- a
+                    // global index is no exception.
+                    && ds.table_info.as_ref().is_none_or(|table| {
+                        crate::point_get_plan::partitioned_batch_point_get_allowed(
+                            &table.read(),
+                            ranges.len(),
+                            ds.dynamic_partition_access.is_some(),
+                        )
+                    })
                     && source_index.read().unique
                     && !declared_index_has_prefix
                     && declared_index_prefix_complete
@@ -4996,7 +5232,12 @@ fn find_best_task_4_logical_data_source_paths(
                     if let Some(reason) = &noncacheable_reason {
                         point_base.base.set_noncacheable_reason(reason.clone());
                     }
-                    point_base.base.set_schema(ds.base.base.schema().cloned());
+                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
+                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
+                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
+                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
+                        schema
+                    }));
                     let access_rows = own_path
                         .and_then(|path| path.count_after_access())
                         .unwrap_or(ranges.len() as f64)
@@ -5026,7 +5267,7 @@ fn find_best_task_4_logical_data_source_paths(
                                     && ds.physical_table_id == ds.table_id()))
                                 .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
                                     names: ds.partition_names.clone(),
-                                    physical_table_id: None,
+                                    partition_idx: None,
                                 }),
                             index_id: Some(source_index.read().id),
                             access_cols: Some(if single_scan {
@@ -5070,9 +5311,8 @@ fn find_best_task_4_logical_data_source_paths(
                             "Selection",
                             ds.base.base.query_block_offset(),
                         );
-                        selection_base
-                            .base
-                            .set_schema(ds.base.base.schema().cloned());
+                        // Go's Selection reports its child's (expanded) schema.
+                        selection_base.base.set_schema(point.schema().cloned());
                         selection_base
                             .base
                             .set_stats(ds.base.base.stats_info().cloned().map(|stats| {
@@ -5208,6 +5448,9 @@ fn find_best_task_4_logical_data_source_paths(
                     || remained_conds.into_iter().partition(covered),
                     |path| (path.index_filters.clone(), path.table_filters.clone()),
                 );
+                // Go `getIndexCandidate`: the covered path's `TableFilters`
+                // are nil -- index membership guarantees the only one.
+                let table_filters = if not_null_reader_schema.is_some() { Vec::new() } else { table_filters };
                 // Go `constructDS2IndexScanTask` sets the scan to
                 // `tmpPath.CountAfterAccess`, which for a runtime probe is the
                 // per-outer-row count divided by the residual index-filter
@@ -5260,8 +5503,18 @@ fn find_best_task_4_logical_data_source_paths(
                             .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
                     };
                     let final_rows = cap(runtime.avg_inner_row_count);
-                    let index_rows = cap(final_rows / selectivity(&table_filters));
-                    let access_rows = cap(index_rows / selectivity(&index_filters));
+                    let mut index_rows = cap(final_rows / selectivity(&table_filters));
+                    let mut access_rows = cap(index_rows / selectivity(&index_filters));
+                    // The ranges only encode the join keys this path can use;
+                    // equality conditions on the remaining join keys are
+                    // evaluated at the join, so the scan reads at least the
+                    // rows matching the used prefix.
+                    let access_rows_floor = index_join_probe_access_rows_floor(ds, runtime, Some(probe), ctx);
+                    if !max_one_row && access_rows_floor > access_rows {
+                        let scale = if access_rows > 0.0 { index_rows / access_rows } else { 1.0 };
+                        access_rows = access_rows_floor;
+                        index_rows = access_rows_floor * scale;
+                    }
                     let scale = |rows| table_stats.as_ref()
                         .map(|stats| stats.scale_by_expect_cnt(rows, ctx.skew_ratio))
                         .unwrap_or_else(|| tidb_planner_property::stats_info::StatsInfo::new(rows, []));
@@ -5318,7 +5571,12 @@ fn find_best_task_4_logical_data_source_paths(
                     table_as_name: ds.table_as_name.clone(),
                     dynamic_partition_access: ds.dynamic_partition_access.clone(),
                     cost_columns,
-                    data_source_schema: ds.base.base.schema().cloned().map(Box::new),
+                    // Go `is.DataSourceSchema = candidate.notNullIndexReaderSchema`
+                    // (15c040c615d).
+                    data_source_schema: not_null_reader_schema
+                        .clone()
+                        .or_else(|| ds.base.base.schema().cloned())
+                        .map(Box::new),
                     index_id: source_index.read().id,
                     index_name: source_index.read().name.original().to_owned(),
                     keep_order,
@@ -5334,7 +5592,20 @@ fn find_best_task_4_logical_data_source_paths(
                             || order_match.result
                                 == tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort)
                     {
-                        sort_items_to_by_items(&prop.get_sort_items_for_keep_order())
+                        let sort_items = prop.get_sort_items_for_keep_order();
+                        let mut by_items = sort_items_to_by_items(&sort_items);
+                        if !single_scan && prop.partial_order_info.is_none() {
+                            // IndexLookUp merges index-side rows, so use the
+                            // actual full-length columns `matchProperty`
+                            // selected. IndexReader merges output rows;
+                            // partial-order plans use the original keys,
+                            // which may be prefixes.
+                            debug_assert_eq!(order_match.matched_cols.len(), by_items.len());
+                            for (by_item, column) in by_items.iter_mut().zip(&order_match.matched_cols) {
+                                by_item.expr = tidb_expr::expression::Expression::Column(column.clone());
+                            }
+                        }
+                        by_items
                     } else {
                         Vec::new()
                     },
@@ -5353,6 +5624,8 @@ fn find_best_task_4_logical_data_source_paths(
                     is_temporary: ds.is_temporary(),
                     prop: Some(Box::new(prop.clone())),
                     pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
+                    skip_scan: false,
+                    skip_scan_prefix_column_count: 0,
                 });
                 let (table_filters, mut virtual_table_filters) =
                     tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
@@ -5479,6 +5752,8 @@ fn find_best_task_4_logical_data_source_paths(
                                     tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
                                 ),
                             ),
+                            skip_scan: false,
+                            skip_scan_prefix_column_count: 0,
                         });
                         (Some(Box::new(table_scan)), rejected_table_filters)
                     }
@@ -5705,6 +5980,19 @@ fn find_best_task_4_logical_data_source_paths(
                 Task::Cop(cop)
             }
         };
+        let mut cop = cop;
+        // Go `convertToIndexScan` / `convertToTableScan`:
+        // `applySkipScanToCopTask`, before the reader inherits the scan's
+        // statistics.
+        if let Some(ndv) = skip_scan_ndv {
+            let applied = match &mut cop {
+                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, cop),
+                _ => false,
+            };
+            if !applied {
+                continue 'paths;
+            }
+        }
         let cur = if cop_answer {
             cop
         } else {
@@ -8603,21 +8891,24 @@ mod tests {
 /// the child's rows scaled in the same proportion plus the ordered rows that
 /// must be read before the first match.
 fn calc_child_expected_cnt(
-    prop: &PhysicalProperty,
+    expected_cnt: f64,
+    apply_ordering_penalty: bool,
     child_rows: f64,
     estimated_rows: f64,
     ordering_ratio: f64,
 ) -> f64 {
-    let ordered = !prop.is_sort_item_empty();
+    // Go master 8a7de761279: the ordering penalty (`rowsToMeetFirst`) is the
+    // caller's choice, not only an ordered parent's.
+    let ordered = apply_ordering_penalty;
     if ordered {
         crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
     }
     let ratio = if ordered { ordering_ratio } else { 0.0 };
-    if prop.expected_cnt < estimated_rows
+    if expected_cnt < estimated_rows
         || (ordered
             && ratio > 0.0
             && child_rows > estimated_rows
-            && prop.expected_cnt < child_rows
+            && expected_cnt < child_rows
             && estimated_rows > 0.0)
     {
         let rows_to_meet_first = if ordered && ratio > 0.0 {
@@ -8625,7 +8916,7 @@ fn calc_child_expected_cnt(
         } else {
             0.0
         };
-        return child_rows * (prop.expected_cnt / estimated_rows) + rows_to_meet_first;
+        return child_rows * (expected_cnt / estimated_rows) + rows_to_meet_first;
     }
     f64::MAX
 }

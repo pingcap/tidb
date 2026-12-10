@@ -9,9 +9,17 @@
 //! Process-global logger exports transcreated from `global.go` and the global
 //! portion of `log.go`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use crate::{init_logger, Config, Field, Level, Logger, SugaredLogger};
+use crate::{init_logger, AtomicLevel, Config, Field, Level, Logger, SugaredLogger};
+
+static GLOBAL_LOGGER_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_GLOBAL_LEVEL: std::cell::RefCell<(u64, Option<AtomicLevel>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
 
 fn globals() -> &'static RwLock<Logger> {
     static GLOBALS: OnceLock<RwLock<Logger>> = OnceLock::new();
@@ -47,6 +55,7 @@ impl GlobalRestore {
     pub fn restore(mut self) {
         if let Some(previous) = self.0.take() {
             *globals().write().unwrap_or_else(|error| error.into_inner()) = previous;
+            GLOBAL_LOGGER_GEN.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -54,7 +63,9 @@ impl GlobalRestore {
 /// Replaces the process-global logger and returns a restoration handle.
 pub fn replace_globals(logger: Logger) -> GlobalRestore {
     let mut global = globals().write().unwrap_or_else(|error| error.into_inner());
-    GlobalRestore(Some(std::mem::replace(&mut *global, logger)))
+    let previous = std::mem::replace(&mut *global, logger);
+    GLOBAL_LOGGER_GEN.fetch_add(1, Ordering::Release);
+    GlobalRestore(Some(previous))
 }
 
 /// Flushes the global logger.
@@ -70,7 +81,25 @@ pub fn set_level(level: Level) {
 
 /// Returns the global logging level.
 pub fn get_level() -> Level {
-    l().level_controller().get()
+    let gen = GLOBAL_LOGGER_GEN.load(Ordering::Acquire);
+    TLS_GLOBAL_LEVEL.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == gen {
+                if let Some(level) = &borrow.1 {
+                    return level.get();
+                }
+            }
+        }
+        let (fresh_gen, level) = {
+            let guard = globals().read().unwrap_or_else(|error| error.into_inner());
+            (GLOBAL_LOGGER_GEN.load(Ordering::Acquire), guard.level_controller())
+        };
+        let current = level.get();
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, Some(level));
+        }
+        current
+    })
 }
 
 /// Returns a child of the global logger with structured fields.

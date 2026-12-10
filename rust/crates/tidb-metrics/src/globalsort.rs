@@ -47,6 +47,18 @@ pub static USED_SLOTS: LazyLock<GaugeVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `GlobalSortOrphanDataSize` (`pkg/metrics`): the orphan data size in
+/// bytes when no DXF task exists.
+pub static GLOBAL_SORT_ORPHAN_DATA_SIZE: LazyLock<GaugeVec> = LazyLock::new(|| {
+    register(GaugeVec::new(
+        Opts::new(
+            "tidb_global_sort_orphan_data_size_bytes",
+            "Gauge of orphan data size in bytes when no DXF task exists.",
+        ),
+        &[],
+    ))
+});
+
 /// Go `MergeSortReadBytes` (`pkg/metrics`).
 pub static MERGE_SORT_READ_BYTES: LazyLock<Counter> = LazyLock::new(|| {
     register(Counter::new(

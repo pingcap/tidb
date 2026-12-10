@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/statistics/handle/globalstats/topn_bench_test.go`.
+//! Go `pkg/statistics/handle/globalstats/topn_bench_test.go`
+//! (a17d9ca1220): `MergePartTopNAndHistToGlobal` over overlapping and
+//! disjoint partition keys.
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
@@ -23,99 +25,93 @@ use std::time::Instant;
 use chrono::Utc;
 use tidb_codec::encode_key;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_stats::histogram::{Bucket, Histogram};
+use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, Histogram};
 use tidb_stats::TopN;
-use tidb_stats_handle_globalstats::{merge_part_top_n_2_global_top_n, merge_global_stats_top_n_by_concurrency, MAX_PARTITION_MERGE_BATCH_SIZE};
 use tidb_sqlkiller::SqlKiller;
 
-const BENCHMARK_SIZES: [usize; 5] = [100, 1_000, 2_000, 5_000, 10_000];
-const TOPN_VALUES: usize = 500;
-const GLOBAL_TOPN: u32 = 100;
-const CONCURRENCY: usize = 4;
+const BENCHMARK_SIZES: [usize; 9] = [1, 2, 5, 10, 100, 1000, 2000, 5000, 8192];
+const PER_PART: i64 = 500;
 
-fn encoded(value: usize) -> Vec<u8> {
-    encode_key(&[Datum::Int(value as i64)]).expect("integer key encodes")
+fn encoded(value: i64) -> Vec<u8> {
+    encode_key(&[Datum::Int(value)]).expect("integer key encodes")
 }
 
-fn prepare(partitions: usize) -> (Vec<TopN>, Vec<Histogram>) {
+/// A deterministic stand-in for Go's seeded `rng.Intn(1000)`.
+fn count(partition: usize, value: i64) -> u64 {
+    ((partition as i64 * 7919 + value * 104_729) % 1_000) as u64
+}
+
+/// Go `prepareOverlappingTopNsAndHists`: every partition draws from the same
+/// 500-key domain.
+fn prepare_overlapping(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
     let topns = (0..partitions)
-        .map(|partition| {
-            let mut topn = TopN::new(TOPN_VALUES);
-            for value in 1..=TOPN_VALUES {
-                if partition % 2 == 0 && value % 2 == 0 {
+        .map(|i| {
+            let mut topn = TopN::new(PER_PART as usize);
+            for j in 1..=PER_PART {
+                if i % 2 == 0 && j % 2 == 0 {
                     continue;
                 }
-                topn.append(&encoded(value), ((partition + value) % 1_000) as u64);
+                topn.append(&encoded(j), count(i, j));
             }
             topn
         })
         .collect();
-    let histograms = (0..partitions)
-        .map(|_| Histogram {
-            id: 1,
-            ndv: TOPN_VALUES as i64,
-            buckets: (1..=TOPN_VALUES)
-                .map(|value| Bucket {
-                    count: (10 + value * 10) as i64,
-                    repeat: 10,
-                    ndv: 0,
-                    lower_bound: Datum::Int(value as i64),
-                    upper_bound: Datum::Int(value as i64),
-                })
-                .collect(),
-            ..Histogram::default()
+    let field_type = FieldType::new(FieldTypeCode::Tiny);
+    let hists = (0..partitions)
+        .map(|_| {
+            let mut h = Histogram::new(1, PER_PART, 0, 0, &field_type, 32, 0);
+            for j in 1..=PER_PART {
+                h.append_bucket(Datum::Int(j), Datum::Int(j), 10 + j * 10, 10);
+            }
+            h
         })
         .collect();
-    (topns, histograms)
+    (topns, hists, field_type)
+}
+
+/// Go `prepareSkewedTopNsAndHists`: each partition owns a disjoint 500-key
+/// range.
+fn prepare_skewed(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
+    let topns = (0..partitions)
+        .map(|i| {
+            let base = i as i64 * PER_PART;
+            let mut topn = TopN::new(PER_PART as usize);
+            for j in 1..=PER_PART {
+                topn.append(&encoded(base + j), count(i, j));
+            }
+            topn
+        })
+        .collect();
+    let field_type = FieldType::new(FieldTypeCode::Long);
+    let hists = (0..partitions)
+        .map(|i| {
+            let base = i as i64 * PER_PART;
+            let mut h = Histogram::new(1, PER_PART, 0, 0, &field_type, 32, 0);
+            for j in 1..=PER_PART {
+                h.append_bucket(Datum::Int(base + j), Datum::Int(base + j), 10 + j * 10, 10);
+            }
+            h
+        })
+        .collect();
+    (topns, hists, field_type)
 }
 
 fn main() {
     let killer = SqlKiller::default();
-    let field_type = FieldType::new(FieldTypeCode::Tiny);
-    for partitions in BENCHMARK_SIZES {
-        let (topns, histograms) = prepare(partitions);
-        let refs = topns.iter().map(Some).collect::<Vec<_>>();
-        let started = Instant::now();
-        black_box(
-            merge_part_top_n_2_global_top_n(
-                Some(&Utc),
-                1,
-                &refs,
-                GLOBAL_TOPN,
-                histograms,
-                &field_type,
-                false,
-                &killer,
-            )
-            .expect("sequential global TopN merge"),
-        );
-        println!(
-            "BenchmarkMergePartTopN2GlobalTopNWithHists/Size{partitions}: {:?}",
-            started.elapsed()
-        );
-
-        let (topns, histograms) = prepare(partitions);
-        let refs = topns.iter().map(Some).collect::<Vec<_>>();
-        let batch_size = (partitions / CONCURRENCY).clamp(1, MAX_PARTITION_MERGE_BATCH_SIZE);
-        let started = Instant::now();
-        black_box(
-            merge_global_stats_top_n_by_concurrency(
-                Some(&Utc),
-                1,
-                &refs,
-                GLOBAL_TOPN,
-                histograms,
-                &field_type,
-                false,
-                CONCURRENCY,
-                batch_size,
-                &killer,
-            )
-            .expect("concurrent global TopN merge"),
-        );
-        println!(
-            "BenchmarkMergeGlobalStatsTopNByConcurrencyWithHists/Size{partitions}: {:?}",
-            started.elapsed()
-        );
+    for (name, prepare) in [
+        ("BenchmarkGlobalStatsMerge", prepare_overlapping as fn(usize) -> _),
+        ("BenchmarkGlobalStatsMergeSkewed", prepare_skewed),
+    ] {
+        for partitions in BENCHMARK_SIZES {
+            let (topns, hists, field_type) = prepare(partitions);
+            let topn_refs = topns.iter().map(Some).collect::<Vec<_>>();
+            let hist_refs = hists.iter().map(Some).collect::<Vec<_>>();
+            let started = Instant::now();
+            black_box(
+                merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &topn_refs, &hist_refs, &field_type, 100, 256, false)
+                    .expect("global stats merge"),
+            );
+            println!("{name}/Size{partitions}: {:?}", started.elapsed());
+        }
     }
 }

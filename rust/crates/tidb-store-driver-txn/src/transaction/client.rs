@@ -371,11 +371,15 @@ impl<S: PdClient> TikvTxn<S> {
         &mut self,
         backoff_lock_fast: i32,
         backoff_weight: i32,
+        disable_txn_file: bool,
+        txn_file_min_mutation_size: u64,
         kill_signal: Option<&crate::session_commit_protocol::KvKillSignal>,
     ) {
         let mut variables = tikv_client::kv::Variables {
             backoff_lock_fast,
             backoff_weight,
+            disable_txn_file,
+            txn_file_min_mutation_size,
             ..tikv_client::kv::Variables::default()
         };
         if let Some(kill_signal) = kill_signal {
@@ -636,6 +640,13 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(options) = &self.snapshot_read_options {
             Self::apply_snapshot_read_options(&mut transaction, options);
         }
+        // Go `GetSnapshotWithTS`: the session's `RequestSourceInternal`,
+        // `RequestSourceType` and `ExplicitRequestSourceType`, which the
+        // transaction carries since its activation.
+        let source = self.kv_txn.inner().request_source().clone();
+        transaction.set_request_source_internal(source.internal);
+        transaction.set_request_source_type(source.source_type);
+        transaction.set_explicit_request_source_type(source.explicit_source_type);
         // Go `KVTxn.GetSnapshot` shares the transaction's options and ctx.
         if let Some(ru_details) = &self.applied_kv_context.ru_details {
             transaction.set_ru_details(Arc::clone(ru_details));

@@ -188,6 +188,7 @@ fn drop_schema_submission_and_finished_shapes_are_independent() {
     let args = GoShared::new(DropSchemaArgs {
         fk_check: GoField::new(true),
         all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec_with_capacity(vec![3, 5], 4)),
+        ..Default::default()
     });
     let mut submission = Job {
         version: JobVersion::V1,
@@ -224,6 +225,7 @@ fn modify_schema_v1_switches_only_on_charset_action() {
         to_charset: GoField::new(GoString::from("utf8mb4")),
         to_collate: GoField::new(GoString::from("utf8mb4_bin")),
         policy_ref: GoField::new(Some(policy)),
+        ..Default::default()
     });
     let mut charset = Job {
         version: JobVersion::V1,
@@ -947,6 +949,7 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
         let drop_args = GoShared::new(DropSchemaArgs {
             fk_check: GoField::new(true),
             all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(vec![1, 2])),
+            ..Default::default()
         });
         let mut drop_job = encoded_job(version, ActionType::ACTION_DROP_SCHEMA, drop_args.clone());
         assert!(get_drop_schema_args(&mut drop_job)
@@ -973,6 +976,7 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
             to_charset: GoField::new(GoString::from("aa")),
             to_collate: GoField::new(GoString::from("bb")),
             policy_ref: GoField::default(),
+            ..Default::default()
         });
         let mut charset_job = encoded_job(
             version,
@@ -1010,6 +1014,18 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
                 expected_id
             );
         }
+
+        // Go (bf712cf67f6): `ActionModifySchemaReadOnly` carries the flag and
+        // the submitter's start TS.
+        let read_only_args = GoShared::new(ModifySchemaArgs {
+            read_only: GoField::new(true),
+            ddl_start_ts: GoField::new(123),
+            ..Default::default()
+        });
+        let mut read_only_job = encoded_job(version, ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, read_only_args);
+        let decoded = get_modify_schema_args(&mut read_only_job).unwrap().unwrap();
+        assert!(decoded.read().read_only.get());
+        assert_eq!(decoded.read().ddl_start_ts.get(), 123);
 
         for (action, id, replace, old_id, fk_check) in [
             (ActionType::ACTION_CREATE_TABLE, 100, false, 0, true),
@@ -1366,6 +1382,36 @@ pub(crate) fn go_test_drop_schema_args() {
             decoded.read().all_dropped_table_ids.get().snapshot(),
             [1, 2]
         );
+        // Go master 6cc48a0c639: an unknown HasAffinityTables adds nothing.
+        assert_eq!(decoded.read().has_affinity_tables.get(), None);
+        let raw = job.raw_args.as_ref().map(crate::PersistedRawJson::get).unwrap_or_default();
+        if version == JobVersion::V1 {
+            let slots: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(slots.len(), 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot");
+        } else {
+            assert!(!raw.contains("has_affinity_tables"), "{raw}");
+        }
+    }
+    for has_affinity in [false, true] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(DropSchemaArgs {
+                all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(vec![10, 11, 12])),
+                has_affinity_tables: GoField::new(Some(has_affinity)),
+                ..Default::default()
+            });
+            let mut job = encoded_finished_job(version, ActionType::ACTION_DROP_SCHEMA, args);
+            let decoded = get_finished_drop_schema_args(&mut job).unwrap().unwrap();
+            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
+            // Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob
+            // does) preserves HasAffinityTables.
+            let bytes = job.encode(true).unwrap();
+            let mut again = Job::default();
+            again.decode(&bytes).unwrap();
+            let decoded = get_finished_drop_schema_args(&mut again).unwrap().unwrap();
+            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
+        }
     }
 }
 
@@ -1537,9 +1583,27 @@ pub(crate) fn go_test_truncate_table_args() {
                 assert!(decoded.fk_check.get());
             } else {
                 assert_eq!(decoded.old_partition_ids.get().snapshot(), [11, 2]);
+                assert!(!decoded.affinity_groups_prepared.get());
             }
             assert_eq!(decoded.new_partition_ids.get().snapshot(), [2, 3]);
         }
+    }
+
+    // Go master 727915525b9: AffinityGroupsPrepared round-trips for TRUNCATE
+    // PARTITION (a third V1 argument).
+    let prepared = GoShared::new(TruncateTableArgs {
+        old_partition_ids: GoField::new(GoSharedSlice::from_vec(vec![11, 2])),
+        new_partition_ids: GoField::new(GoSharedSlice::from_vec(vec![2, 3])),
+        affinity_groups_prepared: GoField::new(true),
+        ..Default::default()
+    });
+    for version in [JobVersion::V1, JobVersion::V2] {
+        let mut job = encoded_job(version, ActionType::ACTION_TRUNCATE_TABLE_PARTITION, prepared.clone());
+        let decoded = get_truncate_table_args(&mut job).unwrap().unwrap();
+        let decoded = decoded.read();
+        assert_eq!(decoded.old_partition_ids.get().snapshot(), [11, 2]);
+        assert_eq!(decoded.new_partition_ids.get().snapshot(), [2, 3]);
+        assert!(decoded.affinity_groups_prepared.get());
     }
 }
 
@@ -1740,7 +1804,8 @@ pub(crate) fn go_test_get_rename_index_args() {
 
 /// Go `RecoverArgs` through `FillArgs` / `Encode` / `Decode`, against the
 /// bytes Go's own `model` package writes (`testdata/recover_args_go.txt`:
-/// v1 table, v1 schema, v2 table, v2 schema), and back through
+/// v1 table, v1 schema, v2 table, v2 schema; the schema rows' `DBInfo`
+/// carries Go master's `read_only`, bf712cf67f6), and back through
 /// `GetRecoverArgs`.
 #[test]
 fn recover_args_encode_and_decode_as_go() {
@@ -2067,6 +2132,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             expected_last_success_read_tso_null: false,
             next_refresh_unix_seconds: Some(1_700_000_000),
             should_update_next_refresh_unix_seconds: true,
+            old_mview_has_affinity: true,
         };
         let null = RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             old_mview_id: 88,
@@ -2095,6 +2161,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
                     decoded.expected_last_success_read_tso_null,
                     decoded.next_refresh_unix_seconds,
                     decoded.should_update_next_refresh_unix_seconds,
+                    decoded.old_mview_has_affinity,
                 ),
                 (
                     (args.old_mlog_id, args.new_mlog_id),
@@ -2107,6 +2174,7 @@ fn materialized_view_job_args_are_go_masters_bytes() {
                     args.expected_last_success_read_tso_null,
                     args.next_refresh_unix_seconds,
                     args.should_update_next_refresh_unix_seconds,
+                    args.old_mview_has_affinity,
                 ),
                 "{name}"
             );
@@ -2145,6 +2213,27 @@ fn materialized_view_job_args_are_go_masters_bytes() {
     );
 }
 
+// Go `TestAlterTableAffinityPolicyArgs` (Go master dae13f380e6).
+#[test]
+fn test_alter_table_affinity_policy_args() {
+    for (policy, partition_names) in [("fixed", vec![]), ("auto", vec![tidb_ast::CiString::new("P0")])] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(crate::AlterTableAffinityPolicyArgs {
+                policy: policy.to_owned(),
+                partition_names: partition_names.clone(),
+            });
+            let mut job = encoded_job(version, ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, args);
+            let decoded = crate::get_alter_table_affinity_policy_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read();
+            assert_eq!(decoded.policy, policy);
+            let names = |names: &[tidb_ast::CiString]| {
+                names.iter().map(|name| (name.original().to_owned(), name.lowercase().to_owned())).collect::<Vec<_>>()
+            };
+            assert_eq!(names(&decoded.partition_names), names(&partition_names));
+        }
+    }
+}
+
 // Go `TestAlterTableAffinityArgs`.
 #[test]
 fn test_alter_table_affinity_args() {
@@ -2168,6 +2257,82 @@ fn test_alter_table_affinity_args() {
                 let decoded = decoded.read();
                 assert_eq!(level(&decoded.affinity), level(&new_affinity));
                 assert_eq!(level(&decoded.old_affinity), level(&old_affinity));
+            }
+        }
+    }
+}
+
+/// Go `TestMaskingPolicyArgs`: round trips by action and version, and
+/// release-8.5's persisted alter actions (the parser's AST enums must not
+/// change what a job means).
+#[test]
+fn test_masking_policy_args() {
+    let policy = crate::MaskingPolicyInfo {
+        id: 1,
+        name: CiString::new("policy"),
+        state: crate::SchemaState::DELETE_ONLY,
+        ..Default::default()
+    };
+    for action in [
+        ActionType::ACTION_CREATE_MASKING_POLICY,
+        ActionType::ACTION_ALTER_MASKING_POLICY,
+        ActionType::ACTION_DROP_MASKING_POLICY,
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(MaskingPolicyArgs {
+                policy: Some(GoShared::new(policy.clone())),
+                policy_name: CiString::new("policy_name"),
+                policy_id: 123,
+                replace_on_exist: false,
+                alter_action: crate::MaskingPolicyAlterAction::RESTRICT_ON,
+            });
+            let mut job = encoded_job(version, action, args);
+            job.schema_id = 123;
+            let decoded = get_masking_policy_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read();
+            if action == ActionType::ACTION_DROP_MASKING_POLICY {
+                assert_eq!(decoded.policy_name.original(), "policy_name");
+                assert_eq!(decoded.policy_id, 123);
+                continue;
+            }
+            let got = decoded.policy.as_ref().unwrap().read().clone();
+            assert_eq!((got.id, got.name.original(), got.state), (1, "policy", crate::SchemaState::DELETE_ONLY));
+            if action == ActionType::ACTION_ALTER_MASKING_POLICY {
+                assert_eq!(decoded.policy_id, 123);
+                assert_eq!(decoded.alter_action, crate::MaskingPolicyAlterAction::RESTRICT_ON);
+            }
+        }
+    }
+    for (name, v1, v2, action) in [
+        ("enable", r#"[{"id":1},61]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":61}"#, 61),
+        ("disable", r#"[{"id":1},62]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":62}"#, 62),
+        ("expression", r#"[{"id":1},64]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":64}"#, 64),
+        ("restrict_on", r#"[{"id":1},65]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":65}"#, 65),
+        // Jobs from before AlterAction carry a full replacement policy.
+        ("legacy", r#"[{"id":1}]"#, r#"{"policy":{"id":1},"policy_id":1}"#, 0),
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let raw = if version == JobVersion::V1 { v1 } else { v2 };
+            let mut job = Job {
+                version,
+                type_: ActionType::ACTION_ALTER_MASKING_POLICY,
+                schema_id: 1,
+                raw_args: Some(crate::PersistedRawJson::from_bytes(raw.as_bytes().to_vec())),
+                ..Default::default()
+            };
+            let args = get_masking_policy_args(&mut job).unwrap().unwrap();
+            assert_eq!(args.read().alter_action, crate::MaskingPolicyAlterAction(action), "{name}/{version:?}");
+            if action == 0 {
+                continue;
+            }
+            let encoded = encoded_job(version, ActionType::ACTION_ALTER_MASKING_POLICY, args);
+            let payload: serde_json::Value =
+                serde_json::from_slice(&encoded.raw_args.as_ref().unwrap().bytes()).unwrap();
+            if version == JobVersion::V1 {
+                assert_eq!(payload.as_array().unwrap().len(), 2, "{name}");
+                assert_eq!(payload[1], serde_json::json!(action), "{name}");
+            } else {
+                assert_eq!(payload["alter_action"], serde_json::json!(action), "{name}");
             }
         }
     }

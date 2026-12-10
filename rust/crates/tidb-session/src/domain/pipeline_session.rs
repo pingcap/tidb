@@ -233,9 +233,6 @@ impl ResultSetSource for PreparedRecordSet<'_> {
         self.state.add_write_sql_resp_duration(duration);
     }
 
-    fn add_result_chunk_cells(&mut self, cells: i64) {
-        self.state.add_result_chunk_cells(cells);
-    }
 }
 
 /// A fully materialized result-set source: the pipeline returns complete row

@@ -14,10 +14,11 @@ use tonic::IntoRequest;
 use crate::proto::coprocessor;
 use crate::proto::debugpb;
 use crate::proto::kvrpcpb;
+use crate::proto::metapb;
 use crate::proto::mpp;
 use crate::proto::tikvpb::{self, tikv_client::TikvClient};
 use crate::request::{set_context_keyspace_id, ApiV2Codec};
-use crate::store::RegionWithLeader;
+use crate::store::{RegionStore, RegionWithLeader};
 use crate::Error;
 use crate::Result;
 
@@ -60,6 +61,19 @@ fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
     if context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
         context.request_origin = get_default_request_origin() as i32;
     }
+}
+
+fn dispatch_context_matches(
+    context: Option<&kvrpcpb::Context>,
+    trace_id: Option<&[u8]>,
+    trace_flags: u64,
+) -> bool {
+    context.is_some_and(|context| {
+        context.trace_control_flags == trace_flags
+            && trace_id.is_none_or(|id| id == context.trace_id)
+            && (context.request_origin != kvrpcpb::RequestOrigin::Unknown as i32
+                || get_default_request_origin() == kvrpcpb::RequestOrigin::Unknown)
+    })
 }
 
 pub(super) fn fill_context_default_request_origin(context: &mut Option<kvrpcpb::Context>) {
@@ -316,6 +330,23 @@ impl BatchCoprocessorStreamRequest {
 #[allow(dead_code)]
 pub struct MppStreamRequest(pub mpp::EstablishMppConnectionRequest);
 
+/// client-go tikvrpc.SetContextNoAttach takes the region and selected peer
+/// separately. Only these fields belong in the outgoing request context.
+fn set_region_peer(
+    context: &mut Option<kvrpcpb::Context>,
+    region: &RegionWithLeader,
+    peer: Option<&metapb::Peer>,
+) -> Result<()> {
+    let context = context.get_or_insert_with(kvrpcpb::Context::default);
+    let peer = peer.ok_or_else(|| Error::LeaderNotFound {
+        region: region.ver_id(),
+    })?;
+    context.region_id = region.region.id;
+    context.region_epoch = region.region.region_epoch.clone();
+    context.peer = Some(peer.clone());
+    Ok(())
+}
+
 #[async_trait]
 pub trait Request: Any + Sync + Send + 'static {
     async fn dispatch(
@@ -327,6 +358,17 @@ pub trait Request: Any + Sync + Send + 'static {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()>;
+    /// Attach the selected region and logical peer to a physical request.
+    /// Requests with their own leader handling receive the same metadata as
+    /// through `RegionStore::request_region`.
+    fn set_region_from_store(&mut self, store: &RegionStore) -> Result<()> {
+        if store.target_peer == store.region_with_leader.leader {
+            self.set_leader(&store.region_with_leader)
+        } else {
+            self.set_leader(&store.request_region())
+        }
+    }
+
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion);
     /// Marks a resend of the same logical request. Context-bearing TiKV
     /// requests expose this as `Context.is_retry_request`; store-only
@@ -400,6 +442,12 @@ pub trait Request: Any + Sync + Send + 'static {
         0
     }
 
+    /// Whether the request already carries both lock lists. Only request
+    /// types whose setters write these context fields opt in to reuse.
+    fn has_read_lock_context(&self, _resolved: &[u64], _committed: &[u64]) -> bool {
+        false
+    }
+
     /// Transactions whose locks have been determined rolled back, or whose
     /// commit timestamp is newer than this read, can be ignored by TiKV.
     /// Context-free requests deliberately retain the no-op default.
@@ -414,6 +462,19 @@ pub trait Request: Any + Sync + Send + 'static {
     /// streaming requests deliberately retain the no-context default.
     fn tikv_context(&self) -> Option<&kvrpcpb::Context> {
         None
+    }
+
+    /// Mutable access to the protobuf context slot for requests that carry a
+    /// TiKV region context, allowing `Dispatch::execute_attempt` to apply and
+    /// restore attempt-scoped context fields without cloning the whole request.
+    fn tikv_context_mut(&mut self) -> Option<&mut Option<kvrpcpb::Context>> {
+        None
+    }
+
+    /// Whether attaching the attempt's trace fields and default origin would leave
+    /// the request unchanged. Custom request types retain their attachment hook.
+    fn dispatch_context_matches(&self, _trace_id: Option<&[u8]>, _trace_flags: u64) -> bool {
+        false
     }
 
     /// Replaces the concrete protobuf context at the transport boundary.
@@ -818,14 +879,15 @@ macro_rules! impl_request {
             }
 
             fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
-                let ctx = self.context.get_or_insert(kvrpcpb::Context::default());
-                let leader_peer = leader.leader.as_ref().ok_or(Error::LeaderNotFound {
-                    region: leader.ver_id(),
-                })?;
-                ctx.region_id = leader.region.id;
-                ctx.region_epoch = leader.region.region_epoch.clone();
-                ctx.peer = Some(leader_peer.clone());
-                Ok(())
+                set_region_peer(&mut self.context, leader, leader.leader.as_ref())
+            }
+
+            fn set_region_from_store(&mut self, store: &RegionStore) -> Result<()> {
+                set_region_peer(
+                    &mut self.context,
+                    &store.region_with_leader,
+                    store.target_peer.as_ref(),
+                )
             }
 
             fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
@@ -944,7 +1006,7 @@ macro_rules! impl_request {
                     .get_or_insert_with(kvrpcpb::Context::default)
                     .resource_control_context
                     .get_or_insert_with(kvrpcpb::ResourceControlContext::default)
-                    .penalty = penalty;
+                    .penalty = penalty.map(Box::new);
             }
 
             fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
@@ -969,6 +1031,12 @@ macro_rules! impl_request {
                     .map_or(0, |context| context.max_execution_duration_ms)
             }
 
+            fn has_read_lock_context(&self, resolved: &[u64], committed: &[u64]) -> bool {
+                self.context.as_ref().is_some_and(|ctx| {
+                    ctx.resolved_locks == resolved && ctx.committed_locks == committed
+                })
+            }
+
             fn set_resolved_locks(&mut self, resolved_locks: Vec<u64>) {
                 self.context
                     .get_or_insert_with(kvrpcpb::Context::default)
@@ -983,6 +1051,14 @@ macro_rules! impl_request {
 
             fn tikv_context(&self) -> Option<&kvrpcpb::Context> {
                 self.context.as_ref()
+            }
+
+            fn tikv_context_mut(&mut self) -> Option<&mut Option<kvrpcpb::Context>> {
+                $accepts_context.then_some(&mut self.context)
+            }
+
+            fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
+                $accepts_context && dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
             }
 
             fn attach_context(&mut self, mut context: kvrpcpb::Context) -> bool {
@@ -1443,14 +1519,15 @@ impl Request for coprocessor::Request {
     }
 
     fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
-        let context = self.context.get_or_insert(kvrpcpb::Context::default());
-        let leader_peer = leader.leader.as_ref().ok_or(Error::LeaderNotFound {
-            region: leader.ver_id(),
-        })?;
-        context.region_id = leader.region.id;
-        context.region_epoch = leader.region.region_epoch.clone();
-        context.peer = Some(leader_peer.clone());
-        Ok(())
+        set_region_peer(&mut self.context, leader, leader.leader.as_ref())
+    }
+
+    fn set_region_from_store(&mut self, store: &RegionStore) -> Result<()> {
+        set_region_peer(
+            &mut self.context,
+            &store.region_with_leader,
+            store.target_peer.as_ref(),
+        )
     }
 
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
@@ -1510,6 +1587,14 @@ impl Request for coprocessor::Request {
         self.context.as_ref()
     }
 
+    fn tikv_context_mut(&mut self) -> Option<&mut Option<kvrpcpb::Context>> {
+        Some(&mut self.context)
+    }
+
+    fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
+        dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
+    }
+
     fn attach_context(&mut self, mut context: kvrpcpb::Context) -> bool {
         fill_default_request_origin(&mut context);
         self.context = Some(context);
@@ -1533,7 +1618,7 @@ impl Request for coprocessor::Request {
         &mut self,
         penalty: Option<crate::proto::resource_manager::Consumption>,
     ) {
-        context_resource_control(&mut self.context).penalty = penalty;
+        context_resource_control(&mut self.context).penalty = penalty.map(Box::new);
     }
 
     fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
@@ -1618,6 +1703,10 @@ impl Request for CoprocessorStreamRequest {
         self.request.set_leader(leader)
     }
 
+    fn set_region_from_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.request.set_region_from_store(store)
+    }
+
     fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
         self.request.set_api_version(api_version);
     }
@@ -1675,7 +1764,7 @@ impl Request for CoprocessorStreamRequest {
         &mut self,
         penalty: Option<crate::proto::resource_manager::Consumption>,
     ) {
-        context_resource_control(&mut self.request.context).penalty = penalty;
+        context_resource_control(&mut self.request.context).penalty = penalty.map(Box::new);
     }
 
     fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
@@ -1831,7 +1920,7 @@ impl Request for BatchCoprocessorStreamRequest {
         &mut self,
         penalty: Option<crate::proto::resource_manager::Consumption>,
     ) {
-        context_resource_control(&mut self.request.context).penalty = penalty;
+        context_resource_control(&mut self.request.context).penalty = penalty.map(Box::new);
     }
 
     fn set_resource_control_priority_if_unset(&mut self, priority: u64) {
@@ -2344,6 +2433,21 @@ mod tests {
 
         set_default_request_origin(kvrpcpb::RequestOrigin::TiDb);
         assert_eq!(get_default_request_origin(), kvrpcpb::RequestOrigin::TiDb);
+        let mut request = kvrpcpb::GetRequest {
+            context: Some(kvrpcpb::Context::default()),
+            ..Default::default()
+        };
+        assert!(!request.dispatch_context_matches(None, 0));
+        assert!(request.attach_context(kvrpcpb::Context {
+            trace_id: b"existing".to_vec(),
+            trace_control_flags: 7,
+            ..Default::default()
+        }));
+        assert!(request.dispatch_context_matches(None, 7));
+        assert!(request.dispatch_context_matches(Some(b"existing"), 7));
+        assert!(!request.dispatch_context_matches(Some(b"new"), 7));
+        assert!(!request.dispatch_context_matches(None, 0));
+
         for mut request in [
             Box::new(kvrpcpb::GetRequest::default()) as Box<dyn Request>,
             Box::new(kvrpcpb::ScanLockRequest::default()),

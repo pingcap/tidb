@@ -103,3 +103,15 @@ fn partial_stats_preserve_product_and_correlated_bounds() {
         }
     );
 }
+
+/// Go master 2698c93765f: disjoint ranges can each use a bucket's skew
+/// allowance, but their combined maximum cannot exceed the table row count.
+#[test]
+fn partial_stats_max_count_is_capped_by_the_table() {
+    let ranges = [
+        PartialStatsRange::new(vec![90.0, 95.0]),
+        PartialStatsRange::new(vec![95.0, 90.0]),
+    ];
+    let estimate = pseudo_row_count_with_partial_stats(&ranges, 100.0, false);
+    assert_eq!(estimate.max_count, 100.0);
+}

@@ -78,7 +78,7 @@ pub use index::{
     find_index_by_columns_for_foreign_key, find_index_info_by_id, gen_unique_changing_index_name,
     indexable_distance_metric_to_fn_name, indexable_fn_name_to_distance_metric,
     is_index_prefix_covered, is_index_prefix_covered_for_foreign_key, ColumnarIndexType,
-    FullTextIndexInfo, IndexColumn, IndexInfo, InvertedIndexInfo, RegionSplitPolicy,
+    FullTextIndexInfo, HypoIndexInfo, IndexColumn, IndexInfo, InvertedIndexInfo, RegionSplitPolicy,
     VectorIndexInfo, VEC_COSINE_DISTANCE_FN, VEC_L2_DISTANCE_FN,
 };
 pub use job::{
@@ -89,7 +89,7 @@ pub use job::{
 pub use job_args::{
     fill_roll_back_args_for_add_column, fill_rollback_args_for_add_partition,
     get_add_check_constraint_args, get_add_foreign_key_args, get_alter_index_visibility_args,
-    get_alter_sequence_args, get_alter_table_affinity_args, get_alter_table_attributes_args,
+    get_alter_sequence_args, get_alter_table_affinity_args, get_alter_table_affinity_policy_args, get_alter_table_attributes_args,
     get_alter_table_mode_args, get_alter_table_partition_args, get_alter_table_placement_args,
     get_alter_table_set_region_split_policy_args, get_alter_ttl_info_args,
     get_batch_create_table_args, get_check_constraint_args, get_create_schema_args,
@@ -106,7 +106,7 @@ pub use job_args::{
     get_table_column_args, get_table_partition_args, get_truncate_table_args,
     get_update_tiflash_replica_status_args, index_arg_columnar_index_type,
     get_rename_tables_args_from_v_1, AddCheckConstraintArgs, AddForeignKeyArgs,
-    AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs,
+    AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs, AlterTableAffinityPolicyArgs,
     AlterTableAttributesArgs, AlterTableModeArgs, AlterTablePartitionArgs, AlterTablePlacementArgs,
     AlterTableSetRegionSplitPolicyArgs, BatchCreateTableArgs, CheckConstraintArgs,
     CreateSchemaArgs, CreateTableArgs, RepairTableArgs, DropForeignKeyArgs, DropSchemaArgs, DropTableArgs,
@@ -130,7 +130,7 @@ pub use job_enums::{
     JobVersion,
 };
 pub use masking_policy::{
-    clone_masking_policy_info, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType,
+    clone_masking_policy_info, MaskingPolicyAlterAction, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType,
 };
 pub use partition::{PartitionDefinition, PartitionInfo, PartitionState, UpdateIndexInfo};
 pub use placement::{PlacementSettings, PolicyInfo, PolicyRefInfo};
@@ -150,7 +150,7 @@ pub use table::{
     time_unit_type_from_keyword, time_unit_type_keyword, SessionInfo, StatsLoadItem, TTLInfo,
     TableAffinityInfo, TableCacheStatusType, TableItemID, TableLockInfo, TableLockState,
     TableLockTpInfo, TableNameInfo, TempTableType, TiFlashReplicaInfo, ViewInfo,
-    DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL,
+    DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL, STARTER_DEFAULT_TTL_JOB_INTERVAL,
 };
 pub use table_info::{TableInfo, TABLE_INFO_VERSION5};
 pub use table_mode::{AlterTableModeTarget, TableMode};

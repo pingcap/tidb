@@ -580,6 +580,21 @@ pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<()
     }
 }
 
+/// Go `errCtx(ctx).HandleError(errWrongValueForType.FastGenByArgs("string",
+/// value, function))`: 1411 is in the truncate group, so a SELECT warns and
+/// a strict DML fails.
+pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, function: &'static str) -> Result<(), EvalError> {
+    let error = EvalError::WrongValueForType { value_class: "string", value: value.to_owned(), function };
+    match ctx.truncate_level() {
+        ErrorLevel::Ignore => Ok(()),
+        ErrorLevel::Warn => {
+            ctx.append_error_warning(&error.to_sql_error());
+            Ok(())
+        }
+        ErrorLevel::Error => Err(error),
+    }
+}
+
 /// Applies this statement's truncate policy to a `GROUP_CONCAT` value
 /// that exceeded `group_concat_max_len`.
 pub fn handle_group_concat_cut<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {

@@ -1765,3 +1765,96 @@ fn a_join_on_clause_evaluates_uncorrelated_subqueries_like_go() {
     session.run("delete t1 from t1 join t2 on t1.a = (select min(a) from t2)").unwrap();
     assert_eq!(rows(&mut session, "select * from t1 order by 1"), ["2 2"]);
 }
+
+/// Go `innerWorker.constructLookupContent` (`executor/issues`): an outer key
+/// whose conversion to the inner key's type is an invalid datetime
+/// (`ErrWrongValue`, here YEAR -> DATETIME '2000-00-00' -> TIMESTAMP) looks
+/// nothing up instead of failing the join.
+#[test]
+fn index_join_ignores_outer_rows_with_an_invalid_datetime_key_like_go() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t1 (a timestamp NULL DEFAULT NULL, b year(4) DEFAULT NULL, KEY a (a), KEY b (b))")
+        .unwrap();
+    session
+        .run("insert into t1 values('2002-10-03 04:28:53',2000), ('2002-10-03 04:28:53',2002), (NULL, 2002)")
+        .unwrap();
+    let (_, rows) = query_text(
+        &mut session,
+        "select /*+ inl_join (x,y) */ * from t1 x cross join t1 y on x.a=y.b",
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// Go `explain_generate_column_substitute`: `GcSubstituter` replaces `a+1`
+/// with the virtual generated column `c`, and the read is an IndexReader on
+/// `idx_c` whose output is `c`.
+#[test]
+fn a_substituted_generated_column_reads_from_its_index_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t(a int, b real, c bigint as ((a+1)) virtual, e real as ((b+a)))",
+        "insert into t values (1, 2.0, default, default), (2, 2.1, default, default), (5, 3.0, default, default), (5, -1.0, default, default), (0, 0.0, default, default), (-1, -2.0, default, default), (0, 0, default, default)",
+        "alter table t add index idx_c(c)",
+        "alter table t add index idx_e(e)",
+        "set @@sql_mode=''",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let (_, rows) = query_text(&mut session, "select a+1 from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select c from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select b+a from t where b+a=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select a+1 from t order by a+1");
+    assert_eq!(rows, [["0"], ["1"], ["1"], ["2"], ["3"], ["6"], ["6"]]);
+    // The same reads through expression indexes (hidden virtual columns).
+    for sql in [
+        "alter table t drop index idx_c",
+        "alter table t drop index idx_e",
+        "alter table t add index expr_idx_c((a+1))",
+        "alter table t add index expr_idx_e((b+a))",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let (_, rows) = query_text(&mut session, "select a+1 from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select c from t where a+1=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select b+a from t where b+a=3");
+    assert_eq!(rows, [["3"]]);
+    let (_, rows) = query_text(&mut session, "select a+1 from t order by a+1");
+    assert_eq!(rows, [["0"], ["1"], ["1"], ["2"], ["3"], ["6"], ["6"]]);
+}
+
+/// Go e5c382810a7 (`executor/partition/dirty_point_get`): a single-point read
+/// of a dirty partitioned table plans a Point_Get, which reads the
+/// transaction's own writes and supplies the physical partition ID a lock or
+/// union scan needs.
+#[test]
+fn a_dirty_partitioned_point_read_plans_a_point_get_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table p(a int primary key clustered, b int) partition by hash(a) partitions 4",
+        "create table t(a int primary key clustered)",
+        "insert into p values (1, 10), (2, 20)",
+        "insert into t values (2)",
+        "begin pessimistic",
+        "update p set b = 11 where a = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let plan_ops = |session: &mut Session, sql: &str| {
+        let (_, rows) = query_text(session, &format!("explain format = 'brief' {sql}"));
+        rows.iter().map(|row| row[0].trim_start_matches(['└', '├', '─', '│', ' ']).to_owned()).collect::<Vec<_>>()
+    };
+    let sql = "select * from p where a = 1 order by b";
+    assert_eq!(plan_ops(&mut session, sql), ["Sort", "Projection", "Point_Get"]);
+    assert_eq!(query_text(&mut session, sql).1, [["1", "11"]]);
+    let sql = "select /*+ hash_join(p, t) */ p.* from p join t on p.a = t.a where p.a = 2 for update";
+    assert!(plan_ops(&mut session, sql).iter().any(|op| op == "Point_Get"), "{:?}", plan_ops(&mut session, sql));
+    assert_eq!(query_text(&mut session, sql).1, [["2", "20"]]);
+    session.run("rollback").unwrap();
+}

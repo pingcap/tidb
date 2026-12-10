@@ -38,7 +38,6 @@ pub use crate::session_api::*;
 use crate::driver::QuerySessionFactory;
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Wakes the accept loop out of its blocking `accept` by connecting to the
 /// listener once: Go closes its listener so `Accept` returns, and this is the
 /// same wake for a listener the loop keeps owning.
@@ -615,7 +614,8 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     /// ([`ServerClients::check_connection_count`]).
     worker_count: usize,
     shutdown: ShutdownHandle,
-    shutdown_grace: Duration,
+    /// A test override of Go `GracefulCloseConnectionsTimeout`.
+    shutdown_grace: Option<Duration>,
     /// Go `Server.autoIDService`, which a starter node's standby shutdown
     /// closes before it waits for its connections.
     auto_id: Option<Arc<tidb_autoid_service::Service>>,
@@ -785,7 +785,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             _auth_token_jwks: auth_token_jwks,
             worker_count: config.max_connections,
             shutdown,
-            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            shutdown_grace: None,
             auto_id: None,
             session_manager: standby_session_manager,
             _server_memory_limit: server_memory_limit,
@@ -810,16 +810,25 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         self.shutdown.clone()
     }
 
-    /// Returns the configured bound on graceful connection drain.
+    /// Returns the configured bound on graceful connection drain: Go
+    /// `cleanup`'s `GracefulCloseConnectionsTimeout` seconds, read when the
+    /// drain starts, unless a test overrode it.
     #[must_use]
     pub fn shutdown_grace_ms(&self) -> u128 {
-        self.shutdown_grace.as_millis()
+        self.shutdown_grace().as_millis()
+    }
+
+    fn shutdown_grace(&self) -> Duration {
+        self.shutdown_grace.unwrap_or_else(|| {
+            let timeout = tidb_config::config_tree::config::get_global_config().graceful_close_connections_timeout;
+            Duration::from_secs(u64::try_from(timeout).unwrap_or(0))
+        })
     }
 
     /// Overrides the graceful drain interval for deterministic lifecycle tests.
     #[must_use]
     pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
-        self.shutdown_grace = grace;
+        self.shutdown_grace = Some(grace);
         self
     }
 
@@ -874,7 +883,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         // Go `Server.Run`: the plaintext slow-query worker is independent of
         // tidb_redact_log. Tests start it explicitly when they exercise
         // slow-query cache behavior.
-        if !tidb_intest::IN_TEST {
+        if !tidb_intest::in_test() {
             tidb_executor::slow_query_cache::start_slow_query_cache();
         }
         // Go `Server.Run`: `s.health.Store(true)`.
@@ -1066,7 +1075,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         {
             Duration::ZERO
         } else {
-            self.shutdown_grace
+            self.shutdown_grace()
         };
         let drain_result = drain_workers(workers, &active_sockets, drain_client_wait);
         combine_node_results(accept_result, drain_result)

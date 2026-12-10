@@ -192,6 +192,8 @@ impl<'a> BaseSemiJoin<'a> {
                         build_row,
                         self.ctx.meta,
                     ) {
+                        // Go `baseSemiJoin.matchMultiBuildRows`' `addJoinedRow`.
+                        self.base.add_joined_row();
                         self.base
                             .append_build_row_to_cached_build_rows_v1_with_location(
                                 &self.ctx,
@@ -289,6 +291,9 @@ impl<'a> BaseSemiJoin<'a> {
                         build_row,
                         self.ctx.meta,
                     ) {
+                        // Go `probeForLeftSideBuildNoOtherCondition`'s
+                        // `addJoinedRow`.
+                        self.base.add_joined_row();
                         self.ctx
                             .hash_table
                             .mark_build_row_matched_at_location(location);
@@ -347,6 +352,9 @@ impl<'a> BaseSemiJoin<'a> {
                     build_row,
                     self.ctx.meta,
                 ) {
+                    // Go's right-build probes without other condition count
+                    // the accepted pair (`addJoinedRow` / `remainCap--`).
+                    self.base.add_joined_row();
                     self.matched[row] = true;
                     break;
                 }
@@ -557,6 +565,9 @@ macro_rules! semi_probe {
             }
             fn get_probe_collision(&self) -> u64 {
                 self.inner.base.get_probe_collision()
+            }
+            fn take_joined_rows(&mut self) -> i64 {
+                self.inner.base.take_joined_rows()
             }
         }
     };

@@ -140,6 +140,7 @@ fn statement_scan_plan<'a>(
         intermediate_output_types: Vec::new(),
         paging: statement.paging,
         paging_min_size: None,
+        paging_size_bytes: statement.paging_size_bytes,
         time_zone: statement.time_zone.clone(),
         resource_group_name: statement.resource_group_name.clone(),
         request_source: statement.request_source.clone(),
@@ -394,6 +395,8 @@ struct RemoteScanPlan<'a> {
     paging: bool,
     /// Optional Go IndexLookUp first-window paging floor for index scans.
     paging_min_size: Option<u64>,
+    /// Go `DistSQLContext.PagingSizeBytes`.
+    paging_size_bytes: u64,
     time_zone: tidb_datatype::SessionTimeZone,
     /// Go `StmtCtx.ResourceGroupName` for this request.
     resource_group_name: String,
@@ -531,6 +534,9 @@ fn open_scan(
     context.request.max_keys_read = plan.keys_read.max();
     context.execution.max_keys_read_counter = Some(plan.keys_read.counter());
     context.request.paging.enabled = plan.paging;
+    // Go `SetFromSessionVars`: `PagingSizeBytes` from the statement's
+    // DistSQL context.
+    context.request.paging.size_bytes = plan.paging_size_bytes;
     if let Some(min_size) = plan.paging_min_size {
         // Go's buildIndexSelectResultForRange raises both paging bounds to
         // the worker's first handle batch. Keep the normal session defaults
@@ -756,6 +762,72 @@ pub(crate) fn column_proto_scalars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `SetFromSessionVars` copies the statement DistSQL context's
+    /// `PagingSizeBytes` onto every request a table read sends.
+    #[test]
+    fn a_table_read_sends_the_statements_paging_byte_budget() {
+        use tidb_proto::tipb::{DagRequest, ExecType, TableScan};
+        #[derive(Debug, Default)]
+        struct Capture(std::sync::Mutex<Vec<u64>>);
+        struct Done;
+        impl tidb_kv::Response for Done {
+            fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
+                Ok(None)
+            }
+            fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
+                Ok(())
+            }
+        }
+        impl tidb_kv::Client for Capture {
+            fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
+                self.0.lock().unwrap().push(request.metadata().paging.size_bytes);
+                Box::new(Done)
+            }
+            fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
+                true
+            }
+        }
+        let client = Capture::default();
+        let statement = tidb_distsql::remote_scan::PushdownStatementContext {
+            paging_size_bytes: 4_194_304,
+            ..Default::default()
+        };
+        let dag = DagRequest {
+            executors: vec![tidb_proto::tipb::Executor {
+                tbl_scan: Some(TableScan::default()),
+                ..crate::dag_request::go_executor(ExecType::TypeTableScan)
+            }],
+            output_offsets: vec![0],
+            ..Default::default()
+        };
+        let read = TableRead {
+            store_type: tidb_kv::store_type::StoreType::TiKv,
+            dag,
+            key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(vec![tidb_kv::KeyRange {
+                start_key: tidb_kv::Key::from_bytes(b"a".to_vec()),
+                end_key: tidb_kv::Key::from_bytes(b"b".to_vec()),
+            }])
+            .into(),
+            partition_id_and_ranges: Vec::new(),
+            batch_cop: false,
+            schema_version: 0,
+            connection_id: 0,
+            connection_alias: String::new(),
+            start_ts: 7,
+            keep_order: false,
+            desc: false,
+            paging: true,
+            field_types: vec![FieldType::new(FieldTypeCode::LongLong)],
+            cop_plan_ids: Vec::new(),
+            root_plan_id: 0,
+            mem_tracker: None,
+            intermediate_output_types: Vec::new(),
+            tidb_server_id: None,
+        };
+        let _ = open_table_read(&client, &statement, read);
+        assert_eq!(*client.0.lock().unwrap(), [4_194_304]);
+    }
 
     #[test]
     fn ordered_range_requests_share_dag_bytes_and_keep_separate_ranges() {

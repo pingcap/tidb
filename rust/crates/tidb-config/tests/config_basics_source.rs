@@ -68,3 +68,23 @@ fn nullable_bool_matches_source() {
 fn tcp_no_delay_default_matches_source() {
     assert!(new_config().performance.tcp_no_delay);
 }
+
+/// Go `TestLogTimeoutAction` (9763d73e48b).
+#[test]
+fn log_timeout_action_matches_source() {
+    let mut conf = new_config();
+    assert_eq!(conf.log.timeout_action, "panic");
+    conf.valid().unwrap();
+    assert_eq!(conf.log.to_log_config().timeout_action, "panic");
+
+    conf.log.timeout_action = "discard".to_owned();
+    conf.valid().unwrap();
+    assert_eq!(conf.log.to_log_config().timeout_action, "discard");
+
+    conf.log.timeout_action = "DISCARD".to_owned();
+    conf.valid().unwrap();
+    assert_eq!(conf.log.timeout_action, "discard");
+
+    conf.log.timeout_action = "invalid".to_owned();
+    assert_eq!(conf.valid().unwrap_err(), "log.timeout-action should be one of [panic, discard]");
+}

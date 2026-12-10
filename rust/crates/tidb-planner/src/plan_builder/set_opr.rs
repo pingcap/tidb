@@ -119,22 +119,6 @@ fn try_to_fix_flen_of_datetime(ft: &mut FieldType) {
     }
 }
 
-/// Go `expression.SetBinFlagOrBinStr(b, resultTp)`
-/// (`expression/util.go`): a BINARY-charset source makes the target binary
-/// too, and a source that merely carries the binary FLAG passes just the flag.
-fn set_bin_flag_or_bin_str(source: &FieldType, target: &mut FieldType) {
-    if source.charset_name() == Charset::Binary.name() {
-        // Go `types.SetBinChsClnFlag(target)`.
-        target.set_charset_name(Charset::Binary.name());
-        target.set_collation_name(Charset::Binary.default_collation().name());
-        target.add_flags(FieldTypeFlags::BINARY);
-    } else if source.flags() & FieldTypeFlags::BINARY != 0 {
-        target.add_flags(FieldTypeFlags::BINARY);
-    } else {
-        target.del_flag(FieldTypeFlags::BINARY);
-    }
-}
-
 /// Go `unionJoinFieldType(a, b)` (`logical_plan_builder.go:2001`): "finds the
 /// type which can carry the given types in Union".
 ///
@@ -181,7 +165,7 @@ pub fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
     {
         result.set_flen(MAX_INT_WIDTH);
     }
-    set_bin_flag_or_bin_str(b, &mut result);
+    tidb_expr::builtin_string::set_bin_flag_or_bin_str(b, &mut result);
     result
 }
 

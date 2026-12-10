@@ -12,7 +12,7 @@ fn test_create_tables() {
         BatchCreateTableArgs, CreateTableArgs, GoField, GoShared, HistoryInfo, JobArgsValue,
         TableInfo,
     };
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = cop_backed_stack_with_config(|config| config.schema_lease = std::time::Duration::from_secs(5));
     let mut tk = stack.factory.open_session(session_context(2900)).unwrap();
     rows(&mut tk, "create database test_table");
     let schema_id = stack
@@ -303,7 +303,7 @@ fn test_gen_global_id_fail() {
 /// and the submitter does not hang.
 #[test]
 fn test_add_batch_job_error() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = cop_backed_stack_with_config(|config| config.schema_lease = std::time::Duration::from_secs(5));
     let mut tk = stack.factory.open_session(session_context(2907)).unwrap();
     rows(&mut tk, "use test");
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr", "return(true)");

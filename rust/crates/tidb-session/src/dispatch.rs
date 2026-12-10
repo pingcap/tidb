@@ -940,7 +940,7 @@ impl Session {
         for warning in execution.take_planning_warnings() {
             self.append_sql_warning(warning);
         }
-        self.short_point_get.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stmt_ctx_shared.set_short_point_get(false);
         // Checked once the cached plan opens: a plan that falls back (a stale
         // read's included) compiles again on the statement path, which sets
         // the statement's transaction context up first.
@@ -958,7 +958,7 @@ impl Session {
             self.statement_kind = StatementKind::Select;
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
-            if self.in_transaction() && self.record_mdl_related_table_names(&table_names)? {
+            if self.in_transaction() && self.record_mdl_related_table_names(&table_names, statement.is_read_only(true))? {
                 return Ok(None);
             }
             let current_db = self.vars.current_db.clone();
@@ -1203,8 +1203,18 @@ impl Session {
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
         let read_only = matches!(stmt, Stmt::Query(_)) && !query_has_lock(stmt);
-        self.mdl_statement_locks = !(read_only && !self.in_transaction() && self.is_autocommit());
-        if self.mdl_statement_locks {
+        self.mdl_statement_locks = if read_only && !self.in_transaction() && self.is_autocommit() {
+            crate::MdlStatementLocks::Off
+        } else {
+            // Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
+            crate::MdlStatementLocks::locking(
+                self.vars.restricted_sql,
+                stmt.is_read_only(true),
+                self.statement_is_pessimistic(),
+                self.vars.bulk_dml_enabled(),
+            )
+        };
+        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
             // target like any table name the statement writes.
             let mut names = names.to_vec();
@@ -1259,12 +1269,21 @@ impl Session {
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
-    fn record_mdl_related_table_names(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+    fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
-        self.mdl_statement_locks = self.in_transaction();
-        if self.mdl_statement_locks {
+        self.mdl_statement_locks = if self.in_transaction() {
+            crate::MdlStatementLocks::locking(
+                self.vars.restricted_sql,
+                read_only,
+                self.statement_is_pessimistic(),
+                self.vars.bulk_dml_enabled(),
+            )
+        } else {
+            crate::MdlStatementLocks::Off
+        };
+        if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             return self.record_mdl_named_tables(names);
         }
         Ok(false)
@@ -1294,10 +1313,20 @@ impl Session {
             }
         };
         let mut updated = false;
+        let mode = self.mdl_statement_locks;
         for (db, table) in names {
             let db = if db.is_empty() { &current_db } else { db };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
+                    // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
+                    // internal-session skips (fd418040e3b).
+                    if mode.skips_lock(
+                        crate::is_ddl_system_table(&tidb_hack::go_to_lower(db), &tidb_hack::go_to_lower(table)),
+                        sink.related_table(table_id).is_some(),
+                        |read_only| sink.record_skipped(table_id, read_only),
+                    ) {
+                        continue;
+                    }
                     if !self
                         .mdl_statement_tables
                         .lock()
@@ -1661,12 +1690,16 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
-        self.mdl_statement_locks = false;
+        self.mdl_statement_locks = crate::MdlStatementLocks::Off;
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
+        // compiles (an EXECUTE's prepared statement).
+        self.stmt_ctx_shared
+            .set_preserve_found_rows(preserve_found_rows(&stmt));
         self.check_sem_stmt(sql, &stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);
@@ -1691,13 +1724,9 @@ impl Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);
-        // Go `checkSelectNoopFuncs` warns as the walk reaches each clause.
-        for warning in std::mem::take(&mut scan.noop_warnings) {
-            self.append_driver_error(
-                crate::WarningLevel::Warning,
-                &tidb_executor::driver::planner_error_to_driver(warning),
-            );
-        }
+        // Go's walk writes `StmtCtx` as it goes: `IgnoreCalcFoundRows` and
+        // the noop warnings, after the reset above.
+        self.record_preprocess_effects(&mut scan);
         // An execution of a prepared statement preprocesses its EXECUTE,
         // which reads no variable under a SELECT.
         self.readonly_user_vars = std::sync::Arc::new(if prepared.is_none() {
@@ -1705,7 +1734,7 @@ impl Session {
         } else {
             std::collections::HashSet::new()
         });
-        self.validate_statement_in_txn(&stmt, self.in_transaction())?;
+        self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
         self.check_explain_target_for_update_ts(&stmt)?;
         if self.vars.snapshot_ts() != 0
@@ -1734,8 +1763,13 @@ impl Session {
         // against the store's history -- Go's stale statement
         // (`StalenessTxnContextProvider` for one statement). Intercepted at
         // this one funnel so text and prepared spellings share the rules.
+        // Go reads every statement under `tidb_snapshot` through the
+        // snapshot infoschema (`GetTxnInfoSchema`), SHOW included (its
+        // executor's `e.is`); `tidb_read_staleness` covers SELECT only.
+        let snapshot_show = self.vars.snapshot_ts() != 0
+            && matches!(&stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(_)));
         if !self.in_transaction()
-            && reads_as_select(&stmt)
+            && (reads_as_select(&stmt) || snapshot_show)
             && !scan.has_as_of
             && (!scan.table_names.is_empty() || prepared.is_some() || self.vars.snapshot_ts() != 0)
         {
@@ -1952,6 +1986,10 @@ impl Session {
             }
             _ => unreachable!("a compiled DML statement and its plan agree"),
         };
+        // Go `handleNoDelayExecutor`: a write completes in its only Next.
+        if output.is_ok() {
+            ctx.record_statement_ru_root_eof();
+        }
         if CompileDepth::depth() <= 1 {
             self.exec_stmt = Some(Box::new(ExecStmt::Dml(compiled)));
         }
@@ -2218,7 +2256,7 @@ impl Session {
     /// `buildExecutor`'s. (A PREPARE's column probe may take the short path
     /// inside the PREPARE, which Go's PREPARE does not run.)
     fn assert_executed_statement_path(&mut self) {
-        if self.short_point_get.load(std::sync::atomic::Ordering::Acquire) {
+        if self.stmt_ctx_shared.short_point_get() {
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan", |_| {
                 self.record_assert("assertTxnManagerInShortPointGetPlan");
                 assert!(!self.is_stmt_staleness(), "stale read should not reach the short point get");
@@ -2261,6 +2299,7 @@ impl Session {
         // failed INSERT leaves 0).
         self.statement_kind = statement_kind_of(&stmt);
         self.statement_read_only = stmt.is_read_only(true);
+
         self.begin_statement_keys_read();
         // Go `buildDo`: DO evaluates its expressions as a Projection over a
         // one-row TableDual and discards the row, so `DO @a := 1` assigns and
@@ -2269,7 +2308,10 @@ impl Session {
         if let Stmt::Admin(admin) = &stmt {
             if let tidb_ast::AdminStmt::Do(exprs) = &**admin {
                 let query = do_projection_query(exprs);
-                self.execute_parsed_statement(sql, query, prepared)?;
+                self.vars.stmt_type_is_do = true;
+                let result = self.execute_parsed_statement(sql, query, prepared);
+                self.vars.stmt_type_is_do = false;
+                result?;
                 return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
             }
         }
@@ -2405,10 +2447,8 @@ impl Session {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
-        self.read_from_table_cache
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.short_point_get
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.stmt_ctx_shared.set_read_from_table_cache(false);
+        self.stmt_ctx_shared.set_short_point_get(false);
         self.wait_lock_lease_time = std::time::Duration::ZERO;
         // Go's row-id shard generator belongs to the TRANSACTION, so a
         // statement that IS its own transaction starts a fresh run. Inside an
@@ -3040,13 +3080,22 @@ impl Session {
     }
 
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery)` on the transaction's
-    /// provider, for a statement that failed before any of its rows reached
-    /// the client: whether the connection retries it.
-    pub fn retry_after_query_error(&mut self, code: u16) -> bool {
+    /// provider, which the connection asks for every failed statement:
+    /// whether it is `StmtActionRetryReady`, or the classification's error.
+    pub fn retry_after_query_error(
+        &mut self,
+        error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
+    ) -> Result<bool, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         if self.node.is_none() {
-            return false;
+            return Ok(false);
         }
-        self.node_conn().retry_after_query_error(code)
+        self.node_conn().retry_after_query_error(error)
+    }
+
+    /// Go `RetryInfo.Retrying`.
+    #[must_use]
+    pub fn retrying(&self) -> bool {
+        self.retrying
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {
@@ -3331,5 +3380,44 @@ impl tidb_executor::builder::BuildSession for Session {
             Some(services) => services.ddl.alter_ddl_job(alter),
             None => Err(DriverError::Mysql(tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id))),
         }
+    }
+}
+
+/// Go `ResetContextOfStmt`'s `sc.PreserveFoundRows`: plain EXPLAIN preserves
+/// the count (DESCRIBE table follows SHOW COLUMNS), as does EXPLAIN FOR
+/// CONNECTION; some SHOW statements leave `FOUND_ROWS()` unchanged in MySQL,
+/// TiDB's additional SHOW CREATE forms follow the same introspection rule,
+/// and SHOW SESSION_STATES preserves it when exporting session state.
+fn preserve_found_rows(stmt: &Stmt) -> bool {
+    use tidb_ast::{AdminStmt, ShowStmtType};
+    let Stmt::Admin(admin) = stmt else {
+        return false;
+    };
+    match admin.as_ref() {
+        AdminStmt::Explain(explain) => {
+            !matches!(explain.statement(), Some(Stmt::Admin(inner)) if matches!(inner.as_ref(), AdminStmt::Show(_)))
+                && !explain.analyze
+        }
+        AdminStmt::ExplainFor(_) => true,
+        AdminStmt::Show(show) => match show.tp {
+            // SHOW COUNT(*) WARNINGS/ERRORS sets FOUND_ROWS() to 1.
+            ShowStmtType::Warnings | ShowStmtType::Errors => !show.count_warnings_or_errors,
+            ShowStmtType::CreateTable
+            | ShowStmtType::CreateView
+            | ShowStmtType::CreateDatabase
+            | ShowStmtType::CreateUser
+            | ShowStmtType::CreateSequence
+            | ShowStmtType::CreatePlacementPolicy
+            | ShowStmtType::CreateResourceGroup
+            | ShowStmtType::Grants
+            | ShowStmtType::Privileges
+            | ShowStmtType::Profiles
+            | ShowStmtType::MasterStatus
+            | ShowStmtType::BinlogStatus
+            | ShowStmtType::ProcessList
+            | ShowStmtType::SessionStates => true,
+            _ => false,
+        },
+        _ => false,
     }
 }

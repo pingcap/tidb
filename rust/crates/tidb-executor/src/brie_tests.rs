@@ -384,3 +384,29 @@ fn test_backup_restore_columns() {
     assert!(columns[1].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
     assert_eq!(columns[4].1.flen(), 19);
 }
+
+/// Go 216168c78f8 (`TestBuildBRIE` S3-like schemes): `ks3` and `oss` move
+/// their query into the S3 options and out of the shown storage and query.
+#[test]
+fn build_brie_takes_s3_like_query_parameters() {
+    let _guard = tikv_store();
+    let zone = tidb_datatype::SessionTimeZone::default();
+    for scheme in ["s3", "ks3", "oss"] {
+        for (kind, direction) in [("BACKUP", "TO"), ("RESTORE", "FROM")] {
+            let raw_url = format!("{scheme}://bucket/prefix?access-key=FAKE_AK&secret-access-key=FAKE_SK&region=us-east-1");
+            let exec = build_brie(&parse_brie(&format!("{kind} DATABASE * {direction} '{raw_url}'")), &zone).unwrap();
+            assert_eq!(exec.info.storage, format!("{scheme}://bucket/prefix"), "{kind} {scheme}");
+            assert!(!exec.info.query.contains("FAKE_AK") && !exec.info.query.contains("FAKE_SK"), "{}", exec.info.query);
+            let options = if kind == "BACKUP" {
+                exec.backup_cfg.unwrap().config.backend_options
+            } else {
+                exec.restore_cfg.unwrap().config.backend_options
+            };
+            assert_eq!(
+                (options.s3.access_key.as_str(), options.s3.secret_access_key.as_str(), options.s3.region.as_str()),
+                ("FAKE_AK", "FAKE_SK", "us-east-1"),
+                "{kind} {scheme}"
+            );
+        }
+    }
+}

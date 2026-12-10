@@ -483,6 +483,11 @@ impl Chunk {
         self.sel = sel;
     }
 
+    /// Takes the installed selection vector, leaving `None` in its place.
+    pub fn take_sel(&mut self) -> Option<Vec<usize>> {
+        self.sel.take()
+    }
+
     /// Go `SwapColumns`: swap only selection, column ownership, and virtual
     /// row count. Capacity, required rows, and incomplete state belong to the
     /// receiving chunk and deliberately remain in place.

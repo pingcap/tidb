@@ -405,6 +405,27 @@ impl PdClient for MockPdClient {
         Ok(Vec::new())
     }
 
+    /// The mock keeps one GC state, so a barrier of any keyspace lands in it.
+    async fn set_keyspace_gc_barrier(
+        self: Arc<Self>,
+        _keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl_seconds: i64,
+    ) -> Result<pdpb::GcBarrierInfo> {
+        let barrier = MockPdClient::set_gc_barrier(&self, barrier_id, barrier_ts)?;
+        Ok(pdpb::GcBarrierInfo {
+            barrier_id: barrier.id,
+            barrier_ts: barrier.timestamp,
+            ttl_seconds,
+        })
+    }
+
+    async fn delete_keyspace_gc_barrier(self: Arc<Self>, _keyspace_id: u32, barrier_id: &str) -> Result<()> {
+        MockPdClient::delete_gc_barrier(&self, barrier_id);
+        Ok(())
+    }
+
     async fn get_gc_state(self: Arc<Self>) -> Result<pdpb::GcState> {
         let state = self.gc_state();
         Ok(pdpb::GcState {

@@ -356,10 +356,8 @@ mod cloud_tests {
             "{scheme}://bucket/base?acl=private&provider=minio&region=us-east-1&access-key=fixture&secret-access-key=fixture&endpoint=http://{addr}"
         );
         let s = S::new(&uri, "tenant").unwrap();
-        assert_eq!(
-            s.uri(),
-            format!("{}://bucket/base/tenant/", if oss { "s3" } else { scheme })
-        );
+        // Go `OSSStore.URI` (773fbc3b160) keeps the oss:// scheme.
+        assert_eq!(s.uri(), format!("{scheme}://bucket/base/tenant/"));
         s.write_file("file", b"payload").unwrap();
         assert_eq!(s.read_file("file").unwrap(), b"payload");
         assert!(s.file_exists("file").unwrap());

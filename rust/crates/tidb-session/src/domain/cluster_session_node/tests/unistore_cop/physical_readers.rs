@@ -373,3 +373,108 @@ fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
         .unwrap_or_else(|| panic!("table_task num in {info}"));
     assert!(num > 51, "{info}");
 }
+
+/// Go `TestSkipScanCoprocessorRequest` (0c55bd87c60): a skip-scan index or
+/// common-handle scan carries `SkipScan{prefix_column_count}` in its
+/// coprocessor request (descending for MAX), and none without
+/// `tidb_opt_enable_skip_scan`. Storage may ignore it (unistore does), so
+/// the answers are the same either way.
+#[test]
+fn skip_scan_reaches_the_coprocessor_request() {
+    use prost::Message;
+    const ALIAS: &str = "test_skip_scan_cop";
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 879);
+    let index_values = (0..40)
+        .flat_map(|i| {
+            let n = if i % 2 == 0 { "null".to_string() } else { i.to_string() };
+            [format!("(null, 1, {n})"), "(1, 1, null)".to_string(), format!("(2, null, {i})")]
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let table_values = (0..120).map(|i| format!("({}, {i})", i % 3)).collect::<Vec<_>>().join(",");
+    exec_all(&mut tk, &[
+        "set session sql_mode = 'ONLY_FULL_GROUP_BY'",
+        "create table skip_idx (a int, b int, n int, key idx(a, b, n))",
+        "create table skip_pk (g int, n int, primary key(g, n) clustered)",
+        &format!("insert into skip_idx values {index_values}"),
+        &format!("insert into skip_pk values {table_values}"),
+        "analyze table skip_idx, skip_pk",
+        &format!("set session tidb_session_alias = '{ALIAS}'"),
+    ]);
+    let query_and_capture = |tk: &mut _, sql: &str, want: &[&str]| -> Vec<Vec<u8>> {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hooked = Arc::clone(&requests);
+        let _hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+            move |req: &mut dyn std::any::Any| {
+                let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+                if req.connection_alias == ALIAS && req.tp == tidb_kv::REQ_TYPE_DAG {
+                    hooked.lock().unwrap().push(req.data.to_vec());
+                }
+            },
+        );
+        let mut got: Vec<String> = q(tk, sql).into_iter().map(|row| row.join(" ")).collect();
+        got.sort();
+        assert_eq!(got, want, "{sql}");
+        drop(_hook);
+        let captured = std::mem::take(&mut *requests.lock().unwrap());
+        captured
+    };
+    let cases: [(&str, &[&str], tidb_proto::tipb::ExecType, u32, bool); 4] = [
+        (
+            "select /*+ stream_agg() */ a, b, min(n) from skip_idx group by a, b",
+            &["1 1 NULL", "2 NULL 0", "NULL 1 1"],
+            tidb_proto::tipb::ExecType::TypeIndexScan,
+            2,
+            false,
+        ),
+        (
+            "select /*+ stream_agg() */ a, b, max(n) from skip_idx group by a, b",
+            &["1 1 NULL", "2 NULL 39", "NULL 1 39"],
+            tidb_proto::tipb::ExecType::TypeIndexScan,
+            2,
+            true,
+        ),
+        (
+            "select /*+ stream_agg() */ g, min(n) from skip_pk group by g",
+            &["0 0", "1 1", "2 2"],
+            tidb_proto::tipb::ExecType::TypeTableScan,
+            1,
+            false,
+        ),
+        (
+            "select /*+ stream_agg() */ g, max(n) from skip_pk group by g",
+            &["0 117", "1 118", "2 119"],
+            tidb_proto::tipb::ExecType::TypeTableScan,
+            1,
+            true,
+        ),
+    ];
+    for enabled in [1, 0] {
+        exec_all(&mut tk, &[&format!("set session tidb_opt_enable_skip_scan = {enabled}")]);
+        for (sql, want, scan_type, prefix_cols, desc) in cases {
+            let requests = query_and_capture(&mut tk, sql, want);
+            assert!(!requests.is_empty(), "expected a scan request for {sql}");
+            for data in requests {
+                let dag = tidb_proto::tipb::DagRequest::decode(data.as_slice()).expect(sql);
+                let scan = dag.executors.first().unwrap_or_else(|| panic!("{sql}: no executors"));
+                assert_eq!(scan.tp, Some(scan_type as i32), "{sql}");
+                let (skip_scan, scan_desc) = if scan_type == tidb_proto::tipb::ExecType::TypeIndexScan {
+                    let s = scan.idx_scan.as_ref().expect(sql);
+                    (s.skip_scan.clone(), s.desc.unwrap_or_default())
+                } else {
+                    let s = scan.tbl_scan.as_ref().expect(sql);
+                    (s.skip_scan.clone(), s.desc.unwrap_or_default())
+                };
+                if enabled == 0 {
+                    assert!(skip_scan.is_none(), "{sql}");
+                    continue;
+                }
+                let skip_scan = skip_scan.unwrap_or_else(|| panic!("{sql}: no SkipScan"));
+                assert_eq!(skip_scan.prefix_column_count, Some(prefix_cols), "{sql}");
+                assert_eq!(scan_desc, desc, "{sql}");
+            }
+        }
+    }
+}

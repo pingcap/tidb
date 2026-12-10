@@ -2155,3 +2155,55 @@ pub(super) fn tidb_gogc_tuner_min_value(
     }
     Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
 }
+
+/// Go master's `tidb_storage_class_interval_recalc_period` Validation
+/// (74567244061): 0 disables the recalculation; other values are at least
+/// 10m. A negative value is rejected instead of silently disabling it.
+pub(super) fn tidb_storage_class_interval_recalc_period(
+    def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    if tidb_config_configtypes::parse_duration(original).is_ok_and(|original| original < 0) {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    const MIN_PERIOD: i64 = 10 * 60 * 1_000_000_000;
+    let period = tidb_config_configtypes::parse_duration(&validated.value).map_err(|_| ValidationError::WrongType)?;
+    if period > 0 && period < MIN_PERIOD {
+        return Ok(Validated { value: tidb_model::go_duration::format_go_duration(MIN_PERIOD), truncated: true });
+    }
+    Ok(validated)
+}
+
+/// Go master's `tidb_enable_shared_lock_upgrade` Validation (94eb995357f):
+/// only the next-gen kernel can turn it on.
+pub(super) fn tidb_enable_shared_lock_upgrade(
+    def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    if tidb_vardef::option_values::tidb_opt_on(&validated.value) && !tidb_config_kerneltype::is_next_gen() {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    Ok(validated)
+}
+
+/// Go `TiDBTxnFileMinMutationSize`'s `Validation` (1f946991340): a nonzero
+/// threshold below `MinTiDBTxnFileMinMutationSize` is refused.
+pub(super) fn tidb_txn_file_min_mutation_size(
+    _def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    _scope: u8,
+    _lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    let val = crate::varsutil::tidb_opt_uint64(original, tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE);
+    if val > 0 && val < tidb_vardef::defaults::MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE {
+        return Err(ValidationError::WrongValueWith(original.to_owned()));
+    }
+    Ok(validated)
+}

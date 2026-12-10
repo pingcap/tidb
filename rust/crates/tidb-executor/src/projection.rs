@@ -369,7 +369,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
 
         let mut threads = Vec::with_capacity(num_workers + 1);
         let spawn = |threads: &mut Vec<tidb_goruntime::goroutine::GoHandle<()>>, body: Box<dyn FnOnce() + Send>| {
-            tidb_goruntime::goroutine::go(tidb_executor_internal_exec::ruv2::inherit_goroutine(body))
+            tidb_goruntime::goroutine::go(body)
                 .map(|handle| threads.push(handle))
                 .map_err(|error| ExecError::internal(format!("projection thread creation failure: {error}")))
         };

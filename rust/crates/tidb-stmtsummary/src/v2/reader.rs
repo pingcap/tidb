@@ -508,8 +508,6 @@ fn apply_record_field(
         "max_ru_wait_duration" => {
             record.ru.max_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
         }
-        "sum_ruv2" => record.ru.sum_ru_v2 = as_f64(key, member)?,
-        "max_ruv2" => record.ru.max_ru_v2 = as_f64(key, member)?,
         "plan_cache_unqualified_count" => {
             record.plan_cache_unqualified_count = as_i64(key, member)?;
         }
@@ -642,12 +640,22 @@ fn parse_begin_ts_and_reseek(file: &mut std::fs::File) -> Result<i64, String> {
 /// Go `parseEndTs`: the rotated filename's timestamp suffix, or zero for the
 /// active file.
 fn parse_end_ts(path: &Path) -> Result<i64, String> {
-    // tidb-statements.log
-    let filename = stmt_summary_filename();
+    parse_end_ts_in(path, &chrono::Local)
+}
+
+/// [`parse_end_ts`] with Go's `time.Local` as `local`.
+fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String> {
+    // Go: "The rotated filename is compared by basename, so derive its prefix
+    // from the configured basename as well when the configured path is
+    // absolute."
+    let configured = stmt_summary_filename();
+    let configured = Path::new(&configured)
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let ext = filepath_ext(&filename);
+    let ext = filepath_ext(&configured);
     // tidb-statements
-    let prefix = &filename[..filename.len() - ext.len()];
+    let prefix = &configured[..configured.len() - ext.len()];
 
     // tidb-statements-2022-12-27T16-21-20.245.log
     let name = path
@@ -665,13 +673,19 @@ fn parse_end_ts(path: &Path) -> Result<i64, String> {
     // chrono's `%.3f` formats three digits but only `%.f` parses them back.
     let naive = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H-%M-%S%.f")
         .map_err(|error| error.to_string())?;
-    let local = chrono::Local;
+    // Rotation names contain local wall time without an offset. A repeated
+    // time can denote a later instant, so it is not a safe pruning bound;
+    // neither is a nonexistent one (Go's ParseInLocation normalizes it, so it
+    // fails the round trip) or one that does not round-trip
+    // (8d826c0273a: `timeutil.IsUniqueLocalTime`).
     match local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(value) => Ok(value.timestamp()),
-        // Go's ParseInLocation resolves an ambiguous wall clock to the
-        // earlier offset.
-        chrono::LocalResult::Ambiguous(earliest, _) => Ok(earliest.timestamp()),
-        chrono::LocalResult::None => Err(format!("cannot represent {time_str} in the local zone")),
+        chrono::LocalResult::Single(end) => {
+            if end.naive_local().format("%Y-%m-%dT%H-%M-%S%.3f").to_string() != time_str {
+                return Ok(0);
+            }
+            Ok(end.timestamp())
+        }
+        chrono::LocalResult::Ambiguous(..) | chrono::LocalResult::None => Ok(0),
     }
 }
 
@@ -1687,6 +1701,29 @@ pub(crate) mod tests {
         assert!(time_range_overlap(1, 0, 2, 0));
     }
 
+    /// Go `TestStmtFileAbsoluteConfiguredFilename` (Go 0a42bea5f50): an
+    /// absolute configured filename still matches the rotated basename, so
+    /// the file's end time prunes it.
+    #[test]
+    fn test_stmt_file_absolute_configured_filename() {
+        let _guard = CONFIG_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        set_config_filename(dir.path());
+        let end = local_unix(2022, 12, 27, 16, 21, 20, 245);
+        let rotated = dir.path().join("tidb-statements-2022-12-27T16-21-20.245.log");
+        std::fs::write(&rotated, format!("{{\"begin\":{},\"end\":{}}}\n", end - 10, end)).unwrap();
+
+        let mut f = open_stmt_file(&rotated).unwrap();
+        assert_eq!(end, f.end);
+        let checker = StmtChecker {
+            time_ranges: vec![StmtTimeRange { begin: end + 1, end: end + 2 }],
+            ..StmtChecker::default()
+        };
+        assert!(!checker.is_time_valid(f.begin, f.end));
+        f.close().unwrap();
+        use_default_config_filename();
+    }
+
     /// Go `TestStmtFile`.
     #[test]
     fn test_stmt_file() {
@@ -2256,5 +2293,39 @@ pub(crate) mod tests {
             [1_u8; PAYLOAD_SIZE]
         );
         handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rotation_time_zone_tests {
+    use super::*;
+
+    /// Go `TestStmtFileRotationTimeZone` (8d826c0273a): an ambiguous or
+    /// nonexistent rotation wall time is no pruning bound (zero); others
+    /// parse in the local zone.
+    #[test]
+    fn stmt_file_rotation_time_zone() {
+        let prefix = {
+            let filename = stmt_summary_filename();
+            let ext = filepath_ext(&filename);
+            filename[..filename.len() - ext.len()].to_owned()
+        };
+        for (name, zone, stamp, unbounded) in [
+            ("NewYorkFold", chrono_tz::America::New_York, "2024-11-03T01-45-00.000", true),
+            ("NewYorkGap", chrono_tz::America::New_York, "2024-03-10T02-30-00.000", true),
+            ("LordHoweFold", chrono_tz::Australia::Lord_Howe, "2024-04-07T01-45-00.000", true),
+            ("LordHoweGap", chrono_tz::Australia::Lord_Howe, "2024-10-06T02-15-00.000", true),
+            ("NewYorkAfterFold", chrono_tz::America::New_York, "2024-11-03T03-45-00.000", false),
+            ("UTC", chrono_tz::UTC, "2024-11-03T01-45-00.000", false),
+        ] {
+            let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{stamp}.log"));
+            let end = parse_end_ts_in(&path, &zone).unwrap();
+            if unbounded {
+                assert_eq!(end, 0, "{name}: ambiguous or nonexistent wall time must not prune");
+            } else {
+                let naive = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
+                assert_eq!(end, zone.from_local_datetime(&naive).unwrap().timestamp(), "{name}");
+            }
+        }
     }
 }

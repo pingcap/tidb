@@ -65,6 +65,7 @@ mod dxf_scheduler;
 mod dxf_taskexecutor;
 mod executor_joins_inserts;
 mod explain_explore;
+mod forbidden_ddl_next_gen;
 mod fts_resolve_index;
 mod go_executor_protocol;
 mod import_into_job;
@@ -77,9 +78,11 @@ mod index_ranges;
 mod index_tests;
 mod indexes;
 mod infoschema_v2;
+mod job_worker_tests;
 mod joins;
 mod lockstats;
 mod masking_policy;
+mod masking_policy_ddl;
 mod materialized_view;
 mod mem_quota;
 mod mpp_execution;
@@ -95,6 +98,9 @@ mod predicate_pushdown;
 mod prepared_params;
 mod primary_keys;
 mod repair_table;
+mod schema_read_only;
+mod storage_class_interval;
+mod ttl_scan_planner_contracts;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;
@@ -107,6 +113,7 @@ mod table_round_trip;
 mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
+mod starter_bootstrap_file;
 mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.
@@ -165,8 +172,20 @@ pub(super) fn cop_backed_stack_with_config(
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
     );
-    let stack =
-        unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
+    // Go testkit's `CreateMockStore` over the bootstrapped image
+    // (`tryMakeImage`), as every mock store here starts: the bootstrap's
+    // dozens of DDL jobs run once per test binary, not once per test.
+    let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
+        .expect("bootstrap image");
+    let stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
+        &config,
+        &users,
+        None,
+        None,
+        image.as_deref(),
+        0,
+    )
+    .expect("unistore stack");
     (stack, users)
 }
 
@@ -205,10 +224,30 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Go `updateGlobalVersionAndWaitSynced`: the owner announces each new
+/// schema version (`OwnerUpdateGlobalVersion`) before it waits for the
+/// version to sync; on the in-memory syncer that wakes this node's reload
+/// loop (`SyncLoop`'s `GlobalVersionCh` arm), whose pass wakes the MDL check
+/// that acknowledges the version. The 45 s default lease ticks no reload
+/// within this test, so a woken pass can only be the announcement.
+#[test]
+fn a_ddl_step_announces_its_version_to_the_reload_loop() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(131)).unwrap();
+    let before = stack._reloader.stats().nudged;
+    rows(&mut session, "create table test.announce_t (a int)");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while stack._reloader.stats().nudged == before {
+        assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A node over a store bootstrapped in either kernel's layout serves the
 /// tables it finds there by name: advisory locks, `mysql.*` reads and DDL
-/// all work, and a user table takes the id Go's kernel would give it (117
-/// after the classic bootstrap's 116 ids, 8 after the next-gen one's seven).
+/// all work, and a user table takes the id Go master's kernel would give it
+/// (128 after the classic bootstrap's 127 ids, 7 after the next-gen one's
+/// six; 32438d055a8 dropped the resource-group job).
 #[test]
 fn a_node_serves_a_store_of_either_layout_by_name() {
     use crate::mysql_bootstrap::BootstrapLayout;
@@ -216,8 +255,8 @@ fn a_node_serves_a_store_of_either_layout_by_name() {
         return;
     }
     for (layout, first_user_table) in [
-        (BootstrapLayout::Classic, "117"),
-        (BootstrapLayout::NextGen, "8"),
+        (BootstrapLayout::Classic, "128"),
+        (BootstrapLayout::NextGen, "7"),
     ] {
         crate::bootstrap_publish::override_layout_on_this_thread(Some(layout));
         let (stack, _users) = cop_backed_stack();
@@ -654,17 +693,17 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
             .expect("peer commit");
         // The conflict surfaces at the first fetch, before any row reached
         // a client: Go's `writeChunks` reports it retryable there.
-        let code = {
+        let error = {
             let mut result = reader.node_conn().execute(read).expect("the read opens");
-            let source = crate::domain::resultset_source::ResultSetSource::next_batch(
+            crate::domain::resultset_source::ResultSetSource::next_batch(
                 result.source(),
                 8,
             )
-            .expect_err("the newer row conflicts with the latest timestamp");
-            source.code
+            .expect_err("the newer row conflicts with the latest timestamp")
         };
-        assert_eq!(code, 9007, "{read}");
-        assert!(reader.retry_after_query_error(code), "{read}: StmtActionRetryReady");
+        assert_eq!(error.code, 9007, "{read}");
+        let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
+        assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{read}: StmtActionRetryReady");
         reader.set_retrying(true);
         let now = displayed(rows(&mut reader, read));
         reader.set_retrying(false);
@@ -1044,11 +1083,8 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                 untracked_by_callback.store(true, Ordering::SeqCst);
                 unregister(id);
             });
-            analyzed = tidb_stats_handle_autoanalyze_exec::auto_analyze(
+            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
                 context,
-                &generator,
-                track,
-                untrack,
                 2,
                 false,
                 "analyze table %n.%n",
@@ -1467,6 +1503,25 @@ fn tidb_servers_info_reports_this_node() {
 /// `GetStoreServerInfo` reads the store's own PD client (a Go mock store
 /// answers `tikv|store1|`); the PD and microservice retrievers find no etcd
 /// members.
+/// Go `TestSkipNonServingTiDBRPCNodesForTiDBTypeCoprocessor` (3c54db9b782):
+/// a process that registers server info with `disable_rpc` (standalone BR)
+/// is neither a TiDB coprocessor target nor a CLUSTER_INFO row.
+#[test]
+fn non_serving_tidb_rpc_nodes_are_skipped() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7304)).expect("session opens");
+    rows(&mut session, "use test");
+    let _br = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        r#"return(`{"br":{"ddl_id":"br","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","disable_rpc":true}}`)"#,
+    );
+    let slow = rows(&mut session, "select * from information_schema.cluster_slow_query");
+    assert!(displayed(rows(&mut session, "show warnings")).is_empty());
+    assert!(slow.is_empty());
+    // cluster_info is the address source for config/log/metrics fanout.
+    assert!(displayed(rows(&mut session, "select instance from information_schema.cluster_info where type = 'tidb'")).is_empty());
+}
+
 #[test]
 fn cluster_info_reports_this_node() {
     let (stack, _users) = cop_backed_stack();
@@ -1597,13 +1652,10 @@ fn a_pushed_down_predicate_selects_what_local_evaluation_selects() {
     }
 }
 
-/// Pinned `globalstats.TestIssues24349` and its concurrency-two twin: global
-/// TopN candidates include values recovered from sibling partition histograms
-/// before the remaining histogram buckets are merged.
-fn assert_global_topn_merge_matches_issue_24349(
-    merge_concurrency: Option<u64>,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestIssues24349`: the global TopN takes a value's
+/// partition TopN counts plus the bucket Repeats at its upper, and the
+/// non-promoted TopN values join the global histogram.
+fn assert_global_topn_merge_matches_issue_24349(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
@@ -1611,12 +1663,6 @@ fn assert_global_topn_merge_matches_issue_24349(
         .open_session(session_context(connection_id))
         .expect("session opens");
     rows(&mut session, "USE test");
-    if let Some(merge_concurrency) = merge_concurrency {
-        rows(
-            &mut session,
-            &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-        );
-    }
     rows(
         &mut session,
         "SET SESSION tidb_partition_prune_mode = 'dynamic'",
@@ -1714,19 +1760,13 @@ fn assert_global_topn_merge_matches_issue_24349(
                 "2",
                 "0"
             ],
-            [
-                "test",
-                "global_topn_merge",
-                "global",
-                "b",
-                "0",
-                "0",
-                "8",
-                "1",
-                "1",
-                "4",
-                "0"
-            ],
+            // Go master's combined TopN + histogram merge (a17d9ca1220,
+            // eca4674a6f6): b=2 is the global TopN; [1,1] holds p2's two
+            // b=1 rows, [1,3] p1's interior b=1 row plus every b=3 row
+            // (Repeat 4), [4,4] the b=4 row.
+            ["test", "global_topn_merge", "global", "b", "0", "0", "2", "2", "1", "1", "0"],
+            ["test", "global_topn_merge", "global", "b", "0", "1", "7", "4", "1", "3", "0"],
+            ["test", "global_topn_merge", "global", "b", "0", "2", "8", "1", "4", "4", "0"],
             [
                 "test",
                 "global_topn_merge",
@@ -1829,11 +1869,8 @@ fn merged_global_cmsketch_drives_equality_estimate() {
     );
 }
 
-/// Pinned `globalstats.TestGlobalStatsData2` and its concurrency-two twin.
-fn assert_scalar_column_and_index_global_stats_match_go(
-    merge_concurrency: Option<u64>,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestGlobalStatsData2`.
+fn assert_scalar_column_and_index_global_stats_match_go(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
@@ -1846,12 +1883,6 @@ fn assert_scalar_column_and_index_global_stats_match_go(
         &mut session,
         "SET SESSION tidb_partition_prune_mode = 'dynamic'",
     );
-    if let Some(merge_concurrency) = merge_concurrency {
-        rows(
-            &mut session,
-            &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-        );
-    }
 
     let cases = [
         (
@@ -1988,24 +2019,17 @@ fn assert_scalar_column_and_index_global_stats_match_go(
     }
 }
 
-/// Pinned `globalstats.TestGlobalStatsAndSQLBinding` and its concurrency-two
-/// twin: global statistics choose the index for hash, range, and list
-/// partitions, while a matching session binding's `IGNORE INDEX` moves the
-/// same statements to table scans until the binding is dropped.
-fn assert_global_statistics_and_session_bindings_match_go(
-    merge_concurrency: u64,
-    connection_id: u64,
-) {
+/// Go `globalstats.TestGlobalStatsAndSQLBinding`: global statistics choose
+/// the index for hash, range, and list partitions, while a matching session
+/// binding's `IGNORE INDEX` moves the same statements to table scans until
+/// the binding is dropped.
+fn assert_global_statistics_and_session_bindings_match_go(connection_id: u64) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack
         .factory
         .open_session(session_context(connection_id))
         .expect("session opens");
-    rows(
-        &mut session,
-        &format!("SET GLOBAL tidb_merge_partition_stats_concurrency = {merge_concurrency}"),
-    );
     rows(&mut session, "CREATE DATABASE test_global_stats");
     rows(&mut session, "USE test_global_stats");
     rows(
@@ -3097,7 +3121,7 @@ fn region_split_policies_persist_as_go_does() {
     assert!(
         created[0][1].ends_with(
             "/*T![region_split] SPLIT INDEX `idx_v` BETWEEN (0) AND (100) REGIONS 3 */\n\
-             /*T![region_split] SPLIT PRIMARY KEY `PRIMARY` BETWEEN (0) AND (10000) REGIONS 5 */"
+             /*T![region_split] SPLIT PRIMARY KEY BETWEEN (0) AND (10000) REGIONS 5 */"
         ),
         "{}",
         created[0][1]
@@ -6668,30 +6692,34 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
 
     // Go `LoadExprPushdownBlacklist`: the reload reads its table through
-    // restricted SQL under `kv.InternalTxnSysVar`.
+    // restricted SQL under `kv.InternalTxnSysVar`. Only the table's own
+    // requests count: background work (an infoschema reload, whose Go
+    // snapshot carries no source) may send `unknown` ones meanwhile.
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
+    let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "expr_pushdown_blacklist"));
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
-        let context = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            request.context.as_ref()
+        let (key, context) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+            (request.ranges.first().map(|r| r.start.to_vec()).unwrap_or_default(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
-            request.context.as_ref()
+            (request.key.clone(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            request.context.as_ref()
+            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
         } else {
             return;
         };
-        recorded
-            .lock()
-            .unwrap()
-            .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        if logical_rpc_key(&key).starts_with(&blacklist_table) {
+            recorded
+                .lock()
+                .unwrap()
+                .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        }
     })));
     rows(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -6886,9 +6914,12 @@ fn server_status_in_trans_follows_gos_activation() {
 }
 
 /// Go `SetFromSessionVars`: every statement's coprocessor requests take
-/// `tidb_distsql_scan_concurrency`, a write's read among them. Go tidb-server
-/// capture over four regions: an UPDATE's reader runs four tasks at once by
-/// default and two under a concurrency of 2, as the same read does.
+/// `tidb_distsql_scan_concurrency`, a write's read among them. Over four
+/// regions of an analyzed table, an UPDATE's reader runs four tasks at once
+/// by default and two under a concurrency of 2, as the same read does
+/// (`./gorun-master`). The table is analyzed so the plan's row count is not
+/// pseudo: on pseudo statistics Go's read runs its tasks one at a time, and
+/// the background statistics load would race the EXPLAIN.
 #[test]
 fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let (stack, _users) = cop_backed_stack();
@@ -6898,6 +6929,8 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let values = (1..=100).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
     rows(&mut session, &format!("INSERT INTO t VALUES {values}"));
     rows(&mut session, "SPLIT TABLE t BY (25), (50), (75)");
+    session.commit_wait_group().wait();
+    rows(&mut session, "ANALYZE TABLE t");
     let concurrency = |session: &mut Session, sql: &str| {
         let explained = displayed(rows(session, &format!("EXPLAIN ANALYZE {sql}")));
         let info = explained
@@ -6915,7 +6948,7 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     };
     let read = "SELECT * FROM t WHERE b > 0";
     let write = "UPDATE t SET b = b WHERE b > 0";
-    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("1".to_owned(), "4".to_owned()));
+    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("4".to_owned(), "4".to_owned()));
     rows(&mut session, "SET tidb_distsql_scan_concurrency = 2");
     assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("2".to_owned(), "2".to_owned()));
 }
@@ -7265,4 +7298,101 @@ fn test_load_data_missing_defaults() {
     rows(&mut session, "create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)");
     load(&mut session, b"1\n", "");
     assert_eq!(text(&mut session, "select id,a,b='',d,seq from missing_defaults"), [["1", "0", "1", "0000-00-00", "1"]]);
+}
+
+/// Go `GetSnapshotWithTS`: an internal session's read at a statement
+/// timestamp (a pessimistic statement's for-update read) carries the
+/// session's request source. `completeDeleteRange`'s INSERT IGNORE checks
+/// `gc_delete_range_done` for a duplicate that way; before, that snapshot
+/// carried no source and the Get went out as `unknown`.
+#[test]
+fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
+    use tidb_ddl_build::session_pool::DdlSessionPool;
+    use tikv_client::proto::kvrpcpb;
+    let (stack, _users) = cop_backed_stack();
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
+    pool.bind(&stack.factory);
+    let sctx = pool.open_sql_session().expect("a DDL session");
+    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let done_table =
+        tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "gc_delete_range_done"));
+    rows(&mut session, "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)");
+    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&sent);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        let any = request.as_any();
+        let (key, context) = if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            (request.key.clone(), request.context.as_ref())
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
+        } else {
+            return;
+        };
+        if logical_rpc_key(&key).starts_with(&done_table) {
+            let source = context.map(|context| context.request_source.clone()).unwrap_or_default();
+            recorded.lock().unwrap().push(source);
+        }
+    })));
+    let task = tidb_ddl::ddl_delete_range::DelRangeTask {
+        job_id: 9_001,
+        element_id: 1,
+        start_key: b"t_a".to_vec(),
+        end_key: b"t_b".to_vec(),
+    };
+    tidb_ddl::ddl_delete_range::complete_delete_range(sctx.session().get_sql_executor(), &task, true)
+        .expect("the range completes");
+    stack.rpc.set_send_hook(None);
+    let sent = sent.lock().unwrap().clone();
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"), "{sent:?}");
+}
+
+/// The id of `mysql.<name>`.
+fn system_table_id(session: &mut Session, name: &str) -> i64 {
+    let id = rows(
+        session,
+        &format!("SELECT tidb_table_id FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = '{name}'"),
+    );
+    match id.as_slice() {
+        [row] => row[0].get_int64(),
+        other => panic!("mysql.{name}: {other:?}"),
+    }
+}
+
+/// Go `TestTableSplitPolicyConvertsStringLiteralBounds` (fa3d56e6c65): a
+/// CREATE TABLE's split policy is applied with its bounds converted to the
+/// handle's type, so string literals split an integer handle (gorun-master:
+/// `SHOW TABLE t_lit REGIONS` starts at `t_{id}_r_2500`, `_5000`, `_7500`),
+/// and an unconvertible bound fails the DDL instead of being stored.
+#[test]
+fn a_create_tables_split_policy_splits_by_converted_bounds() {
+    tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1144)).unwrap();
+    session.node_conn().execute_write("USE test").unwrap();
+    session
+        .node_conn()
+        .execute_write("CREATE TABLE t_lit (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('0') AND ('10000') REGIONS 4")
+        .unwrap();
+    let id = displayed(rows(
+        &mut session,
+        "SELECT tidb_table_id FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't_lit'",
+    ))[0][0]
+        .clone();
+    let starts: Vec<String> = displayed(rows(&mut session, "SHOW TABLE t_lit REGIONS"))
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    // The first region starts wherever earlier tables left it.
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    assert_eq!(starts[1..], [format!("t_{id}_r_2500"), format!("t_{id}_r_5000"), format!("t_{id}_r_7500")]);
+    let error = session
+        .node_conn()
+        .execute_write("CREATE TABLE t_lit_bad (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('abc') AND ('10000') REGIONS 4")
+        .unwrap_err();
+    assert_eq!(error.code, 1265, "{}", error.message);
+    let error = session
+        .node_conn()
+        .execute_write("ALTER TABLE t_lit SPLIT BETWEEN ('abc') AND ('10000') REGIONS 4")
+        .unwrap_err();
+    assert_eq!(error.code, 1265, "{}", error.message);
 }

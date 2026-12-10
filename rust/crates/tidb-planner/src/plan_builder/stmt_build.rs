@@ -107,12 +107,12 @@ pub trait SessionPlanContext {
         Ok(Vec::new())
     }
 
-    /// Go `statsHandle.GetPredicateColumns(tableID)`.
+    /// Go `statsHandle.GetPredicateColumns(tblInfo)`.
     ///
     /// # Errors
     ///
     /// The statistics read's failure.
-    fn get_predicate_columns(&self, _table_id: i64) -> Result<Vec<i64>, PlanError> {
+    fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, PlanError> {
         Ok(Vec::new())
     }
 
@@ -1110,6 +1110,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                                 self.append_references_visit(refer, &database);
                             }
                         }
+                        tidb_ast::AlterTableAction::MaskingPolicy(action) => {
+                            let (privilege, denied) = match action.as_ref() {
+                                tidb_ast::AlterMaskingPolicyAction::Add { .. } => {
+                                    ("CREATE MASKING POLICY", "SUPER or CREATE MASKING POLICY")
+                                }
+                                tidb_ast::AlterMaskingPolicyAction::Enable(_)
+                                | tidb_ast::AlterMaskingPolicyAction::Disable(_)
+                                | tidb_ast::AlterMaskingPolicyAction::ModifyExpression { .. }
+                                | tidb_ast::AlterMaskingPolicyAction::ModifyRestrict { .. } => {
+                                    ("ALTER MASKING POLICY", "SUPER or ALTER MASKING POLICY")
+                                }
+                                tidb_ast::AlterMaskingPolicyAction::Drop(_) => {
+                                    ("DROP MASKING POLICY", "SUPER or DROP MASKING POLICY")
+                                }
+                            };
+                            self.visit_info.push(dynamic_visit(&[privilege], false, specific(denied)));
+                        }
                         _ => {}
                     }
                 }
@@ -1418,6 +1435,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         &database,
                         &table,
                         table_denied("SELECT", &table),
+                    ));
+                }
+            }
+            DdlStmt::CreateMaskingPolicy(create) => {
+                self.visit_info.push(dynamic_visit(
+                    &["CREATE MASKING POLICY"],
+                    false,
+                    specific("SUPER or CREATE MASKING POLICY"),
+                ));
+                if create.or_replace {
+                    self.visit_info.push(dynamic_visit(
+                        &["ALTER MASKING POLICY"],
+                        false,
+                        specific("SUPER or ALTER MASKING POLICY"),
                     ));
                 }
             }

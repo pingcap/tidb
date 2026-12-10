@@ -108,13 +108,20 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
         };
         let partitioning = partitioning.read().clone_like_go();
         // Go `AddTablePartitions` refuses a table with AFFINITY before
-        // it hands a HASH/KEY table to `hashPartitionManagement`.
+        // it hands a HASH/KEY table to `hashPartitionManagement`, which
+        // takes only ADD PARTITION.
         if stored.affinity.is_none()
             && matches!(
                 partitioning.partition_type,
                 tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
             )
         {
+            if matches!(**action, tidb_ast::AlterPartitionAction::LastPartitionLessThan { .. }) {
+                return Err(admission(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+                        .gen_with_stack_by_args(&["LAST PARTITION of HASH/KEY partitioned table".into()]),
+                )));
+            }
             return Ok(None);
         }
         // `BuildAddedPartitionInfo` and `CheckAndUpdateAddedPartitionDefinitions`
@@ -841,12 +848,32 @@ pub(super) fn on_add_table_partition(
                 }
             }
             // `updatePartitionInfo`: the adding definitions join the others.
-            {
+            let adding_ids = {
                 let mut partition = partition.write();
+                let adding = partition.adding_definitions.snapshot();
                 let mut definitions = partition.definitions.snapshot();
-                definitions.extend(partition.adding_definitions.snapshot());
+                definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
                 partition.adding_definitions = Vec::new().into();
+                adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
+            };
+            // Go `preSplitAndScatter(..., addingDefinitions, scatterScope)`.
+            if let Some(store) = txn.region_store() {
+                let scatter_scope = active
+                    .job
+                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+                    .map(|scope| scope.to_utf8_lossy_go())
+                    .unwrap_or_default();
+                crate::pre_split::pre_split_and_scatter_parts(
+                    store.as_ref(),
+                    &info,
+                    &adding_ids,
+                    &scatter_scope,
+                    &crate::pre_split::system_session_zone(),
+                );
+            }
+            {
+                let mut partition = partition.write();
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
@@ -1215,13 +1242,13 @@ pub(super) fn on_truncate_table_partition(
         ));
     };
     if active.job.is_rollingback() {
-        return convert_truncate_table_partition_job2_rollback_job(
-            txn,
-            active,
-            &info,
-            start_ts,
-            cancelled_ddl_job_error(),
-        );
+        // Go master 727915525b9: the error that started the rollback.
+        let rollback_err = active
+            .job
+            .error
+            .as_ref()
+            .map_or_else(cancelled_ddl_job_error, |error| DdlPlanError::from(error.read().clone()));
+        return convert_truncate_table_partition_job2_rollback_job(txn, active, &info, start_ts, rollback_err);
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartCancel1").is_some_and(|val| val.bool()) {
         return Err(cancel_ddl_job(
@@ -1235,14 +1262,22 @@ pub(super) fn on_truncate_table_partition(
         SchemaState::PUBLIC => {
             // A queued job can still reference partitions a previous DDL has
             // replaced.
-            let mut definitions = partition.read().definitions.snapshot();
-            let (_, replacements) = replace_truncate_partitions(&mut definitions, &old_ids, &new_ids);
-            // Prepare the replacement groups while cancellation is still
-            // safe: publishing new partition ids before this succeeds can
-            // lose data if a later PD failure cancels the job instead of
-            // finishing the truncate.
-            if info.affinity.is_some() && !replacements.is_empty() && super::step_pd_write("AFFINITY")? {
-                if let Err(error) = crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &replacements) {
+            let mut post_definitions = partition.read().definitions.snapshot();
+            let (_, replacements) = replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
+            // Prepare the full post-truncate affinity group set while
+            // cancellation is still safe. Publishing new partition ids before
+            // this succeeds can lose data if a later PD failure cancels the
+            // job instead of finishing the truncate, and passing the post
+            // definitions also backfills missing groups for untouched
+            // partitions (e.g. tables created before PD supported affinity).
+            if info.affinity.is_some() && super::step_pd_write("AFFINITY")? {
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+                    &info,
+                    &inherit_policy_from,
+                    &post_definitions,
+                ) {
                     return convert_truncate_table_partition_job2_rollback_job(
                         txn,
                         active,
@@ -1251,6 +1286,8 @@ pub(super) fn on_truncate_table_partition(
                         pd_step_error(None, error),
                     );
                 }
+                args.write().affinity_groups_prepared = GoField::new(true);
+                active.job.fill_args(Some(args.clone()));
             }
             // `IDsInDDLToIgnore` uses these ids to filter global index entries.
             {
@@ -1265,6 +1302,32 @@ pub(super) fn on_truncate_table_partition(
         }
         SchemaState::WRITE_ONLY => {
             // Still reversible: nothing writes to the new partitions yet.
+            // During a rolling upgrade, an older DDL owner can advance a job
+            // to write-only without preparing affinity groups. Prepare them
+            // here before publishing new partition ids so PD errors can
+            // still roll back cleanly instead of retrying indefinitely in
+            // delete-reorganization.
+            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() && super::step_pd_write("AFFINITY")? {
+                let mut post_definitions = partition.read().definitions.snapshot();
+                replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+                    &info,
+                    &inherit_policy_from,
+                    &post_definitions,
+                ) {
+                    return convert_truncate_table_partition_job2_rollback_job(
+                        txn,
+                        active,
+                        &info,
+                        start_ts,
+                        pd_step_error(None, error),
+                    );
+                }
+                args.write().affinity_groups_prepared = GoField::new(true);
+                active.job.fill_args(Some(args.clone()));
+            }
             let before = info.clone_like_go();
             let (old_definitions, new_definitions) = {
                 let partition = partition.read();
@@ -1360,27 +1423,19 @@ pub(super) fn on_truncate_table_partition(
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
-            // Also prepare the groups for jobs an older version started. The
-            // replacement is already visible, so a failure retries rather
-            // than cancels and leaves the partition metadata unfinished.
-            if info.affinity.is_some() && super::step_pd_write("AFFINITY")? {
-                crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
+            // Backfill groups for all current partitions if an older owner
+            // already published the replacement without preparing affinity
+            // groups. Retry on failure because the replacement is already
+            // visible.
+            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() && super::step_pd_write("AFFINITY")? {
+                let inherit_policy_from =
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
                     .map_err(|error| pd_step_error(None, error))?;
             }
-            // The old groups, best effort.
-            if info.affinity.is_some() && !old_definitions.is_empty() {
-                if let Err(error) =
-                    crate::ddl_affinity::delete_table_affinity_groups_in_pd(&info, Some(&old_definitions))
-                {
-                    tidb_ddl_logutil::ddl_logger().error(
-                        "failed to delete old partition affinity groups from PD",
-                        &[
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                        ],
-                    );
-                }
-            }
+            // Keep old partition affinity groups until delete-range GC removes
+            // them after the GC safe point, so flashback/recover can retain
+            // them (Go master 6cc48a0c639).
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail3").is_some_and(|val| val.bool()) {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
                 return Err(DdlPlanError::Encode("Injected error by truncatePartFail3".to_owned()));
@@ -1514,6 +1569,7 @@ fn convert_truncate_table_partition_job2_rollback_job(
         return Ok(job_control_step(&active.job));
     }
     let partition = info.partition.clone().expect("a partitioned table");
+    let args = tidb_model::get_truncate_table_args(&mut active.job);
     if info
         .affinity
         .as_ref()
@@ -1521,7 +1577,7 @@ fn convert_truncate_table_partition_job2_rollback_job(
     {
         // PD may have created groups before the replacement ids reached the
         // table metadata.
-        let delete_err = match tidb_model::get_truncate_table_args(&mut active.job) {
+        let delete_err = match &args {
             Ok(Some(args)) => {
                 let new_ids = args.read().new_partition_ids.get().snapshot();
                 if new_ids.is_empty() {
@@ -1561,8 +1617,16 @@ fn convert_truncate_table_partition_job2_rollback_job(
             partition.ddl_action = ActionType::ACTION_NONE;
             partition.ddl_state = SchemaState::NONE;
         }
+        // Go master 727915525b9: transitioning into rolling back makes the
+        // step re-encode the job arguments, so refill the decoded args first
+        // to keep the V1/V2 partition ids intact.
+        if let Ok(Some(args)) = args {
+            active.job.fill_args(Some(args));
+        }
         let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
-        return Ok(action_step(write));
+        active.job.state = JobState::ROLLINGBACK;
+        super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
+        return Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: Some(otherwise_err), reorg: None });
     }
     // No change yet: cancel the job.
     Err(cancel_ddl_job(active, otherwise_err))
@@ -1700,6 +1764,7 @@ fn convert_add_table_partition_job2_rollback_job(
     tidb_model::fill_rollback_args_for_add_partition(&mut active.job, Some(&args));
     let write = update_version_and_table_info(txn, active, database_id, tbl_info, true, start_ts)?;
     active.job.state = JobState::ROLLINGBACK;
+    super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,

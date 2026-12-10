@@ -30,15 +30,15 @@ use super::partition;
 #[path = "create/elements.rs"]
 mod elements;
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses Go's `HandParser.parseCreateTableStmt` statement envelope.
     pub(crate) fn parse_create_table_stmt(&mut self) -> PResult<CreateTableStmt> {
         self.expect_kw("CREATE")?;
         let temporary = if self.is_kw("TEMPORARY") {
-            self.bump();
+            self.advance();
             CreateTableTemporary::Local
         } else if self.is_kw("GLOBAL") {
-            self.bump();
+            self.advance();
             self.expect_kw("TEMPORARY")?;
             CreateTableTemporary::Global
         } else {
@@ -46,7 +46,7 @@ impl Parser {
         };
         self.expect_kw("TABLE")?;
         let if_not_exists = if self.is_kw("IF") {
-            self.bump();
+            self.advance();
             self.expect_kw("NOT")?;
             self.expect_kw("EXISTS")?;
             true
@@ -55,7 +55,7 @@ impl Parser {
         };
         let name = self.parse_create_table_name_path()?;
         if self.is_kw("LIKE") {
-            self.bump();
+            self.advance();
             let like_table = self.parse_name_path()?;
             let on_commit_delete = self.parse_global_temporary_on_commit(temporary)?;
             let splits = self.parse_create_table_splits()?;
@@ -75,9 +75,9 @@ impl Parser {
         }
         let mut parenthesized_like = None;
         let (columns, table_constraints) = if self.is_op("(") {
-            self.bump();
+            self.advance();
             if self.is_kw("LIKE") {
-                self.bump();
+                self.advance();
                 parenthesized_like = Some(self.parse_name_path()?);
             }
             let elements = if parenthesized_like.is_some() {
@@ -94,7 +94,7 @@ impl Parser {
         while let Some(option) = self.parse_table_option()? {
             table_options.push(option);
             if self.is_op(",") {
-                self.bump();
+                self.advance();
             }
         }
         let partitioning = if self.is_kw("PARTITION") {
@@ -103,16 +103,16 @@ impl Parser {
             None
         };
         let on_duplicate = if self.is_kw("IGNORE") {
-            self.bump();
+            self.advance();
             OnDuplicateKeyHandlingType::Ignore
         } else if self.is_kw("REPLACE") {
-            self.bump();
+            self.advance();
             OnDuplicateKeyHandlingType::Replace
         } else {
             OnDuplicateKeyHandlingType::Error
         };
         if self.is_kw("AS") {
-            self.bump();
+            self.advance();
         }
         let ctas = self.parse_create_table_result_source(on_duplicate)?;
         let on_commit_delete = self.parse_global_temporary_on_commit(temporary)?;
@@ -143,7 +143,7 @@ impl Parser {
     fn parse_create_table_name_path(&mut self) -> PResult<Vec<String>> {
         let mut path = vec![self.parse_create_table_name_segment()?];
         while self.is_op(".") && self.is_name_path_segment(self.peek_n(1)) {
-            self.bump();
+            self.advance();
             path.push(self.parse_create_table_name_segment()?);
         }
         if path.len() > 1 && path[0].trim().is_empty() {
@@ -167,7 +167,7 @@ impl Parser {
         self.parse_name_or_keyword()
     }
 
-    fn is_name_path_segment(&self, token: &tidb_lexer::Token) -> bool {
+    fn is_name_path_segment(&self, token: &tidb_lexer::BorrowedToken<'_>) -> bool {
         token.kind == TokenKind::Ident
             || (token.kind == TokenKind::Keyword && !tidb_lexer::is_reserved(&token.text))
     }
@@ -179,7 +179,7 @@ impl Parser {
         on_duplicate: OnDuplicateKeyHandlingType,
     ) -> PResult<Option<CreateTableAsQuery>> {
         let parenthesized = if self.is_op("(") {
-            self.bump();
+            self.advance();
             true
         } else {
             false

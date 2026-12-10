@@ -39,6 +39,28 @@ pub struct UserPrivileges<'a> {
 }
 
 impl UserPrivileges<'_> {
+    /// Go `UserPrivileges.HasExplicitlyGrantedDynamicPrivilege`: an
+    /// unauthenticated handle passes; otherwise the account or one of its
+    /// active roles holds the explicit row (no SUPER fallback).
+    #[must_use]
+    pub fn has_explicitly_granted_dynamic_privilege(
+        &self,
+        active_roles: &[Account],
+        priv_name: &str,
+        grantable: bool,
+    ) -> bool {
+        if self.user.is_empty() && self.host.is_empty() {
+            return true;
+        }
+        self.handle.has_explicitly_granted_dynamic_privilege_with_roles(
+            self.user,
+            self.host,
+            active_roles,
+            priv_name,
+            grantable,
+        )
+    }
+
     /// Go `RequestDynamicVerification`.
     #[must_use]
     pub fn request_dynamic_verification(

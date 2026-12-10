@@ -1053,8 +1053,12 @@ impl QuerySession for RetrySession {
         }
     }
 
-    fn retry_after_query_error(&mut self, code: u16) -> bool {
-        code == 9007
+    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        Ok(error.code == 9007)
+    }
+
+    fn retrying(&self) -> bool {
+        self.retrying
     }
 
     fn set_retrying(&mut self, retrying: bool) {
@@ -1102,6 +1106,142 @@ fn a_statement_its_transaction_retries_is_re_run_once_before_the_client_sees_it(
         *log.0.lock().unwrap(),
         ["execute retrying=false", "reopen None", "execute retrying=true"]
     );
+}
+
+/// Go `runStmtWithRetry` (23184f3f3f6): what the connection asks of a
+/// session whose first execute fails with a retryable write conflict.
+struct ClassifyFactory {
+    log: Arc<RetryLog>,
+    /// `RetryInfo.Retrying` when the statement starts.
+    retrying: bool,
+    /// `OnStmtErrorForNextAction` fails with its own error.
+    classify_error: bool,
+}
+
+struct ClassifySession {
+    log: Arc<RetryLog>,
+    retrying: bool,
+    classify_error: bool,
+    executions: usize,
+}
+
+impl QuerySessionFactory for ClassifyFactory {
+    type Session = ClassifySession;
+
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, SqlQueryError> {
+        Ok(ClassifySession {
+            log: Arc::clone(&self.log),
+            retrying: self.retrying,
+            classify_error: self.classify_error,
+            executions: 0,
+        })
+    }
+}
+
+impl ClassifySession {
+    fn push(&self, entry: String) {
+        self.log.0.lock().unwrap().push(entry);
+    }
+}
+
+impl QuerySession for ClassifySession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
+        Ok(tidb_parser::parse(sql).expect("a statement"))
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        _sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
+        self.executions += 1;
+        self.push(format!("execute {}", self.executions));
+        if self.executions == 1 {
+            Err(SqlQueryError::new(9007, *b"HY000", "write conflict"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+        self.push(format!("classify {}", error.code));
+        if self.classify_error {
+            Err(SqlQueryError::new(1105, *b"HY000", "classification failed"))
+        } else {
+            Ok(error.code == 9007)
+        }
+    }
+
+    fn retrying(&self) -> bool {
+        self.retrying
+    }
+
+    fn set_retrying(&mut self, retrying: bool) {
+        self.push(format!("retrying={retrying}"));
+        self.retrying = retrying;
+    }
+}
+
+/// Runs `sql` over COM_QUERY against a [`ClassifyFactory`] session; returns
+/// the answer packet and the session's log.
+fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, Vec<String>) {
+    let log = Arc::new(RetryLog::default());
+    let node = ConcurrentSqlNode::bind(
+        &config(),
+        Arc::new(ClassifyFactory { log: Arc::clone(&log), retrying, classify_error }),
+        users().into(),
+    )
+    .unwrap();
+    let address = node.local_addr().unwrap();
+    let shutdown = node.shutdown_handle();
+    let server = std::thread::spawn(move || node.serve_connections(1));
+    let (mut client, mut reader) = authenticate(address);
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write_packet(&mut client, 0, &[&[COM_QUERY][..], sql.as_bytes()].concat());
+    reader.set_sequence(1);
+    let answer = reader.read_packet().unwrap();
+    write_packet(&mut client, 0, &[COM_QUIT]);
+    drop(reader);
+    drop(client);
+    shutdown.shutdown();
+    server.join().unwrap().unwrap();
+    let log = log.0.lock().unwrap().clone();
+    (answer, log)
+}
+
+fn error_code(packet: &[u8]) -> u16 {
+    assert_eq!(packet[0], 0xff, "an error packet: {packet:?}");
+    u16::from_le_bytes([packet[1], packet[2]])
+}
+
+/// Go restores `RetryInfo.Retrying` to the value it had before the re-run.
+#[test]
+fn a_re_run_restores_the_prior_retrying_flag() {
+    let (answer, log) = run_classified("SELECT 1", true, false);
+    assert_eq!(answer[0], 0, "the re-run's OK");
+    assert_eq!(log, ["execute 1", "classify 9007", "retrying=true", "execute 2", "retrying=true"]);
+    let (answer, log) = run_classified("SELECT 1", false, false);
+    assert_eq!(answer[0], 0, "the re-run's OK");
+    assert_eq!(log, ["execute 1", "classify 9007", "retrying=true", "execute 2", "retrying=false"]);
+}
+
+/// Go returns `OnStmtErrorForNextAction`'s own error in place of the
+/// statement's, and does not re-run.
+#[test]
+fn a_classification_error_replaces_the_statement_error() {
+    let (answer, log) = run_classified("SELECT 1", false, true);
+    assert_eq!(error_code(&answer), 1105);
+    assert!(String::from_utf8_lossy(&answer).contains("classification failed"), "{answer:?}");
+    assert_eq!(log, ["execute 1", "classify 9007"]);
+}
+
+/// Go classifies an attempt that may not be repeated (`LOAD DATA LOCAL` may
+/// have streamed a client file) and answers its error without a re-run.
+#[test]
+fn an_unsafe_attempt_is_classified_but_not_re_run() {
+    let (answer, log) = run_classified("LOAD DATA LOCAL INFILE '/tmp/f' INTO TABLE t", false, false);
+    assert_eq!(error_code(&answer), 9007);
+    assert_eq!(log, ["execute 1", "classify 9007"]);
 }
 
 struct FallbackFactory(Arc<RetryLog>);

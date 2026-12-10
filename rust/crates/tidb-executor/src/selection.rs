@@ -32,7 +32,7 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
-use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null};
+use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null_in_place};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::truthy_of;
@@ -54,6 +54,7 @@ pub struct SelectionExec<C: Columns> {
     memory: StatementMemory,
     input_row: usize,
     selected: Vec<bool>,
+    nulls: Vec<bool>,
 }
 
 /// Context-independent row predicates: null tests, string-column `IN` with
@@ -102,6 +103,7 @@ impl<C: Columns> SelectionExec<C> {
             memory,
             input_row: 0,
             selected: Vec::new(),
+            nulls: Vec::new(),
         }
     }
 
@@ -133,25 +135,27 @@ impl<C: Columns> SelectionExec<C> {
     fn evaluate_selection_mask(&mut self) -> Result<(), ExecError> {
         let child_chunk = self
             .child_chunk
-            .as_ref()
+            .as_mut()
             .expect("selection child chunk exists while open");
         // Go `selectionExecutorContext.enableVectorizedExpression`.
         let vec_enabled = self.ctx.enable_vectorized_expression();
-        let (selected, _) = vectorized_filter_consider_null(
+        let (selected, nulls) = vectorized_filter_consider_null_in_place(
             &self.ctx,
             vec_enabled,
             &self.filters,
             child_chunk,
-            Vec::new(),
-            Vec::new(),
+            std::mem::take(&mut self.selected),
+            std::mem::take(&mut self.nulls),
         )?;
         self.selected = selected;
+        self.nulls = nulls;
         Ok(())
     }
 
     fn release_child_chunk(&mut self) {
         self.child_chunk = None;
         self.selected.clear();
+        self.nulls.clear();
         let _ = self.tracker.replace_bytes_used(0);
     }
 }
@@ -312,19 +316,25 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         // `memTracker.Consume`, which panics on a kill signal.
         if self.batched {
             loop {
-                while self.input_row < self.selected.len() {
-                    if req.is_full() {
-                        return Ok(());
+                // Go `SelectionExec.Next` (`pkg/executor/select.go:753-784`):
+                // iterate logical rows of `child_chunk` and test the physical
+                // truth mask at each row's physical index `row.idx()`.
+                {
+                    let child_chunk = self
+                        .child_chunk
+                        .as_ref()
+                        .expect("selection child chunk exists while open");
+                    let rows = child_chunk.num_rows();
+                    while self.input_row < rows {
+                        if req.is_full() {
+                            return Ok(());
+                        }
+                        let row = child_chunk.get_row(self.input_row);
+                        if self.selected.get(row.idx()).copied().unwrap_or(false) {
+                            req.append_row(row);
+                        }
+                        self.input_row += 1;
                     }
-                    if self.selected[self.input_row] {
-                        let row = self
-                            .child_chunk
-                            .as_ref()
-                            .expect("selection child chunk exists while open")
-                            .get_row(self.input_row);
-                        req.append_row(row);
-                    }
-                    self.input_row += 1;
                 }
 
                 let child_chunk = self
@@ -980,5 +990,194 @@ mod tests {
         }
         selection.next(&mut req).unwrap();
         assert_eq!(req.num_rows(), 0);
+    }
+
+    struct TransferChunkSource {
+        meta: ExecutorMeta,
+        data: Option<Chunk>,
+    }
+
+    impl Executor for TransferChunkSource {
+        fn open(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+            match self.data.take() {
+                Some(data) => *req = data,
+                None => req.reset(),
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    #[test]
+    fn selection_preserves_selected_child_logical_order_and_duplicates() {
+        let make_filter = |threshold: i64| {
+            let mut col = Column::new(1, long());
+            col.index = 0;
+            tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "gt",
+                long(),
+                vec![
+                    Expression::Column(col),
+                    Expression::Constant(Constant::new(Datum::Int(threshold), long())),
+                ],
+            )
+            .unwrap()
+        };
+
+        let cases: &[(&str, Vec<usize>, i64, &[i64])] = &[
+            ("execplan_repro_dup_order", vec![2, 0, 2], 1, &[30, 10, 30]),
+            ("shorter_sel_than_physical", vec![2], 1, &[30]),
+            (
+                "longer_sel_than_physical",
+                vec![2, 0, 2, 0, 1],
+                15,
+                &[30, 30, 20],
+            ),
+        ];
+
+        for &(label, ref sel_vec, threshold, expected) in cases {
+            for batch_cap in [1024usize, 1usize] {
+                let mut data = Chunk::new_chunk_with_capacity(std::slice::from_ref(&long()), 3);
+                data.append_int64(0, 10);
+                data.append_int64(0, 20);
+                data.append_int64(0, 30);
+                data.set_sel(Some(sel_vec.clone()));
+                let source = TransferChunkSource {
+                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 1024),
+                    data: Some(data),
+                };
+                let mut exec = SelectionExec::new(
+                    ExecutorMeta::new(one_long_col_schema(), 1, batch_cap, batch_cap),
+                    vec![make_filter(threshold)],
+                    Box::new(source),
+                    NoColumns,
+                    StatementMemory::default(),
+                );
+                exec.open().unwrap();
+                let mut req =
+                    Chunk::new_chunk_with_capacity(std::slice::from_ref(&long()), batch_cap);
+                let mut actual = Vec::new();
+                loop {
+                    exec.next(&mut req).unwrap();
+                    if req.num_rows() == 0 {
+                        break;
+                    }
+                    assert!(req.num_rows() <= batch_cap);
+                    for i in 0..req.num_rows() {
+                        actual.push(req.get_row(i).get_int64(0));
+                    }
+                }
+                exec.close().unwrap();
+                assert_eq!(
+                    actual.as_slice(),
+                    expected,
+                    "case={label} batch_cap={batch_cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selection_exec_reuses_mask_capacity_across_chunks() {
+        struct MultiChunkSource {
+            meta: ExecutorMeta,
+            chunks: std::collections::VecDeque<Chunk>,
+        }
+        impl Executor for MultiChunkSource {
+            fn open(&mut self) -> Result<(), ExecError> {
+                Ok(())
+            }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+                match self.chunks.pop_front() {
+                    Some(chunk) => *req = chunk,
+                    None => req.reset(),
+                }
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), ExecError> {
+                Ok(())
+            }
+            fn schema(&self) -> &Schema {
+                self.meta.schema()
+            }
+            fn ret_field_types(&self) -> &[FieldType] {
+                self.meta.ret_field_types()
+            }
+            fn init_cap(&self) -> usize {
+                self.meta.init_cap()
+            }
+            fn max_chunk_size(&self) -> usize {
+                self.meta.max_chunk_size()
+            }
+            fn new_chunk(&self) -> Chunk {
+                self.meta.new_chunk()
+            }
+        }
+
+        let mut chunks = std::collections::VecDeque::new();
+        for batch in 0..3 {
+            let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&long()), 8);
+            for i in 0..8 {
+                chunk.append_int64(0, batch * 10 + i);
+            }
+            chunks.push_back(chunk);
+        }
+        let source = MultiChunkSource {
+            meta: ExecutorMeta::new(one_long_col_schema(), 0, 8, 8),
+            chunks,
+        };
+        let mut col = Column::new(1, long());
+        col.index = 0;
+        let filter = tidb_expr::new_function_base(
+            &tidb_exprctx::NoColumns,
+            "gt",
+            long(),
+            vec![
+                Expression::Column(col),
+                Expression::Constant(Constant::new(Datum::Int(-1), long())),
+            ],
+        )
+        .unwrap();
+        let mut exec = SelectionExec::new(
+            ExecutorMeta::new(one_long_col_schema(), 1, 8, 8),
+            vec![filter],
+            Box::new(source),
+            NoColumns,
+            StatementMemory::default(),
+        );
+        exec.open().unwrap();
+        let mut req = Chunk::new_chunk_with_capacity(std::slice::from_ref(&long()), 8);
+        exec.next(&mut req).unwrap();
+        assert_eq!(req.num_rows(), 8);
+        let first_selected_ptr = exec.selected.as_ptr() as usize;
+        let first_nulls_ptr = exec.nulls.as_ptr() as usize;
+        for _ in 0..2 {
+            exec.next(&mut req).unwrap();
+            assert_eq!(req.num_rows(), 8);
+            assert_eq!(exec.selected.as_ptr() as usize, first_selected_ptr);
+            assert_eq!(exec.nulls.as_ptr() as usize, first_nulls_ptr);
+        }
+        exec.close().unwrap();
     }
 }

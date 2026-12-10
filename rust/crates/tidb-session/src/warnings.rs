@@ -202,6 +202,23 @@ impl Session {
     /// Taking the buffer before the parse keeps a statement that fails to
     /// parse clearing it, which is what Go's failed parse does by never
     /// reaching the copy.
+    /// Go `session.Parse`: every statement of `sql` under the session's
+    /// sql_mode and parser switches, without starting a statement.
+    pub fn parse_statements(&mut self, sql: &str) -> Result<Vec<Stmt>, DriverError> {
+        // Go `Parse`: "Load the session variables to the context. This is
+        // necessary for the parser to get the current sql_mode."
+        self.load_common_global_variables_if_needed()?;
+        tidb_parser::parse_multi_with_sql_mode_and_config(
+            sql,
+            self.scanner_sql_mode(),
+            self.vars.build_parser_config(),
+        )
+        .map_err(|error| match error.terror {
+            Some(proto) => DriverError::from(proto.gen_with_stack(error.message)),
+            None => DriverError::from(tidb_util::misc::syntax_error(error.compatibility_message(sql))),
+        })
+    }
+
     pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
         // Go `Parse`: "Load the session variables to the context. This is
         // necessary for the parser to get the current sql_mode."
@@ -239,7 +256,6 @@ impl Session {
             }
         };
         self.record_observation_parse(sql, parse_started.elapsed());
-        self.record_ruv2_session_parse(sql);
         self.observe_statement_node(&stmt, false);
         self.reset_text_prepared_params(&stmt);
         self.install_statement_warning_state(&stmt, previous);

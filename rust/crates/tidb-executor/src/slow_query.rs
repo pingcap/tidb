@@ -597,8 +597,7 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
         | "Tidb_cpu_time"
         | "Tikv_cpu_time"
         | "Mem_arbitration"
-        | "IA_remote_read_segment_wait_time"
-        | "Request_unit_v2" => ColumnKind::Float,
+        | "IA_remote_read_segment_wait_time" => ColumnKind::Float,
         "User"
         | "Host"
         | "Backoff_types"
@@ -614,7 +613,7 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
         | "Warnings"
         | "Session_alias"
         | "Resource_group"
-        | "Request_unit_v2_detail" => ColumnKind::Text,
+        | "Read_pool_task_details" => ColumnKind::Text,
         "Mem_max"
         | "Disk_max"
         | "Result_rows"
@@ -1063,14 +1062,6 @@ impl Parser<'_> {
                             warnings,
                             &mut row,
                             "Session_connect_attrs",
-                            value,
-                            line_num,
-                        );
-                    } else if let Some(value) = rest.strip_prefix("Request_unit_v2_detail: ") {
-                        valid = self.set_column_value(
-                            warnings,
-                            &mut row,
-                            "Request_unit_v2_detail",
                             value,
                             line_num,
                         );

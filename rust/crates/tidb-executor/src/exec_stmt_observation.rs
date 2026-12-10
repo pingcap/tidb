@@ -316,6 +316,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         result_rows: i64,
         plan: &crate::ProcessPlanInfo,
         phases: &StatementPhases,
+        statement_ru_total: f64,
     ) {
         let conn_id = self.observed_connection_id();
         // Go's triggers, decided before any entry field is gathered: the
@@ -535,7 +536,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             result_rows,
             warnings: self.slow_log_warnings(),
             resource_group_name: self.observed_resource_group(),
-            ru_details: Some(Arc::clone(&observation.ru_details)),
+            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
             mem_max,
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max,
@@ -548,7 +549,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             rewrite_info: durations.rewrite_phase_info,
             kv_exec_detail: Some(kv_exec_detail),
             write_sql_resp_total: phases.write_sql_resp,
-            ruv2_metrics: Some((*observation.ruv2_metrics).clone()),
             exec_retry_count: phases.exec_retry_count,
             exec_retry_time: phases.exec_retry_time(elapsed),
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
@@ -567,7 +567,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             duration_compile: phases.compile,
             duration_optimizer: durations.duration_optimizer,
             duration_wait_ts: durations.duration_wait_ts,
-            ruv2_weights: tidb_variable::slow_log::ruv2_weights(),
             current_db: self.session_vars().current_db.clone(),
             in_restricted_sql: self.session_vars().restricted_sql,
             current_db_changed: self.session_vars().current_db_changed,
@@ -697,7 +696,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// `COMMIT` prints as `Prev_stmt` (`FormatSQL(GetTextToLog(false))`).
     fn update_prev_stmt(&mut self, observation: &StatementObservation) {
         let text = self.text_to_log(observation, false);
-        self.session_vars_mut().prev_stmt_text = Some(text);
+        self.session_vars_mut().prev_stmt_text.set_ready(Some(text));
     }
 
     /// Go `ExecStmt.recordLastQueryInfo`: after a `SHOW` (but not `SHOW
@@ -707,6 +706,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         &mut self,
         observation: &StatementObservation,
         error: Option<String>,
+        statement_ru_total: f64,
     ) {
         if !observation.record_last_query {
             return;
@@ -721,10 +721,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             start_ts,
             for_update_ts,
             ru_consumption: last_ru_consumption,
-            // Go `statementRUTotal` (57214209653): `finishStatementRU`'s
-            // total, which the classic kernel leaves 0 (Go's statement RU
-            // collection is NextGen's).
-            ru_v2_consumption: 0.0,
+            // Go `statementRUTotal`: `finishStatementRU`'s total, which the
+            // classic kernel leaves 0 (statement RU is NextGen's).
+            ru_v2_consumption: statement_ru_total,
             err_msg: error.unwrap_or_default(),
         };
     }
@@ -740,8 +739,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         succeeded: bool,
         affected_rows: u64,
         result_rows: i64,
+        statement_ru_total: f64,
     ) {
-        let ruv2_weights = tidb_variable::slow_log::ruv2_weights();
         use crate::adapter::{
             decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind,
         };
@@ -862,14 +861,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             keyspace_name: self.observed_keyspace_name(),
             keyspace_id: self.observed_keyspace_id(),
             resource_group_name: self.observed_resource_group(),
-            ru_detail: Some(Arc::clone(&observation.ru_details)),
-            // Go `calculateStatementTotalRUV2`.
-            total_ru_v2: tidb_execdetails::ruv2_metrics::total_ru(
-                Some(&observation.ruv2_metrics),
-                ruv2_weights,
-                observation.ru_details.tikv_ru_v2(),
-                observation.ru_details.tiflash_ru(),
-            ),
+            ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
@@ -1100,6 +1092,8 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
     fn statement_stats(&self) -> &Arc<tidb_topsql_stmtstats::StatementStats>;
     /// Go's Top RU user of the session.
     fn top_ru_user(&self) -> String;
+    /// What statement RU's terminal reads off the session.
+    fn statement_ru_session_facts(&self) -> StatementRuSessionFacts;
 
     /// Go `ExecStmt.FinishExecuteStmt` for the observed statement:
     /// `observeStmtFinishedForTopProfiling`, the RU v2 metrics' finalization
@@ -1118,6 +1112,22 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         error: Option<String>,
     ) {
         use tidb_topsql_stmtstats::StatementObserver as _;
+        // Go `finalizeStatementRUV2Metrics`: the raw TiKV RU v2 counters
+        // the statement's RPCs left in its `RUDetails`.
+        tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
+            Some(&observation.ruv2_metrics),
+            Some(&observation.ru_details),
+        );
+        // Go `finishStatementRU`, from `FinishExecuteStmt`, which only a
+        // compiled statement reaches; statement RU collection is NextGen's
+        // (Go installs the owner only under `kerneltype.IsNextGen()`).
+        let statement_ru_total = if (phases.compile_finished || phases.execution_started)
+            && tidb_config_kerneltype::is_next_gen()
+        {
+            self.finish_statement_ru(observation, succeeded && error.is_none())
+        } else {
+            0.0
+        };
         // Go `observeStmtFinishedForTopProfiling`: Top RU alone also records
         // the finish, with the statement's `RUDetails` and user.
         let top_ru = tidb_topsql_state::top_ru_enabled();
@@ -1138,19 +1148,13 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                     top_ru_enabled: top_ru,
                     ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
                     user: if top_ru { self.top_ru_user() } else { String::new() },
+                    total_ru_v2: statement_ru_total,
                     ..tidb_topsql_stmtstats::ExecFinishInfo::default()
                 }),
             );
         } else {
             self.statement_stats().clear_ru_exec_context();
         }
-        // Go `finalizeStatementRUV2Metrics`, before the slow log and the
-        // summary read the metrics: the raw TiKV RU v2 counters the
-        // statement's RPCs left in its `RUDetails`.
-        tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
-            Some(&observation.ruv2_metrics),
-            Some(&observation.ru_details),
-        );
         // Go runs these from `FinishExecuteStmt`, which only a compiled
         // statement reaches.
         if phases.compile_finished || phases.execution_started {
@@ -1158,10 +1162,10 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
-            self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases);
+            self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
             drop(plan);
             self.update_prev_stmt(observation);
-            self.record_last_query_info(observation, error);
+            self.record_last_query_info(observation, error, statement_ru_total);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
             // Go: restricted SQL helpers already record query durations.
             // One sample per user statement, its total cost including
@@ -1186,8 +1190,92 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 }
             }
         }
-        self.summary_stmt(observation, phases, elapsed, succeeded, affected_rows, result_rows);
+        self.summary_stmt(observation, phases, elapsed, succeeded, affected_rows, result_rows, statement_ru_total);
     }
+
+    /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
+    fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
+        let facts = self.statement_ru_session_facts();
+        // Go `newStatementRUCalculationSetup`: restricted work (not a TTL
+        // job) is outside the user-statement population, with no owner.
+        if facts.restricted_sql {
+            return 0.0;
+        }
+        let (plan, analyze_plan, coll) = {
+            let plan_info = self.process_plan_info_cell();
+            let plan_info = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                plan_info
+                    .stmt_plan
+                    .as_ref()
+                    .and_then(crate::StoredPlan::get::<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+                plan_info
+                    .stmt_plan
+                    .as_ref()
+                    .and_then(crate::StoredPlan::get::<tidb_planner::plan_builder::analyze::Analyze>),
+                plan_info
+                    .stmt_runtime_stats_coll
+                    .as_ref()
+                    .and_then(crate::StoredPlan::get::<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>),
+            )
+        };
+        let writes = crate::statement_ru_plan_walk::snapshot_statement_ru_writes(
+            observation.cop_stats.exec_details().commit_detail.as_ref(),
+        );
+        let is_commit = observation.label == "Commit";
+        crate::statement_ru_plan_walk::finish_statement_ru(&crate::statement_ru_plan_walk::StatementRuFinish {
+            plan: plan.as_deref(),
+            analyze_plan: analyze_plan.as_deref(),
+            label: &observation.label,
+            runtime_stats_coll: coll.as_deref().and_then(|source| source.runtime_stats_coll()),
+            metrics: Some(&observation.ruv2_metrics),
+            writes,
+            found_in_plan_cache: facts.found_in_plan_cache,
+            normalized_sql: &observation.normalized,
+            sql: &observation.text,
+            // A COMMIT runs no executor: its completion is the statement's.
+            root_eof: facts.root_eof || (is_commit && succeeded),
+            succeeded,
+            ineligible: facts.cursor_exists,
+            read_only_or_select: facts.read_only_or_select,
+            connection_id: facts.connection_id,
+        })
+    }
+}
+
+/// What statement RU's terminal reads off the session (Go `SessionVars`
+/// and the statement's owner).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatementRuSessionFacts {
+    /// Go `statementRUOwner.rootEOF`.
+    pub root_eof: bool,
+    /// Go `SessionVars.FoundInPlanCache`.
+    pub found_in_plan_cache: bool,
+    /// Go `SessionVars.InRestrictedSQL`.
+    pub restricted_sql: bool,
+    /// Go `SessionVars.HasStatusFlag(ServerStatusCursorExists)`.
+    pub cursor_exists: bool,
+    /// Go `StmtCtx.IsReadOnly || StmtCtx.InSelectStmt`.
+    pub read_only_or_select: bool,
+    /// Go `SessionVars.ConnectionID`.
+    pub connection_id: u64,
+}
+
+/// Go `ExecStmt.ruDetailsForStatementLog`: under RU version V2 the slow log
+/// and the statement summary show the statement RU, as write units for a
+/// write or COMMIT (which accounts for an explicit transaction's payload),
+/// read units otherwise.
+fn ru_details_for_statement_log(
+    ru_details: &Arc<tikv_client::RuDetails>,
+    label: &str,
+    statement_ru_total: f64,
+) -> Arc<tikv_client::RuDetails> {
+    if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+        return Arc::clone(ru_details);
+    }
+    let write = matches!(label, "Insert" | "Replace" | "Update" | "Delete" | "Commit");
+    let (read_ru, write_ru) = if write { (0.0, statement_ru_total) } else { (statement_ru_total, 0.0) };
+    Arc::new(tikv_client::RuDetails::new_with(read_ru, write_ru, ru_details.ru_wait_duration()))
 }
 
 /// The statement's plan as Go `observeStmtBeginForTopProfiling` reads it off

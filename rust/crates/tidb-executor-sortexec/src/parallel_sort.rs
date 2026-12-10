@@ -24,10 +24,11 @@
 //! concurrency. Go's result generator (`generateResult`) becomes
 //! `SortExec::next` pulling from the merged run or the spilled runs.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_datatype::FieldType;
@@ -88,18 +89,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What a sort worker and the spill helper read: Go's `lessRowFunc` (the
 /// by-items with their key comparators), the expression context, the
 /// statement's killer, and how a new run is built.
-pub(crate) struct SortKeys<'a, C> {
-    pub by_items: &'a [ByItems],
-    pub compare_funcs: &'a [Option<ColumnCompareFunc>],
-    pub ctx: &'a C,
-    pub memory: &'a StatementMemory,
-    pub field_types: &'a [FieldType],
-    pub spill_storage: &'a Arc<SpillStorage>,
+pub(crate) struct SortKeys<C> {
+    pub by_items: Vec<ByItems>,
+    pub compare_funcs: Vec<Option<ColumnCompareFunc>>,
+    pub ctx: C,
+    pub memory: StatementMemory,
+    pub field_types: Vec<FieldType>,
+    pub spill_storage: Arc<SpillStorage>,
 }
 
-impl<C: Columns> SortKeys<'_, C> {
+impl<C: Columns> SortKeys<C> {
     fn new_run(&self) -> SortPartition {
-        SortPartition::new_detached(self.field_types.to_vec(), Arc::clone(self.spill_storage))
+        SortPartition::new_detached(self.field_types.clone(), Arc::clone(&self.spill_storage))
     }
 
     /// Go `newMultiWayMerger(&memorySource{...}, lessRow)` drained into one
@@ -110,12 +111,12 @@ impl<C: Columns> SortKeys<'_, C> {
         check: impl FnMut(u64) -> Result<(), ExecError>,
     ) -> Result<SortPartition, ExecError> {
         SortPartition::merge_sorted_runs(
-            self.field_types.to_vec(),
-            Arc::clone(self.spill_storage),
+            self.field_types.clone(),
+            Arc::clone(&self.spill_storage),
             runs,
-            self.by_items,
-            self.compare_funcs,
-            self.ctx,
+            &self.by_items,
+            &self.compare_funcs,
+            &self.ctx,
             check,
         )
     }
@@ -134,36 +135,41 @@ pub(crate) struct ParallelSortWorker {
     /// Go `totalMemoryUsage`: what the fetcher charged for the chunks this
     /// worker holds.
     total_memory_usage: i64,
-    /// Go `sortedRowsIter`: the worker's merged run after its channel closes.
-    sorted_rows: Option<SortPartition>,
+}
+
+fn inject_fail_point_for_worker_id(worker_id_for_test: usize, trigger_factor: i32) {
+    inject_parallel_sort_random_fail(trigger_factor);
+    tidb_failpoint::inject(FP_SLOW_SOME_WORKERS, |value| {
+        if value.bool() && worker_id_for_test % 2 == 0 && tidb_go_rand::int31n(10000) < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
 }
 
 impl ParallelSortWorker {
-    fn new<C: Columns>(worker_id_for_test: usize, keys: &SortKeys<'_, C>, max_chunk_size: usize) -> Self {
+    fn new<C: Columns>(worker_id_for_test: usize, keys: &SortKeys<C>, max_chunk_size: usize) -> Self {
         Self {
             worker_id_for_test,
             batch: keys.new_run(),
             local_sorted_rows: Vec::new(),
             max_sorted_rows_limit: max_chunk_size * 30,
             total_memory_usage: 0,
-            sorted_rows: None,
         }
+    }
+
+    fn has_rows(&self) -> bool {
+        self.batch.num_rows() > 0 || !self.local_sorted_rows.is_empty()
     }
 
     /// Go `injectFailPointForParallelSortWorker`.
     fn inject_fail_point_for_parallel_sort_worker(&self, trigger_factor: i32) {
-        inject_parallel_sort_random_fail(trigger_factor);
-        tidb_failpoint::inject(FP_SLOW_SOME_WORKERS, |value| {
-            if value.bool() && self.worker_id_for_test % 2 == 0 && tidb_go_rand::int31n(10000) < 10 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
+        inject_fail_point_for_worker_id(self.worker_id_for_test, trigger_factor);
     }
 
     /// Go `multiWayMergeLocalSortedRows`.
     fn multi_way_merge_local_sorted_rows<C: Columns>(
         &mut self,
-        keys: &SortKeys<'_, C>,
+        keys: &SortKeys<C>,
     ) -> Result<SortPartition, ExecError> {
         let runs = std::mem::take(&mut self.local_sorted_rows);
         keys.merge(runs, |loop_count| {
@@ -182,9 +188,15 @@ impl ParallelSortWorker {
     }
 
     /// Go `sortBatchRows`.
-    fn sort_batch_rows<C: Columns>(&mut self, keys: &SortKeys<'_, C>) -> Result<(), ExecError> {
+    fn sort_batch_rows<C: Columns>(&mut self, keys: &SortKeys<C>) -> Result<(), ExecError> {
         let mut rows = std::mem::replace(&mut self.batch, keys.new_run());
-        rows.sort_with_checkpoint(keys.by_items, keys.compare_funcs, keys.ctx, keys.memory, SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT)?;
+        rows.sort_with_checkpoint(
+            &keys.by_items,
+            &keys.compare_funcs,
+            &keys.ctx,
+            &keys.memory,
+            SIGNAL_CHECKPOINT_FOR_PARALLEL_SORT,
+        )?;
         self.local_sorted_rows.push(rows);
         Ok(())
     }
@@ -192,8 +204,10 @@ impl ParallelSortWorker {
     /// Go `sortLocalRows`.
     pub(crate) fn sort_local_rows<C: Columns>(
         &mut self,
-        keys: &SortKeys<'_, C>,
+        keys: &SortKeys<C>,
     ) -> Result<SortPartition, ExecError> {
+        #[cfg(test)]
+        tests::record_worker_thread();
         // Handle remaining batch rows whose row number is not over the
         // `maxSortedRowsLimit`.
         if self.batch.num_rows() > 0 {
@@ -207,7 +221,7 @@ impl ParallelSortWorker {
         &mut self,
         chunk: Chunk,
         memory_usage: i64,
-        keys: &SortKeys<'_, C>,
+        keys: &SortKeys<C>,
     ) -> Result<(), ExecError> {
         // Memory usage of the chunk has been consumed at the chunk fetcher.
         self.total_memory_usage += memory_usage;
@@ -217,35 +231,6 @@ impl ParallelSortWorker {
         }
         self.inject_fail_point_for_parallel_sort_worker(3);
         Ok(())
-    }
-}
-
-/// Go `fetcherAndWorkerSyncer`: chunks handed to the workers and not yet
-/// processed.
-#[derive(Default)]
-struct WaitGroup {
-    count: Mutex<usize>,
-    zero: Condvar,
-}
-
-impl WaitGroup {
-    fn add(&self) {
-        *lock(&self.count) += 1;
-    }
-
-    fn done(&self) {
-        let mut count = lock(&self.count);
-        *count -= 1;
-        if *count == 0 {
-            self.zero.notify_all();
-        }
-    }
-
-    fn wait(&self) {
-        let mut count = lock(&self.count);
-        while *count > 0 {
-            count = self.zero.wait(count).unwrap_or_else(PoisonError::into_inner);
-        }
     }
 }
 
@@ -389,81 +374,139 @@ pub(crate) struct ParallelSortResult {
     pub memory_usage: i64,
 }
 
-/// Go `fetchChunksParallel` through the workers' exit: starts the workers,
-/// fetches the child's chunks into them, spills when the action asks, and
-/// returns once every worker has produced its run.
+/// Go `fetchChunksParallel` through the workers' exit: fetches child chunks
+/// into up to `ExecutorConcurrency` workers, dispatching batch sorts, final
+/// local sorts, and spills onto the persistent executor worker pool
+/// (`tidb_goruntime::worker_pool`) so repeated sorts never create OS threads.
 pub(crate) fn fetch_chunks_parallel<C>(
-    keys: &SortKeys<'_, C>,
+    keys: &Arc<SortKeys<C>>,
     child: &mut dyn Executor,
     sort: &ParallelSortContext<'_>,
 ) -> Result<ParallelSortResult, ExecError>
 where
-    C: Columns + Sync,
+    C: Columns + Send + Sync + 'static,
 {
-    let workers: Vec<Mutex<ParallelSortWorker>> = (0..sort.concurrency.max(1))
-        .map(|id| Mutex::new(ParallelSortWorker::new(id, keys, sort.max_chunk_size)))
-        .collect();
-    let (sender, receiver) = crossbeam_channel::bounded::<(Chunk, i64)>(workers.len());
-    let syncer = WaitGroup::default();
-    let first_error: Mutex<Option<ExecError>> = Mutex::new(None);
+    let concurrency = sort.concurrency.max(1);
+    let mut idle: VecDeque<ParallelSortWorker> = VecDeque::with_capacity(concurrency);
+    let mut created = 0usize;
+    let mut in_flight = 0usize;
+    let (completed_tx, completed_rx) =
+        crossbeam_channel::bounded::<(ParallelSortWorker, Result<(), ExecError>)>(concurrency);
+    let mut first_error: Option<ExecError> = None;
     let mut sorted_rows_in_disk = Vec::new();
 
-    std::thread::scope(|scope| {
-        for worker in &workers {
-            let receiver = receiver.clone();
-            let (syncer, first_error) = (&syncer, &first_error);
-            scope.spawn(move || run_worker(worker, &receiver, syncer, first_error, keys));
-        }
-        drop(receiver);
-
-        let fetched = recover_executor_panic(|| {
-            fetch_chunks_from_child(keys, child, sort, &workers, &sender, &syncer, &first_error, &mut sorted_rows_in_disk)
-        });
-        if let Err(error) = fetched {
-            lock(&first_error).get_or_insert(error);
-        }
-        // Go's deferred tail: wait for the workers, spill what they hold if
-        // a spill happened, then close the channel.
-        syncer.wait();
-        if lock(&first_error).is_none() && !sorted_rows_in_disk.is_empty() {
-            if let Err(error) = spill(keys, sort, &workers, &mut sorted_rows_in_disk) {
-                lock(&first_error).get_or_insert(error);
-            }
-        }
-        // Go `fetchChunksFromChild`'s deferred tail, before `close(chunkChannel)`.
-        tidb_failpoint::inject(
-            "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
-            |value| {
-                if value.bool()
-                    && keys
-                        .memory
-                        .session_tracker()
-                        .session_id
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        == 123456
-                {
-                    keys.memory
-                        .sql_killer()
-                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryMemoryExceeded);
-                }
-            },
-        );
-        drop(sender);
+    let fetched = recover_executor_panic(|| {
+        fetch_chunks_from_child(
+            keys,
+            child,
+            sort,
+            concurrency,
+            &mut idle,
+            &mut created,
+            &mut in_flight,
+            &completed_tx,
+            &completed_rx,
+            &mut first_error,
+            &mut sorted_rows_in_disk,
+        )
     });
+    if let Err(error) = fetched {
+        first_error.get_or_insert(error);
+    }
 
-    if let Some(error) = first_error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+    // Go's deferred tail: wait for in-flight workers, spill what they hold if
+    // a spill happened, then run the signal checkpoint before final merges.
+    drain_in_flight(&completed_rx, &mut idle, &mut in_flight, &mut first_error);
+    drop(completed_tx);
+
+    if first_error.is_none() && !sorted_rows_in_disk.is_empty() {
+        if let Err(error) = spill(keys, sort, concurrency, &mut idle, &mut sorted_rows_in_disk) {
+            first_error.get_or_insert(error);
+        }
+    }
+
+    // Go `fetchChunksFromChild`'s deferred tail, before `close(chunkChannel)`.
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/sortexec/SignalCheckpointForSort",
+        |value| {
+            if value.bool()
+                && keys
+                    .memory
+                    .session_tracker()
+                    .session_id
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 123456
+            {
+                keys.memory
+                    .sql_killer()
+                    .send_kill_signal(tidb_sqlkiller::KillSignal::QueryMemoryExceeded);
+            }
+        },
+    );
+
+    if let Some(error) = first_error {
         for run in &mut sorted_rows_in_disk {
             run.close();
         }
         return Err(error);
     }
-    let mut memory_usage = 0;
-    let mut sorted_rows = Vec::with_capacity(workers.len());
-    for worker in workers {
-        let worker = worker.into_inner().unwrap_or_else(PoisonError::into_inner);
+
+    let mut memory_usage = 0i64;
+    let mut active = Vec::with_capacity(idle.len());
+    for worker in idle {
         memory_usage += worker.total_memory_usage;
-        sorted_rows.extend(worker.sorted_rows);
+        if worker.has_rows() {
+            active.push(worker);
+        } else if let Err(error) = recover_worker_panic(|| {
+            worker.inject_fail_point_for_parallel_sort_worker(100);
+            Ok(())
+        }) {
+            first_error.get_or_insert(error);
+        }
     }
+    for worker_id in created..concurrency {
+        if let Err(error) = recover_worker_panic(|| {
+            inject_fail_point_for_worker_id(worker_id, 100);
+            Ok(())
+        }) {
+            first_error.get_or_insert(error);
+        }
+    }
+
+    let worker_results: Vec<Result<SortPartition, ExecError>> = if active.is_empty() {
+        Vec::new()
+    } else {
+        tidb_goruntime::worker_pool::map(
+            active.into_iter().map(|mut worker| {
+                let keys = Arc::clone(keys);
+                move || {
+                    recover_worker_panic(|| {
+                        worker.inject_fail_point_for_parallel_sort_worker(100);
+                        worker.sort_local_rows(&keys)
+                    })
+                }
+            }),
+            concurrency,
+        )
+    };
+
+    let mut sorted_rows = Vec::with_capacity(worker_results.len());
+    for result in worker_results {
+        match result {
+            Ok(run) => sorted_rows.push(run),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if let Some(error) = first_error {
+        for run in &mut sorted_rows_in_disk {
+            run.close();
+        }
+        return Err(error);
+    }
+
     Ok(ParallelSortResult {
         sorted_rows_in_disk,
         sorted_rows,
@@ -471,58 +514,70 @@ where
     })
 }
 
-/// Go `parallelSortWorker.run`: processes chunks until the channel closes,
-/// then merges its sorted batches into its run. A worker that failed keeps
-/// draining the channel so the fetcher's wait for in-flight chunks returns.
-fn run_worker<C: Columns>(
-    worker: &Mutex<ParallelSortWorker>,
-    receiver: &Receiver<(Chunk, i64)>,
-    syncer: &WaitGroup,
-    first_error: &Mutex<Option<ExecError>>,
-    keys: &SortKeys<'_, C>,
+fn drain_completed_nonblocking(
+    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
+    idle: &mut VecDeque<ParallelSortWorker>,
+    in_flight: &mut usize,
+    first_error: &mut Option<ExecError>,
 ) {
-    let mut failed = false;
-    while let Ok((chunk, memory_usage)) = receiver.recv() {
-        if !failed {
-            if let Err(error) = recover_worker_panic(|| lock(worker).process_chunk(chunk, memory_usage, keys)) {
-                lock(first_error).get_or_insert(error);
-                failed = true;
+    while *in_flight > 0 {
+        match completed_rx.try_recv() {
+            Ok((worker, result)) => {
+                *in_flight -= 1;
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+                idle.push_back(worker);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn drain_in_flight(
+    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
+    idle: &mut VecDeque<ParallelSortWorker>,
+    in_flight: &mut usize,
+    first_error: &mut Option<ExecError>,
+) {
+    while *in_flight > 0 {
+        match completed_rx.recv() {
+            Ok((worker, result)) => {
+                *in_flight -= 1;
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+                idle.push_back(worker);
+            }
+            Err(_) => {
+                *in_flight = 0;
+                first_error.get_or_insert_with(|| ExecError::internal("parallel sort worker exited without reporting"));
+                break;
             }
         }
-        syncer.done();
-    }
-    if failed {
-        return;
-    }
-    let result = recover_worker_panic(|| {
-        let mut worker = lock(worker);
-        worker.inject_fail_point_for_parallel_sort_worker(100);
-        // Put local sorted rows into the run the result generator reads.
-        let sorted_rows = worker.sort_local_rows(keys)?;
-        worker.sorted_rows = Some(sorted_rows);
-        Ok(())
-    });
-    if let Err(error) = result {
-        lock(first_error).get_or_insert(error);
     }
 }
 
 /// Go `fetchChunksFromChild`.
 #[allow(clippy::too_many_arguments)]
-fn fetch_chunks_from_child<C: Columns + Sync>(
-    keys: &SortKeys<'_, C>,
+fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
+    keys: &Arc<SortKeys<C>>,
     child: &mut dyn Executor,
     sort: &ParallelSortContext<'_>,
-    workers: &[Mutex<ParallelSortWorker>],
-    sender: &Sender<(Chunk, i64)>,
-    syncer: &WaitGroup,
-    first_error: &Mutex<Option<ExecError>>,
+    concurrency: usize,
+    idle: &mut VecDeque<ParallelSortWorker>,
+    created: &mut usize,
+    in_flight: &mut usize,
+    completed_tx: &crossbeam_channel::Sender<(ParallelSortWorker, Result<(), ExecError>)>,
+    completed_rx: &Receiver<(ParallelSortWorker, Result<(), ExecError>)>,
+    first_error: &mut Option<ExecError>,
     sorted_rows_in_disk: &mut Vec<SortPartition>,
 ) -> Result<(), ExecError> {
     loop {
+        drain_completed_nonblocking(completed_rx, idle, in_flight, first_error);
         // Go's `Next` returns the first worker error, and `Close` then stops
         // the fetcher.
-        if lock(first_error).is_some() {
+        if first_error.is_some() {
             return Ok(());
         }
         let mut chunk = child.new_chunk();
@@ -534,16 +589,58 @@ fn fetch_chunks_from_child<C: Columns + Sync>(
         let memory_usage =
             chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
         sort.tracker.consume(memory_usage)?;
-        syncer.add();
-        if sender.send((chunk, memory_usage)).is_err() {
-            syncer.done();
-            return Ok(());
+
+        let mut worker = if *created < concurrency {
+            let id = *created;
+            *created += 1;
+            ParallelSortWorker::new(id, keys, sort.max_chunk_size)
+        } else if let Some(worker) = idle.pop_front() {
+            worker
+        } else {
+            let (worker, result) = completed_rx
+                .recv()
+                .map_err(|_| ExecError::internal("parallel sort worker exited without reporting"))?;
+            *in_flight -= 1;
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+                idle.push_back(worker);
+                return Ok(());
+            }
+            worker
+        };
+
+        // When adding this chunk does not trigger an intermediate batch sort,
+        // appending the chunk is O(1) bookkeeping; dispatching only batch
+        // sorts avoids waking a worker thread for small inputs while
+        // preserving full round-robin sharding across all `concurrency`
+        // workers for parallel final/spill sorts.
+        let offload = worker.batch.num_rows() + row_count >= worker.max_sorted_rows_limit;
+        if offload {
+            let keys = Arc::clone(keys);
+            let tx = completed_tx.clone();
+            *in_flight += 1;
+            tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
+                let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
+                // Channel capacity equals `concurrency`, so sending never blocks a pool thread.
+                let _ = tx.send((worker, result));
+            }));
+        } else {
+            let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, keys));
+            idle.push_back(worker);
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+                return Ok(());
+            }
         }
+
         // Go `checkSpillAndExecute`.
         if sort.helper.is_spill_needed() {
             // Wait for the stop of all workers.
-            syncer.wait();
-            spill(keys, sort, workers, sorted_rows_in_disk)?;
+            drain_in_flight(completed_rx, idle, in_flight, first_error);
+            if first_error.is_some() {
+                return Ok(());
+            }
+            spill(keys, sort, concurrency, idle, sorted_rows_in_disk)?;
         }
         inject_parallel_sort_random_fail(3);
         // The statement's kill signal (the 8175 cancellation a fallback
@@ -554,10 +651,11 @@ fn fetch_chunks_from_child<C: Columns + Sync>(
 
 /// Go `parallelSortSpillHelper.spill`: every worker merges what it holds,
 /// the worker runs are merged, and the result is written to one spill file.
-fn spill<C: Columns + Sync>(
-    keys: &SortKeys<'_, C>,
+fn spill<C: Columns + Send + Sync + 'static>(
+    keys: &Arc<SortKeys<C>>,
     sort: &ParallelSortContext<'_>,
-    workers: &[Mutex<ParallelSortWorker>],
+    concurrency: usize,
+    workers: &mut VecDeque<ParallelSortWorker>,
     sorted_rows_in_disk: &mut Vec<SortPartition>,
 ) -> Result<(), ExecError> {
     struct SpillDone<'a>(&'a ParallelSortSpillHelper);
@@ -571,32 +669,36 @@ fn spill<C: Columns + Sync>(
     let _done = SpillDone(sort.helper);
 
     recover_executor_panic(|| {
-        let results: Vec<Result<SortPartition, ExecError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = workers
-                .iter()
-                .map(|worker| {
-                    scope.spawn(move || {
-                        recover_worker_panic(|| {
+        let taken: Vec<ParallelSortWorker> = workers.drain(..).collect();
+        let outcomes: Vec<(ParallelSortWorker, Result<SortPartition, ExecError>)> =
+            tidb_goruntime::worker_pool::map(
+                taken.into_iter().map(|mut worker| {
+                    let keys = Arc::clone(keys);
+                    move || {
+                        let result = recover_worker_panic(|| {
                             inject_error_for_issue_59655(10)?;
-                            let sorted_rows = lock(worker).sort_local_rows(keys)?;
+                            let sorted_rows = worker.sort_local_rows(&keys)?;
                             inject_parallel_sort_random_fail(200);
                             Ok(sorted_rows)
-                        })
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(ExecError::internal("parallel sort worker panicked")))
-                })
-                .collect()
-        });
-        let mut runs = Vec::with_capacity(results.len());
-        for result in results {
-            runs.push(result?);
+                        });
+                        (worker, result)
+                    }
+                }),
+                concurrency,
+            );
+        let mut runs = Vec::with_capacity(outcomes.len());
+        let mut first_err = None;
+        for (worker, result) in outcomes {
+            workers.push_back(worker);
+            match result {
+                Ok(run) => runs.push(run),
+                Err(error) => {
+                    first_err.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_err {
+            return Err(error);
         }
         let merged = keys.merge(runs, |_| Ok(()))?;
         spill_impl(sort, merged, sorted_rows_in_disk, || release_memory(sort.tracker, workers))
@@ -604,10 +706,9 @@ fn spill<C: Columns + Sync>(
 }
 
 /// Go `releaseMemory`.
-fn release_memory(tracker: &Arc<Tracker>, workers: &[Mutex<ParallelSortWorker>]) {
+fn release_memory(tracker: &Arc<Tracker>, workers: &mut VecDeque<ParallelSortWorker>) {
     let mut total_released_memory = 0;
-    for worker in workers {
-        let mut worker = lock(worker);
+    for worker in workers.iter_mut() {
         total_released_memory += worker.total_memory_usage;
         worker.total_memory_usage = 0;
     }
@@ -983,5 +1084,229 @@ mod tests {
         execute_in_failpoint(&mut build_sort_exec(&case, &memory, 5), 0, None);
         assert_eq!(spill_files_in(&dir), 0, "util.CheckNoLeakFiles");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    static WORKER_THREADS: std::sync::OnceLock<Mutex<Option<std::collections::HashSet<(std::thread::ThreadId, Option<String>)>>>> =
+        std::sync::OnceLock::new();
+
+    pub(super) fn record_worker_thread() {
+        let cell = WORKER_THREADS.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(set) = guard.as_mut() {
+            let cur = std::thread::current();
+            set.insert((cur.id(), cur.name().map(str::to_owned)));
+        }
+    }
+
+    #[test]
+    fn test_parallel_sort_reuses_persistent_pool_and_handles_types_nulls_collation_errors() {
+        use std::collections::HashSet;
+
+        // 1. Multi-chunk parallel sort across 40 rounds: must reuse persistent
+        // `tidb-exec-pool` threads (and/or caller), never spawning fresh OS threads.
+        let case = SortCase::new(32 * 8, [16, 0]); // 8 chunks > concurrency(5), with duplicate first keys
+        let memory = StatementMemory::new(-1, OomAction::Log, 0);
+
+        let mut reusable = build_sort_exec(&case, &memory, 5);
+        // Warm up pool once
+        let warm_res = execute_sort_executor(&mut reusable, None);
+        reusable.close().unwrap();
+        check_correctness(&case, &warm_res);
+
+        let cell = WORKER_THREADS.get_or_init(|| Mutex::new(None));
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(HashSet::new());
+
+        for _ in 0..40 {
+            let res = execute_sort_executor(&mut reusable, None);
+            reusable.close().unwrap();
+            check_correctness(&case, &res);
+        }
+
+        let recorded = cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap();
+        assert!(!recorded.is_empty(), "expected parallel sort workers to run");
+        let pool_threads = std::thread::available_parallelism().map_or(4, usize::from).max(2);
+        let caller_id = std::thread::current().id();
+        let mut saw_pool_worker = false;
+        for (tid, name) in &recorded {
+            if *tid != caller_id {
+                saw_pool_worker = true;
+                assert_eq!(
+                    name.as_deref(),
+                    Some("tidb-exec-pool"),
+                    "parallel sort must reuse persistent pool threads, not spawn fresh OS threads"
+                );
+            }
+        }
+        assert!(saw_pool_worker, "multi-chunk sort with concurrency=5 must execute on tidb-exec-pool");
+        let non_caller = recorded.iter().filter(|(tid, _)| *tid != caller_id).count();
+        assert!(
+            non_caller <= pool_threads,
+            "saw {non_caller} distinct worker threads across 40 runs (pool size {pool_threads})"
+        );
+
+        // 2. Single-chunk sort runs inline on the calling thread with zero worker hops.
+        let single_case = SortCase::new(32, [8, 0]); // 1 chunk of 32 rows
+        let mut single_exec = build_sort_exec(&single_case, &memory, 5);
+        *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(HashSet::new());
+        for _ in 0..10 {
+            let res = execute_sort_executor(&mut single_exec, None);
+            single_exec.close().unwrap();
+            check_correctness(&single_case, &res);
+        }
+        let single_recorded = cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap();
+        assert_eq!(single_recorded.len(), 1);
+        assert!(single_recorded.iter().all(|(tid, _)| *tid == caller_id));
+
+        // 3. Mixed types: NULLs, duplicate keys, VARCHAR utf8mb4_general_ci collation,
+        // ASC + DESC, multi-chunk & single-chunk, and empty input.
+        struct MixedSource {
+            meta: ExecutorMeta,
+            chunks: Vec<Vec<(Option<&'static str>, Option<i64>)>>,
+            idx: usize,
+            fail_at: Option<usize>,
+        }
+        impl Executor for MixedSource {
+            fn open(&mut self) -> Result<(), ExecError> {
+                self.idx = 0;
+                Ok(())
+            }
+            fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+                req.reset();
+                if self.fail_at == Some(self.idx) {
+                    return Err(ExecError::internal("injected child error"));
+                }
+                if self.idx >= self.chunks.len() {
+                    return Ok(());
+                }
+                for &(s, n) in &self.chunks[self.idx] {
+                    match s {
+                        Some(v) => req.append_string(0, v),
+                        None => req.append_null(0),
+                    }
+                    match n {
+                        Some(v) => req.append_int64(1, v),
+                        None => req.append_null(1),
+                    }
+                }
+                self.idx += 1;
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), ExecError> { Ok(()) }
+            fn schema(&self) -> &Schema { self.meta.schema() }
+            fn ret_field_types(&self) -> &[FieldType] { self.meta.ret_field_types() }
+            fn init_cap(&self) -> usize { self.meta.init_cap() }
+            fn max_chunk_size(&self) -> usize { self.meta.max_chunk_size() }
+            fn new_chunk(&self) -> Chunk { self.meta.new_chunk() }
+        }
+
+        let mut str_ft = FieldType::new(FieldTypeCode::VarString);
+        str_ft.set_collation_name("utf8mb4_general_ci");
+        let mut c0 = Column::new(1, str_ft);
+        c0.index = 0;
+        let mut c1 = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
+        c1.index = 1;
+        let mixed_schema = Schema::new(vec![c0.clone(), c1.clone()]);
+        let by = vec![
+            ByItems { expr: Expression::Column(c0), desc: false },
+            ByItems { expr: Expression::Column(c1), desc: true },
+        ];
+        let mut mixed_exec = SortExec::new(
+            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            by.clone(),
+            Box::new(MixedSource {
+                meta: ExecutorMeta::new(mixed_schema.clone(), 1, 32, 32),
+                chunks: vec![
+                    vec![(Some("b"), Some(1)), (None, Some(5)), (Some("A"), Some(2))],
+                    vec![(Some("a"), Some(9)), (None, None), (Some("B"), Some(3))],
+                    vec![(Some("a"), Some(9)), (Some("c"), None)],
+                ],
+                idx: 0,
+                fail_at: None,
+            }),
+            NoColumns,
+            memory.clone(),
+        )
+        .with_concurrency(5);
+        for _ in 0..3 {
+            mixed_exec.open().unwrap();
+            let mut out = Vec::new();
+            let mut chk = mixed_exec.new_chunk();
+            loop {
+                mixed_exec.next(&mut chk).unwrap();
+                if chk.num_rows() == 0 { break; }
+                for r in 0..chk.num_rows() {
+                    let row = chk.get_row(r);
+                    let s = if row.is_null(0) {
+                        None
+                    } else {
+                        Some(row.get_string(0).to_string())
+                    };
+                    let n = if row.is_null(1) { None } else { Some(row.get_int64(1)) };
+                    out.push((s, n));
+                }
+            }
+            mixed_exec.close().unwrap();
+            assert_eq!(out[0], (None, Some(5)));
+            assert_eq!(out[1], (None, None));
+            assert_eq!(out[2].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(out[2].1, Some(9));
+            assert_eq!(out[3].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(out[3].1, Some(9));
+            assert_eq!(out[4].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(out[4].1, Some(2));
+            assert_eq!(out[5].0.as_deref().map(str::to_ascii_lowercase), Some("b".to_owned()));
+            assert_eq!(out[5].1, Some(3));
+            assert_eq!(out[6].0.as_deref().map(str::to_ascii_lowercase), Some("b".to_owned()));
+            assert_eq!(out[6].1, Some(1));
+            assert_eq!(out[7], (Some("c".to_owned()), None));
+        }
+
+        // 4. Empty input returns 0 rows cleanly.
+        let mut empty_exec = SortExec::new(
+            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            by.clone(),
+            Box::new(MixedSource {
+                meta: ExecutorMeta::new(mixed_schema.clone(), 1, 32, 32),
+                chunks: Vec::new(),
+                idx: 0,
+                fail_at: None,
+            }),
+            NoColumns,
+            memory.clone(),
+        )
+        .with_concurrency(5);
+        empty_exec.open().unwrap();
+        let mut chk = empty_exec.new_chunk();
+        empty_exec.next(&mut chk).unwrap();
+        assert_eq!(chk.num_rows(), 0);
+        empty_exec.close().unwrap();
+
+        // 5. Child error propagation and clean close.
+        let mut err_exec = SortExec::new(
+            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            by,
+            Box::new(MixedSource {
+                meta: ExecutorMeta::new(mixed_schema, 1, 32, 32),
+                chunks: vec![vec![(Some("x"), Some(1))]],
+                idx: 0,
+                fail_at: Some(1),
+            }),
+            NoColumns,
+            memory,
+        )
+        .with_concurrency(5);
+        err_exec.open().unwrap();
+        let mut chk = err_exec.new_chunk();
+        let err = err_exec.next(&mut chk).unwrap_err();
+        assert!(format!("{err:?}").contains("injected child error"), "unexpected error: {err:?}");
+        err_exec.close().unwrap();
     }
 }

@@ -284,6 +284,8 @@ pub struct JobManagerState {
     owner_manager: Option<Arc<dyn tidb_owner::Manager>>,
     /// Go `extWorkload`.
     ext_workload: Option<Arc<dyn tidb_extworkload::Manager>>,
+    /// Go `jobVersionChecker` (c5c97d97a64), only used by the job loop.
+    job_version_checker: crate::job_version_checker::TtlJobVersionChecker,
 }
 
 /// Go `ttlOwnerListener`.
@@ -327,7 +329,7 @@ impl JobManager {
     ) -> Arc<Self> {
         let base = BaseWorker::new(());
         let mut logger = bg_logger().with_fields(&[field("ttl-worker", "job-manager")]);
-        if tidb_intest::IN_TEST {
+        if tidb_intest::in_test() {
             // in test environment, in the same log there will be multiple ttl managers, so we need to distinguish them
             logger = logger.with_fields(&[field("ttl-worker", id)]);
         }
@@ -351,7 +353,7 @@ impl JobManager {
         // job manager's own owner key and leads by it.
         let mut leader_func = leader_func;
         let mut owner_manager: Option<Arc<dyn tidb_owner::Manager>> = None;
-        if tidb_extworkload::is_ttl_task_worker(ext_workload.as_deref()) && !tidb_intest::IN_TEST {
+        if tidb_extworkload::is_ttl_task_worker(ext_workload.as_deref()) && !tidb_intest::in_test() {
             if let Some(etcd_cli) = &etcd_cli {
                 let manager: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
                     tidb_owner::Context::background(),
@@ -398,6 +400,7 @@ impl JobManager {
             leader_func,
             owner_manager,
             ext_workload,
+            job_version_checker: crate::job_version_checker::TtlJobVersionChecker::default(),
         };
         let state = Mutex::new(Some(state));
         base.set_loop(Box::new(move || {
@@ -650,7 +653,7 @@ impl JobManagerState {
         let (last_sync_time, last_sync_ver) = syncer.get_last_sync_info();
         let since_last_sync = now.sub(&last_sync_time);
         // in test, we can set the minSyncDuration to 1ms to boost the test speed
-        let min_sync_duration = if tidb_intest::IN_TEST { 1_000_000 } else { 5 * tidb_timer::go_time::SECOND };
+        let min_sync_duration = if tidb_intest::in_test() { 1_000_000 } else { 5 * tidb_timer::go_time::SECOND };
         if since_last_sync < min_sync_duration {
             // limit timer sync frequency by every 5 seconds
             return;
@@ -691,7 +694,33 @@ impl JobManagerState {
             return;
         }
 
-        let result = self.lock_new_job(se, &tbl, &session_now(se), &job_req.request_id, false).map(drop);
+        // The legacy PK scan task format is safe across TiDB builds. Use it
+        // directly when index scan is disabled or this table has no eligible
+        // TTL index, so a rolling upgrade does not block such jobs.
+        use crate::job_version_checker::TtlJobVersionCheckResult;
+        let mut version_check_result = TtlJobVersionCheckResult::FallbackToPk;
+        if self.sess_pool.vardef().ttl_enable_index_scan().load(std::sync::atomic::Ordering::SeqCst) && tbl.find_ttl_index().is_some() {
+            version_check_result = self.job_version_checker.check(&self.ctx);
+        }
+        if version_check_result == TtlJobVersionCheckResult::BlockJob {
+            // Do not silently replace the selected index scan with a possibly
+            // much more expensive PK scan for a known mixed build; the timer
+            // retries after the upgrade converges.
+            let _ = job_req
+                .resp_ch
+                .send(Err("cannot create TTL job while TiDB server build versions are inconsistent".to_owned()));
+            return;
+        }
+        let result = self
+            .lock_new_job(
+                se,
+                &tbl,
+                &session_now(se),
+                &job_req.request_id,
+                false,
+                version_check_result == TtlJobVersionCheckResult::AllowIndexScan,
+            )
+            .map(drop);
         let _ = job_req.resp_ch.send(result);
     }
 
@@ -1232,6 +1261,7 @@ impl JobManagerState {
         now: &GoTime,
         job_id: &str,
         check_schedule_interval: bool,
+        allow_index_scan: bool,
     ) -> Result<TtlJob> {
         let mut expire_time = GoTime::zero();
         se.run_in_txn(&self.ctx, 
@@ -1260,15 +1290,46 @@ impl JobManagerState {
                 self.exec(se, sql, &args).map_err(SessionError)?;
 
                 let region_cache = self.store.as_deref().map(StoreRegionCache);
-                let ranges = table
-                    .split_scan_ranges(
-                        region_cache.as_ref().map(|cache| cache as &dyn RegionCache),
-                        get_scan_split_cnt(&se.get_store()) as i64,
-                    )
-                    .map_err(|err| SessionError(format!("split scan ranges: {err}")))?;
+                let region_cache = region_cache.as_ref().map(|cache| cache as &dyn RegionCache);
                 let time_zone = session_time_zone(&se.get_session_vars().location());
+                let split_cnt = get_scan_split_cnt(&se.get_store()) as i64;
+                let mut ranges = None;
+                let mut scan_index_id = None;
+                if allow_index_scan && self.sess_pool.vardef().ttl_enable_index_scan().load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(idx) = table.find_ttl_index() {
+                        let idx = idx.read();
+                        match table.split_index_scan_ranges(region_cache, &idx, expire_time.instant(), &time_zone, split_cnt) {
+                            Ok(split) => {
+                                ranges = Some(split);
+                                scan_index_id = Some(idx.id);
+                            }
+                            Err(err) => {
+                                if let Some(ctx_err) = self.ctx.err() {
+                                    return Err(SessionError(format!("split index scan ranges: {ctx_err}")));
+                                }
+                                self.logger.warn(
+                                    "failed to split TTL index scan ranges, fall back to PK scan",
+                                    &[
+                                        field("table", table.full_name()),
+                                        field("index", idx.name.original().to_owned()),
+                                        field("error", err.to_string()),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+                let ranges = match ranges {
+                    Some(ranges) => ranges,
+                    None => {
+                        scan_index_id = None;
+                        table
+                            .split_scan_ranges(region_cache, split_cnt)
+                            .map_err(|err| SessionError(format!("split scan ranges: {err}")))?
+                    }
+                };
                 for (scan_id, r) in ranges.iter().enumerate() {
-                    let (sql, args) = cache_task::insert_into_ttl_task(
+                    let (sql, args) = cache_task::insert_into_ttl_task_with_scan_index_id(
                         &time_zone,
                         job_id,
                         table.id,
@@ -1277,6 +1338,7 @@ impl JobManagerState {
                         &r.end,
                         go_time_to_mysql(&expire_time),
                         go_time_to_mysql(now),
+                        scan_index_id,
                     )
                     .map_err(|err| SessionError(format!("encode scan task: {err}")))?;
                     self.exec(se, sql, &cache_args(args)).map_err(SessionError)?;

@@ -67,6 +67,9 @@ const DEF_MAX_OF_STATS_LOAD_CONCURRENCY_LIMIT: i64 = 128;
 const DEF_STATS_LOAD_QUEUE_SIZE_LIMIT: usize = 1;
 const DEF_MAX_OF_STATS_LOAD_QUEUE_SIZE_LIMIT: usize = 100000;
 pub(crate) const DEF_DXF_RESOURCE_LIMIT: i64 = 100;
+/// Go `DefStarterMaxImportDataSize`: the default IMPORT INTO source data
+/// size limit for Starter deployments.
+pub(crate) const DEF_STARTER_MAX_IMPORT_DATA_SIZE: u64 = 25 << 30;
 const MIN_DXF_RESOURCE_LIMIT: i64 = 10;
 const MAX_DXF_RESOURCE_LIMIT: i64 = 100;
 const DEF_PORT: usize = 4000;
@@ -205,10 +208,24 @@ pub struct Config {
     pub table_column_count_limit: u32,
     #[serde(rename = "graceful-wait-before-shutdown")]
     pub graceful_wait_before_shutdown: i64,
+    /// Go `GracefulCloseConnectionsTimeout`: seconds the server waits during
+    /// shutdown for running statements and open transactions to finish
+    /// before it kills the remaining connections.
+    #[serde(rename = "graceful-close-connections-timeout")]
+    pub graceful_close_connections_timeout: i64,
     #[serde(rename = "alter-primary-key")]
     pub alter_primary_key: bool,
     #[serde(rename = "treat-old-version-utf8-as-utf8mb4")]
     pub treat_old_version_utf8_as_utf8mb4: bool,
+    /// Go `DisableGC`: a startup-only override of `tidb_gc_enable` that
+    /// prevents GC safepoint advancement.
+    #[serde(rename = "disable-gc")]
+    pub disable_gc: bool,
+    /// Go `EnableStorageClass`: permits storage-class DDL and exposes the
+    /// transition status queries; existing data and transition policies are
+    /// unaffected when disabled.
+    #[serde(rename = "enable-storage-class")]
+    pub enable_storage_class: bool,
     #[serde(rename = "enable-table-lock")]
     pub enable_table_lock: bool,
     #[serde(rename = "delay-clean-table-lock")]
@@ -373,8 +390,11 @@ impl Default for Config {
             index_limit: 64,
             table_column_count_limit: 1017,
             graceful_wait_before_shutdown: 0,
+            graceful_close_connections_timeout: 15,
             alter_primary_key: false,
             treat_old_version_utf8_as_utf8mb4: true,
+            disable_gc: false,
+            enable_storage_class: false,
             enable_table_lock: false,
             delay_clean_table_lock: 0,
             split_region_max_num: 1000,
@@ -451,16 +471,63 @@ fn global_config() -> &'static RwLock<Arc<Config>> {
 /// Go `initByLDFlags`: nextgen tests start with a valid SYSTEM configuration.
 fn initial_global_config() -> Config {
     let mut config = new_config();
-    if tidb_intest::IN_TEST && tidb_config_kerneltype::is_next_gen() {
+    if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() {
         config.keyspace_name = "SYSTEM".to_owned();
     }
     config
 }
 
+static GLOBAL_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static TLS_GLOBAL_CONFIG: std::cell::RefCell<(u64, Option<Arc<Config>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Borrow the thread-local published [`Config`] snapshot without cloning or
+/// dropping the shared global `Arc<Config>` refcount.
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
+    TLS_GLOBAL_CONFIG.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == gen {
+                if let Some(cfg) = borrow.1.as_deref() {
+                    return f(cfg);
+                }
+            }
+        }
+        let (fresh_gen, fresh) = {
+            let guard = global_config().read().expect("global config lock poisoned");
+            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
+        }
+        f(fresh.as_ref())
+    })
+}
+
 /// Go `GetGlobalConfig`: retain the published configuration without copying
 /// its contents. Readers release the publication lock before using the snapshot.
 pub fn get_global_config() -> Arc<Config> {
-    Arc::clone(&global_config().read().expect("global config lock poisoned"))
+    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
+    TLS_GLOBAL_CONFIG.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == gen {
+                if let Some(cfg) = borrow.1.as_ref() {
+                    return Arc::clone(cfg);
+                }
+            }
+        }
+        let (fresh_gen, fresh) = {
+            let guard = global_config().read().expect("global config lock poisoned");
+            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
+        }
+        fresh
+    })
 }
 
 /// Go `GetErrorMessageExtensions`.
@@ -478,6 +545,7 @@ pub fn store_global_config(config: impl Into<Arc<Config>>) {
         .write()
         .expect("global config lock poisoned");
     *global = config;
+    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -507,6 +575,7 @@ pub fn update_global(update: impl FnOnce(&mut Config)) {
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
     *global = Arc::new(config);
+    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -545,11 +614,7 @@ pub fn get_max_allowed_packet() -> u64 {
 
 /// Go `GetGlobalKeyspaceName`.
 pub fn get_global_keyspace_name() -> String {
-    global_config()
-        .read()
-        .expect("global config lock poisoned")
-        .keyspace_name
-        .clone()
+    get_global_config().keyspace_name.clone()
 }
 
 // Go `hasRootPrivilege`. The effective uid, not the real uid, is the
@@ -720,8 +785,19 @@ impl Config {
 
     /// Go `Config.Valid`.
     pub fn valid(&mut self) -> Result<(), String> {
+        match self.ru_v2.report_mode.as_str() {
+            super::sections::RU_REPORT_MODE_RESULT | super::sections::RU_REPORT_MODE_FULL => {}
+            mode => {
+                return Err(format!(
+                    "invalid ru-v2.report-mode {}, expected result or full",
+                    tidb_go_strconv::quote_bytes(mode.as_bytes())
+                ))
+            }
+        }
         tidb_naming::check_keyspace_name(&self.keyspace_name)
             .map_err(|error| format!("invalid keyspace name: {error}"))?;
+        self.ru_v2.stmt_weights.validate().map_err(|error| format!("ru-v2.stmt-weights.{error}"))?;
+        self.ru_v2.ddl_weights.validate().map_err(|error| format!("ru-v2.ddl-weights.{error}"))?;
         if self.log.enable_error_stack == self.log.disable_error_stack
             && self.log.enable_error_stack != crate::config_tree::NB_UNSET
         {
@@ -766,6 +842,11 @@ impl Config {
             return Err(
                 "starter-params.enable-manager-notifier can only be configured for starter deploy mode"
                     .into(),
+            );
+        }
+        if !self.starter_params.bootstrap_file.is_empty() && self.deploy_mode != Mode::Starter {
+            return Err(
+                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
             );
         }
         if self.starter_params.max_import_data_size.0 > 0 && self.deploy_mode != Mode::Starter {
@@ -821,11 +902,29 @@ impl Config {
                 "index-limit should be [{DEF_INDEX_LIMIT}, {DEF_MAX_OF_INDEX_LIMIT}]"
             ));
         }
+        if self.graceful_close_connections_timeout < 0 {
+            return Err("graceful-close-connections-timeout should not be negative".into());
+        }
         if self.log.file.max_size > MAX_LOG_FILE_SIZE {
             return Err(format!(
                 "invalid max log file size={} which is larger than max={MAX_LOG_FILE_SIZE}",
                 self.log.file.max_size
             ));
+        }
+        match self.log.timeout_action.to_lowercase().as_str() {
+            "" | crate::config_tree::LOG_TIMEOUT_ACTION_PANIC => {
+                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_PANIC.to_owned();
+            }
+            crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD => {
+                self.log.timeout_action = crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD.to_owned();
+            }
+            _ => {
+                return Err(format!(
+                    "log.timeout-action should be one of [{}, {}]",
+                    crate::config_tree::LOG_TIMEOUT_ACTION_PANIC,
+                    crate::config_tree::LOG_TIMEOUT_ACTION_DISCARD
+                ))
+            }
         }
         if self.table_column_count_limit < DEF_TABLE_COLUMN_COUNT_LIMIT
             || self.table_column_count_limit > DEF_MAX_OF_TABLE_COLUMN_COUNT_LIMIT
@@ -942,7 +1041,7 @@ impl Config {
 mod tests {
     use super::*;
 
-    static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {
@@ -1079,7 +1178,7 @@ mod tests {
             init_by_ld_flags(edition, flag);
 
             assert_eq!(get_global_config().keyspace_name,
-                if tidb_intest::IN_TEST && tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" });
+                if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" });
             assert!(new_config().keyspace_name.is_empty());
 
             assert_eq!(get_global_config().enable_telemetry, enable_telemetry);
@@ -1203,6 +1302,58 @@ metric-label = "keyspace_meta_label_a"
         }
         // Go's `json:",omitempty"` fields: the unset section marshals as `{}`.
         assert_eq!(serde_json::to_string(&HostedEmbedding::default()).unwrap(), "{}");
+    }
+
+    // Go TestConfig: starter-params.bootstrap-file (9fed09dc9d5).
+    #[test]
+    fn test_starter_bootstrap_file_config() {
+        if tidb_config_kerneltype::is_next_gen() {
+            let mut config = new_config();
+            config
+                .load_str(
+                    "tidb.toml",
+                    "deploy-mode = \"starter\"\n[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n",
+                )
+                .unwrap();
+            assert_eq!(config.starter_params.bootstrap_file, "/etc/tidb/starter-bootstrap.json");
+            config.valid().unwrap();
+        }
+
+        let mut config = new_config();
+        config.starter_params.bootstrap_file = "/etc/tidb/starter-bootstrap.json".into();
+        assert!(config
+            .valid()
+            .unwrap_err()
+            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+        let mut config = new_config();
+        config.load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"\"\n").unwrap();
+        let mut config = new_config();
+        assert!(config
+            .load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n")
+            .unwrap_err()
+            .to_string()
+            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+    }
+
+    // Go TestConfig: Starter's default IMPORT INTO size limit (76eca21ea10);
+    // an explicit zero stays unlimited.
+    #[test]
+    fn test_starter_max_import_data_size_default() {
+        let mut config = new_config();
+        config.load_str("tidb.toml", "").unwrap();
+        assert_eq!(config.starter_params.max_import_data_size.0, 0);
+        if tidb_config_kerneltype::is_next_gen() {
+            let mut config = new_config();
+            config.load_str("tidb.toml", "deploy-mode = \"starter\"\n").unwrap();
+            assert_eq!(config.starter_params.max_import_data_size.0, 25 << 30);
+            config.valid().unwrap();
+            let mut config = new_config();
+            config
+                .load_str("tidb.toml", "deploy-mode = \"starter\"\n[starter-params]\nmax-import-data-size = \"0B\"\n")
+                .unwrap();
+            assert_eq!(config.starter_params.max_import_data_size.0, 0);
+            config.valid().unwrap();
+        }
     }
 
     // Go TestExternalWorkloadValid.
@@ -1396,17 +1547,6 @@ metric-label = "keyspace_meta_label_a"
             .valid()
             .unwrap_err()
             .contains("invalid keyspace name"));
-    }
-
-    // Go TestGetTiKVConfigKeepsZeroRUV2RUScale.
-    #[test]
-    fn test_get_tikv_config_keeps_zero_ru_v2_ru_scale() {
-        let mut config = new_config();
-        config.ru_v2.ru_scale = 123.0;
-        config.tikv_client.ru_v2.ru_scale = 0.0;
-
-        let tikv_config = config.get_tikv_config();
-        assert_eq!(tikv_config.tikv_client.ru_v2.ru_scale, 0.0);
     }
 
     #[test]
@@ -1819,5 +1959,26 @@ mod update_concurrency_tests {
                 Some(&index.to_string())
             );
         }
+    }
+
+    #[test]
+    fn tls_cached_global_config_observes_cross_thread_store_and_update() {
+        let _guard = super::tests::GLOBAL_CONFIG_TEST_LOCK.lock().unwrap();
+        let restore = restore_func();
+        // Prime thread-local cache on current thread.
+        let initial = get_global_config();
+        let flipped_async = !initial.performance.enable_async_batch_get;
+        std::thread::spawn(move || {
+            update_global(|cfg| {
+                cfg.performance.enable_async_batch_get = flipped_async;
+                cfg.labels.insert("tls-vis-test".into(), "v1".into());
+            });
+        })
+        .join()
+        .unwrap();
+        assert_eq!(get_global_config().labels.get("tls-vis-test").map(String::as_str), Some("v1"));
+        assert_eq!(crate::tikvcfg::async_batch_get_enabled(), flipped_async);
+        restore();
+        assert_eq!(get_global_config().labels.get("tls-vis-test"), None);
     }
 }

@@ -474,37 +474,71 @@ impl Default for Config {
     }
 }
 
-fn global_config() -> &'static RwLock<Config> {
-    static GLOBAL_CONFIG: OnceLock<RwLock<Config>> = OnceLock::new();
-    GLOBAL_CONFIG.get_or_init(|| RwLock::new(Config::default()))
+static TIKV_CONFIG_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn global_config() -> &'static RwLock<std::sync::Arc<Config>> {
+    static GLOBAL_CONFIG: OnceLock<RwLock<std::sync::Arc<Config>>> = OnceLock::new();
+    GLOBAL_CONFIG.get_or_init(|| RwLock::new(std::sync::Arc::new(Config::default())))
+}
+
+thread_local! {
+    static TLS_TIKV_CONFIG: std::cell::RefCell<(u64, std::sync::Arc<Config>)> =
+        std::cell::RefCell::new((0, std::sync::Arc::new(Config::default())));
+}
+
+/// Read the TiKV global config via a thread-local cached `Arc` without cloning `Config`.
+pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
+    let current_gen = TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire);
+    TLS_TIKV_CONFIG.with(|cell| {
+        if let Ok(borrow) = cell.try_borrow() {
+            if borrow.0 == current_gen {
+                return f(&borrow.1);
+            }
+        }
+        let (fresh_gen, fresh) = {
+            let guard = global_config()
+                .read()
+                .expect("TiKV global config lock poisoned");
+            (
+                TIKV_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::Arc::clone(&guard),
+            )
+        };
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            *borrow = (fresh_gen, std::sync::Arc::clone(&fresh));
+        }
+        f(&fresh)
+    })
 }
 
 /// Go client config `GetGlobalConfig`.
 pub fn get_global_config() -> Config {
-    global_config()
-        .read()
-        .expect("TiKV global config lock poisoned")
-        .clone()
+    with_global_config(Config::clone)
 }
+
+static ENABLE_ASYNC_BATCH_GET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Read Go client config `EnableAsyncBatchGet` without copying the configuration.
 pub fn async_batch_get_enabled() -> bool {
-    global_config()
-        .read()
-        .expect("TiKV global config lock poisoned")
-        .enable_async_batch_get
+    ENABLE_ASYNC_BATCH_GET.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Go client config `StoreGlobalConfig`.
 pub fn store_global_config(config: Config) {
-    *global_config()
+    let async_batch_get = config.enable_async_batch_get;
+    let mut guard = global_config()
         .write()
-        .expect("TiKV global config lock poisoned") = config;
+        .expect("TiKV global config lock poisoned");
+    *guard = std::sync::Arc::new(config);
+    ENABLE_ASYNC_BATCH_GET.store(async_batch_get, std::sync::atomic::Ordering::Release);
+    TIKV_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Go client config `GetTxnScopeFromConfig` (without its test failpoint).
 pub fn get_txn_scope_from_config() -> String {
-    txn_scope_or_global(&get_global_config().txn_scope)
+    with_global_config(|cfg| txn_scope_or_global(&cfg.txn_scope))
 }
 
 /// Extracts the effective txn scope (Go `GetTxnScopeFromConfig`, without the
@@ -654,5 +688,31 @@ cluster-verify-cn = ["tidb", "tikv"]
             ..Default::default()
         };
         assert!(bad.valid().unwrap_err().contains("should be none or gzip"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tikv_config_tests {
+    use super::*;
+
+    #[test]
+    fn tls_tikv_config_reentrant_and_cross_thread() {
+        let orig = get_global_config();
+        let initial = with_global_config(|outer| {
+            let inner = with_global_config(|inner| inner.tikv_client.max_batch_size);
+            assert_eq!(outer.tikv_client.max_batch_size, inner);
+            inner
+        });
+        let mut updated = orig.clone();
+        updated.tikv_client.max_batch_size = initial.wrapping_add(13);
+        let expected = updated.tikv_client.max_batch_size;
+        std::thread::spawn(move || {
+            store_global_config(updated);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(with_global_config(|c| c.tikv_client.max_batch_size), expected);
+        assert_eq!(get_global_config().tikv_client.max_batch_size, expected);
+        store_global_config(orig);
     }
 }

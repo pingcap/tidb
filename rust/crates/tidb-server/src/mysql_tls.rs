@@ -721,6 +721,61 @@ impl ClientStream {
     }
 }
 
+impl ClientStream {
+    /// Another handle on the connection's socket, for waiting on it.
+    pub(crate) fn socket_handle(&self) -> io::Result<ClientSocket> {
+        match &*self.inner.lock().expect("client stream lock") {
+            ClientStreamInner::Plain(socket) => socket.try_clone(),
+            ClientStreamInner::Tls(stream, _) => stream.sock.try_clone(),
+            ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
+        }
+    }
+
+    /// One read that never waits on the client: the bytes already received
+    /// (decrypted, for TLS), `WouldBlock` when none are, `Ok(0)` at the end
+    /// of the stream. The stream is held only while it processes what the
+    /// socket already holds, so writes never queue behind a waiting reader.
+    pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &mut *self.inner.lock().expect("client stream lock") {
+            ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
+            ClientStreamInner::Tls(stream, _) => {
+                let stream = stream.as_mut();
+                loop {
+                    match stream.conn.reader().read(buffer) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        // Plaintext, `Ok(0)` after the client's close_notify,
+                        // or `UnexpectedEof` for a stream cut without one.
+                        result => return result,
+                    }
+                    let received = stream.conn.read_tls(&mut NonblockingSocket(&stream.sock))?;
+                    stream
+                        .conn
+                        .process_new_packets()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    if received == 0 {
+                        // The socket ended: what the session decrypted is all
+                        // there is.
+                        return match stream.conn.reader().read(buffer) {
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                            result => result,
+                        };
+                    }
+                }
+            }
+            ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
+        }
+    }
+}
+
+/// The TLS session's record source in [`ClientStream::read_nonblocking`].
+struct NonblockingSocket<'a>(&'a ClientSocket);
+
+impl Read for NonblockingSocket<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.recv_nonblocking(buffer)
+    }
+}
+
 impl Read for ClientStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match &mut *self.inner.lock().expect("client stream lock") {

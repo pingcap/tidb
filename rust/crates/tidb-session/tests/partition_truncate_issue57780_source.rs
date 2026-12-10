@@ -27,6 +27,7 @@ use crate::support::testkit::TestKit;
 /// widened column reads back.
 #[test]
 fn issue57780_range_columns_datetime_add_and_widen_column() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec(
         "CREATE TABLE `cis_assay_report_detail` (\

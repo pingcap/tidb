@@ -50,6 +50,8 @@ pub(crate) trait CopTaskSource: tidb_kv::Response {
 
 pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
     fn keep_order(&self) -> bool;
+    /// Go `kv.Request.RequestSource`.
+    fn request_source(&self) -> &tidb_kv::RequestSource;
     fn concurrency(&self) -> usize;
     fn into_tasks(self) -> Vec<Self>;
     fn task(&self) -> &crate::region_task::RegionTaskEnvelope;
@@ -231,12 +233,14 @@ impl<R: tidb_kv::Response> CopIterator<R> {
         let store_batch = source.store_batch_counts();
         let mem_tracker = source.mem_tracker();
         let task_count = source.task_count();
-        // Go `copClient.Send`: `sendRate` holds `concurrency +
-        // smallTaskConcurrency` tokens, twice that under keep-order, and the
-        // `rateLimitAction` starts with as many.
+        // Go `copClient.Send`: the `rateLimitAction` starts with as many
+        // tokens as `sendRate` holds.
         let action_on_exceed = info.map(|info| {
-            let tokens = info.concurrency + info.extra_concurrency;
-            let tokens = if source.keep_order() { 2 * tokens } else { tokens };
+            let tokens = send_rate_capacity(
+                source.keep_order(),
+                source.request_source(),
+                info.concurrency + info.extra_concurrency,
+            );
             let action = Arc::new(RateLimitAction::new(tokens));
             let (tracker, enabled) = &session_mem_tracker;
             if let (Some(tracker), true) = (tracker, *enabled) {
@@ -832,6 +836,19 @@ impl<R: CopTaskSource + Send + 'static> Drop for ConcurrentResponse<R> {
     }
 }
 
+/// Go `copClient.Send`'s `sendRate` capacity: `concurrency +
+/// smallTaskConcurrency` tokens, twice that under keep-order except for
+/// internal TTL scans (Go 7e6543dfffb), which paginate in key order with a
+/// small LIMIT and must not leave unconsumed next-region tasks on TiKV.
+fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource, concurrency: usize) -> usize {
+    let internal_ttl = request_source.internal && request_source.source_type == tidb_kv::INTERNAL_TXN_TTL;
+    if keep_order && !internal_ttl {
+        2 * concurrency
+    } else {
+        concurrency
+    }
+}
+
 pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
     lite_fallback: bool,
@@ -841,6 +858,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     let cancel_scope = source.cancel_scope();
     let limiter_wait = source.limiter_wait_stats();
     let ordered = source.keep_order();
+    let request_source = source.request_source().clone();
     let requested_concurrency = source.concurrency();
     let mem_tracker = source.mem_tracker();
     let use_row_hints = source.use_row_hints() && !lite_fallback;
@@ -908,7 +926,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         call,
         cancel_scope,
         ordered,
-        window: if ordered { 2 * workers } else { workers },
+        window: send_rate_capacity(ordered, &request_source, workers),
         closed: AtomicBool::new(false),
         action_on_exceed,
         mem_tracker: mem_tracker.clone(),
@@ -1050,6 +1068,25 @@ mod tests {
     /// destruction at the next retired task (acting once per round); with
     /// fewer than two tokens left it disables itself and hands the round to
     /// its fallback, as it does whenever it is disabled.
+    #[test]
+    fn send_rate_capacity_keeps_2x_prefetch_except_internal_ttl() {
+        // Go `TestBuildCopIteratorWithRowCountHint` 7e6543dfffb cases (concurrency 1).
+        let source = |internal: bool, source_type: &str| tidb_kv::RequestSource {
+            internal,
+            source_type: source_type.to_string(),
+            ..tidb_kv::RequestSource::default()
+        };
+        for (name, request_source, want) in [
+            ("external-keep-order", source(false, ""), 2),
+            ("internal-non-ttl-keep-order", source(true, tidb_kv::INTERNAL_TXN_STATS), 2),
+            ("internal-ttl-keep-order", source(true, tidb_kv::INTERNAL_TXN_TTL), 1),
+            ("external-ttl-type-keep-order", source(false, tidb_kv::INTERNAL_TXN_TTL), 2),
+        ] {
+            assert_eq!(send_rate_capacity(true, &request_source, 1), want, "{name}");
+        }
+        assert_eq!(send_rate_capacity(false, &source(false, ""), 3), 3);
+    }
+
     #[test]
     fn rate_limit_action_destroys_one_token_per_exceeded_round() {
         use tidb_memory::ActionOnExceed as _;

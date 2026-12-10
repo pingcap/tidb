@@ -100,6 +100,51 @@ pub fn vectorized_filter_consider_null<C: Columns>(
     Ok((selected, nulls))
 }
 
+/// Go `VectorizedFilterConsiderNull` on a uniquely held chunk: installs and
+/// restores the temporary selection vector in place without cloning input
+/// columns.
+pub fn vectorized_filter_consider_null_in_place<C: Columns>(
+    ctx: &C,
+    vec_enabled: bool,
+    filters: &[Expression],
+    input: &mut Chunk,
+    selected: Vec<bool>,
+    nulls: Vec<bool>,
+) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
+    let (mut selected, nulls) = filter_physical_rows_in_place_with_eval(
+        ctx,
+        vec_enabled,
+        filters,
+        input,
+        selected,
+        nulls,
+        !vec_enabled || !vectorizable(filters),
+        |filter, field, ctx, chunk, result| {
+            crate::scalar_function::vec_eval::eval_into(
+                filter,
+                field.eval_type(),
+                ctx,
+                chunk,
+                result,
+            )
+        },
+    )?;
+    apply_input_selection(input, &mut selected);
+    Ok((selected, nulls))
+}
+
+/// Go `VectorizedFilter` on a uniquely held chunk without cloning input columns.
+pub fn vectorized_filter_in_place<C: Columns>(
+    ctx: &C,
+    vec_enabled: bool,
+    filters: &[Expression],
+    input: &mut Chunk,
+    selected: Vec<bool>,
+) -> Result<Vec<bool>, EvalError> {
+    vectorized_filter_consider_null_in_place(ctx, vec_enabled, filters, input, selected, Vec::new())
+        .map(|(selected, _)| selected)
+}
+
 /// Go VecEvalBool: filter-major three-valued evaluation of physical rows.
 /// Unlike VectorizedFilterConsiderNull, disabling typed vector evaluation
 /// does not switch to rowBasedFilter's NULL handling or intersect input Sel.
@@ -112,6 +157,182 @@ pub fn vec_eval_bool<C: Columns>(
     nulls: Vec<bool>,
 ) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
     filter_physical_rows(ctx, vec_enabled, filters, input, selected, nulls, false)
+}
+
+/// Go `VecEvalBool` on a uniquely held chunk without cloning input columns.
+pub fn vec_eval_bool_in_place<C: Columns>(
+    ctx: &C,
+    vec_enabled: bool,
+    filters: &[Expression],
+    input: &mut Chunk,
+    selected: Vec<bool>,
+    nulls: Vec<bool>,
+) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
+    filter_physical_rows_in_place_with_eval(
+        ctx,
+        vec_enabled,
+        filters,
+        input,
+        selected,
+        nulls,
+        false,
+        |filter, field, ctx, chunk, result| {
+            crate::scalar_function::vec_eval::eval_into(
+                filter,
+                field.eval_type(),
+                ctx,
+                chunk,
+                result,
+            )
+        },
+    )
+}
+
+/// Restores the caller's original selection vector on every exit path
+/// (normal return, error, or panic), mirroring Go `VecEvalBool`'s
+/// `defer input.SetSel(oldSel)`.
+struct TempSelGuard<'a> {
+    chunk: &'a mut Chunk,
+    saved_sel: Option<Vec<usize>>,
+}
+
+impl<'a> TempSelGuard<'a> {
+    fn new(chunk: &'a mut Chunk) -> Self {
+        let saved_sel = chunk.take_sel();
+        Self { chunk, saved_sel }
+    }
+}
+
+impl Drop for TempSelGuard<'_> {
+    fn drop(&mut self) {
+        self.chunk.set_sel(self.saved_sel.take());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_physical_rows_in_place_with_eval<C: Columns>(
+    ctx: &C,
+    vec_enabled: bool,
+    filters: &[Expression],
+    input: &mut Chunk,
+    mut selected: Vec<bool>,
+    mut nulls: Vec<bool>,
+    row_based: bool,
+    mut eval_column_wise: impl FnMut(
+        &Expression,
+        &tidb_datatype::FieldType,
+        &C,
+        &Chunk,
+        &mut tidb_chunk::column::Column,
+    ) -> Result<(), EvalError>,
+) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
+    let physical_rows = input.physical_rows();
+    selected.clear();
+    selected.resize(physical_rows, true);
+    nulls.clear();
+    nulls.resize(physical_rows, false);
+    if filters.is_empty() {
+        return Ok((selected, nulls));
+    }
+    if row_based {
+        for filter in filters {
+            let int_type = filter
+                .static_type()
+                .is_some_and(|ty| ty.eval_type() == tidb_datatype::EvalType::Int);
+            for row_index in 0..physical_rows {
+                if !selected[row_index] {
+                    continue;
+                }
+                let value = filter.eval(ctx, input.physical_row(row_index))?;
+                let truth = crate::truthy_of(&value)?;
+                if truth.is_none() && int_type {
+                    nulls[row_index] = true;
+                }
+                selected[row_index] = truth == Some(true);
+            }
+        }
+        return Ok((selected, nulls));
+    }
+    // Go `VecEvalBool`: install the shrinking physical row set `sel` directly
+    // onto `input` via `TempSelGuard` without cloning input columns.
+    let guard = TempSelGuard::new(input);
+    let mut sel: Vec<usize> = (0..physical_rows).collect();
+    let mut is_zero: Vec<i8> = Vec::with_capacity(physical_rows);
+    let typed_truth_code = |value: &Datum, filter: &Expression| -> Result<i8, EvalError> {
+        Ok(
+            match crate::coerce::vec_truthy_of(value, filter.static_type())? {
+                None => -1,
+                Some(false) => 0,
+                Some(true) => 1,
+            },
+        )
+    };
+    for filter in filters {
+        if sel.is_empty() {
+            break;
+        }
+        let column_wise = vec_enabled && crate::chunk_executor::vectorized(filter);
+        is_zero.clear();
+        if column_wise {
+            let field = filter.static_type().expect("typed filter");
+            let mut result = tidb_chunk::column::Column::default();
+            guard.chunk.set_sel(Some(std::mem::take(&mut sel)));
+            let eval_result = eval_column_wise(filter, field, ctx, guard.chunk, &mut result);
+            sel = guard.chunk.take_sel().unwrap_or_default();
+            eval_result?;
+            for i in 0..sel.len() {
+                let value = crate::scalar_function::vec_eval::value(
+                    &result,
+                    i,
+                    field.eval_type(),
+                    Some(field),
+                );
+                let value = crate::scalar_function::can_implicit_eval_int(
+                    filter,
+                    &value,
+                    tidb_datatype::EvalType::Real,
+                )
+                .unwrap_or(value);
+                is_zero.push(typed_truth_code(&value, filter)?);
+            }
+        } else {
+            if vec_enabled && matches!(filter, Expression::ScalarSubQuery(_)) {
+                return Err(crate::scalar_subquery::vec_eval_error());
+            }
+            for &physical in &sel {
+                is_zero.push(typed_truth_code(
+                    &filter.eval(ctx, guard.chunk.physical_row(physical))?,
+                    filter,
+                )?);
+            }
+        }
+        let mut kept = 0;
+        let eq_from_in = crate::expression::is_eq_cond_from_in(filter);
+        for index in 0..sel.len() {
+            let physical = sel[index];
+            match is_zero[index] {
+                -1 if !eq_from_in => continue,
+                0 => {
+                    nulls[physical] = false;
+                    continue;
+                }
+                _ => {
+                    if is_zero[index] == -1 {
+                        nulls[physical] = true;
+                    }
+                    sel[kept] = physical;
+                    kept += 1;
+                }
+            }
+        }
+        sel.truncate(kept);
+    }
+    drop(guard);
+    selected.fill(false);
+    for &physical in &sel {
+        selected[physical] = !nulls[physical];
+    }
+    Ok((selected, nulls))
 }
 
 fn filter_physical_rows<C: Columns>(
@@ -175,6 +396,7 @@ fn filter_physical_rows<C: Columns>(
             },
         )
     };
+    let mut cloned_input: Option<Chunk> = None;
     for filter in filters {
         if sel.is_empty() {
             break;
@@ -182,17 +404,19 @@ fn filter_physical_rows<C: Columns>(
         let column_wise = vec_enabled && crate::chunk_executor::vectorized(filter);
         is_zero.clear();
         if column_wise {
-            let mut selected_input = input.clone();
-            selected_input.set_sel(Some(sel.clone()));
+            let selected_input = cloned_input.get_or_insert_with(|| input.clone());
+            selected_input.set_sel(Some(std::mem::take(&mut sel)));
             let field = filter.static_type().expect("typed filter");
             let mut result = tidb_chunk::column::Column::default();
-            crate::scalar_function::vec_eval::eval_into(
+            let eval_result = crate::scalar_function::vec_eval::eval_into(
                 filter,
                 field.eval_type(),
                 ctx,
-                &selected_input,
+                selected_input,
                 &mut result,
-            )?;
+            );
+            sel = selected_input.take_sel().unwrap_or_default();
+            eval_result?;
             for i in 0..sel.len() {
                 let value = crate::scalar_function::vec_eval::value(
                     &result,
@@ -1738,6 +1962,193 @@ mod tests {
             // Go rowBasedFilter records EvalInt NULL directly; VecEvalBool
             // exposes NULL only for equality rewritten from IN.
             assert_eq!(row_nulls, expected_nulls, "{name} row evaluator");
+        }
+    }
+
+    #[test]
+    fn vectorized_filter_in_place_avoids_input_clone_and_restores_sel() {
+        let int_ft = FieldType::new(FieldTypeCode::LongLong);
+        let str_ft = FieldType::new(FieldTypeCode::Varchar);
+        let mut input = Chunk::new(&[int_ft.clone(), str_ft.clone()], 4, 4);
+        let payload = "x".repeat(4096);
+        for v in [10_i64, 20, 30, 40] {
+            input.append_int64(0, v);
+            input.append_string(1, &payload);
+        }
+        input.set_sel(Some(vec![2, 0, 2]));
+
+        let input_ptr = &input as *const Chunk as usize;
+        let payload_ptr = input.column(1).get_bytes(0).as_ref().as_ptr() as usize;
+
+        let mut col0 = Column::new(1, int_ft.clone());
+        col0.index = 0;
+        let gt_filter = crate::new_function_base(
+            &NoColumns,
+            "gt",
+            int_ft.clone(),
+            vec![
+                Expression::Column(col0.clone()),
+                Expression::Constant(Constant::new(Datum::Int(5), int_ft.clone())),
+            ],
+        )
+        .unwrap();
+        let lt_filter = crate::new_function_base(
+            &NoColumns,
+            "lt",
+            int_ft.clone(),
+            vec![
+                Expression::Column(col0),
+                Expression::Constant(Constant::new(Datum::Int(35), int_ft)),
+            ],
+        )
+        .unwrap();
+        let filters = vec![gt_filter, lt_filter];
+
+        let mut observed_chunk_ptrs = Vec::new();
+        let mut observed_payload_ptrs = Vec::new();
+        let (selected, nulls) = super::filter_physical_rows_in_place_with_eval(
+            &NoColumns,
+            true,
+            &filters,
+            &mut input,
+            Vec::new(),
+            Vec::new(),
+            false,
+            |filter, field, ctx, chunk, result| {
+                observed_chunk_ptrs.push(chunk as *const Chunk as usize);
+                observed_payload_ptrs.push(chunk.column(1).get_bytes(0).as_ref().as_ptr() as usize);
+                crate::scalar_function::vec_eval::eval_into(
+                    filter,
+                    field.eval_type(),
+                    ctx,
+                    chunk,
+                    result,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(observed_chunk_ptrs.len(), 2);
+        assert!(
+            observed_chunk_ptrs.iter().all(|&p| p == input_ptr),
+            "typed filter must evaluate directly over caller's Chunk without cloning"
+        );
+        assert!(
+            observed_payload_ptrs.iter().all(|&p| p == payload_ptr),
+            "unreferenced 4 KiB payload column must not be cloned during filtering"
+        );
+        assert_eq!(input.sel(), Some([2, 0, 2].as_slice()));
+        assert_eq!(selected, vec![true, true, true, false]);
+        assert_eq!(nulls, vec![false, false, false, false]);
+
+        // Error path must also restore caller's original selection.
+        let err = super::filter_physical_rows_in_place_with_eval(
+            &NoColumns,
+            true,
+            &filters,
+            &mut input,
+            Vec::new(),
+            Vec::new(),
+            false,
+            |_, _, _, _, _| Err(EvalError::Unsupported("injected eval error")),
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("injected eval error"));
+        assert_eq!(
+            input.sel(),
+            Some([2, 0, 2].as_slice()),
+            "caller sel must be restored on error"
+        );
+
+        // Full in-place wrapper must still intersect caller's selection and handle empty/vec=false.
+        for vec_enabled in [true, false] {
+            let (sel_mask, _) = super::vectorized_filter_consider_null_in_place(
+                &NoColumns,
+                vec_enabled,
+                &filters,
+                &mut input,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(sel_mask, vec![true, false, true, false]);
+            assert_eq!(input.sel(), Some([2, 0, 2].as_slice()));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_vectorized_filter_matrix() {
+        let int_ft = FieldType::new(FieldTypeCode::LongLong);
+        let str_ft = FieldType::new(FieldTypeCode::Varchar);
+        let make_gt = |threshold: i64| {
+            let mut col0 = Column::new(1, int_ft.clone());
+            col0.index = 0;
+            crate::new_function_base(
+                &NoColumns,
+                "gt",
+                int_ft.clone(),
+                vec![
+                    Expression::Column(col0),
+                    Expression::Constant(Constant::new(Datum::Int(threshold), int_ft.clone())),
+                ],
+            )
+            .unwrap()
+        };
+        let payload_4k = "p".repeat(4096);
+        for &with_payload in &[false, true] {
+            for &rows in &[32usize, 1024] {
+                for &(sel_name, threshold_base) in &[("dense", 10_i64), ("sparse", 970_i64)] {
+                    for &pred_count in &[1usize, 4] {
+                        let fts = if with_payload {
+                            vec![int_ft.clone(), str_ft.clone()]
+                        } else {
+                            vec![int_ft.clone()]
+                        };
+                        let mut input = Chunk::new(&fts, rows, rows);
+                        for i in 0..rows {
+                            let val = ((i * 1000) / rows.max(1)) as i64;
+                            input.append_int64(0, val);
+                            if with_payload {
+                                input.append_string(1, &payload_4k);
+                            }
+                        }
+                        let filters: Vec<Expression> = (0..pred_count)
+                            .map(|p| make_gt(threshold_base + (p as i64)))
+                            .collect();
+                        let iters = if with_payload && rows == 1024 {
+                            40
+                        } else {
+                            400
+                        };
+                        let mut selected = Vec::with_capacity(rows);
+                        let mut nulls = Vec::with_capacity(rows);
+                        let mut kept_total = 0usize;
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..iters {
+                            let (s, n) = super::vectorized_filter_consider_null_in_place(
+                                &NoColumns, true, &filters, &mut input, selected, nulls,
+                            )
+                            .unwrap();
+                            kept_total += s.iter().filter(|&&b| b).count();
+                            selected = s;
+                            nulls = n;
+                        }
+                        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+                        let us_per_chunk = elapsed_ns / (iters as f64) / 1000.0;
+                        let ns_per_row = elapsed_ns / ((iters * rows) as f64);
+                        println!(
+                            "M4B_BENCH payload={} rows={} sel={} preds={} us_chunk={:.2} ns_row={:.2} kept={}",
+                            with_payload,
+                            rows,
+                            sel_name,
+                            pred_count,
+                            us_per_chunk,
+                            ns_per_row,
+                            kept_total / iters
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -1808,3 +1808,76 @@ fn json_argument_casts_are_in_the_expression_tree_like_go() {
         assert!(rows.iter().any(|row| row.last().is_some_and(|info| info == projected)), "{sql}: {rows:?}");
     }
 }
+
+/// Go `ErrJSONObjectKeyTooLong` (8129): the binary encoders refuse an object
+/// key longer than `math.MaxUint16` bytes, for `JSON_OBJECT`
+/// (`buildBinaryJSONObject`) and `JSON_OBJECTAGG` (`CreateBinaryJSONWithCheck`,
+/// `executor/aggregate`) alike.
+#[test]
+fn a_json_object_key_of_65536_bytes_is_refused_like_go() {
+    let mut session = Session::new();
+    let refused = |session: &mut Session, sql: &str| {
+        let error = session.run(sql).expect_err(sql).to_mysql_error();
+        (error.code, error.message)
+    };
+    let expected = (
+        8129,
+        "TiDB does not yet support JSON objects with the key length >= 65536".to_owned(),
+    );
+    assert_eq!(refused(&mut session, "select json_object(repeat('a', 65536), 1)"), expected);
+    session.run("create table t_json_objectagg (a mediumtext, b int)").unwrap();
+    session
+        .run("insert into t_json_objectagg values (repeat('a', 65535), 1), (repeat('b', 65536), 2)")
+        .unwrap();
+    assert_eq!(
+        refused(&mut session, "select json_objectagg(a, b) from t_json_objectagg"),
+        expected
+    );
+}
+
+/// Go `TestIssue41778` (`executor/issues`): an expression the coprocessor
+/// cannot take fails the plan with `plannererrors.ErrInternal` (1815),
+/// "expression %v cannot be pushed down".
+#[test]
+fn an_expression_that_cannot_be_pushed_down_is_error_1815_like_go() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE ta (a1 json DEFAULT NULL, a2 decimal(31, 1) DEFAULT '0')",
+        "CREATE TABLE tb (b1 smallint(6) DEFAULT '-11385', b2 decimal(63, 14) DEFAULT '-6197127648752447138876497216172307937317445669286.98661563645110')",
+        "CREATE TABLE tc (c1 text DEFAULT NULL, c2 float NOT NULL DEFAULT '1.8132474', PRIMARY KEY (c2) /*T![clustered_index] CLUSTERED */)",
+        "insert into ta values (NULL, 1228.0)",
+        "insert into ta values ('\"json string1\"', 623.8)",
+        "insert into ta values (NULL, 1337.0)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let sql = "select count(*)from ta where not ( ta.a1 in ( select b2 from tb where not ( ta.a1 in ( select c1 from tc where ta.a2 in ( select b2 from tb where IsNull(ta.a1) ) ) ) ) )";
+    let error = session.run(sql).expect_err(sql).to_mysql_error();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            1815,
+            "expression isnull(cast(test.ta.a1, var_string(4294967295))) cannot be pushed down"
+        )
+    );
+}
+
+/// Go `collation_agg_func`: MIN/MAX over a JSON column is a TopN whose
+/// coprocessor key order is `Datum.Compare` (`cophandler/topn.go`), which
+/// compares JSON documents (`CompareBinaryJSON`).
+#[test]
+fn min_and_max_over_json_order_documents_like_go() {
+    let mut session = Session::new();
+    session.run("create table tt(d json)").unwrap();
+    for key in ["a", "A", "b", "B", "c", "C"] {
+        session
+            .run(&format!("insert into tt values (JSON_OBJECT('{key}', '{key}'))"))
+            .unwrap();
+    }
+    let scalar = |session: &mut Session, sql: &str| {
+        let (_, rows) = query_text(session, sql);
+        rows[0][0].clone()
+    };
+    assert_eq!(scalar(&mut session, "select min(d) from tt"), r#"{"A": "A"}"#);
+    assert_eq!(scalar(&mut session, "select max(d) from tt"), r#"{"c": "c"}"#);
+}

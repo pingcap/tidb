@@ -358,11 +358,11 @@ pub struct BootstrapImage {
     pub schema_version: i64,
     /// The region splits the bootstrap's tables owe.
     pub splits: tidb_ddl::pre_split::BootstrapSplits,
-    /// The resource manager write the bootstrap made.
-    pub resource_group_update: tidb_ddl::cluster_ddl::ResourceGroupUpdate,
+    /// The resource manager write the bootstrap made, if any.
+    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
 }
 
-const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG1";
+const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG2";
 
 impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
@@ -373,6 +373,13 @@ impl BootstrapImage {
         // The bootstrap's resource group write lands in the mock resource
         // manager, as the stack's own boot initializes it.
         tidb_domain_infosync::info_syncer::init_resource_manager_client(None);
+        // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
+        // the legacy ECDSA session-token gate first, as a stack's own
+        // bootstrap does.
+        crate::bootstrap::init_legacy_ecdsa_session_token(
+            &crate::bootstrap::TxnUpgradeStore::new(&stack.opener, IN_PROCESS_TIMEOUT),
+            true,
+        )?;
         let published = crate::bootstrap_publish::publish_bootstrap_with_effects(
             &stack.opener,
             IN_PROCESS_TIMEOUT,
@@ -434,15 +441,19 @@ impl BootstrapImage {
         }
         put_ids(&mut out, &self.splits.table_ids);
         match &self.resource_group_update {
-            ResourceGroupUpdate::Add(group) => {
+            None => {
+                out.push(3);
+                put(&mut out, &[]);
+            }
+            Some(ResourceGroupUpdate::Add(group)) => {
                 out.push(0);
                 put(&mut out, &group.encode_to_vec());
             }
-            ResourceGroupUpdate::Modify(group) => {
+            Some(ResourceGroupUpdate::Modify(group)) => {
                 out.push(1);
                 put(&mut out, &group.encode_to_vec());
             }
-            ResourceGroupUpdate::Delete(name) => {
+            Some(ResourceGroupUpdate::Delete(name)) => {
                 out.push(2);
                 put(&mut out, name.as_bytes());
             }
@@ -498,11 +509,12 @@ impl BootstrapImage {
                 .map_err(|error| error.to_string())
         };
         let resource_group_update = match tag {
-            0 => ResourceGroupUpdate::Add(decode(payload)?),
-            1 => ResourceGroupUpdate::Modify(decode(payload)?),
-            2 => ResourceGroupUpdate::Delete(
+            0 => Some(ResourceGroupUpdate::Add(decode(payload)?)),
+            1 => Some(ResourceGroupUpdate::Modify(decode(payload)?)),
+            2 => Some(ResourceGroupUpdate::Delete(
                 String::from_utf8(payload.to_vec()).map_err(|error| error.to_string())?,
-            ),
+            )),
+            3 => None,
             other => return Err(format!("unknown resource group update {other}")),
         };
         let data = reader.bytes()?.to_vec();
@@ -651,10 +663,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             (schema_version, bootstrap_splits)
         }
         Some(image) => {
-            image
-                .resource_group_update
-                .apply()
-                .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+            if let Some(update) = &image.resource_group_update {
+                update
+                    .apply()
+                    .map_err(|error| engine(SqlQueryError::unknown(error)))?;
+            }
             (image.schema_version, image.splits.clone())
         }
     };
@@ -741,6 +754,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             config.report_status,
         ),
     );
+    // Go `GlobalInfoSyncerInit`: the process's global info syncer.
+    tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
     let stats_owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::MockManager::new(
         tidb_owner::Context::background(),
         server_info.get_local_server_info().static_info.id.clone(),
@@ -1227,12 +1242,12 @@ mod startup_schema_lease_tests {
         assert_eq!(result, ValidatorResult::Succ);
     }
 
-    /// Go `doDDLWorks`' `ALTER RESOURCE GROUP default
-    /// BACKGROUND=(TASK_TYPES='stats')` is a real DDL job: its group lands in
-    /// meta, so a node loading the published bootstrap reads the background
-    /// setting from storage rather than from an in-memory default.
+    /// Go master (32438d055a8) no longer runs `doDDLWorks`' `ALTER RESOURCE
+    /// GROUP default BACKGROUND=(TASK_TYPES='stats')`: a node loading the
+    /// published bootstrap sees the default group without background task
+    /// types (`./gorun-master`: `BACKGROUND` is NULL).
     #[test]
-    fn the_published_bootstrap_stores_the_default_group_background() {
+    fn the_published_bootstrap_leaves_the_default_group_without_background() {
         let (_pd, opener) = in_process_write_stack().expect("embedded write stack");
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
@@ -1248,6 +1263,6 @@ mod startup_schema_lease_tests {
             .as_ref()
             .and_then(|settings| settings.background.as_ref())
             .and_then(|background| background.read().job_types.clone());
-        assert_eq!(job_types, Some(vec!["stats".to_owned()]));
+        assert_eq!(job_types, None);
     }
 }

@@ -7,9 +7,12 @@
 //! [`ClientGoMetrics::register_metrics`] corresponds to `RegisterMetrics`.
 
 use prometheus::core::{Collector, Desc};
-use prometheus::proto::{LabelPair, Metric, MetricFamily, MetricType, Summary};
+use prometheus::proto::{
+    Bucket as ProtoBucket, Histogram as ProtoHistogram, LabelPair, Metric, MetricFamily,
+    MetricType, Summary,
+};
 use prometheus::{
-    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts, Registry,
+    Counter, CounterVec, Gauge, GaugeVec, HistogramOpts, Opts, Registry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -296,16 +299,73 @@ pub const CLIENT_GO_METRIC_SPECS: &[MetricSpec] = &[
     metric_spec!("TiKVTxnFileDuration", MetricKind::HistogramVec, "txn_file_duration", "Duration of executing file-based transactions.", &["scope"], BucketSpec::Exponential { start: 0.001, factor: 2.0, count: 20 }, MetricSubsystem::Configured, false),
 ];
 
-#[derive(Clone, Copy, Debug, Default)]
+#[repr(align(64))]
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct SummaryShard {
+    count: std::sync::atomic::AtomicU64,
+    sum_bits: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug)]
 struct SummaryValue {
-    count: u64,
-    sum: f64,
+    shards: [SummaryShard; 32],
+}
+
+impl Default for SummaryValue {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| SummaryShard::default()),
+        }
+    }
+}
+
+impl SummaryValue {
+    #[inline]
+    fn shard_index() -> usize {
+        thread_local! {
+            static SHARD: usize = {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 31
+            };
+        }
+        SHARD.with(|idx| *idx)
+    }
+
+    #[inline]
+    fn observe(&self, value: f64) {
+        let shard = &self.shards[Self::shard_index()];
+        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(current) + value).to_bits();
+            match shard.sum_bits.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (u64, f64) {
+        let mut count = 0u64;
+        let mut sum = 0.0f64;
+        for shard in &self.shards {
+            count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
+            sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        (count, sum)
+    }
 }
 
 #[derive(Debug)]
 struct SummaryVecInner {
     desc: Desc,
-    children: Mutex<BTreeMap<Vec<String>, Arc<Mutex<SummaryValue>>>>,
+    children: Mutex<BTreeMap<Vec<String>, Arc<SummaryValue>>>,
 }
 
 /// A no-quantile Prometheus summary vector matching client-go's summary use.
@@ -415,10 +475,10 @@ impl Collector for SummaryVec {
             );
             pairs.sort();
 
-            let state = *state.lock().expect("summary child lock poisoned");
+            let (count, sum) = state.snapshot();
             let mut summary = Summary::default();
-            summary.set_sample_count(state.count);
-            summary.set_sample_sum(state.sum);
+            summary.set_sample_count(count);
+            summary.set_sample_sum(sum);
             let mut metric = Metric::default();
             set_metric_labels(&mut metric, pairs);
             metric.set_summary(summary);
@@ -442,23 +502,19 @@ fn set_metric_labels(metric: &mut Metric, labels: Vec<LabelPair>) {
 /// One bound child of a [`SummaryVec`].
 #[derive(Clone, Debug)]
 pub struct SummaryObserver {
-    state: Arc<Mutex<SummaryValue>>,
+    state: Arc<SummaryValue>,
 }
 
 impl SummaryObserver {
     /// Adds one observation to the summary count and sum.
+    #[inline]
     pub fn observe(&self, value: f64) {
-        let mut state = self.state.lock().expect("summary child lock poisoned");
-        state.count = state.count.wrapping_add(1);
-        state.sum += value;
+        self.state.observe(value);
     }
 
     /// Returns the current sample count.
     pub fn sample_count(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("summary child lock poisoned")
-            .count
+        self.state.snapshot().0
     }
 
     /// Prometheus-style alias for [`Self::sample_count`].
@@ -468,12 +524,327 @@ impl SummaryObserver {
 
     /// Returns the current sample sum.
     pub fn sample_sum(&self) -> f64 {
-        self.state.lock().expect("summary child lock poisoned").sum
+        self.state.snapshot().1
     }
 
     /// Prometheus-style alias for [`Self::sample_sum`].
     pub fn get_sample_sum(&self) -> f64 {
         self.sample_sum()
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct HistogramShard {
+    count: std::sync::atomic::AtomicU64,
+    sum_bits: std::sync::atomic::AtomicU64,
+    buckets: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl HistogramShard {
+    fn new(bucket_count: usize) -> Self {
+        let mut buckets = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            buckets.push(std::sync::atomic::AtomicU64::new(0));
+        }
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            sum_bits: std::sync::atomic::AtomicU64::new(0),
+            buckets: buckets.into_boxed_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ShardedHistogramValue {
+    upper_bounds: Box<[f64]>,
+    shards: Box<[HistogramShard; 32]>,
+}
+
+impl ShardedHistogramValue {
+    fn new(upper_bounds: &[f64]) -> Self {
+        let count = upper_bounds.len();
+        Self {
+            upper_bounds: upper_bounds.to_vec().into_boxed_slice(),
+            shards: Box::new(std::array::from_fn(|_| HistogramShard::new(count))),
+        }
+    }
+
+    #[inline]
+    fn observe(&self, value: f64) {
+        let shard = &self.shards[SummaryValue::shard_index()];
+        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !value.is_nan() {
+            let idx = self.upper_bounds.partition_point(|&bound| value > bound);
+            if idx < shard.buckets.len() {
+                shard.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(current) + value).to_bits();
+            match shard.sum_bits.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn sample_count(&self) -> u64 {
+        let mut count = 0u64;
+        for shard in self.shards.iter() {
+            count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        count
+    }
+
+    fn sample_sum(&self) -> f64 {
+        let mut sum = 0.0f64;
+        for shard in self.shards.iter() {
+            sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        sum
+    }
+
+    fn to_proto(&self) -> ProtoHistogram {
+        let mut count = 0u64;
+        let mut sum = 0.0f64;
+        let mut bucket_counts = vec![0u64; self.upper_bounds.len()];
+        for shard in self.shards.iter() {
+            count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
+            sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
+            for (slot, atomic) in bucket_counts.iter_mut().zip(shard.buckets.iter()) {
+                *slot = slot.wrapping_add(atomic.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+        let mut cumulative = 0u64;
+        let mut proto_buckets = Vec::with_capacity(self.upper_bounds.len());
+        for (&bound, bucket_count) in self.upper_bounds.iter().zip(bucket_counts) {
+            cumulative = cumulative.wrapping_add(bucket_count);
+            let mut pb = ProtoBucket::default();
+            pb.set_upper_bound(bound);
+            pb.set_cumulative_count(cumulative);
+            proto_buckets.push(pb);
+        }
+        let mut proto = ProtoHistogram::default();
+        proto.set_sample_count(count);
+        proto.set_sample_sum(sum);
+        proto.set_bucket(proto_buckets.into());
+        proto
+    }
+}
+
+fn validate_and_extract_buckets(mut buckets: Vec<f64>) -> prometheus::Result<Vec<f64>> {
+    if buckets.is_empty() {
+        buckets = prometheus::DEFAULT_BUCKETS.to_vec();
+    }
+    let mut prev = f64::NEG_INFINITY;
+    let mut cleaned = Vec::with_capacity(buckets.len());
+    for bound in buckets {
+        if bound.is_infinite() && bound.is_sign_positive() {
+            continue;
+        }
+        if bound.is_nan() || bound <= prev {
+            return Err(prometheus::Error::Msg(
+                "histogram buckets must be strictly increasing finite numbers".to_owned(),
+            ));
+        }
+        prev = bound;
+        cleaned.push(bound);
+    }
+    Ok(cleaned)
+}
+
+/// Cache-line-sharded Prometheus histogram avoiding cross-thread atomic contention.
+#[derive(Clone, Debug)]
+pub struct ShardedHistogram {
+    desc: Option<Arc<Desc>>,
+    state: Arc<ShardedHistogramValue>,
+}
+
+impl ShardedHistogram {
+    /// Creates a scalar sharded histogram from [`HistogramOpts`].
+    pub fn with_opts(opts: HistogramOpts) -> prometheus::Result<Self> {
+        let buckets = validate_and_extract_buckets(opts.buckets)?;
+        let desc = Desc::new(
+            opts.common_opts.fq_name(),
+            opts.common_opts.help,
+            Vec::new(),
+            opts.common_opts.const_labels,
+        )?;
+        Ok(Self {
+            desc: Some(Arc::new(desc)),
+            state: Arc::new(ShardedHistogramValue::new(&buckets)),
+        })
+    }
+
+    /// Records one observation.
+    #[inline]
+    pub fn observe(&self, value: f64) {
+        self.state.observe(value);
+    }
+
+    /// Returns the total sample count across all shards.
+    pub fn get_sample_count(&self) -> u64 {
+        self.state.sample_count()
+    }
+
+    /// Returns the total sample sum across all shards.
+    pub fn get_sample_sum(&self) -> f64 {
+        self.state.sample_sum()
+    }
+}
+
+impl Collector for ShardedHistogram {
+    fn desc(&self) -> Vec<&Desc> {
+        self.desc.as_deref().into_iter().collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let Some(desc) = &self.desc else {
+            return Vec::new();
+        };
+        let mut family = MetricFamily::default();
+        family.set_name(desc.fq_name.clone());
+        family.set_help(desc.help.clone());
+        family.set_field_type(MetricType::HISTOGRAM);
+        let mut metric = Metric::default();
+        set_metric_labels(&mut metric, desc.const_label_pairs.clone());
+        metric.set_histogram(self.state.to_proto());
+        family.mut_metric().push(metric);
+        vec![family]
+    }
+}
+
+#[derive(Debug)]
+struct ShardedHistogramVecInner {
+    desc: Desc,
+    upper_bounds: Box<[f64]>,
+    children: Mutex<BTreeMap<Vec<String>, Arc<ShardedHistogramValue>>>,
+}
+
+/// Cache-line-sharded Prometheus histogram vector.
+#[derive(Clone)]
+pub struct ShardedHistogramVec {
+    inner: Arc<ShardedHistogramVecInner>,
+}
+
+impl fmt::Debug for ShardedHistogramVec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardedHistogramVec")
+            .field("name", &self.inner.desc.fq_name)
+            .field("labels", &self.inner.desc.variable_labels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardedHistogramVec {
+    /// Creates a new sharded histogram vector.
+    pub fn new(opts: HistogramOpts, variable_labels: &[&str]) -> prometheus::Result<Self> {
+        let buckets = validate_and_extract_buckets(opts.buckets)?;
+        let desc = Desc::new(
+            opts.common_opts.fq_name(),
+            opts.common_opts.help,
+            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
+            opts.common_opts.const_labels,
+        )?;
+        Ok(Self {
+            inner: Arc::new(ShardedHistogramVecInner {
+                desc,
+                upper_bounds: buckets.into_boxed_slice(),
+                children: Mutex::new(BTreeMap::new()),
+            }),
+        })
+    }
+
+    /// Returns the child histogram for the given label values.
+    pub fn get_metric_with_label_values(
+        &self,
+        values: &[&str],
+    ) -> prometheus::Result<ShardedHistogram> {
+        if values.len() != self.inner.desc.variable_labels.len() {
+            return Err(prometheus::Error::InconsistentCardinality {
+                expect: self.inner.desc.variable_labels.len(),
+                got: values.len(),
+            });
+        }
+        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        let state = self
+            .inner
+            .children
+            .lock()
+            .expect("histogram vector lock poisoned")
+            .entry(key)
+            .or_insert_with(|| Arc::new(ShardedHistogramValue::new(&self.inner.upper_bounds)))
+            .clone();
+        Ok(ShardedHistogram { desc: None, state })
+    }
+
+    /// Panicking convenience wrapper matching `prometheus::HistogramVec::with_label_values`.
+    pub fn with_label_values(&self, values: &[&str]) -> ShardedHistogram {
+        self.get_metric_with_label_values(values)
+            .expect("histogram label cardinality mismatch")
+    }
+
+    /// Removes one child series by label values.
+    pub fn remove_label_values(&self, values: &[&str]) -> prometheus::Result<()> {
+        if values.len() != self.inner.desc.variable_labels.len() {
+            return Err(prometheus::Error::InconsistentCardinality {
+                expect: self.inner.desc.variable_labels.len(),
+                got: values.len(),
+            });
+        }
+        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        self.inner
+            .children
+            .lock()
+            .expect("histogram vector lock poisoned")
+            .remove(&key)
+            .ok_or_else(|| prometheus::Error::Msg("histogram label values not found".to_owned()))?;
+        Ok(())
+    }
+}
+
+impl Collector for ShardedHistogramVec {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.inner.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let children = self
+            .inner
+            .children
+            .lock()
+            .expect("histogram vector lock poisoned");
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let mut family = MetricFamily::default();
+        family.set_name(self.inner.desc.fq_name.clone());
+        family.set_help(self.inner.desc.help.clone());
+        family.set_field_type(MetricType::HISTOGRAM);
+        for (values, state) in children.iter() {
+            let mut pairs = self.inner.desc.const_label_pairs.clone();
+            pairs.extend(
+                self.inner
+                    .desc
+                    .variable_labels
+                    .iter()
+                    .zip(values)
+                    .map(|(name, value)| label_pair(name, value)),
+            );
+            pairs.sort();
+            let mut metric = Metric::default();
+            set_metric_labels(&mut metric, pairs);
+            metric.set_histogram(state.to_proto());
+            family.mut_metric().push(metric);
+        }
+        vec![family]
     }
 }
 
@@ -489,9 +860,9 @@ pub enum ClientGoCollector {
     /// Gauge vector.
     GaugeVec(GaugeVec),
     /// Scalar histogram.
-    Histogram(Histogram),
+    Histogram(ShardedHistogram),
     /// Histogram vector.
-    HistogramVec(HistogramVec),
+    HistogramVec(ShardedHistogramVec),
     /// No-quantile summary vector.
     SummaryVec(SummaryVec),
 }
@@ -598,10 +969,10 @@ fn create_collector(
             collector_opts(spec, namespace, subsystem, const_labels),
             spec.labels,
         )?),
-        MetricKind::Histogram => ClientGoCollector::Histogram(Histogram::with_opts(
+        MetricKind::Histogram => ClientGoCollector::Histogram(ShardedHistogram::with_opts(
             histogram_opts(spec, namespace, subsystem, const_labels)?,
         )?),
-        MetricKind::HistogramVec => ClientGoCollector::HistogramVec(HistogramVec::new(
+        MetricKind::HistogramVec => ClientGoCollector::HistogramVec(ShardedHistogramVec::new(
             histogram_opts(spec, namespace, subsystem, const_labels)?,
             spec.labels,
         )?),
@@ -617,13 +988,14 @@ fn create_collector(
 #[derive(Clone, Debug)]
 pub enum ClientGoObserver {
     /// Histogram child.
-    Histogram(Histogram),
+    Histogram(ShardedHistogram),
     /// Summary child.
     Summary(SummaryObserver),
 }
 
 impl ClientGoObserver {
     /// Records one observation.
+    #[inline]
     pub fn observe(&self, value: f64) {
         match self {
             Self::Histogram(observer) => observer.observe(value),
@@ -816,7 +1188,7 @@ impl ClientGoMetrics {
     }
 
     /// Returns a scalar histogram by its Go global name.
-    pub fn histogram(&self, source_name: &str) -> Option<&Histogram> {
+    pub fn histogram(&self, source_name: &str) -> Option<&ShardedHistogram> {
         match self.collector(source_name) {
             Some(ClientGoCollector::Histogram(metric)) => Some(metric),
             _ => None,
@@ -824,7 +1196,7 @@ impl ClientGoMetrics {
     }
 
     /// Returns a histogram vector by its Go global name.
-    pub fn histogram_vec(&self, source_name: &str) -> Option<&HistogramVec> {
+    pub fn histogram_vec(&self, source_name: &str) -> Option<&ShardedHistogramVec> {
         match self.collector(source_name) {
             Some(ClientGoCollector::HistogramVec(metric)) => Some(metric),
             _ => None,
@@ -927,9 +1299,16 @@ impl Default for ClientGoMetrics {
     }
 }
 
+static GLOBAL_CLIENT_GO_METRICS_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 lazy_static::lazy_static! {
     static ref GLOBAL_CLIENT_GO_METRICS: RwLock<Arc<ClientGoMetrics>> =
         RwLock::new(Arc::new(ClientGoMetrics::default()));
+}
+
+pub(crate) fn global_metrics_generation() -> u64 {
+    GLOBAL_CLIENT_GO_METRICS_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Returns the process-wide metrics initialization used by client operations.
@@ -955,9 +1334,11 @@ pub fn init_metrics_with_const_labels(
     const_labels: HashMap<String, String>,
 ) -> prometheus::Result<()> {
     let metrics = Arc::new(ClientGoMetrics::new(namespace, subsystem, const_labels)?);
-    *GLOBAL_CLIENT_GO_METRICS
+    let mut guard = GLOBAL_CLIENT_GO_METRICS
         .write()
-        .expect("global client-go metrics lock poisoned") = metrics;
+        .expect("global client-go metrics lock poisoned");
+    *guard = metrics;
+    GLOBAL_CLIENT_GO_METRICS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 

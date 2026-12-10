@@ -47,39 +47,17 @@ impl TaskManager {
     /// Go `CancelTask`.
     ///
     /// # Errors
-    /// The session or the statement failed.
+    /// The session or the statement failed; see [`cancel_task_by_field`].
     pub fn cancel_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
-        let args = [
-            state(&TASK_STATE_CANCELLING),
-            Arg::Int(task_id),
-            state(&TASK_STATE_PENDING),
-            state(&TASK_STATE_RUNNING),
-            state(&TASK_STATE_AWAITING_RESOLUTION),
-        ];
-        self.execute_sql_with_new_session(ctx, "update mysql.tidb_global_task
-		 set state = %?,
-			 state_update_time = CURRENT_TIMESTAMP()
-		 where id = %? and state in (%?, %?, %?)", &sql_args(&args))?;
-        Ok(())
+        self.with_new_txn(ctx, &mut |se| cancel_task_by_field(ctx, se, Arg::Int(task_id)))
     }
 
     /// Go `CancelTaskByKeySession`: cancels the task by key on `se`.
     ///
     /// # Errors
-    /// The statement failed.
+    /// The statement failed; see [`cancel_task_by_field`].
     pub fn cancel_task_by_key_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task_key: &str) -> Result<()> {
-        let args = [
-            state(&TASK_STATE_CANCELLING),
-            Arg::Str(task_key.to_owned()),
-            state(&TASK_STATE_PENDING),
-            state(&TASK_STATE_RUNNING),
-            state(&TASK_STATE_AWAITING_RESOLUTION),
-        ];
-        exec_sql(ctx, se, "update mysql.tidb_global_task
-		 set state = %?,
-			 state_update_time = CURRENT_TIMESTAMP()
-		 where task_key = %? and state in (%?, %?, %?)", &sql_args(&args))?;
-        Ok(())
+        cancel_task_by_field(ctx, se, Arg::Str(task_key.to_owned()))
     }
 
     /// Go `FailTask`.
@@ -389,4 +367,45 @@ mod tests {
         assert!(!is_cancelled_err(Some(&err("context canceled"))));
         assert!(is_cancelled_err(Some(&err("cancelled by user"))));
     }
+}
+
+/// Go master `cancelTaskByField` (f964de317be): locks the task row and moves
+/// a pending, running, awaiting-resolution or paused task to cancelling; a
+/// pausing, resuming or modifying task refuses, any other state is a no-op.
+/// An `Arg::Int` key is the task ID, an `Arg::Str` one its key.
+///
+/// # Errors
+/// `TaskStateNotAllow` for a task in transition, `TaskChanged` when the
+/// update raced, or the statement failed.
+fn cancel_task_by_field(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, key_or_id: Arg) -> Result<()> {
+    let (select_sql, update_sql) = match key_or_id {
+        Arg::Int(_) => (
+            "select state from mysql.tidb_global_task where id = %? for update",
+            "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where id = %? and state = %?",
+        ),
+        _ => (
+            "select state from mysql.tidb_global_task where task_key = %? for update",
+            "update mysql.tidb_global_task set state = %?, state_update_time = CURRENT_TIMESTAMP() where task_key = %? and state = %?",
+        ),
+    };
+    let rows = exec_sql(ctx, se, select_sql, &sql_args(std::slice::from_ref(&key_or_id)))?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let current = TaskState::new(crate::converter::get_string(row, 0));
+    if [&TASK_STATE_PENDING, &TASK_STATE_RUNNING, &TASK_STATE_AWAITING_RESOLUTION, &TASK_STATE_PAUSED].contains(&&current) {
+        let args = [state(&TASK_STATE_CANCELLING), key_or_id, state(&current)];
+        exec_sql(ctx, se, update_sql, &sql_args(&args))?;
+        if se.affected_rows() == 0 {
+            return Err(StorageError::TaskChanged);
+        }
+        return Ok(());
+    }
+    if [&TASK_STATE_PAUSING, &TASK_STATE_RESUMING, &TASK_STATE_MODIFYING].contains(&&current) {
+        return Err(StorageError::annotate(
+            StorageError::TaskStateNotAllow,
+            format!("cannot cancel task in {current} state"),
+        ));
+    }
+    Ok(())
 }

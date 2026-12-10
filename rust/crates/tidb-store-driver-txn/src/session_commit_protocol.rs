@@ -81,6 +81,10 @@ pub struct SessionTransactionOptions {
     /// and `tidb_backoff_weight`, which scale the client's backoffs.
     pub backoff_lock_fast: i32,
     pub backoff_weight: i32,
+    /// Go `KVVars.DisableTxnFile` (`!tidb_enable_txn_file`) and
+    /// `KVVars.TxnFileMinMutationSize` (`tidb_txn_file_min_mutation_size`).
+    pub disable_txn_file: bool,
+    pub txn_file_min_mutation_size: u64,
     /// Go `SessionVars.KVVars`' kill half (`Killed`, `KillSignalHandler`).
     /// `None` for a transaction no SQL session owns.
     pub kill_signal: Option<KvKillSignal>,
@@ -202,6 +206,8 @@ impl SessionTransactionOptions {
         transaction.set_kv_variables(
             self.backoff_lock_fast,
             self.backoff_weight,
+            self.disable_txn_file,
+            self.txn_file_min_mutation_size,
             self.kill_signal.as_ref(),
         );
         if let Some(check) = self.commit_ts_upper_bound_check {
@@ -369,6 +375,8 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             low_resolution_tso: false,
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
+            disable_txn_file: false,
+            txn_file_min_mutation_size: 0,
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,

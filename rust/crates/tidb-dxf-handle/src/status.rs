@@ -89,6 +89,16 @@ pub fn get_active_task_summary(ctx: &tidb_gocontext::Context) -> Result<ActiveTa
     Ok(get_task_manager()?.get_active_task_counts_by_keyspace(&ctx)?)
 }
 
+/// Go `ListManagedNodes` (e63714fd000): all nodes registered in
+/// `mysql.dist_framework_meta`.
+///
+/// # Errors
+/// No task manager is set, or the query failed.
+pub fn list_managed_nodes(ctx: &tidb_gocontext::Context) -> Result<Vec<tidb_dxf::ManagedNode>> {
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
+    Ok(get_task_manager()?.get_all_nodes(&ctx)?)
+}
+
 /// Go `ListHistoryTasks`: the history tasks, with keyset pagination and an
 /// optional keyspace filter.
 ///

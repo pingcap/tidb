@@ -101,6 +101,16 @@ impl ExplainStmt {
         }
     }
 
+    /// Mutable [`ExplainStmt::statement`].
+    pub fn statement_mut(&mut self) -> Option<&mut Stmt> {
+        match &mut self.target {
+            ExplainTarget::Statement(statement) | ExplainTarget::ExploreStatement(statement) => {
+                Some(statement)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn restore_into(&self, out: &mut String) {
         // Go `ExplainStmt.Restore`: the DESCRIBE form wraps a SHOW COLUMNS
         // and restores as `DESC table [column]`.

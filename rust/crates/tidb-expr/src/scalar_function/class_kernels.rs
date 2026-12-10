@@ -329,7 +329,7 @@ pub(crate) fn json_overlaps(function: &ScalarFunction, values: &[Datum], _: &dyn
 
 /// Go `builtinJSONSchemaValidSig`: the compiled schema is cached per node.
 pub(crate) fn json_schema_valid(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    function.json_schema_cache.eval(&function.args, ctx, row)
+    function.extra.get_or_init().json_schema_cache.eval(&function.args, ctx, row)
 }
 
 /// Go `builtinValues*Sig`: `SessionVars.CurrInsertValues` at the offset
@@ -578,7 +578,7 @@ pub(crate) fn find_in_set(function: &ScalarFunction, ctx: &dyn Columns, row: Row
     let needle = function.args[0].eval(ctx, row)?;
     if function.args[1].const_level() >= ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
-            .find_in_set_cache
+            .extra.get_or_init().find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
                 let list = function.args[1].eval(ctx, Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)

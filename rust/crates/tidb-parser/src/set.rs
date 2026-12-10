@@ -25,7 +25,7 @@ use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Go `parseSetStmt`: the one-shot forms first, then the generic loop
     /// of `NAMES`, `CHARSET` and variable assignments, mixed in any order.
     pub(crate) fn parse_set_stmt(&mut self) -> PResult<SessionStmt> {
@@ -58,7 +58,7 @@ impl Parser {
         let mut variables = Vec::new();
         loop {
             if self.is_kw("NAMES") {
-                self.bump();
+                self.advance();
                 variables.push(self.parse_set_names_assignment()?);
             } else if self.is_kw("CHARACTER") || self.is_kw("CHAR") || self.is_kw("CHARSET") {
                 // CHARACTER and CHAR require SET after them.
@@ -72,7 +72,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(set_stmt(SetStmt { variables }))
     }
@@ -80,24 +80,24 @@ impl Parser {
     fn parse_set_password(&mut self) -> PResult<SetPasswordStmt> {
         self.expect_kw("PASSWORD")?;
         let user = if self.is_kw("FOR") {
-            self.bump();
+            self.advance();
             Some(self.parse_user_spec()?)
         } else {
             None
         };
         if self.is_op(":=") {
-            self.bump();
+            self.advance();
         } else {
             self.expect_op("=")?;
         }
         let password = if self.is_kw("PASSWORD") {
-            self.bump();
+            self.advance();
             self.expect_op("(")?;
             let token = self.peek().clone();
             if token.kind != TokenKind::Str {
                 return Err(self.err_here("expected a string in PASSWORD(...)"));
             }
-            self.bump();
+            self.advance();
             self.expect_op(")")?;
             self.decode_string(&token.text)
         } else {
@@ -105,11 +105,11 @@ impl Parser {
             if token.kind != TokenKind::Str {
                 return Err(self.err_here("expected a password string"));
             }
-            self.bump();
+            self.advance();
             self.decode_string(&token.text)
         };
         let retain_current_password = if self.is_kw("RETAIN") {
-            self.bump();
+            self.advance();
             self.expect_kw("CURRENT")?;
             self.expect_kw("PASSWORD")?;
             true
@@ -125,17 +125,17 @@ impl Parser {
 
     fn parse_set_role_command(&mut self) -> PResult<SessionStmt> {
         if self.is_kw("ROLE") {
-            self.bump();
+            self.advance();
             let selection = if self.is_kw("DEFAULT") {
-                self.bump();
+                self.advance();
                 SetRoleSelection::Default
             } else if self.is_kw("NONE") {
-                self.bump();
+                self.advance();
                 SetRoleSelection::None
             } else if self.is_kw("ALL") {
-                self.bump();
+                self.advance();
                 if self.is_kw("EXCEPT") {
-                    self.bump();
+                    self.advance();
                     SetRoleSelection::AllExcept(self.parse_set_role_list()?)
                 } else {
                     SetRoleSelection::All
@@ -149,10 +149,10 @@ impl Parser {
         self.expect_kw("DEFAULT")?;
         self.expect_kw("ROLE")?;
         let selection = if self.is_kw("NONE") {
-            self.bump();
+            self.advance();
             DefaultRoleSelection::None
         } else if self.is_kw("ALL") {
-            self.bump();
+            self.advance();
             DefaultRoleSelection::All
         } else {
             DefaultRoleSelection::Roles(self.parse_set_role_list()?)
@@ -160,7 +160,7 @@ impl Parser {
         self.expect_kw("TO")?;
         let mut users = vec![self.parse_user_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             users.push(self.parse_user_spec()?);
         }
         Ok(SessionStmt::SetDefaultRole(Box::new(SetDefaultRoleStmt {
@@ -183,7 +183,7 @@ impl Parser {
     fn parse_set_role_list(&mut self) -> PResult<Vec<RoleIdentity>> {
         let mut roles = vec![self.parse_set_role_spec()?];
         while self.is_op(",") {
-            self.bump();
+            self.advance();
             roles.push(self.parse_set_role_spec()?);
         }
         Ok(roles)
@@ -195,7 +195,7 @@ impl Parser {
         if token.kind != TokenKind::Str {
             return Err(self.err_here("expected serialized session state string"));
         }
-        self.bump();
+        self.advance();
         Ok(SetSessionStatesStmt {
             session_states: self.decode_string(&token.text),
         })
@@ -209,8 +209,8 @@ impl Parser {
             // The hand parser consumes this position directly; identifiers
             // and DEFAULT all restore as identifier names.
             TokenKind::Ident | TokenKind::Keyword => {
-                self.bump();
-                token.text
+                self.advance();
+                token.text.into_owned()
             }
             _ => return Err(self.err_here("expected resource group name")),
         };
@@ -228,20 +228,20 @@ impl Parser {
             extend_value: None,
         };
         if self.is_kw("DEFAULT") {
-            self.bump();
+            self.advance();
             return Ok(assignment);
         }
         assignment.value = self.parse_set_charset_name()?;
         if self.is_kw("COLLATE") {
-            self.bump();
+            self.advance();
             if self.is_kw("DEFAULT") {
-                self.bump();
+                self.advance();
             } else {
                 // Go: `COLLATE StringName`, a string literal or identifier,
                 // kept as `ast.NewValueExpr(lit, "", "")`.
                 let collation = match self.peek().kind {
                     TokenKind::Str => self.bumped_string(),
-                    TokenKind::Ident | TokenKind::Keyword => self.bump().text,
+                    TokenKind::Ident | TokenKind::Keyword => self.bump().text.into_owned(),
                     _ => return Err(self.err_here("expected a collation name")),
                 };
                 assignment.extend_value = Some(Expr::RawString(collation));
@@ -253,7 +253,7 @@ impl Parser {
     /// Go `parseSetCharsetAssignment`, after `CHARSET` / `CHARACTER SET`.
     fn parse_set_charset_assignment(&mut self) -> PResult<VariableAssignment> {
         let value = if self.is_kw("DEFAULT") {
-            self.bump();
+            self.advance();
             Expr::Default(None)
         } else {
             self.parse_set_charset_name()?
@@ -276,7 +276,7 @@ impl Parser {
         let name = if self.peek().kind == TokenKind::Str {
             self.bumped_string()
         } else {
-            self.bump().text
+            self.bump().text.into_owned()
         };
         let info = tidb_charset::get_charset_info(&name).map_err(|_| {
             self.err_coded(
@@ -319,14 +319,14 @@ impl Parser {
         let (is_global, is_instance) = if self.is_assignment_at(1) {
             (false, false)
         } else if self.is_kw("GLOBAL") {
-            self.bump();
+            self.advance();
             (true, false)
         } else if self.is_kw("INSTANCE") {
-            self.bump();
+            self.advance();
             (false, true)
         } else {
             if self.is_kw("SESSION") || self.is_kw("LOCAL") {
-                self.bump();
+                self.advance();
             }
             (false, false)
         };
@@ -342,7 +342,7 @@ impl Parser {
     /// Go `acceptEqOrAssign`.
     fn expect_eq_or_assign(&mut self) -> PResult<()> {
         if self.is_op(":=") {
-            self.bump();
+            self.advance();
             Ok(())
         } else {
             self.expect_op("=")
@@ -351,7 +351,7 @@ impl Parser {
 
     fn is_assignment_at(&self, offset: usize) -> bool {
         self.peek_n(offset).kind == TokenKind::Op
-            && matches!(self.peek_n(offset).text.as_str(), "=" | ":=")
+            && matches!(self.peek_n(offset).text.as_ref(), "=" | ":=")
     }
 
     /// Go's `doubleAtIdentifier` arm: `(is_global, is_instance, name)`, the
@@ -389,9 +389,9 @@ impl Parser {
             _ => return Err(self.err_here("expected a system variable name")),
         };
         if !self.is_op(".") {
-            return Ok(first);
+            return Ok(first.into_owned());
         }
-        self.bump();
+        self.advance();
         let second = match self.peek().kind {
             TokenKind::Ident | TokenKind::Keyword => self.bump().text,
             _ => return Err(self.err_here("expected a system variable name after '.'")),
@@ -403,15 +403,15 @@ impl Parser {
     /// are SET-specific strings, while `OFF` stays an identifier.
     pub(crate) fn parse_set_expr(&mut self) -> PResult<Expr> {
         if self.is_kw("DEFAULT") {
-            self.bump();
+            self.advance();
             return Ok(Expr::Default(None));
         }
         if self.is_kw("BINARY") {
-            self.bump();
+            self.advance();
             return Ok(Expr::String("BINARY".to_string()));
         }
         if self.is_kw("ON") {
-            self.bump();
+            self.advance();
             return Ok(Expr::String("ON".to_string()));
         }
         self.parse_set_expr_value()
@@ -437,23 +437,23 @@ impl Parser {
         let mut variables = Vec::new();
         loop {
             let (name, value) = if self.is_kw("ISOLATION") {
-                self.bump();
+                self.advance();
                 self.expect_kw("LEVEL")?;
                 let level = if self.is_kw("READ") {
-                    self.bump();
+                    self.advance();
                     if self.is_kw("UNCOMMITTED") {
-                        self.bump();
+                        self.advance();
                         "READ-UNCOMMITTED"
                     } else {
                         self.expect_kw("COMMITTED")?;
                         "READ-COMMITTED"
                     }
                 } else if self.is_kw("REPEATABLE") {
-                    self.bump();
+                    self.advance();
                     self.expect_kw("READ")?;
                     "REPEATABLE-READ"
                 } else if self.is_kw("SERIALIZABLE") {
-                    self.bump();
+                    self.advance();
                     "SERIALIZABLE"
                 } else {
                     return Err(self.err_here("expected an isolation level"));
@@ -467,12 +467,12 @@ impl Parser {
             } else {
                 self.expect_kw("READ")?;
                 if self.is_kw("WRITE") {
-                    self.bump();
+                    self.advance();
                     ("tx_read_only", Expr::String("0".to_owned()))
                 } else {
                     self.expect_kw("ONLY")?;
                     if self.is_kw("AS OF") {
-                        self.bump();
+                        self.advance();
                         self.expect_kw("TIMESTAMP")?;
                         ("tx_read_ts", self.parse_expr(prec::NONE)?)
                     } else {
@@ -487,7 +487,7 @@ impl Parser {
             if !self.is_op(",") {
                 break;
             }
-            self.bump();
+            self.advance();
         }
         Ok(SetStmt { variables })
     }
@@ -497,7 +497,7 @@ fn set_stmt(set: SetStmt) -> SessionStmt {
     SessionStmt::Set(Box::new(set))
 }
 
-fn decode_set_variable_name(parser: &Parser, raw: &str) -> String {
+fn decode_set_variable_name(parser: &Parser<'_>, raw: &str) -> String {
     if matches!(raw.as_bytes().first(), Some(b'\'') | Some(b'"')) {
         parser.decode_string(raw)
     } else if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {

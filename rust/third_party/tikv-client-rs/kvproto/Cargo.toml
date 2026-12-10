@@ -14,3 +14,6 @@ prost = "0.14"
 prost-types = "0.14"
 tonic = "0.14"
 tonic-prost = "0.14"
+
+[dev-dependencies]
+tikv-jemallocator = "0.7"

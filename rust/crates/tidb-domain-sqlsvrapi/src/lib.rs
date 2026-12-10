@@ -42,9 +42,10 @@ pub trait Runtime<C: ?Sized>: Send + Sync {
 
 /// Go `KSRuntimeHandle`: an acquired runtime of a target keyspace.
 pub trait KsRuntimeHandle<C: ?Sized>: Runtime<C> {
-    /// Go `Release`: ends this holding of the runtime. The handle is a view
-    /// and does not manage the runtime's lifecycle; it is unusable after.
-    fn release(&self);
+    /// Go `Release(closeIfIdle)`: drops this holder. If it was the last
+    /// holder, `close_if_idle` selects immediate cleanup (true) or retention
+    /// for reuse until idle eviction (false). Only the first call counts.
+    fn release(&self, close_if_idle: bool);
     /// The handle as its runtime view.
     fn as_runtime(self: Arc<Self>) -> Arc<dyn Runtime<C>>;
 }

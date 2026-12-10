@@ -240,6 +240,134 @@ mod tests {
         (stack, status)
     }
 
+    /// Go `TestGlobalVariables` (`handler/tests/global_variables_test.go`).
+    #[test]
+    fn test_global_variables_handler() {
+        let stack = stack();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let call = |method: &str| {
+            let request = format!("{method} /variables/global HTTP/1.1\r\n\r\n");
+            let response = crate::global_variables_handler::serve("/variables/global", &request, Some(&stack.factory))?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            Some((status, headers, String::from_utf8(body.to_vec()).unwrap()))
+        };
+        if !tidb_config_kerneltype::is_next_gen() {
+            // Go registers the route only for NextGen: the router answers 404.
+            assert!(call("GET").is_none());
+            return;
+        }
+        let fetch = || {
+            let (status, headers, body) = call("GET").unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(headers["cache-control"], "no-store");
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&body).unwrap()
+        };
+        let values = fetch();
+        let rows = query(&stack.factory, "SHOW GLOBAL VARIABLES");
+        assert_eq!(values.len(), rows.len());
+        assert!(!values.contains_key("timestamp"));
+        assert_eq!(values["validate_password.enable"], "OFF");
+        assert_eq!(values["validate_password.policy"], "MEDIUM");
+        assert!(!values["version"].is_empty());
+
+        // "current values"
+        run(&stack.factory, "SET GLOBAL max_execution_time = 1234");
+        assert_eq!(fetch()["max_execution_time"], "1234");
+        run(&stack.factory, "SET GLOBAL max_execution_time = 4321");
+        assert_eq!(fetch()["max_execution_time"], "4321");
+
+        // "GET only"
+        assert_eq!(call("POST").unwrap().0, 405);
+
+        // Sensitive values are masked; an empty one stays unset.
+        run(&stack.factory, "SET GLOBAL init_connect = 'SELECT 1'");
+        let values = fetch();
+        assert_eq!(values["init_connect"], "******");
+        assert_eq!(values["tidb_config"], "******");
+        assert_eq!(values["validate_password.dictionary"], "");
+    }
+
+    /// Go `TestInternalUserAdminAPIMTLS` (2e822bc2d6f), through the handler:
+    /// refused without mTLS, then create, reset password, grant roles and
+    /// delete over a status listener that verifies client CNs.
+    #[test]
+    fn test_internal_user_admin_api_mtls() {
+        let stack = stack();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let peer = crate::user_admin_handler::StatusPeer {
+            remote_addr: "127.0.0.1:40000".to_owned(),
+            tls: true,
+            client_common_name: "tidb-client".to_owned(),
+        };
+        let call = |method: &str, path: &str, body: &str| {
+            let request = format!("{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let response = crate::user_admin_handler::serve(path, &request, Some(&stack.factory), &peer).expect("routed");
+            let status = response.status().as_u16();
+            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        // forbidden without client cert verification configured
+        let refused = call("POST", "/internal/v1/users/testuser/reset-password", r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#);
+        assert_eq!(refused, (403, "client certificate invalid or missing (mTLS failure)".to_owned()));
+
+        let original = tidb_config::config_tree::config::get_global_config();
+        tidb_config::config_tree::config::update_global(|config| {
+            config.security.cluster_ssl_ca = "ca.pem".to_owned();
+            config.security.cluster_verify_cn = vec!["tidb-client".to_owned()];
+        });
+        struct Restore(std::sync::Arc<tidb_config::config_tree::config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                tidb_config::config_tree::config::store_global_config(self.0.clone());
+            }
+        }
+        let _restore = Restore(original);
+
+        assert_eq!(call("GET", "/internal/v1/users", ""), (405, "only POST is supported".to_owned()));
+        assert_eq!(
+            call("POST", "/internal/v1/users", r#"{"password":"Passw0rd!"}"#),
+            (400, "missing username or password".to_owned())
+        );
+        let (status, body) = call("POST", "/internal/v1/users", r#"{"username":"testuser","password":"Passw0rd!"}"#);
+        assert_eq!(status, 201, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((created["status"].as_str(), created["username"].as_str()), (Some("success"), Some("testuser")));
+        assert!(body.starts_with("{\n \"status\": \"success\",\n \"username\": \"testuser\",\n \"created_at\": \""), "{body}");
+        assert_eq!(
+            call("POST", "/internal/v1/users", r#"{"username":"testuser","password":"Passw0rd!"}"#),
+            (409, "user already exists".to_owned())
+        );
+        assert_eq!(
+            call("POST", "/internal/v1/users/testuser/reset-password", r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#),
+            (200, "{\n \"status\": \"success\",\n \"message\": \"Password reset done.\"\n}".to_owned())
+        );
+        assert_eq!(
+            call("POST", "/internal/v1/users/nobody/reset-password", r#"{"new_password":"x"}"#),
+            (404, "user not found".to_owned())
+        );
+        query(&stack.factory, "CREATE ROLE diagnoser_role");
+        assert_eq!(
+            call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":["a@b@c"]}"#),
+            (400, "invalid role format \"a@b@c\"".to_owned())
+        );
+        assert_eq!(call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":[" "]}"#), (400, "roles must not be empty".to_owned()));
+        let (status, body) = call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":["diagnoser_role"]}"#);
+        assert_eq!(status, 200, "{body}");
+        let edges: Vec<Vec<String>> = query(&stack.factory, "SELECT FROM_USER, TO_USER FROM mysql.role_edges")
+            .iter()
+            .map(|row| row.iter().map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned()).collect())
+            .collect();
+        assert_eq!(edges, [["diagnoser_role", "testuser"]]);
+        assert_eq!(call("POST", "/internal/v1/users/testuser", ""), (405, "only DELETE is supported".to_owned()));
+        assert_eq!(call("DELETE", "/internal/v1/users/testuser", ""), (204, String::new()));
+        assert!(query(&stack.factory, "SELECT 1 FROM mysql.user WHERE User = 'testuser'").is_empty());
+        // Deleting a user that does not exist is idempotent.
+        assert_eq!(call("DELETE", "/internal/v1/users/testuser", ""), (204, String::new()));
+    }
+
     /// Go `TestDDLCheckHandler` (`handler/tests/http_handler_test.go`).
     #[test]
     fn test_ddl_check_handler() {
@@ -340,11 +468,33 @@ mod tests {
             let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
-        for path in ["/dxf/schedule/status", "/dxf/task/active", "/dxf/task/history"] {
+        for path in ["/dxf/schedule/status", "/dxf/task/active", "/dxf/nodes", "/dxf/task/history"] {
             let (code, body) = call("POST", path);
             assert_eq!(code, 400);
             assert!(body.contains("This api only support GET method"));
         }
+        // Go TestDXFAPI "nodes api" (e63714fd000).
+        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        let (code, body) = call("GET", "/dxf/nodes");
+        assert_eq!((code, serde_json::from_str::<serde_json::Value>(&body).unwrap()), (200, serde_json::json!([])), "{body}");
+        manager
+            .execute_sql_with_new_session(
+                &ctx,
+                "insert into mysql.dist_framework_meta(host, role, cpu_count, keyspace_id) values (':4002', 'background', 8, -1), (':4001', '', 4, -1)",
+                &[],
+            )
+            .unwrap();
+        let (code, body) = call("GET", "/dxf/nodes");
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!([
+                {"host": ":4001", "role": "", "cpu_count": 4},
+                {"host": ":4002", "role": "background", "cpu_count": 8},
+            ])
+        );
+        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        manager.init_meta(&ctx, ":4000", "").unwrap();
         let (code, body) = call("GET", "/dxf/schedule/status");
         assert_eq!(code, 200, "{body}");
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -656,6 +806,17 @@ mod tests {
         assert!(index_loaded(&session), "a full refresh loads the index");
         session.run("FLUSH STATS_DELTA t CLUSTER").unwrap();
         session.run("ADMIN RELOAD CLUSTER BINDINGS").unwrap();
+    }
+
+    fn query(factory: &Arc<Domain>, sql: &str) -> Vec<Vec<tidb_datatype::Datum>> {
+        factory
+            .advanced_sys_session_pool()
+            .with_session(|session| {
+                session.with_session_context(|context| {
+                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
+                })
+            })
+            .unwrap()
     }
 
     fn run(factory: &Arc<Domain>, sql: &str) {

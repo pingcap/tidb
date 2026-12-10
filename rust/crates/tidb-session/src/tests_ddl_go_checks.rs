@@ -1098,3 +1098,74 @@ fn test_drop_tables_with_foreign_keys_drop_children_first() {
     tk.run("set @@foreign_key_checks=0").unwrap();
     tk.run("drop table cycle_a, cycle_b").unwrap();
 }
+
+/// Go 3189a0ef128 (`normalizeGeneratedColumnWeekMode`): a one-argument
+/// `WEEK` in a generated column captures the DDL session's
+/// `default_week_format`; MODIFY of a changed definition recaptures it.
+/// Texts from gorun-master.
+#[test]
+fn generated_week_captures_the_session_mode_like_go() {
+    let mut session = Session::new();
+    let create_text = |session: &mut Session| crate::tests_support::row_text(session.run("show create table t"))[0][1].clone();
+    session.run("set default_week_format=3").unwrap();
+    session.run("create table t(d date, w int as (week(d)), w2 int as (week(d, 1)) stored)").unwrap();
+    session.run("alter table t add column w3 int as (week(d) + 1)").unwrap();
+    let text = create_text(&mut session);
+    assert!(text.contains("`w` int GENERATED ALWAYS AS (week(`d`, 3)) VIRTUAL"), "{text}");
+    assert!(text.contains("`w2` int GENERATED ALWAYS AS (week(`d`, 1)) STORED"), "{text}");
+    assert!(text.contains("`w3` int GENERATED ALWAYS AS (week(`d`, 3) + 1) VIRTUAL"), "{text}");
+    session.run("set default_week_format=0").unwrap();
+    session.run("alter table t modify column w3 int as (week(d) + 1)").unwrap();
+    session.run("alter table t modify column w int as (week(d))").unwrap();
+    let text = create_text(&mut session);
+    assert!(text.contains("`w` int GENERATED ALWAYS AS (week(`d`, 0)) VIRTUAL"), "{text}");
+    assert!(text.contains("`w3` int GENERATED ALWAYS AS (week(`d`, 0) + 1) VIRTUAL"), "{text}");
+    session.run("insert into t(d) values ('2023-01-01')").unwrap();
+    assert_eq!(crate::tests_support::row_text(session.run("select w, w2, w3 from t")), [["1", "0", "2"]]);
+}
+
+/// Go 2cceb0728ea (`TestGeneratedColumnInvalidExpressions`): generated
+/// expressions are built against the table's column types before the DDL
+/// persists them, and MATCH ... AGAINST is refused (3763 for a column, the
+/// functional-index error for an index).
+#[test]
+fn generated_expressions_are_validated_like_go() {
+    let mut session = Session::new();
+    let code = |session: &mut Session, sql: &str| session.run(sql).unwrap_err().to_mysql_error().code;
+    assert_eq!(code(&mut session, "create table invalid_json_create (c0 int, c1 int as (json_contains(c0, '1')) virtual)"), 3146);
+    assert_eq!(code(&mut session, "create table invalid_json_stored (c0 int, c1 int as (json_extract(c0, '$.number')) stored)"), 3146);
+    session.run("create table valid_json_generated (c0 json, c1 int as (json_contains(c0, '1')) virtual)").unwrap();
+    session.run("insert into valid_json_generated (c0) values ('[1]')").unwrap();
+    session.run("create table invalid_json_alter (c0 int)").unwrap();
+    assert_eq!(code(&mut session, "alter table invalid_json_alter add column c1 int as (json_extract(c0, '$.number')) virtual"), 3146);
+    session.run("create table invalid_json_modify (c0 int, c1 int as (c0 + 1) virtual)").unwrap();
+    assert_eq!(code(&mut session, "alter table invalid_json_modify modify column c1 int as (json_contains(c0, '1')) virtual"), 3146);
+    let error = session
+        .run("create table match_generated (a varchar(20), b int as (match(a) against ('b')))")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (3763, "Expression of generated column 'b' contains a disallowed function: match.")
+    );
+    assert_eq!(code(&mut session, "create table match_index (a varchar(20), key idx ((match(a) against ('b'))))"), 3758);
+}
+
+/// Go master ff28966df44 (`createMaskingPolicyWithInfo`): a duplicate
+/// masking policy is 8268 `Masking policy '<name>' already exists`
+/// (gorun-master).
+#[test]
+fn masking_policy_exists_error_like_go() {
+    let mut session = Session::new();
+    session.run("create table t_src (c varchar(20), d varchar(20))").unwrap();
+    session
+        .run("CREATE MASKING POLICY p1 ON test.t_src(c) AS CASE WHEN current_user() = 'root@%' THEN c ELSE 'xxx' END ENABLE")
+        .unwrap();
+    for sql in [
+        "CREATE MASKING POLICY p1 ON test.t_src(d) AS CASE WHEN current_user() = 'root@%' THEN d ELSE 'xxx' END ENABLE",
+        "CREATE MASKING POLICY p1 ON test.t_src(c) AS CASE WHEN current_user() = 'root@%' THEN c ELSE 'yyy' END ENABLE",
+    ] {
+        let error = session.run(sql).unwrap_err().to_mysql_error();
+        assert_eq!((error.code, error.message.as_str()), (8268, "Masking policy 'p1' already exists"), "{sql}");
+    }
+}

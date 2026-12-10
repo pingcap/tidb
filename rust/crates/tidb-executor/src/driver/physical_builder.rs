@@ -92,9 +92,6 @@ struct BuildState {
     executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `executorStats`' Top SQL registration of the statement being built.
     top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Go `execdetails.RUV2MetricsFromContext`: the statement's RU v2
-    /// metrics its executors' `exec.Next` records into.
-    ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
     /// Whether a `PhysicalProjection` may run Go's projection workers. Go
     /// keeps every projection serial inside INSERT/UPDATE/DELETE (its
     /// `inUpdateStmt`/`inDeleteStmt`/`inInsertStmt` builder flags, because
@@ -144,6 +141,10 @@ pub(crate) struct DmlExec {
     insert: Option<Arc<Mutex<super::dml::InsertRuntimeStat>>>,
     /// Go `UpdateExec.stats`, likewise.
     update: Option<Arc<super::dml::UpdateRuntimeStats>>,
+    /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
+    /// the processed DML work of this `Open`, when runtime stats are
+    /// collected.
+    write: Option<Mutex<tidb_execdetails::runtime_stats::WriteRuntimeStats>>,
 }
 
 impl DmlExec {
@@ -163,6 +164,15 @@ impl DmlExec {
         // Go `Open`'s `memory.NewTracker(e.ID(), -1)` + `AttachTo`.
         let start = Instant::now();
         let mem_tracker = ctx.statement_memory().write_accountant(i64::from(plan.id()));
+        // Go `InsertExec` / `ReplaceExec` / `UpdateExec` / `DeleteExec.Open`:
+        // `if e.RuntimeStats() != nil { e.writeStats = ... }`; the MView
+        // delta executors keep none.
+        let writes_rows = matches!(
+            plan,
+            PhysicalPlan::Dml(root) if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete")
+        );
+        let write = (writes_rows && runtime_stats.is_some())
+            .then(|| Mutex::new(tidb_execdetails::runtime_stats::WriteRuntimeStats::default()));
         if let Some(calls) = &calls {
             calls.lock().unwrap().open += start.elapsed();
         }
@@ -176,7 +186,30 @@ impl DmlExec {
             plan_id: i64::from(plan.id()),
             insert: None,
             update: None,
+            write,
         }
+    }
+
+    /// Go `recordWriteCPUWork`: counts each processed target row even when
+    /// no KV value changes. Clustered primary keys are part of the row key;
+    /// columnar indexes add no KV index work.
+    #[expect(clippy::cast_precision_loss, reason = "Go float64(rows) * float64(factor)")]
+    pub(crate) fn record_write_cpu_work(&self, table: &tidb_model::TableInfo, rows: usize) {
+        let Some(write) = &self.write else {
+            return;
+        };
+        if rows == 0 {
+            return;
+        }
+        let mut factor = 1_usize;
+        for index in table.indices.iter_deref() {
+            let index = index.read();
+            if index.is_columnar_index() || (table.is_common_handle && index.primary) {
+                continue;
+            }
+            factor += 1;
+        }
+        write.lock().unwrap().cpu_work += rows as f64 * factor as f64;
     }
 
     /// [`Self::new`] for an `InsertExec` / `ReplaceExec`, whose collected
@@ -275,6 +308,10 @@ impl DmlExec {
         if let Some(update) = &self.update {
             source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(Arc::clone(update))));
         }
+        // Go `Close`'s first deferred registration, `writeStats`, runs last.
+        if let Some(write) = &self.write {
+            source.register_stats(self.plan_id, Box::new(*write.lock().unwrap()));
+        }
     }
 
     fn record<T>(&self, run: impl FnOnce() -> T, add: impl FnOnce(&mut PhysicalCallStats, Duration)) -> T {
@@ -355,16 +392,6 @@ impl BuildState {
         memory: crate::StatementMemory,
         next_region: Option<&'static str>,
     ) -> Box<dyn Executor> {
-        // Go `exec.Next`'s RU v2 recording, for every executor Go builds.
-        let ruv2 = next_region
-            .or_else(|| go_executor_ruv2_type(plan))
-            .and_then(|region| {
-                tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                    region.trim_end_matches(".Next"),
-                    self.ruv2_metrics.as_ref(),
-                )
-            });
-        let child_count = Some(plan.children().len());
         let next_region = next_region.filter(|_| !self.untraced);
         let plan_id = i64::from(plan.base().base.id());
         let runtime_stats = (plan_id > 0 && !self.untraced)
@@ -382,8 +409,6 @@ impl BuildState {
             next_region,
             trace,
             top_profiling: self.top_profiling.clone(),
-            ruv2,
-            child_count,
         });
         executor
     }
@@ -403,12 +428,6 @@ struct SqlKillerCheckExec {
     trace: Option<Box<GoExecutorTrace>>,
     /// Go `exec.Next`'s `RegisterSQLAndPlanInExecForTopProfiling`.
     top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Go `exec.Next`'s RU v2 recording (`ruv2NextCacheState`).
-    ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
-    /// Go `len(e.AllChildren())`, deciding whether its children report into
-    /// a local accumulator; `None` for a node Go builds no executor for,
-    /// whose `Next` the accounting passes through.
-    child_count: Option<usize>,
 }
 
 /// The trace a node's Go executor adds to its own `Open`, `Next` and
@@ -515,21 +534,11 @@ fn go_executor_next_region(plan: &PhysicalPlan) -> Option<&'static str> {
         PhysicalPlan::CTE(_) => "*executor.CTEExec.Next",
         PhysicalPlan::CTETable(_) => "*executor.CTETableReaderExec.Next",
         PhysicalPlan::Sequence(_) => "*executor.SequenceExec.Next",
+        PhysicalPlan::CalcFoundRows(_) => "*executor.CalcFoundRowsExec.Next",
         PhysicalPlan::UnionScan(_) => "*executor.UnionScanExec.Next",
         PhysicalPlan::TableSample(_) => "*executor.TableSampleExecutor.Next",
         PhysicalPlan::Expand(_) => "*executor.ExpandExec.Next",
         PhysicalPlan::Shuffle(_) => "*executor.ShuffleExec.Next",
-        _ => return None,
-    })
-}
-
-/// The Go executor type of a node [`go_executor_next_region`] leaves out,
-/// for its RU v2 recording.
-fn go_executor_ruv2_type(plan: &PhysicalPlan) -> Option<&'static str> {
-    Some(match plan {
-        PhysicalPlan::IndexJoin(_) => "*join.IndexLookUpJoin",
-        PhysicalPlan::IndexHashJoin(_) => "*join.IndexNestedLoopHashJoin",
-        PhysicalPlan::Window(_) => "*windows.WindowExec",
         _ => return None,
     })
 }
@@ -550,8 +559,6 @@ fn checked_executor_with_stats(
         next_region: None,
         trace: None,
         top_profiling: None,
-        ruv2: None,
-        child_count: None,
     })
 }
 
@@ -614,15 +621,7 @@ impl Executor for SqlKillerCheckExec {
         }
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
             self.memory.check().map_err(crate::ExecError::from)?;
-            match self.child_count {
-                Some(child_count) => tidb_executor_internal_exec::ruv2::next_with_ruv2(
-                    self.ruv2.as_ref(),
-                    child_count,
-                    req,
-                    |req| self.child.next(req),
-                )?,
-                None => self.child.next(req)?,
-            }
+            self.child.next(req)?;
             self.memory.check().map_err(crate::ExecError::from)
         });
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {
@@ -1445,6 +1444,7 @@ const MEMTABLE_RETRIEVER_TABLES: &[&str] = &[
     "CLUSTER_MEMORY_USAGE_OPS_HISTORY", "RESOURCE_GROUPS", "RUNAWAY_WATCHES",
     "CHECK_CONSTRAINTS", "TIDB_CHECK_CONSTRAINTS", "KEYWORDS", "TIDB_INDEX_USAGE",
     "TIDB_PLAN_CACHE", "CLUSTER_TIDB_PLAN_CACHE", "CLUSTER_TIDB_INDEX_USAGE", "KEYSPACE_META",
+    "SCHEMATA_EXTENSIONS",
     "TIDB_MVIEWS", "TIDB_MLOGS", "TIDB_TABLE_MVIEW_DEPENDENCIES",
 ];
 
@@ -1784,6 +1784,13 @@ fn build_window(
             Ok::<_, DriverError>(frame)
         })
         .transpose()?;
+    // Go f5cf8f63376: the window executor's tracker, labelled with its plan
+    // ID, attaches to the statement's on Open.
+    let memory = ctx.statement_memory();
+    let trackers = tidb_executor_windows::WindowTrackers {
+        tracker: Some(memory.operator_tracker(i64::from(plan.id()))),
+        stmt_tracker: Some(std::sync::Arc::clone(memory.stmt_tracker())),
+    };
     tidb_executor_windows::build(
         meta(ctx, plan, output_schema),
         ctx.clone(),
@@ -1791,6 +1798,7 @@ fn build_window(
         child,
         false,
         ctx.enable_pipelined_window_exec(),
+        trackers,
     )
     .map_err(DriverError::from)
 }
@@ -1855,15 +1863,41 @@ fn attach_adaptive_limit_controller(
             let controller = Arc::new(AdaptiveLimitController::new(config));
             index_lookup.set_adaptive_limit_controller(Arc::clone(&controller), false);
             controller
-        } else if adaptive_limit_single_read_eligible(outer) {
-            Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
+        } else {
+            let nested_joins = adaptive_limit_nested_index_joins(outer);
+            if nested_joins == 0 && !adaptive_limit_single_read_eligible(outer) {
+                return None;
+            }
+            let outer_window = initial_outer_window.min(max_chunk_size as u64);
+            let controller = Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
                 demand_rows,
-                initial_outer_window: initial_outer_window.min(max_chunk_size as u64),
+                initial_outer_window: outer_window,
                 max_outer_window,
                 ..AdaptiveLimitConfig::default()
-            }))
-        } else {
-            return None;
+            }));
+            // Each nested join keeps its parent's window supplied, so
+            // admission at the top join also bounds the lookups queued by the
+            // joins below it.
+            let mut parent = Arc::clone(&controller);
+            let mut next: &mut dyn std::any::Any = outer;
+            for _ in 0..nested_joins {
+                let nested_join = next
+                    .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+                    .expect("checked by adaptive_limit_nested_index_joins");
+                let nested = AdaptiveLimitController::new_nested_join(
+                    AdaptiveLimitConfig {
+                        demand_rows,
+                        initial_outer_window: outer_window,
+                        max_outer_window,
+                        ..AdaptiveLimitConfig::default()
+                    },
+                    &parent,
+                );
+                nested_join.set_adaptive_limit_controller(Arc::clone(&nested));
+                parent = nested;
+                next = nested_join.outer_child_mut()?.adaptive_limit_node()?;
+            }
+            controller
         };
         index_join.set_adaptive_limit_controller(Arc::clone(&controller));
         return Some(controller);
@@ -1918,6 +1952,33 @@ fn test_adaptive_limit_eligibility_windows() {
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1, false, 32, 20000), 32);
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 20000), 1000);
     assert_eq!(adaptive_limit_initial_lookup_batch_size(1000, false, 32, 128), 128);
+}
+
+/// Go `adaptiveLimitNestedIndexJoins`: the length of the chain of ordered
+/// IndexJoins feeding the outer side of an adaptive IndexJoin, from the one
+/// nearest the Limit down to the one that reads a single-read outer input; 0
+/// unless every join in the chain keeps its outer order and the chain ends in
+/// such a reader.
+fn adaptive_limit_nested_index_joins(outer: &mut dyn std::any::Any) -> usize {
+    let mut count = 0;
+    let mut outer = outer;
+    while outer.is::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>() {
+        let nested_join = outer
+            .downcast_mut::<tidb_executor_join::join::IndexLookUpJoin<crate::StmtContext>>()
+            .expect("checked by is");
+        if !nested_join.adaptive_limit_eligible() || nested_join.has_adaptive_limit_controller() {
+            return 0;
+        }
+        count += 1;
+        let Some(next) = nested_join.outer_child_mut().and_then(|child| child.adaptive_limit_node()) else {
+            return 0;
+        };
+        outer = next;
+    }
+    if count == 0 || !adaptive_limit_single_read_eligible(outer) {
+        return 0;
+    }
+    count
 }
 
 /// Go `adaptiveLimitSingleReadEligible`.
@@ -2360,9 +2421,8 @@ struct DataReaderBuilder {
     logical_table_id: i64,
     usage_index_id: Option<i64>,
     stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
-    /// Where each task's executors record their basic stats and RU v2.
+    /// Where each task's executors record their basic stats.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
-    ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
 }
 
 impl DataReaderBuilder {
@@ -2446,28 +2506,19 @@ impl DataReaderBuilder {
             usage_index_id,
             stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
             runtime_stats: (!state.untraced).then(|| ctx.executor_runtime_stats_source().cloned()).flatten(),
-            ruv2_metrics: ctx.ruv2_metrics().cloned(),
         }))
     }
 
-    /// `executor` with Go's `exec.Next` / `exec.Close` stats and RU v2 of
-    /// `plan`: a task's executor is a new one, its own basic stats under the
+    /// `executor` with Go's `exec.Next` / `exec.Close` stats of `plan`: a task's executor is a new one, its own basic stats under the
     /// plan (`initNewExecutorStats`, so tasks after the first make them
     /// `total_`); Go opens it directly, so no open time.
-    fn metered(&self, plan: &PhysicalPlan, executor: Box<dyn Executor>, children: usize) -> Box<dyn Executor> {
+    fn metered(&self, plan: &PhysicalPlan, executor: Box<dyn Executor>) -> Box<dyn Executor> {
         Box::new(MeteredIndexJoinInner {
             inner: executor,
-            children,
             runtime_stats: self
                 .runtime_stats
                 .as_ref()
                 .map(|source| IndexJoinInnerStats::new(Arc::clone(source), i64::from(plan.id()))),
-            ruv2: go_executor_next_region(plan).and_then(|region| {
-                tidb_executor_internal_exec::ruv2::Ruv2NextCache::new(
-                    region.trim_end_matches(".Next"),
-                    self.ruv2_metrics.as_ref(),
-                )
-            }),
         })
     }
 
@@ -2491,7 +2542,7 @@ impl DataReaderBuilder {
                     self.ctx.statement_memory(),
                 );
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildUnionScanForIndexJoin`: the union scan over the task's
             // reader (`buildUnionScanFromReader`, whose `handleCachedTable`
@@ -2512,7 +2563,7 @@ impl DataReaderBuilder {
                 let mut e = build_union_scan_from_reader(plan, union_scan, reader_plan, source, child, &self.is, &self.ctx)
                     .map_err(driver)?;
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildHashAggFromChildExec` over the task's inner
             // executor, then `OpenSelf`.
@@ -2530,7 +2581,7 @@ impl DataReaderBuilder {
                 .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildStreamAggFromChildExec`, then `OpenSelf`.
             PhysicalPlan::StreamAgg(agg) => {
@@ -2540,7 +2591,7 @@ impl DataReaderBuilder {
                     .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
                 let mut e = build(child);
                 e.open_self()?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             // Go `buildHashJoinForIndexJoin`: the lookup child built for the
             // task, the other child built and opened, then the hash join
@@ -2570,7 +2621,7 @@ impl DataReaderBuilder {
                     e.open_self();
                     Box::new(e)
                 };
-                Ok(self.metered(plan, executor, 2))
+                Ok(self.metered(plan, executor))
             }
             // Go `buildProjectionForIndexJoin`.
             PhysicalPlan::Projection(projection) => {
@@ -2591,11 +2642,11 @@ impl DataReaderBuilder {
                     });
                     e.open_self()
                 })?;
-                Ok(self.metered(plan, Box::new(e), 1))
+                Ok(self.metered(plan, Box::new(e)))
             }
             _ => {
                 let reader = self.build_reader(plan, probes)?;
-                Ok(self.metered(plan, reader, 0))
+                Ok(self.metered(plan, reader))
             }
         }
     }
@@ -2971,14 +3022,11 @@ fn set_reader_dummy(executor: &mut dyn Executor) {
 }
 
 /// A task's inner executor built by [`DataReaderBuilder`], with Go's
-/// `exec.Next` / `exec.Close` stats and RU v2 of the inner plan (Go opens it
-/// directly, so no open time).
+/// `exec.Next` / `exec.Close` stats of the inner plan (Go opens it directly,
+/// so no open time).
 struct MeteredIndexJoinInner {
     inner: Box<dyn Executor>,
-    /// The executor's child count (Go `needNextIOAcc`).
-    children: usize,
     runtime_stats: Option<IndexJoinInnerStats>,
-    ruv2: Option<tidb_executor_internal_exec::ruv2::Ruv2NextCache>,
 }
 
 impl Executor for MeteredIndexJoinInner {
@@ -2992,9 +3040,7 @@ impl Executor for MeteredIndexJoinInner {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
         let start = Instant::now();
-        let inner = &mut self.inner;
-        let result =
-            tidb_executor_internal_exec::ruv2::next_with_ruv2(self.ruv2.as_ref(), self.children, req, |req| inner.next(req));
+        let result = self.inner.next(req);
         if let Some(stats) = self.runtime_stats.as_ref().and_then(IndexJoinInnerStats::get) {
             stats.record_next(start.elapsed(), i64::try_from(req.num_rows()).unwrap_or(i64::MAX));
         }
@@ -3150,6 +3196,12 @@ fn build_index_join(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_ref().map_or(0, FieldType::raw_flags);
+    let hash_key_flags: Vec<(u64, u64)> = left_keys
+        .iter()
+        .zip(right_keys)
+        .map(|(left, right)| (key_flags(left), key_flags(right)))
+        .collect();
     let other_conditions = resolve_expressions(&join.other_conditions, &condition_schema)?;
     let (probe_keys, probe_parts) = index_join_probe_shape(join)?;
     let probe_key_domains = index_join_probe_key_domains(join, &probe_parts, catalog, ctx)?;
@@ -3212,6 +3264,7 @@ fn build_index_join(
         outer,
         lookup,
         equalities,
+        hash_key_flags,
         other_conditions,
         left_types,
         right_types,
@@ -3255,6 +3308,7 @@ fn build_index_look_up_join(
     outer: Box<dyn Executor>,
     lookup: IndexLookupPlan,
     equalities: Vec<Expression>,
+    hash_key_flags: Vec<(u64, u64)>,
     other_conditions: Vec<Expression>,
     left_types: Vec<FieldType>,
     right_types: Vec<FieldType>,
@@ -3294,6 +3348,7 @@ fn build_index_look_up_join(
         outer,
         plan: lookup,
         equalities,
+        hash_key_flags,
         left_width: left_types.len(),
         joiner,
         is_outer_join: matches!(
@@ -4240,13 +4295,41 @@ fn unique_index_point_values(
         .collect())
 }
 
+/// The physical table a point get reads, or `None` when Go's
+/// `PrunePartitions` turns it into a TableDual.
 fn point_partition_id(
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Option<i64>, DriverError> {
-    let Some(routing) = &point.partition else {
+    let (is_table_dual, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
+    if is_table_dual {
+        return Ok(None);
+    }
+    // Go `GetPhysID(tblInfo, PartitionIdx)`.
+    let Some(idx) = partition_idx.and_then(|idx| usize::try_from(idx).ok()) else {
         return Ok(Some(point.table_id));
+    };
+    let table = catalog
+        .physical_kv_table_by_id(point.table_id)
+        .ok_or_else(|| DriverError::unsupported("point partition logical table is absent"))?;
+    let pi = table
+        .meta()
+        .read()
+        .get_partition_info()
+        .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    let id = pi.read().definitions.snapshot().get(idx).map(|definition| definition.id);
+    id.map(Some).ok_or_else(|| DriverError::unsupported("point partition ordinal is out of range"))
+}
+
+/// Go `PointGetPlan.PrunePartitions`: `(isTableDual, PartitionIdx)`.
+fn point_prune_partitions(
+    point: &PointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(bool, Option<isize>), DriverError> {
+    let Some(routing) = &point.partition else {
+        return Ok((false, None));
     };
     let table = catalog
         .physical_kv_table_by_id(point.table_id)
@@ -4254,6 +4337,25 @@ fn point_partition_id(
     table
         .partition()
         .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+    // Go: `_tidb_rowid` + one named partition reads that partition, or
+    // nothing while the running DDL hides it (`IDsInDDLToIgnore`).
+    if point.index_id.is_none() && !table.meta().read().has_clustered_index() && routing.names.len() == 1 {
+        let pi = table
+            .meta()
+            .read()
+            .get_partition_info()
+            .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
+        let pi = pi.read();
+        for (idx, definition) in pi.definitions.snapshot().iter().enumerate() {
+            if definition.name.original().go_lower_eq(&routing.names[0]) {
+                if pi.ids_in_ddl_to_ignore().snapshot().contains(&definition.id) {
+                    return Ok((true, None));
+                }
+                return Ok((false, isize::try_from(idx).ok()));
+            }
+        }
+        return Ok((false, None));
+    }
     // A GLOBAL index entry names its row's partition, which the source checks
     // against the PARTITION clause; a LOCAL unique index is routed by its key
     // values, as Go's `PointGetPlan.PrunePartitions` does.
@@ -4264,7 +4366,7 @@ fn point_partition_id(
                 .find(|index| index.read().id == index_id)
                 .ok_or_else(|| DriverError::unsupported("point partition index is absent"))?;
             if index.read().global {
-                return Ok(Some(point.table_id));
+                return Ok((false, None));
             }
             Some(index.column_offsets.clone())
         }
@@ -4357,7 +4459,9 @@ fn point_partition_id(
         }
         table.row_partition_route(&row, ctx)
     };
-    Ok(route.and_then(|(ordinal, id)| {
+    // Go: no partition, or one outside the PARTITION clause, is a
+    // TableDual with `PartitionIdx` -1.
+    Ok(match route.and_then(|(ordinal, _)| {
         (routing.names.is_empty()
             || routing
                 .names
@@ -4372,8 +4476,11 @@ fn point_partition_id(
                             .go_lower_eq(name)
                     })
                 }))
-        .then_some(id)
-    }))
+        .then_some(ordinal)
+    }) {
+        Some(ordinal) => (false, isize::try_from(ordinal).ok()),
+        None => (true, Some(-1)),
+    })
 }
 
 /// Go `matchPartitionNames`' id set: the physical ids the PARTITION clause
@@ -4433,7 +4540,7 @@ fn select_lock_executor(
     // The statement's snapshot, reached through any non-temporary table.
     let mut lock_store = None;
     for (table_id, handle_cols) in &lock.tbl_id2_handle {
-        let table = catalog.kv_table_by_id(*table_id).ok_or_else(|| {
+        let (table, single_partition) = locked_table(catalog, *table_id).ok_or_else(|| {
             DriverError::unsupported("SelectLock table ID is absent from the catalog")
         })?;
         if table.is_temporary() {
@@ -4450,7 +4557,7 @@ fn select_lock_executor(
                 })
             })
             .transpose()?;
-        if table.partition().is_some() && partition_offset.is_none() {
+        if table.partition().is_some() && !single_partition && partition_offset.is_none() {
             return Err(DriverError::unsupported(
                 "SelectLock requires its physical partition ID",
             ));
@@ -4500,6 +4607,21 @@ fn select_lock_executor(
     Ok(Box::new(executor) as Box<dyn Executor>)
 }
 
+/// The table a lock's `TblID2Handle` key names (Go `is.TableByID`), and
+/// whether the key is one partition's physical ID: a static-pruned read
+/// names its partition, whose row keys are that partition's and whose rows
+/// carry no partition-ID column.
+fn locked_table(catalog: &SessionExtendedInfoSchema, table_id: i64) -> Option<(&tidb_table::tables::TableCommon, bool)> {
+    if let Some(table) = catalog.kv_table_by_id(table_id) {
+        return Some((table, false));
+    }
+    let (database, name) = catalog.find_table_by_partition_id(table_id)?;
+    match catalog.get_in(&database, &name) {
+        Some(super::TableEntry::Kv(table)) => Some((&**table, true)),
+        _ => None,
+    }
+}
+
 /// Go's `PointGetExecutor` / `BatchPointGetExec` with `lock` set: a locking
 /// SELECT inside a transaction locks the row each point read returns. The
 /// read is built over a schema that also carries the record handle (and the
@@ -4520,7 +4642,7 @@ fn with_select_lock(
     if ctx.selected_lock_keys().is_none() {
         return build(plan);
     }
-    let table = catalog.kv_table_by_id(table_id).ok_or_else(|| {
+    let (table, single_partition) = locked_table(catalog, table_id).ok_or_else(|| {
         DriverError::unsupported("a locking point read's table ID is absent from the catalog")
     })?;
     let schema = plan_schema(plan)?;
@@ -4546,7 +4668,7 @@ fn with_select_lock(
             handle_columns.push(synthetic(stored.read().id, stored.read().field_type.clone()));
         }
     }
-    let phys_column = table.partition().is_some().then(|| {
+    let phys_column = (table.partition().is_some() && !single_partition).then(|| {
         synthetic(
             tidb_model::column::EXTRA_PHYS_TBL_ID,
             FieldType::new(FieldTypeCode::LongLong),
@@ -5670,9 +5792,9 @@ fn prepare_execution_plan_node(
         request_memory_table_rows(plan, catalog, ctx);
     }
     if let PhysicalPlan::PointGet(point) = plan {
-        let physical_id = point_partition_id(point, catalog, ctx)?;
+        let (_, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
         if let Some(partition) = &mut point.partition {
-            partition.physical_table_id = physical_id;
+            partition.partition_idx = partition_idx;
         }
     }
     if let PhysicalPlan::Apply(apply) = plan {
@@ -6308,7 +6430,11 @@ fn register_snapshot_stats_on_close(
     let Some(snapshot_stats) = snapshot_stats.cloned() else {
         return executor;
     };
+    let sink = ctx.cop_response_sink();
     crate::runtime_stats_groups::RegisterStatsOnClose::wrap(executor, ctx, i64::from(plan.id()), move || {
+        if let Some(sink) = &sink {
+            sink.merge_read_pool_task_details(snapshot_stats.read_pool_task_details().as_ref());
+        }
         Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(&snapshot_stats))
     })
 }
@@ -6331,9 +6457,6 @@ fn build_with_state(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    if state.ruv2_metrics.is_none() {
-        state.ruv2_metrics = ctx.ruv2_metrics().cloned();
-    }
     if state.top_profiling.is_none() {
         state.top_profiling = ctx.top_profiling_registration();
     }
@@ -6390,6 +6513,17 @@ fn build_with_state(
                 let mut ti = ctx.telemetry_info();
                 ti.use_index_merge = true;
                 ti.use_table_lookup = true;
+            }
+            if reader.table_plan.is_none() {
+                // Go 44174cf4745: an index-only merge has no table plan. A
+                // plain EXPLAIN never runs its target, so Go builds nothing
+                // (a nil executor) and displays the plan; anything else fails.
+                if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() {
+                    return Ok(Box::new(TableDualExec::new(meta(ctx, plan, plan_schema(plan)?), 0)));
+                }
+                return Err(DriverError::unsupported(
+                    "IndexMerge executor requires a table scan under IndexMerge",
+                ));
             }
             get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
@@ -6815,6 +6949,28 @@ fn build_with_state(
             Ok(Box::new(crate::mem_table::MemTableSourceExec::new(
                 meta(ctx, plan, plan_schema(plan)?),
                 rows.as_ref().clone(),
+            )) as Box<dyn Executor>)
+        }
+        // Go `executorBuilder.buildCalcFoundRows`: the data child, then the
+        // count child, both of the statement's one build.
+        PhysicalPlan::CalcFoundRows(_) => {
+            let [data_plan, count_plan] = plan.children() else {
+                return Err(DriverError::unsupported("CalcFoundRows needs a data and a count child"));
+            };
+            let data = build_with_state(data_plan, catalog, ctx, state)?;
+            let count = build_with_state(count_plan, catalog, ctx, state)?;
+            // Go `StmtCtx.CTEStorageMap`: the producers both builds set up.
+            let cte_producers = state
+                .cte_slots
+                .values()
+                .filter_map(|slot| slot.producer.clone())
+                .collect();
+            let schema = data.schema().clone();
+            Ok(Box::new(crate::calc_found_rows::CalcFoundRowsExec::new(
+                meta(ctx, plan, schema),
+                data,
+                count,
+                cte_producers,
             )) as Box<dyn Executor>)
         }
         _ => Err(DriverError::unsupported(format!(
@@ -7948,7 +8104,7 @@ pub(super) fn open_query(
         .map(|name| name.names.clone())
         .collect();
     let current_db = ctx.current_database_name().unwrap_or_default();
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
@@ -7969,7 +8125,7 @@ pub(super) fn open_show(
         .map(|name| name.names.clone())
         .collect();
     let current_db = ctx.current_database_name().unwrap_or_default();
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
@@ -7989,7 +8145,7 @@ pub(crate) fn execute_for_explain(
         ..BuildState::default()
     };
     let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let result = (|| {
         // Go `ExplainExec.Open` opens the analyzed tree; the connection then
         // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
@@ -8001,6 +8157,11 @@ pub(crate) fn execute_for_explain(
             if req.num_rows() == 0 {
                 break;
             }
+        }
+        // Go `ExplainExec.FoundRows`: the analyzed executor's completed
+        // total, which the EXPLAIN's result set publishes at its EOF.
+        if let Some(total) = root.found_rows() {
+            ctx.set_found_rows(total);
         }
         Ok::<(), DriverError>(())
     })();
@@ -8059,7 +8220,7 @@ pub(crate) fn execute_dml_source(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_row_chunks(
         root,
@@ -8086,7 +8247,7 @@ pub(crate) fn execute_dml_source_writing(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_rows_writing(
         root,
@@ -8109,7 +8270,7 @@ pub(crate) fn build_dml_source(
     prepare_execution_plan(physical, catalog, ctx)?;
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx);
+    crate::notify_before_executor_first_run(ctx)?;
     Ok(root)
 }
 
@@ -8165,8 +8326,6 @@ use super::*;
         let entered = tidb_tracing::with_thread_span(Some(root.clone()));
         for close_for in [Duration::from_millis(3), Duration::ZERO] {
             let mut limit = SqlKillerCheckExec {
-                ruv2: None,
-                child_count: None,
                 child: Box::new(SlowClose {
                     meta: tidb_executor_internal_exec::ExecutorMeta::new(Schema::new(Vec::new()), 1, 1, 1),
                     close_for,
@@ -8233,6 +8392,55 @@ use super::*;
         assert_eq!(basic.loops, 1);
     }
 
+    /// Go `recordWriteCPUWork`: each processed row costs one unit for the
+    /// row and one per index, except a clustered primary key (part of the
+    /// row key) and a columnar index; the work is registered as the
+    /// executor's `WriteRuntimeStats` on Close, and only for
+    /// Insert/Update/Delete roots (Go's MView delta executors keep none).
+    #[test]
+    fn a_write_executor_registers_its_write_cpu_work() {
+        use tidb_model::{GoShared, GoSharedPointerSlice, IndexInfo, TableInfo};
+        let root = |id: i32, operator: &str| {
+            PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+                base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(id, operator, 0),
+                go_operator: operator.to_owned(),
+                plan_id: id,
+                ..Default::default()
+            })
+        };
+        let table = |is_common_handle: bool| TableInfo {
+            is_common_handle,
+            indices: GoSharedPointerSlice::from_nullable(vec![
+                Some(IndexInfo { primary: true, ..IndexInfo::default() }),
+                Some(IndexInfo::default()),
+                Some(IndexInfo { vector_info: Some(GoShared::new(Default::default())), ..IndexInfo::default() }),
+            ]),
+            ..TableInfo::default()
+        };
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
+        {
+            let dml = DmlExec::new(&root(9, "Delete"), &ctx);
+            // Clustered: the row and the plain index.
+            dml.record_write_cpu_work(&table(true), 3);
+            // Not clustered: the primary index too.
+            dml.record_write_cpu_work(&table(false), 2);
+            dml.record_write_cpu_work(&table(false), 0);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(9), Some(12.0));
+        {
+            let dml = DmlExec::new(&root(10, "MViewDeltaMerge"), &ctx);
+            dml.record_write_cpu_work(&table(true), 3);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(10), None);
+        // No runtime stats collected: Go's nil writeStats.
+        {
+            let dml = DmlExec::new(&root(11, "Insert"), &crate::StmtContext::default());
+            dml.record_write_cpu_work(&table(true), 3);
+        }
+        assert_eq!(coll.get_root_write_cpu_work(11), None);
+    }
+
     /// `BasicRuntimeStats.String`'s fields, which Go exposes no getters for.
     #[derive(Debug)]
     struct BasicStatsText {
@@ -8288,13 +8496,12 @@ use super::*;
         basic.record_next(Duration::ZERO, 0);
         coll.register_stats(
             1,
-            Box::new(tidb_execdetails::ruv2_metrics::RuRuntimeStats {
+            Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats {
                 ru_details: Some(tikv_client::RuDetails::new_with(
                     1.5,
                     1.33,
                     std::time::Duration::ZERO,
                 )),
-                ..Default::default()
             }),
         );
         // An apply's group, registered from its `Close`.
@@ -8309,7 +8516,7 @@ use super::*;
             "time:0s, open:0s, close:0s, loops:2, RU:2.83, concurrency:OFF, cache:OFF"
         );
         // No RU details registers nothing visible.
-        coll.register_stats(2, Box::new(tidb_execdetails::ruv2_metrics::RuRuntimeStats::default()));
+        coll.register_stats(2, Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats::default()));
         assert_eq!(coll.root_runtime_info(2).unwrap_or_default(), "");
     }
 

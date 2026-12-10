@@ -36,7 +36,7 @@ pub use onefile_writer::{
     MAX_UPLOAD_PART_COUNT,
 };
 pub use util::{
-    get_all_file_names, get_max_overlapping, get_read_range_from_props, remove_duplicates,
+    get_all_file_names, walk_files, get_max_overlapping, get_read_range_from_props, remove_duplicates,
     Endpoint, EndpointTp,
 };
 pub use writer::*;

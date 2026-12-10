@@ -74,7 +74,7 @@ pub use self::client::{
     with_metrics, with_tls_config, Client, ClientOption, HeaderOption, HttpClient, HttpRequest,
     HttpResponse, RespHandleFunc, ResponseTarget, RoundTripper,
 };
-pub use self::interface::{with_skip_exist_check, CreateAffinityGroupsOption};
+pub use self::interface::{with_inherit_policy_from, with_skip_exist_check, CreateAffinityGroupsOption};
 pub use self::request_info::{
     DELETE_GC_SAFE_POINT_NAME, GET_GC_SAFE_POINT_NAME, GET_KEYSPACE_META_BY_ID_NAME,
     GET_KEYSPACE_META_BY_NAME_NAME, UPDATE_KEYSPACE_CONFIG_NAME,

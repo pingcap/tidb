@@ -57,6 +57,7 @@ fn bootstrap_session(stack: &UnistoreClusterStack) {
         &stack.factory,
         &store,
         &tidb_ddl_serverstate::MemSyncer::new(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the upgrade runs");
     finish_bootstrap(&store).unwrap();
@@ -139,6 +140,7 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
         &stack.factory,
         &store(&stack),
         &tidb_ddl_serverstate::MemSyncer::new(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&store(&stack), tidb_ddl::StartMode::Upgrade).unwrap(),
     )
     .expect("the no-op upgrade runs");
     assert_eq!(displayed(rows(&mut se2, "admin show ddl jobs 1000")).len(), jobs_after_first);
@@ -446,4 +448,286 @@ fn must_get_store_bootstrap_version_retries_transaction() {
     let _retry_once =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", r#"return("retry_once")"#);
     assert_eq!(must_get_store_bootstrap_version(&store(&stack)).unwrap(), CURRENT_BOOTSTRAP_VERSION);
+}
+
+/// Go `TestUpgradeVersion284EnableTxnFile`
+/// (`pkg/session/test/bootstraptest/bootstrap_upgrade_test.go`): on the
+/// next-gen kernel the upgrade from 283 turns a persisted legacy
+/// `tidb_disable_txn_file` into the inverse `tidb_enable_txn_file` inside one
+/// pessimistic transaction, rolled back on error; on the classic kernel both
+/// rows stay as they were. Go's callbacks read the session's `InTxn` and
+/// query through an observer kit; the Rust call sites carry no session, so
+/// each callback records only that its site was reached.
+#[test]
+fn test_upgrade_version284_enable_txn_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct Case {
+        name: &'static str,
+        legacy_value: &'static str,
+        new_value: &'static str,
+        expected_value: &'static str,
+        rollback: bool,
+    }
+    let tests = [
+        Case { name: "legacy ON", legacy_value: "ON", new_value: "ON", expected_value: "OFF", rollback: false },
+        Case { name: "legacy OFF", legacy_value: "OFF", new_value: "OFF", expected_value: "ON", rollback: false },
+        Case { name: "target absent", legacy_value: "ON", new_value: "", expected_value: "OFF", rollback: false },
+        Case { name: "legacy absent", legacy_value: "", new_value: "ON", expected_value: "ON", rollback: false },
+        Case { name: "rollback on error", legacy_value: "ON", new_value: "ON", expected_value: "ON", rollback: true },
+    ];
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    for (i, tt) in tests.iter().enumerate() {
+        let (stack, _users) = cop_backed_stack();
+        // The upgrade must start from 283 (= version284 - 1) so that the
+        // ver284 step under test actually runs.
+        const UPGRADE_FROM_VERSION: i64 = 283;
+        let flag = || Arc::new(AtomicBool::new(false));
+        let (committed, read, replaced, rolled_back) = (flag(), flag(), flag(), flag());
+        let on = |path: &str, fired: &Arc<AtomicBool>| {
+            let fired = Arc::clone(fired);
+            tidb_failpoint::enable_call_for_test(&format!("github.com/pingcap/tidb/pkg/session/{path}"), move |_| {
+                fired.store(true, Ordering::SeqCst);
+            })
+        };
+        let _commit = on("afterUpgradeToVer284Commit", &committed);
+        let _read = on("afterUpgradeToVer284Read", &read);
+        let _replace = on("afterUpgradeToVer284Replace", &replaced);
+        let _rollback = on("afterUpgradeToVer284Rollback", &rolled_back);
+        let _error = (next_gen && tt.rollback).then(|| {
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error", "return()")
+        });
+
+        let mut se = stack.factory.open_session(session_context(110 + i as u64 * 2)).expect("session opens");
+        store(&stack).finish_bootstrap(UPGRADE_FROM_VERSION).unwrap();
+        revert_version_and_variables(&mut se, UPGRADE_FROM_VERSION);
+        for (name, value) in [("tidb_disable_txn_file", tt.legacy_value), ("tidb_enable_txn_file", tt.new_value)] {
+            if value.is_empty() {
+                rows(&mut se, &format!("DELETE FROM mysql.global_variables WHERE variable_name='{name}'"));
+            } else {
+                rows(&mut se, &format!("REPLACE INTO mysql.global_variables VALUES ('{name}', '{value}')"));
+            }
+        }
+
+        if next_gen && tt.rollback {
+            let store = store(&stack);
+            let error = crate::domain::cluster_session_node::run_upgrade(
+                &stack.factory,
+                &store,
+                &tidb_ddl_serverstate::MemSyncer::new(),
+                crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
+            )
+            .expect_err("the failed ver284 step stops the upgrade");
+            assert!(format!("{error:?}").contains("upgradeToVer284 error"), "{}: {error:?}", tt.name);
+        } else {
+            bootstrap_session(&stack);
+        }
+
+        let mut tk = stack.factory.open_session(session_context(111 + i as u64 * 2)).expect("session opens");
+        let mut expected_rows = vec![vec!["tidb_enable_txn_file".to_owned(), tt.expected_value.to_owned()]];
+        if next_gen && !tt.legacy_value.is_empty() {
+            expected_rows.insert(0, vec!["tidb_disable_txn_file".to_owned(), tt.legacy_value.to_owned()]);
+        } else if !next_gen {
+            expected_rows = [("tidb_disable_txn_file", tt.legacy_value), ("tidb_enable_txn_file", tt.new_value)]
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(name, value)| vec![name.to_owned(), value.to_owned()])
+                .collect();
+        }
+        assert_eq!(
+            displayed(rows(
+                &mut tk,
+                "SELECT variable_name, variable_value FROM mysql.global_variables WHERE variable_name IN ('tidb_disable_txn_file', 'tidb_enable_txn_file') ORDER BY variable_name",
+            )),
+            expected_rows,
+            "{}",
+            tt.name
+        );
+        if next_gen {
+            assert!(read.load(Ordering::SeqCst), "{}", tt.name);
+            if tt.rollback {
+                assert!(rolled_back.load(Ordering::SeqCst), "{}", tt.name);
+                assert!(!committed.load(Ordering::SeqCst), "{}", tt.name);
+            } else {
+                assert!(committed.load(Ordering::SeqCst), "{}", tt.name);
+            }
+            if !tt.legacy_value.is_empty() {
+                assert!(replaced.load(Ordering::SeqCst), "{}", tt.name);
+            }
+        } else {
+            for fired in [&committed, &read, &replaced, &rolled_back] {
+                assert!(!fired.load(Ordering::SeqCst), "{}: classic runs no ver284 step", tt.name);
+            }
+        }
+    }
+}
+
+/// Go `checkMaterializedViewBootstrapSchema`
+/// (`pkg/session/test/bootstraptest/boot_test.go`).
+fn check_materialized_view_bootstrap_schema(session: &mut Session) {
+    let tables = [
+        "tidb_mview_refresh_info",
+        "tidb_mlog_purge_info",
+        "tidb_mview_refresh_hist",
+        "tidb_mview_refresh_alert",
+        "tidb_mlog_purge_hist",
+    ];
+    for table_name in tables {
+        assert_eq!(
+            displayed(rows(
+                session,
+                &format!("SELECT table_name FROM information_schema.tables WHERE table_schema='mysql' AND table_name='{table_name}'"),
+            )),
+            [[table_name]]
+        );
+    }
+    let column_names: [(&str, &[&str]); 5] = [
+        ("tidb_mview_refresh_info", &["MVIEW_ID", "LAST_SUCCESS_READ_TSO", "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS", "NEXT_REFRESH_UNIX_SECONDS"]),
+        ("tidb_mlog_purge_info", &["MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"]),
+        (
+            "tidb_mview_refresh_hist",
+            &[
+                "REFRESH_JOB_ID", "MVIEW_ID", "MVIEW_SCHEMA", "MVIEW_NAME", "REFRESH_METHOD",
+                "REFRESH_START_TIME", "REFRESH_END_TIME", "REFRESH_DURATION_SEC", "REFRESH_SCHEDULE_DURATION_SEC",
+                "REFRESH_STATUS", "REFRESH_ROWS", "REFRESH_READ_TSO", "REFRESH_COMMIT_TSO", "REFRESH_FAILED_REASON",
+                "CANCEL_REQUEST_TIME", "CANCEL_REQUESTED_BY", "LAST_HEARTBEAT_TIME",
+            ],
+        ),
+        ("tidb_mview_refresh_alert", &["MVIEW_ID", "MVIEW_SCHEMA", "MVIEW_NAME", "ALERT_LEVEL", "REFRESH_FAILED", "LAST_SUCCESS_SNAPSHOT_TIME", "UPDATE_TIME"]),
+        (
+            "tidb_mlog_purge_hist",
+            &[
+                "PURGE_JOB_ID", "MLOG_ID", "BASE_TABLE_SCHEMA", "BASE_TABLE_NAME", "PURGE_METHOD",
+                "PURGE_START_TIME", "PURGE_END_TIME", "PURGE_DURATION_SEC", "PURGE_ROWS", "PURGE_STATUS",
+                "PURGE_CUTOFF_TSO", "PURGE_FAILED_REASON", "CANCEL_REQUEST_TIME", "CANCEL_REQUESTED_BY", "LAST_HEARTBEAT_TIME",
+            ],
+        ),
+    ];
+    for (table, cols) in column_names {
+        let got = displayed(rows(
+            session,
+            &format!("SELECT column_name FROM information_schema.columns WHERE table_schema='mysql' AND table_name='{table}' ORDER BY ordinal_position"),
+        ));
+        assert_eq!(got, cols.iter().map(|col| vec![(*col).to_owned()]).collect::<Vec<_>>(), "{table}");
+    }
+    let index_names: [(&str, &[&str]); 5] = [
+        ("tidb_mview_refresh_info", &["PRIMARY"]),
+        ("tidb_mlog_purge_info", &["PRIMARY"]),
+        (
+            "tidb_mview_refresh_hist",
+            &[
+                "PRIMARY", "idx_mview_name_commit_tso", "idx_mview_name_start_time", "idx_mview_start_time",
+                "idx_mview_status_start_time", "idx_refresh_duration_sec", "idx_refresh_schedule_duration_sec",
+                "idx_refresh_start_time", "idx_refresh_status_start_time",
+            ],
+        ),
+        ("tidb_mview_refresh_alert", &["PRIMARY"]),
+        (
+            "tidb_mlog_purge_hist",
+            &[
+                "PRIMARY", "idx_mlog_start_time", "idx_mlog_status_start_time", "idx_purge_duration_sec",
+                "idx_purge_start_time", "idx_purge_status_start_time", "idx_table_name_start_time",
+            ],
+        ),
+    ];
+    for (table, indexes) in index_names {
+        let got = displayed(rows(
+            session,
+            &format!("SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema='mysql' AND table_name='{table}' ORDER BY index_name"),
+        ));
+        assert_eq!(got, indexes.iter().map(|index| vec![(*index).to_owned()]).collect::<Vec<_>>(), "{table}");
+    }
+}
+
+/// Go `TestUpgradeMaterializedViewBootstrap`
+/// (`pkg/session/test/bootstraptest/bootstrap_upgrade_test.go`): from 315
+/// the upgrade recreates every materialized-view table (ver316, ver321), from
+/// 320 the fast refresh source table (ver321).
+#[test]
+fn test_upgrade_materialized_view_bootstrap() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // There is no upgrade in the first release of the next-gen kernel.
+        return;
+    }
+    for (i, previous_version) in [315_i64, 320].into_iter().enumerate() {
+        let (stack, _users) = cop_backed_stack();
+        let mut se = stack.factory.open_session(session_context(130 + i as u64 * 2)).expect("session opens");
+        let mut tables = vec!["tidb_mview_fast_refresh_source_info"];
+        if previous_version < 316 {
+            tables.extend([
+                "tidb_mview_refresh_info",
+                "tidb_mlog_purge_info",
+                "tidb_mview_refresh_hist",
+                "tidb_mview_refresh_alert",
+                "tidb_mlog_purge_hist",
+            ]);
+        }
+        for table_name in tables {
+            rows(&mut se, &format!("DROP TABLE mysql.{table_name}"));
+        }
+        store(&stack).finish_bootstrap(previous_version).unwrap();
+        revert_version_and_variables(&mut se, previous_version);
+        assert_eq!(server_version(&mut se), [[previous_version.to_string()]]);
+
+        bootstrap_session(&stack);
+        let mut tk = stack.factory.open_session(session_context(131 + i as u64 * 2)).expect("session opens");
+        assert_eq!(server_version(&mut tk), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+        check_materialized_view_bootstrap_schema(&mut tk);
+        assert!(
+            rows(&mut tk, "SELECT MVIEW_ID, MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info").is_empty(),
+            "from {previous_version}"
+        );
+    }
+}
+
+/// Go `checkOperateViewPrivilegeBootstrapSchema`
+/// (`pkg/session/test/bootstraptest/boot_test.go`).
+fn check_operate_view_privilege_bootstrap_schema(session: &mut Session) {
+    for table in ["user", "db"] {
+        assert_eq!(
+            displayed(rows(
+                session,
+                &format!("SELECT column_name FROM information_schema.columns WHERE table_schema='mysql' AND table_name='{table}' AND column_name='Operate_view_priv'"),
+            )),
+            [["Operate_view_priv"]],
+            "{table}"
+        );
+    }
+    assert_eq!(
+        displayed(rows(
+            session,
+            "SELECT LOCATE('Operate View', column_type) > 0 FROM information_schema.columns WHERE table_schema='mysql' AND table_name='tables_priv' AND column_name='Table_priv'",
+        )),
+        [["1"]]
+    );
+    assert_eq!(
+        displayed(rows(session, "SELECT Operate_view_priv FROM mysql.user WHERE User='root' AND Host='%'")),
+        [["Y"]]
+    );
+}
+
+/// Go `TestUpgradeVersion317OperateViewPrivilege`
+/// (`pkg/session/test/bootstraptest/bootstrap_upgrade_test.go`).
+#[test]
+fn test_upgrade_version317_operate_view_privilege() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // There is no upgrade in the first release of the next-gen kernel.
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let mut se = stack.factory.open_session(session_context(136)).expect("session opens");
+    rows(&mut se, "ALTER TABLE mysql.user DROP COLUMN Operate_view_priv");
+    rows(&mut se, "ALTER TABLE mysql.db DROP COLUMN Operate_view_priv");
+    rows(
+        &mut se,
+        "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Trigger','References')",
+    );
+    store(&stack).finish_bootstrap(317 - 1).unwrap();
+    revert_version_and_variables(&mut se, 317 - 1);
+
+    bootstrap_session(&stack);
+    let mut tk = stack.factory.open_session(session_context(137)).expect("session opens");
+    assert_eq!(server_version(&mut tk), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    check_operate_view_privilege_bootstrap_schema(&mut tk);
 }

@@ -174,6 +174,20 @@ fn propagate_constant_equalities(
                 continue;
             }
             visited[offset] = true;
+            // Go `tryToUpdateEQList`: `col = NULL` is never true, so the
+            // whole CNF is false (`setConds2ConstFalse`).
+            if constant.value.is_null()
+                && crate::expr_util::predicates::const_expr_consider_plan_cache(
+                    &Expression::Constant(constant.clone()),
+                    use_plan_cache,
+                )
+            {
+                if maybe_over_optimized_4_plan_cache(use_plan_cache, conditions) {
+                    skip_reason = Some("some parameters may be overwritten when constant propagation");
+                }
+                *conditions = vec![false_constant()];
+                return skip_reason;
+            }
             match known.get(&column.unique_id) {
                 Some(previous)
                     if !Expression::Constant(previous.clone())
@@ -734,7 +748,45 @@ fn solve(
     right: Option<&Schema>,
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) -> PropagationOutcome {
-    conditions = conditions.iter().flat_map(split_cnf_items).collect();
+    if conditions.iter().any(|c| {
+        matches!(
+            c,
+            Expression::ScalarFunction(f) if f.func_name.lowercase() == "and"
+        )
+    }) {
+        let mut flat = Vec::with_capacity(conditions.len() + 2);
+        for cond in conditions {
+            if matches!(
+                &cond,
+                Expression::ScalarFunction(f) if f.func_name.lowercase() == "and"
+            ) {
+                flat.extend(crate::expr_util::normal_form::into_cnf_items(cond));
+            } else {
+                flat.push(cond);
+            }
+        }
+        conditions = flat;
+    }
+    if !keep_join_keys {
+        let has_work = conditions.iter().any(|c| {
+            is_false_constant(c)
+                || equal_column_constant(c).is_some()
+                || column_equality(c).is_some()
+                || matches!(
+                    c,
+                    Expression::ScalarFunction(f) if f.func_name.lowercase() == "or"
+                )
+        });
+        if !has_work
+            && (conditions.len() <= 1
+                || (conditions.len() == 2 && !conditions[0].equal(&conditions[1])))
+        {
+            return PropagationOutcome {
+                conditions,
+                skip_plan_cache_reason: None,
+            };
+        }
+    }
     let mut columns = BTreeMap::new();
     for condition in &conditions {
         for column in extract_columns(condition) {

@@ -232,17 +232,6 @@ pub(crate) fn execute_bootstrap_ddl(
                 context.as_ref(),
             )
         }
-        tidb_ast::DdlStmt::AlterResourceGroup(_) => {
-            let (group, _) = crate::mysql_bootstrap::bootstrap_default_resource_group()
-                .map_err(|error| error.to_string())?;
-            ddl.do_ddl_job_wrapper(
-                context.as_ref(),
-                tidb_ddl::cluster_ddl::resource_group::alter_resource_group(
-                    &group,
-                    context.as_ref(),
-                ),
-            )
-        }
         _ => ddl.execute_ddl(statement, "mysql", &context),
     };
     result.map(drop).map_err(|error| error.to_string())

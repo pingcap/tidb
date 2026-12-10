@@ -358,6 +358,9 @@ pub struct InfoSchema {
     /// Shared by every version of this image: a memory table never changes,
     /// and a planner image rebuilt per schema version re-derived all of them.
     memory_columns: Arc<std::sync::Mutex<crate::planner_view::MemoryColumns>>,
+    /// The planner's memory-table map, reused by every version whose memory
+    /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
+    memory_planner_part: Arc<std::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
 }
 
 /// Go `infoschema.SessionExtendedInfoSchema`: the shared [`InfoSchema`] with
@@ -659,6 +662,25 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// Go `InfoSchema.TableItemByID`: the table's schema and table names,
+    /// without table loading.
+    pub fn table_item_by_id(&self, id: i64) -> Option<(tidb_ast::CiString, tidb_ast::CiString)> {
+        if let Some(v2) = self.v2() {
+            return v2.table_item_by_id(id).map(|t| (t.db_name, t.table_name));
+        }
+        if let Some(metadata) = &self.schema.v1_metadata_by_id {
+            return metadata.tables.get(&id).map(|(schema, table)| {
+                (metadata.schemas[*schema].read().name.clone(), table.read().name.clone())
+            });
+        }
+        self.stored_schemas().iter().find_map(|db| {
+            let db = db.read();
+            let table = db.deprecated_tables.iter_deref().find(|t| t.read().id == id)?;
+            let name = table.read().name.clone();
+            Some((db.name.clone(), name))
+        })
+    }
+
     /// Go `InfoSchema.TableItemByID`'s schema name, without table loading.
     pub fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
         if let Some(v2) = self.v2() { return v2.table_item_by_id(id).map(|t| t.db_name.original().to_owned()); }
@@ -858,6 +880,7 @@ impl SessionExtendedInfoSchema {
                 latest_index_schema: std::sync::OnceLock::new(),
                 temporary_sweep: None,
                 memory_columns: Arc::default(),
+                memory_planner_part: Arc::default(),
                 foreign_keys_present: false,
                 table_locks_present: false,
                 table_modes_present: false,
@@ -1696,27 +1719,20 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().masking_policies = Arc::new(cache);
     }
 
-    /// Go `infoSchema.CloneMaskingPoliciesByTableColumn`.
-    pub fn clone_masking_policies_by_table_column(
-        &self,
-    ) -> std::collections::BTreeMap<
-        i64,
-        std::collections::BTreeMap<i64, tidb_model::MaskingPolicyInfo>,
-    > {
-        self.schema
-            .masking_policies
-            .clone_masking_policies_by_table_column()
-    }
-
     /// Go `infoSchema.MaskingPolicyByTableColumn`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
     pub fn masking_policy_by_table_column(
         &self,
+        ctx: &tidb_gocontext::Context,
         table_id: i64,
         column_id: i64,
-    ) -> Option<tidb_model::MaskingPolicyInfo> {
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
         self.schema
             .masking_policies
-            .masking_policy_by_table_column(table_id, column_id)
+            .masking_policy_by_table_column(ctx, table_id, column_id)
     }
 
     /// Go `infoSchema.MaskingPolicyByID`.
@@ -1725,16 +1741,69 @@ impl SessionExtendedInfoSchema {
     }
 
     /// Go `infoSchema.MaskingPolicyByName`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
     pub fn masking_policy_by_name(
         &self,
+        ctx: &tidb_gocontext::Context,
         name: &tidb_ast::CiString,
-    ) -> Option<tidb_model::MaskingPolicyInfo> {
-        self.schema.masking_policies.masking_policy_by_name(name)
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        self.schema.masking_policies.masking_policy_by_name(ctx, name)
     }
 
     /// Go `infoSchema.AllMaskingPolicies`.
-    pub fn all_masking_policies(&self) -> Vec<tidb_model::MaskingPolicyInfo> {
-        self.schema.masking_policies.all_masking_policies()
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn all_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        self.schema.masking_policies.all_masking_policies(ctx)
+    }
+
+    /// Go `infoSchema.HasMaskingPolicies`.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    pub fn has_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<bool, tidb_terror::MysqlError> {
+        self.schema.masking_policies.has_masking_policies(ctx)
+    }
+
+    /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
+    pub fn masking_policies_loaded(&self) -> bool {
+        self.schema.masking_policies.masking_policies_loaded()
+    }
+
+    /// Go `PreloadMaskingPolicies`.
+    ///
+    /// # Errors
+    ///
+    /// The load failed or `ctx` ended.
+    pub fn preload_masking_policies(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<(), tidb_terror::MysqlError> {
+        self.schema.masking_policies.preload_masking_policies(ctx)
+    }
+
+    /// Go `UpdateMaskingPolicySnapshotTS`.
+    pub fn update_masking_policy_snapshot_ts(&self, ts: u64) {
+        self.schema
+            .masking_policies
+            .update_masking_policy_snapshot_ts(ts);
+    }
+
+    /// Go `MaskingPolicySnapshotTS`.
+    pub fn masking_policy_snapshot_ts(&self) -> u64 {
+        self.schema.masking_policies.masking_policy_snapshot_ts()
     }
 
     /// Go `InfoSchema.SchemaByID`: the schema with `id`, stored or memory.
@@ -1838,10 +1907,40 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        self.get_by_key(&CatalogTableKey::new(database, name))
+    #[inline]
+    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(s.go_to_lower())
+        }
     }
 
+    pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
+        let db = Self::lower_cow(database);
+        let tbl = Self::lower_cow(name);
+        self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
+    }
+
+    fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
+        self.local_temporary
+            .iter()
+            .find(|(local, _)| local.database == database && local.table == table)
+            .map(|(_, entry)| entry)
+            .or_else(|| {
+                self.schema
+                    .databases
+                    .get(database)
+                    .and_then(|db| db.tables.get(table))
+                    .or_else(|| {
+                        self.v2()
+                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                            .map(|t| &t.table)
+                    })
+            })
+    }
+
+    /// Returns the table entry matching an already-folded [`CatalogTableKey`].
     #[inline]
     pub fn get_by_key(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
         self.table_handle_ref(key).map(|entry| &**entry)
@@ -2212,17 +2311,22 @@ impl SessionExtendedInfoSchema {
                         })
                     });
                 };
-                let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                if let Some((database_name, database)) = self.schema.databases.get_key_value(&key.database) {
-                    if let Some(entry) = database.tables.get(&key.table) {
+                let db_lower = item.db_name.lowercase();
+                let tbl_lower = item.table_name.lowercase();
+                if let Some((database_name, database)) = self.schema.databases.get_key_value(db_lower) {
+                    if let Some(entry) = database.tables.get(tbl_lower) {
                         if let TableEntry::Kv(table) = entry.as_ref() {
                             return Some((database_name.as_str(), table));
                         }
                     }
                 }
-                let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
+                let (key, table) = self
+                    .v2_pins
+                    .get_entry_by_strs(v2, db_lower, tbl_lower, false)
+                    .ok()??;
                 return match table.table.as_ref() {
-                    TableEntry::Kv(table) => Some((key.database.as_str(), table)), _ => None,
+                    TableEntry::Kv(table) => Some((key.database.as_str(), table)),
+                    _ => None,
                 };
             }
             let (database, _, entry) = self.v1_table_entry_by_id(physical_id)?;
@@ -2363,6 +2467,15 @@ impl SessionExtendedInfoSchema {
     /// (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
     /// A DML that changed `delta` rows adjusts the stored estimate.
     pub fn adjust_table_row_count(&mut self, database: &str, name: &str, delta: i64) {
+        if self
+            .schema
+            .databases
+            .get(database)
+            .and_then(|db| db.tables.get(name))
+            .is_none()
+        {
+            return;
+        }
         let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database) else {
             return;
         };
@@ -2479,4 +2592,44 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]
+mod pr_t3_tests {
+    use super::SessionExtendedInfoSchema;
+    use tidb_hack::GoToLower;
+
+    #[test]
+    fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
+        for ascii_lower in ["", "sbtest", "sbtest1", "orders_01"] {
+            let cow = SessionExtendedInfoSchema::lower_cow(ascii_lower);
+            assert!(matches!(cow, std::borrow::Cow::Borrowed(_)), "{ascii_lower}");
+            assert_eq!(cow.as_ref(), ascii_lower.go_to_lower());
+        }
+        for mixed_or_unicode in ["SBTEST", "SbTest1", "ÄBC", "Σ", "İstanbul", "Über_Table"] {
+            let cow = SessionExtendedInfoSchema::lower_cow(mixed_or_unicode);
+            assert!(matches!(cow, std::borrow::Cow::Owned(_)), "{mixed_or_unicode}");
+            assert_eq!(cow.as_ref(), mixed_or_unicode.go_to_lower());
+        }
+    }
+}
+
+#[cfg(test)]
 tidb_planner_init::link!();
+
+/// Go `IsSystemTableInNextGen`: identifies system tables by reserved ID in
+/// native NextGen keyspaces, or by loaded built-in names in
+/// Classic-bootstrapped NextGen keyspaces. It does not access storage.
+pub fn is_system_table_in_next_gen(is: &SessionExtendedInfoSchema, is_legacy_next_gen: bool, id: i64) -> bool {
+    if tidb_config_kerneltype::is_classic() {
+        return false;
+    }
+    if is_legacy_next_gen {
+        // Current cross-keyspace DXF, statistics and import tables already
+        // exist in the TiDB 8.5 baseline used by legacy NextGen. Newly
+        // created built-ins may not yet be in this InfoSchema. The
+        // cross-keyspace loader resolves those IDs from snapshot metadata
+        // before applying diffs, so they can participate in MDL once loaded.
+        return is.table_item_by_id(id).is_some_and(|(db_name, table_name)| {
+            tidb_metadef::is_builtin_system_table(db_name.lowercase(), table_name.lowercase())
+        });
+    }
+    tidb_metadef::is_reserved_id(id)
+}

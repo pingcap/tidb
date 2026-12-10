@@ -169,6 +169,9 @@ impl HashJoinV2Exec {
             };
             memory.check().map_err(ExecError::from)?;
             self.link_build_tasks(count, memory)?;
+            if let Some(stats) = &self.ctx.hash_state_stats {
+                stats.add_rows(self.hash_table_context.hash_state_rows());
+            }
             Ok(count)
         });
         // Go `fetchAndBuildHashTableImpl`'s deferred
@@ -266,7 +269,7 @@ impl HashJoinV2Exec {
                     let state = Arc::clone(state);
                     let stats = self.ctx.stats.clone();
                     lane_pool
-                        .submit(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+                        .submit(move || {
                             // Go `splitPartitionAndAppendToRowTable`'s cost,
                             // reported by `updatePartitionData` on exit.
                             let mut cost = std::time::Duration::ZERO;
@@ -319,7 +322,7 @@ impl HashJoinV2Exec {
                                 let _ = errors.send(error.clone());
                             }
                             let _ = worker_results.send(result);
-                        }))
+                        })
                         .map_err(|_| ExecError::internal("hash-join build worker pool stopped"))?;
                 }
                 drop(input_rx);
@@ -531,7 +534,7 @@ impl HashJoinV2Exec {
                     killed.clone(),
                 );
                 let stats = self.ctx.stats.clone();
-                handles.push(scope.spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(move || {
+                handles.push(scope.spawn(move || {
                     let mut cost = std::time::Duration::ZERO;
                     let result = recover_worker_panic(|| {
                         let mut build_context = BuildContext::new(context.meta, context.partition, context.key_serializer);
@@ -589,7 +592,7 @@ impl HashJoinV2Exec {
                     }
                     if let Err(error) = &result { let _ = errors.send(error.clone()); }
                     result
-                })));
+                }));
             }
             drop(input_rx);
             drop(resource_tx);

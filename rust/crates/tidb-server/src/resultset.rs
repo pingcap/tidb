@@ -173,6 +173,30 @@ pub fn encode_ok_packet(packet: &OkPacket) -> Vec<u8> {
 /// the statement's affected-row/last-insert-id fields. Otherwise it emits the
 /// compact legacy EOF form, including warning/status fields only under
 /// protocol 4.1.
+/// Appends an EOF packet for `options` directly into `out` without an
+/// intermediate vector allocation (Go `writeEOF` into the connection buffer).
+pub(crate) fn append_eof_packet_from_options(out: &mut Vec<u8>, options: &ResultSetOptions) {
+    if options.deprecate_eof {
+        out.push(EOF_HEADER);
+        append_length_encoded_int(out, options.affected_rows);
+        append_length_encoded_int(out, options.last_insert_id);
+        if options.protocol_41 {
+            out.extend_from_slice(&options.status_flags.to_le_bytes());
+            out.extend_from_slice(&options.warnings.to_le_bytes());
+        }
+        if !options.info.is_empty() {
+            append_length_encoded_int(out, options.info.len() as u64);
+            out.extend_from_slice(&options.info);
+        }
+        return;
+    }
+    out.push(EOF_HEADER);
+    if options.protocol_41 {
+        out.extend_from_slice(&options.warnings.to_le_bytes());
+        out.extend_from_slice(&options.status_flags.to_le_bytes());
+    }
+}
+
 pub fn encode_eof_packet(packet: &EofPacket) -> Vec<u8> {
     if packet.deprecate_eof {
         return encode_ok_like_packet(

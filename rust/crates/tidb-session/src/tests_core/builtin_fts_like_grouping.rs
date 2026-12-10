@@ -180,12 +180,15 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
          push down to tikv now."
             .to_owned(),
     )];
+    // Estimates: Go master (d7b9722adca) guesses a constant LIKE / ILIKE
+    // pattern from its shape (one literal: 0.8, NOT: 0.2); a column pattern
+    // keeps the 0.1 default (gorun-master).
     for (sql, plan, warnings) in [
         (
             "select * from ft where b like 1",
             [
-                "TableReader 1000.00 root  data:Selection",
-                "└─Selection 1000.00 cop[tikv]  like(cast(test.ft.b, var_string(20)), \"1\", 92)",
+                "TableReader 8000.00 root  data:Selection",
+                "└─Selection 8000.00 cop[tikv]  like(cast(test.ft.b, var_string(20)), \"1\", 92)",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
             vec![],
@@ -193,7 +196,7 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
         (
             "select * from ft where b ilike '1'",
             [
-                "Selection 1000.00 root  ilike(cast(test.ft.b, var_string(20)), \"1\", 92)",
+                "Selection 8000.00 root  ilike(cast(test.ft.b, var_string(20)), \"1\", 92)",
                 "└─TableReader 10000.00 root  data:TableFullScan",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
@@ -202,8 +205,8 @@ fn like_and_ilike_cast_their_arguments_to_strings() {
         (
             "select * from ft where a not like 'x%'",
             [
-                "TableReader 9000.00 root  data:Selection",
-                "└─Selection 9000.00 cop[tikv]  not(like(test.ft.a, \"x%\", 92))",
+                "TableReader 2000.00 root  data:Selection",
+                "└─Selection 2000.00 cop[tikv]  not(like(test.ft.a, \"x%\", 92))",
                 "  └─TableFullScan 10000.00 cop[tikv] table:ft keep order:false, stats:pseudo",
             ],
             vec![],
@@ -398,11 +401,11 @@ fn own(error: (u16, &str)) -> (u16, String) {
     (error.0, error.1.to_owned())
 }
 
-/// Go's plan-cache key does not hold `tidb_opt_enable_alternative_logical_plans`:
-/// the variable decides the plan a miss builds, and a cached plan answers
-/// whatever the variable says by then.
+/// Go master's plan-cache key holds `tidb_opt_enable_alternative_logical_plans`
+/// (62c036ff635): the variable decides the plan a miss builds, and a plan
+/// cached under one value never answers the other.
 #[test]
-fn the_like_fallback_round_is_the_plan_cache_misss_alone() {
+fn the_like_fallback_round_is_keyed_by_the_plan_cache() {
     let mut session = articles_session();
     for sql in [
         "set @@tidb_opt_enable_alternative_logical_plans=OFF",
@@ -415,14 +418,17 @@ fn the_like_fallback_round_is_the_plan_cache_misss_alone() {
     assert_eq!(error_of(&mut session, "execute st_param using @q"), own(MATCH_OUTSIDE_INDEX));
     assert_eq!(error_of(&mut session, "execute st_param using @q"), own(MATCH_OUTSIDE_INDEX));
     assert_eq!(row_text(session.run("select @@last_plan_from_cache")), rows(&[&["1"]]));
+    // Go master 62c036ff635 keys the cache by the setting, so turning it on
+    // misses and builds the fallback (gorun-master).
     session.run("set @@tidb_opt_enable_alternative_logical_plans=ON").unwrap();
-    assert_eq!(error_of(&mut session, "execute st_param using @q"), own(MATCH_OUTSIDE_INDEX));
+    assert_eq!(sorted(&mut session, "execute st_param using @q"), rows(&[&["1"], &["2"]]));
+    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), rows(&[&["0"]]));
 
-    // On, the miss builds the fallback, and a literal's plan is cached.
+    // On, the miss builds the fallback; off again, the miss builds the builtin.
     assert_eq!(sorted(&mut session, "execute st_lit"), rows(&[&["1"], &["2"]]));
     session.run("set @@tidb_opt_enable_alternative_logical_plans=OFF").unwrap();
-    assert_eq!(sorted(&mut session, "execute st_lit"), rows(&[&["1"], &["2"]]));
-    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), rows(&[&["1"]]));
+    assert_eq!(error_of(&mut session, "execute st_lit"), own(MATCH_OUTSIDE_INDEX));
+    assert_eq!(row_text(session.run("select @@last_plan_from_cache")), rows(&[&["0"]]));
 }
 
 /// Go `optimize` runs its alternative rounds only for a logical plan: a query

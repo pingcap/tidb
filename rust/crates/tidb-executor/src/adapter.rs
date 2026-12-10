@@ -655,7 +655,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// # Errors
     ///
     /// The commit's.
-    fn finish_stmt(&mut self, read_ts: &Self::ReadTs) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn finish_stmt(&mut self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// Go `autoCommitAfterStmt` / `StmtRollback` after the statement failed
     /// (`committing`: in its commit).
     fn rollback_failed_statement(
@@ -792,7 +792,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         }
                     }
                     committing = true;
-                    match self.finish_stmt(read_ts) {
+                    match self.finish_stmt() {
                         Ok(()) => break Ok(value),
                         Err(error) => break Err(error),
                     }

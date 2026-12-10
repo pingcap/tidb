@@ -319,8 +319,9 @@ pub(crate) fn run_multi_update(
     )?;
     let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
     let mut matched_rows = 0u64;
-    // Go `updateRows`' `rowsColMultiply`.
-    let mut rows_col_multiply = 0i64;
+    // Go `UpdateExec.writeRows`: first matched rows per target-table
+    // position, aggregated at Close.
+    let mut write_rows = vec![0u64; targets.len()];
     let split = delete_source_splitter(&delete_layout, catalog, ctx, true)?;
     let mut row_index = 0usize;
     // Go `UpdateExec.updateRows`: each row is composed and written before the
@@ -381,10 +382,6 @@ pub(crate) fn run_multi_update(
                 prepared.push(None);
                 continue;
             }
-            // Go `rowsColMultiplyForPreparedRow`: an updatable target this
-            // statement has not changed yet counts its columns.
-            rows_col_multiply =
-                super::dml::add_rows_col_multiply(rows_col_multiply, row.stored[slot].len() as i64);
             let mut old = row.stored[slot].clone();
             let mut new = old.clone();
             for (assign, value) in assigns.iter().zip(&evaluated) {
@@ -459,6 +456,7 @@ pub(crate) fn run_multi_update(
             }
             if updated_row_keys[slot].get(&handle).is_none() {
                 matched_rows += 1;
+                write_rows[slot] += 1;
             }
             on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
             collect_stats.before_write();
@@ -510,8 +508,13 @@ pub(crate) fn run_multi_update(
             Ok(())
         },
     )?;
-    super::dml::record_dml_rows_col_multiply(ctx, rows_col_multiply);
     drop(records);
+    // Go `UpdateExec.Close`'s `recordWriteCPUWork` per target position.
+    for (target, rows) in targets.iter().zip(write_rows) {
+        if let Some((database, name)) = target {
+            super::dml::record_write_cpu_work_in(dml, catalog, database, name, rows);
+        }
+    }
     Ok(super::dml::UpdateWritten {
         matched: matched_rows,
         fk: fk.into_inner(),
@@ -643,6 +646,18 @@ pub(crate) fn run_multi_delete(
     // whose key is the target position).
     let mut tbl_row_map: BTreeMap<(String, String), tidb_kv::MemAwareHandleMap<HandleInfoPair>> =
         BTreeMap::new();
+    // Go `composeTblRowMap`: "After EXCHANGE PARTITION, _tidb_rowid is only
+    // unique within a partition", so a nonclustered partitioned table's rows
+    // are keyed by their partition too (`kv.NewPartitionHandle`).
+    let partitioned: Vec<_> = tables
+        .iter()
+        .map(|table| match catalog.get_in(&table.database, &table.table) {
+            Some(TableEntry::Kv(kv)) if kv.partition().is_some() && !kv.meta().read().has_clustered_index() => {
+                Some(kv.clone())
+            }
+            _ => None,
+        })
+        .collect();
     {
         let plan = physical_plan
             .ok_or_else(|| DriverError::unsupported("a multi-table write has no read plan"))?;
@@ -650,12 +665,18 @@ pub(crate) fn run_multi_delete(
             visit_delete_source_rows(tables, plan, catalog, ctx, dml, |row, joined_row_mem| {
                 // Go `composeTblRowMap`.
                 let mut total_mem_delta = 0;
-                for (table, (id, stored)) in tables.iter().zip(row.ids.into_iter().zip(row.stored)) {
+                for ((table, partitioned), (id, stored)) in
+                    tables.iter().zip(&partitioned).zip(row.ids.into_iter().zip(row.stored))
+                {
                     // Go `unmatchedOuterRow`.
                     let Some(id) = id else {
                         continue;
                     };
-                    let handle = super::dml::kv_handle(&id)?;
+                    let mut handle = super::dml::kv_handle(&id)?;
+                    if let Some(kv) = partitioned {
+                        let physical_id = kv.locate_partition(&stored, ctx).map_err(kv_write_error)?;
+                        handle = tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(physical_id, Some(handle)));
+                    }
                     let rows = tbl_row_map
                         .entry((table.database.clone(), table.table.clone()))
                         .or_default();
@@ -663,7 +684,7 @@ pub(crate) fn run_multi_delete(
                     let extra = i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
                     let mut mem_delta = rows.set(
                         handle,
-                        HandleInfoPair { id, stored, handle_val_len: table.columns.len() },
+                        HandleInfoPair { id, stored },
                     );
                     if !exist {
                         mem_delta += joined_row_mem + extra;
@@ -689,8 +710,6 @@ pub(crate) fn run_multi_delete(
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = super::dml::delete_record::DeleteRecords::new(&fk).with_mlogs(&mlogs);
-    // Go `removeRowsInTblRowMap`'s `rowsColMultiply`.
-    let mut rows_col_multiply = 0i64;
     // The rest of Go `DeleteExec.Next`: `removeRowsInTblRowMap`, after the
     // whole read. Go ranges its maps in no defined order; these go by table,
     // then handle.
@@ -698,23 +717,23 @@ pub(crate) fn run_multi_delete(
         for ((database, name), rows) in &tbl_row_map {
             let mut doomed = Vec::new();
             rows.range(|_, pair| {
-                doomed.push((pair.id.clone(), pair.stored.clone(), pair.handle_val_len));
+                doomed.push((pair.id.clone(), pair.stored.clone()));
                 true
             });
             doomed.sort_by(|left, right| left.0.cmp(&right.0));
-            for (id, old, handle_val_len) in doomed {
+            let processed_rows = doomed.len() as u64;
+            for (id, old) in doomed {
                 let removed = records.write(catalog, database, name, &id, &old, delete.ignore, ctx)?;
                 if removed {
                     // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
                     ctx.add_affected_rows(1);
-                    rows_col_multiply =
-                        super::dml::add_rows_col_multiply(rows_col_multiply, handle_val_len as i64);
                 }
             }
+            // Go `removeRowsInTblRowMap`'s `recordWriteCPUWork` per table.
+            super::dml::record_write_cpu_work_in(dml, catalog, database, name, processed_rows);
         }
         Ok(())
     })?;
-    super::dml::record_dml_rows_col_multiply(ctx, rows_col_multiply);
     drop(records);
     Ok((ctx.affected_rows(), fk.into_inner()))
 }
@@ -724,9 +743,6 @@ pub(crate) fn run_multi_delete(
 struct HandleInfoPair {
     id: TableHandle,
     stored: Vec<Datum>,
-    /// `len(handleVal)`: the columns the read kept of the table
-    /// (`posInfo`'s `End - Start`).
-    handle_val_len: usize,
 }
 
 impl tidb_hack::MapValueLayout for HandleInfoPair {

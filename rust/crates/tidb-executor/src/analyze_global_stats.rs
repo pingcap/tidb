@@ -149,7 +149,7 @@ fn merge_and_write(
 
 /// The merge under the statement's time zone, with what Go reads from the
 /// session and the table's filled options.
-fn merge<TZ: TimeZone + Sync>(
+fn merge<TZ: TimeZone + Sync + 'static>(
     timezone: Option<&TZ>,
     stats_pool: &dyn StatsSessionPool,
     table: &TableInfo,
@@ -164,7 +164,6 @@ fn merge<TZ: TimeZone + Sync>(
         killer,
         num_topn: opts.get(&AnalyzeOptionType::NumTopN).copied().unwrap_or_default() as u32,
         num_buckets: opts.get(&AnalyzeOptionType::NumBuckets).copied().unwrap_or_default() as usize,
-        partition_merge_concurrency: vars.partition_merge_concurrency,
     };
     merge_partition_stats_2_global_stats_by_table_id(&session, stats_pool, table, info.is_index, &info.hist_ids).map_err(
         |error| match error {

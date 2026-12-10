@@ -48,6 +48,9 @@ pub const FLAG_DIVIDED_BY_ZERO_AS_WARNING: u64 = 1 << 8;
 pub const FLAG_IN_LOAD_DATA_STMT: u64 = 1 << 10;
 /// TiKV request bit for restricted SQL (for example, auto-analyze work).
 pub const FLAG_IN_RESTRICTED_SQL: u64 = 1 << 11;
+/// TiKV request bit enabling short-circuit expression evaluation (Go
+/// master `FlagEnableTiKVShortCircuitExpression`, bb80c86a127).
+pub const FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: u64 = 1 << 12;
 
 /// Statement kind bits composed by `StatementContext.PushDownFlags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +79,8 @@ pub struct PushDownFlagsInput {
     pub in_load_data_stmt: bool,
     /// Whether this is restricted SQL.
     pub in_restricted_sql: bool,
+    /// Go master `sc.EnableTiKVShortCircuitExpression`.
+    pub enable_tikv_short_circuit_expression: bool,
 }
 
 /// Converts source type flags and error levels to TiKV request bits.
@@ -132,6 +137,7 @@ pub fn select_push_down_flags() -> u64 {
         statement_kind: StatementKind::Select,
         in_load_data_stmt: false,
         in_restricted_sql: false,
+        enable_tikv_short_circuit_expression: false,
     })
 }
 
@@ -140,6 +146,9 @@ pub fn select_push_down_flags() -> u64 {
 pub fn push_down_flags(input: PushDownFlagsInput) -> u64 {
     let mut flags =
         push_down_flags_with_type_flags_and_err_levels(input.type_flags, input.err_levels);
+    if input.enable_tikv_short_circuit_expression {
+        flags |= FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
+    }
     flags |= match input.statement_kind {
         StatementKind::None => 0,
         StatementKind::Insert => FLAG_IN_INSERT_STMT,
@@ -177,6 +186,9 @@ pub struct PbInitializedStatement {
     /// truncation/zero-date bits, with negative-to-unsigned allowed for
     /// everything but INSERT.
     pub type_flags: ConversionFlags,
+    /// Go master `sc.EnableTiKVShortCircuitExpression`, from
+    /// `FlagEnableTiKVShortCircuitExpression`.
+    pub enable_tikv_short_circuit_expression: bool,
 }
 
 impl PbInitializedStatement {
@@ -224,5 +236,6 @@ pub fn init_from_pb_flags(flags: u64, err_levels: LevelMap) -> PbInitializedStat
             .with_truncate_as_warning((flags & FLAG_TRUNCATE_AS_WARNING) > 0)
             .with_ignore_zero_in_date_err((flags & FLAG_IGNORE_ZERO_IN_DATE) > 0)
             .with_allow_negative_to_unsigned(!in_insert_stmt),
+        enable_tikv_short_circuit_expression: (flags & FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION) > 0,
     }
 }

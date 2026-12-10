@@ -2346,7 +2346,7 @@ impl FinalTableReader {
             &plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-        .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         table_request.output_offsets = (0..output_len as u32).collect();
         self.table_request = Some(table_request);
         Ok(())
@@ -2644,7 +2644,7 @@ impl PartialHandleSource for PartialIndexWorker {
         // for `isCorColInPartialFilters`) with the index scan's output offsets.
         let plans: Vec<&tidb_planner_core_operator_physicalop::PhysicalPlan> = self.plans.iter().collect();
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, tidb_kv::store_type::StoreType::TiKv)
-            .map_err(|error| ExecError::Internal(error.to_string().into()))?;
+            .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets.clone_from(&self.output_offsets);
         dag.collect_range_counts = Some(false);
         let mut results = Vec::with_capacity(self.kv_ranges.len());

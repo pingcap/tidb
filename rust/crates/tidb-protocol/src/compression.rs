@@ -16,23 +16,19 @@
 
 use std::io::{Cursor, Read, Write};
 
-use flate2::read::ZlibDecoder;
+use flate2::bufread::ZlibDecoder;
 
 use crate::PacketError;
 
 /// Go's maximum `net_buffer_length`, used as one compressed-envelope batch.
 pub const MAX_COMPRESSED_BATCH_SIZE: usize = 1 << 20;
 
-/// MySQL's `MIN_COMPRESS_LENGTH` boundary.
-///
-/// Go compresses only when the buffered length is strictly greater than 50.
-pub const MIN_COMPRESS_LENGTH: usize = 50;
+/// Go `minCompressLength` (8947a33f183): envelopes up to this size are sent
+/// uncompressed (MySQL itself uses 50 bytes).
+pub const MIN_COMPRESS_LENGTH: usize = 512;
 
-const ZLIB_DEFAULT_LEVEL: i32 = 6;
-const ZLIB_SHORT_ENVELOPE_LIMIT: usize = 512;
-const ZLIB_PERIODIC_ENVELOPE_LIMIT: usize = 640;
-const ZLIB_SHORT_STORED_LIMIT: usize = 256;
-const ZLIB_PROBE_MIN_LENGTH: usize = 16 * 1024;
+/// Go `mysql.ZlibCompressDefaultLevel` (8947a33f183): best speed.
+const ZLIB_COMPRESS_DEFAULT_LEVEL: i32 = 1;
 
 /// Compression codec negotiated for the MySQL compressed protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,11 +97,8 @@ pub struct CompressedWriter<W> {
 }
 
 enum PacketCompressor {
-    Zlib {
-        encoder: Option<zlib_rs::Deflate>,
-        short_encoder: Option<zlib_rs::Deflate>,
-        probe: Option<zstd::bulk::Compressor<'static>>,
-    },
+    /// Go `deflateInto`'s pooled `zlib.Writer`, reset per envelope.
+    Zlib { encoder: Option<zlib_rs::Deflate> },
     Zstd {
         level: i32,
         encoder: Option<zstd::bulk::Compressor<'static>>,
@@ -115,49 +108,10 @@ enum PacketCompressor {
 impl PacketCompressor {
     fn compress(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, PacketError> {
         match self {
-            Self::Zlib {
-                encoder,
-                short_encoder,
-                probe,
-            } => {
-                if data.len() <= ZLIB_SHORT_STORED_LIMIT
-                    && data.get(8..24).is_some_and(|sample| !sample.is_ascii())
-                    && short_block_prefers_stored(data)
-                {
-                    return Ok(write_stored_zlib(data, output));
-                }
-                let encoder = if data.len() <= ZLIB_SHORT_ENVELOPE_LIMIT
-                    || (data.len() <= ZLIB_PERIODIC_ENVELOPE_LIMIT && has_short_period(data))
-                {
-                    // Use the fast encoder and a smaller match table. The
-                    // window still covers the entire short envelope.
-                    let encoder = short_encoder.get_or_insert_with(|| {
-                        zlib_rs::Deflate::new_with_config(zlib_rs::DeflateConfig {
-                            level: 1,
-                            window_bits: 10,
-                            mem_level: 4,
-                            ..Default::default()
-                        })
-                    });
-                    encoder.reset();
-                    encoder
-                } else {
-                    // Go short-circuits match searching when a large block offers no
-                    // savings. Use a fast match-finding pass before the level-6
-                    // encoder so repeated data with uniform byte counts still compresses.
-                    let level = if data.len() >= ZLIB_PROBE_MIN_LENGTH
-                        && compress_zstd(probe, 1, data, output)? >= data.len()
-                    {
-                        0
-                    } else {
-                        ZLIB_DEFAULT_LEVEL
-                    };
-                    let encoder =
-                        encoder.get_or_insert_with(|| zlib_rs::Deflate::new(level, true, 15));
-                    encoder.reset();
-                    encoder.set_level(level).map_err(zlib_error)?;
-                    encoder
-                };
+            Self::Zlib { encoder } => {
+                let encoder = encoder
+                    .get_or_insert_with(|| zlib_rs::Deflate::new(ZLIB_COMPRESS_DEFAULT_LEVEL, true, 15));
+                encoder.reset();
                 output.resize(output.len().max(zlib_rs::compress_bound(data.len())), 0);
                 let status = encoder
                     .compress(data, output, zlib_rs::DeflateFlush::Finish)
@@ -170,70 +124,6 @@ impl PacketCompressor {
             Self::Zstd { level, encoder } => compress_zstd(encoder, *level, data, output),
         }
     }
-}
-
-fn short_block_prefers_stored(data: &[u8]) -> bool {
-    debug_assert!(data.len() <= ZLIB_SHORT_STORED_LIMIT);
-    // Keep the normal encoder for a small alphabet, where a dynamic table
-    // can save bytes even without LZ matches. A fixed table also cannot make
-    // up the stored block's extra 30 header bits when enough literals take
-    // nine bits each.
-    let mut seen = [0u64; 4];
-    let mut long_codes = 0;
-    for &byte in data {
-        seen[usize::from(byte / 64)] |= 1 << (byte % 64);
-        long_codes += usize::from(byte >= 144);
-    }
-    let distinct: u32 = seen.iter().map(|word| word.count_ones()).sum();
-    if distinct as usize * 3 < data.len() * 2 || long_codes < 30 {
-        return false;
-    }
-
-    // No match of three bytes can exist if every triple is different. The
-    // table has twice as many slots as the maximum input, so probing ends.
-    let mut triples = [0u32; ZLIB_SHORT_STORED_LIMIT * 2];
-    for window in data.windows(3) {
-        let key = 1 + u32::from_le_bytes([window[0], window[1], window[2], 0]);
-        let mut slot = (key.wrapping_mul(0x9e37_79b1) >> 23) as usize;
-        while triples[slot] != 0 {
-            if triples[slot] == key {
-                return false;
-            }
-            slot = (slot + 1) & (triples.len() - 1);
-        }
-        triples[slot] = key;
-    }
-    true
-}
-
-// Four or more identical periods let the short encoder reuse the same
-// nearby match throughout the envelope. Scan after the initial four
-// bytes so a packet header does not hide repetition in its payload.
-fn has_short_period(data: &[u8]) -> bool {
-    let payload = &data[4..];
-    let prefix = &payload[..4];
-    payload[1..payload.len() / 4 + 4]
-        .windows(4)
-        .position(|candidate| candidate == prefix)
-        .is_some_and(|index| {
-            let period = index + 1;
-            payload[period..] == payload[..payload.len() - period]
-        })
-}
-
-fn write_stored_zlib(data: &[u8], output: &mut Vec<u8>) -> usize {
-    let len = data.len() as u16;
-    let data_end = 7 + data.len();
-    let total = data_end + 4;
-    output.resize(output.len().max(total), 0);
-    // RFC 1950 zlib header, then a final RFC 1951 stored block.
-    output[..3].copy_from_slice(&[0x78, 0x01, 0x01]);
-    output[3..5].copy_from_slice(&len.to_le_bytes());
-    output[5..7].copy_from_slice(&(!len).to_le_bytes());
-    output[7..data_end].copy_from_slice(data);
-    let checksum = zlib_rs::adler32::adler32(1, data);
-    output[data_end..total].copy_from_slice(&checksum.to_be_bytes());
-    total
 }
 
 fn zlib_error(error: zlib_rs::DeflateError) -> std::io::Error {
@@ -258,11 +148,7 @@ impl<W: Write> CompressedWriter<W> {
     /// Creates an envelope writer starting with compressed sequence zero.
     pub fn new(inner: W, algorithm: CompressionAlgorithm) -> Result<Self, PacketError> {
         let compressor = match algorithm {
-            CompressionAlgorithm::Zlib => PacketCompressor::Zlib {
-                encoder: None,
-                short_encoder: None,
-                probe: None,
-            },
+            CompressionAlgorithm::Zlib => PacketCompressor::Zlib { encoder: None },
             CompressionAlgorithm::Zstd => PacketCompressor::Zstd { level: 3, encoder: None },
             CompressionAlgorithm::None => return Err(PacketError::CompressionAlgorithmRequired),
         };
@@ -437,7 +323,7 @@ impl<R: Read> CompressedReader<R> {
         self.decoded = if header.uncompressed_len == 0 {
             payload
         } else {
-            let decoded = decompress(self.algorithm, &payload)?;
+            let decoded = decompress(self.algorithm, &payload, header.uncompressed_len)?;
             if decoded.len() != header.uncompressed_len {
                 return Err(PacketError::DecompressedLengthMismatch {
                     expected: header.uncompressed_len,
@@ -451,19 +337,41 @@ impl<R: Read> CompressedReader<R> {
     }
 }
 
-fn decompress(algorithm: CompressionAlgorithm, payload: &[u8]) -> Result<Vec<u8>, PacketError> {
+fn decompress(
+    algorithm: CompressionAlgorithm,
+    payload: &[u8],
+    uncompressed_len: usize,
+) -> Result<Vec<u8>, PacketError> {
     match algorithm {
-        CompressionAlgorithm::Zlib => {
-            let mut decoder = ZlibDecoder::new(Cursor::new(payload));
-            let mut decoded = Vec::new();
-            decoder.read_to_end(&mut decoded)?;
-            Ok(decoded)
-        }
+        CompressionAlgorithm::Zlib => read_zlib_payload(payload, uncompressed_len),
         CompressionAlgorithm::Zstd => {
             zstd::stream::decode_all(Cursor::new(payload)).map_err(PacketError::from)
         }
         CompressionAlgorithm::None => Err(PacketError::CompressionAlgorithmRequired),
     }
+}
+
+/// Go `readZlibPayload`: reads the header's length and checks that the
+/// stream, checksum included, ends where the header says.
+fn read_zlib_payload(payload: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, PacketError> {
+    let mut decoder = ZlibDecoder::new(Cursor::new(payload));
+    let mut decoded = Vec::with_capacity(uncompressed_len);
+    (&mut decoder).take(uncompressed_len as u64 + 1).read_to_end(&mut decoded)?;
+    if decoded.len() > uncompressed_len {
+        return Err(std::io::Error::other(format!(
+            "zlib payload is larger than the header says {uncompressed_len}"
+        ))
+        .into());
+    }
+    let input = decoder.into_inner();
+    let trailing = payload.len() - input.position() as usize;
+    if trailing > 0 {
+        return Err(std::io::Error::other(format!(
+            "zlib payload has {trailing} bytes after the end of its stream"
+        ))
+        .into());
+    }
+    Ok(decoded)
 }
 
 fn decode_u24(bytes: &[u8]) -> usize {

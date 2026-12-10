@@ -73,9 +73,26 @@ pub(crate) fn collect_generate_column(
             {
                 continue;
             }
-            candidates.push((generated.clone(), column.clone()));
+            add_generate_column(candidates, generated, column);
         }
     }
+}
+
+/// Go `addGenerateColumn` (dbbbaf900ca): records `column` as the
+/// substitution target for its virtual expression. Several expression
+/// indexes on one table may repeat the same expression, and DDL creates a
+/// separate hidden generated column per index. Those columns are
+/// interchangeable as substitution targets, so only one of them is kept:
+/// the one with the smallest UniqueID, i.e. the one declared earliest on the
+/// table, so the choice is stable across plan builds.
+fn add_generate_column(candidates: &mut Vec<Candidate>, generated: &Expression, column: &Column) {
+    if let Some(position) = candidates.iter().position(|(_, existing)| existing.equal_by_expr_and_id_column(column)) {
+        if candidates[position].1.unique_id <= column.unique_id {
+            return;
+        }
+        candidates.remove(position);
+    }
+    candidates.push((generated.clone(), column.clone()));
 }
 
 fn try_substitute(

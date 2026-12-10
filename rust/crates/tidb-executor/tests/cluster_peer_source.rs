@@ -123,7 +123,8 @@ fn cluster_peer_batch_kill_and_memory_scan_share_protocol_and_fleet() {
     server.static_info.status_port = address.port() as usize;
     server.static_info.json_server_id = 17;
     let mut unavailable = server.clone();
-    unavailable.static_info.ip = "<nil>".into();
+    // Go 3c54db9b782: standalone BR registers server info with disable_rpc.
+    unavailable.static_info.disable_rpc = true;
     assert_eq!(
         peer_addresses(&[server.clone(), unavailable], Some(17)),
         vec![address.to_string()]

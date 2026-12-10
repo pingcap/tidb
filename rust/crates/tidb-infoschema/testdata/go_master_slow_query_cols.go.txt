@@ -1,6 +1,7 @@
 // pkg/infoschema/tables.go slowQueryCols as this branch has it, plus the column Go master
-// 13377f0999b appends (In_memory_original_query). Master's other slowQueryCols changes
-// belong to other drift commits.
+// 13377f0999b appends (In_memory_original_query) and 05b396fb663 inserts (Read_pool_task_details), less the Request_unit_v2 columns Go
+// master's statement RU v3 removed. Master's other slowQueryCols changes belong to other
+// drift commits.
 
 var slowQueryCols = []columnInfo{
 	{name: variable.SlowLogTimeStr, tp: mysql.TypeTimestamp, size: 26, decimal: 6, flag: mysql.PriKeyFlag | mysql.NotNullFlag | mysql.BinaryFlag},
@@ -47,6 +48,7 @@ var slowQueryCols = []columnInfo{
 	{name: execdetails.IARemoteReadSegmentCountStr, tp: mysql.TypeLonglong, size: 20, flag: mysql.UnsignedFlag},
 	{name: execdetails.IARemoteReadSegmentSizeStr, tp: mysql.TypeLonglong, size: 20, flag: mysql.UnsignedFlag},
 	{name: execdetails.IARemoteReadSegmentWaitTimeStr, tp: mysql.TypeDouble, size: 22},
+	{name: execdetails.ReadPoolTaskDetailsStr, tp: mysql.TypeLongBlob, size: types.UnspecifiedLength},
 	{name: variable.SlowLogDBStr, tp: mysql.TypeVarchar, size: 64},
 	{name: variable.SlowLogIndexNamesStr, tp: mysql.TypeVarchar, size: 100},
 	{name: variable.SlowLogIsInternalStr, tp: mysql.TypeTiny, size: 1},
@@ -93,8 +95,6 @@ var slowQueryCols = []columnInfo{
 	{name: variable.SlowLogTikvCPUUsageDuration, tp: mysql.TypeDouble, size: 22},
 	{name: variable.SlowLogStorageFromKV, tp: mysql.TypeTiny, size: 1},
 	{name: variable.SlowLogStorageFromMPP, tp: mysql.TypeTiny, size: 1},
-	{name: variable.SlowLogRequestUnitV2, tp: mysql.TypeDouble, size: 22},
-	{name: variable.SlowLogRequestUnitV2Detail, tp: mysql.TypeLongBlob, size: types.UnspecifiedLength},
 	{name: variable.SlowLogPlan, tp: mysql.TypeLongBlob, size: types.UnspecifiedLength},
 	{name: variable.SlowLogPlanDigest, tp: mysql.TypeVarchar, size: 128},
 	{name: variable.SlowLogBinaryPlan, tp: mysql.TypeLongBlob, size: types.UnspecifiedLength},

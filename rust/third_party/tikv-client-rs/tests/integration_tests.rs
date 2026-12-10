@@ -12,6 +12,10 @@
 //! transactional and raw tests to coexist, since transactional requests have
 //! requirements on the region boundaries.
 
+// Runs on jemalloc, as TiDB's binaries do.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod common;
 #[path = "integration_tests/lock_wait_source.rs"]
 mod lock_wait_source;

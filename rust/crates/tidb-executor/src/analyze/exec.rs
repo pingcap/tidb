@@ -81,7 +81,22 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         if let Some(build_ctx) = build_ctx {
             self.drain_context_warnings(build_ctx);
         }
-        let vars = self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
+        let mut vars = self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
+        // Go `buildAnalyze`'s executors pass `e.ctx.GetDistSQLCtx()` and the
+        // plan's ID to `distsql.Analyze`; the statement's RU reads the scan
+        // bytes they record under it.
+        let statement_context = self.analyze_statement_context();
+        vars.runtime_stats = crate::analyze::AnalyzeRuntimeStats {
+            source: statement_context.executor_runtime_stats_source().cloned(),
+            plan_id: i64::from(plan.id),
+        };
+        statement_context.record_statement_ru_plan(
+            crate::StoredPlan::new(Arc::new(plan.clone())),
+            vars.runtime_stats
+                .source
+                .clone()
+                .map(|source| crate::StoredPlan::new(Arc::new(source))),
+        );
         // Go's session `InfoSchema` holds the LOCAL temporary tables beside
         // the stored ones, so the cache update reloads them too.
         let mut local_temporary_tables = Vec::new();
@@ -148,7 +163,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         }
         // HACK: test binaries have no real RPC peer to broadcast to; dump
         // locally instead.
-        if tidb_intest::IN_TEST
+        if tidb_intest::in_test()
             && self.flush_analyze_stats_delta_for_test(column_task_tables, service)?
         {
             return Ok(());
@@ -216,8 +231,9 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         };
         let rpc_addrs: Vec<String> = servers
             .values()
-            // Go `config.UnavailableIP`, which `buildTiDBMemCopTasks` skips too.
-            .filter(|server| server.static_info.ip != "<nil>")
+            // Go 3c54db9b782: skip processes that register server info but
+            // cannot receive TiDB RPC, such as standalone BR.
+            .filter(|server| !server.static_info.is_disable_rpc())
             .map(|server| {
                 // In-process test domains can register server info without
                 // starting a TiDB RPC listener.
@@ -279,12 +295,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
         statement.enable_ddl_analyze_exec_opt = self.session_vars().enable_ddl_analyze_exec_opt;
         statement.analyze_snapshot = on(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT);
-        statement.partition_merge_concurrency = self
-            .session_vars()
-            .get_system(tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(1);
         statement.scan_concurrency = self
             .session_vars()
             .get_system(analyze_scan_concurrency_variable(statement.auto_analyze))

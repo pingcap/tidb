@@ -204,7 +204,10 @@ fn stats_item_to_json(
     stats_ver: i64,
     column_bounds: bool,
 ) -> Result<JsonColumn, LoadStatsError> {
-    let fm_sketch = fm_sketch.map(|sketch| {
+    // Go 6e7213df1bb: a sampled sketch dumps as its binary envelope, which
+    // keeps the row, sample and NULL counts.
+    let sampled_fm_sketch = fm_sketch.filter(|sketch| sketch.sampled()).and_then(|sketch| tidb_stats::encode_fm_sketch(Some(sketch)));
+    let fm_sketch = fm_sketch.filter(|sketch| !sketch.sampled()).map(|sketch| {
         let proto = tidb_stats::fm_sketch_to_proto(Some(sketch));
         JsonFmSketch {
             mask: proto.mask,
@@ -212,6 +215,7 @@ fn stats_item_to_json(
         }
     });
     Ok(JsonColumn {
+        sampled_fm_sketch,
         histogram: Some(histogram_to_json(histogram, column_bounds)?),
         cm_sketch: cmsketch_to_json(cmsketch, topn),
         fm_sketch,
@@ -381,6 +385,20 @@ fn cmsketch_from_json(
 }
 
 /// Go `statistics.FMSketchFromProto` for the JSON proto-shaped value.
+/// Go `decodeJSONFMSketch` (6e7213df1bb).
+fn decode_json_fm_sketch(column: &JsonColumn) -> Result<Option<tidb_stats::FmSketch>, LoadStatsError> {
+    if let Some(data) = &column.sampled_fm_sketch {
+        return tidb_stats::decode_fm_sketch(Some(data)).map_err(|error| {
+            LoadStatsError::Json(match error {
+                tidb_stats::FmSketchCodecError::UnsupportedSampledFormat => "unsupported sampled NDV sketch format".to_owned(),
+                tidb_stats::FmSketchCodecError::InvalidSampledPayload => "invalid sampled NDV sketch payload".to_owned(),
+                other => format!("{other:?}"),
+            })
+        });
+    }
+    Ok(fmsketch_from_json(column.fm_sketch.as_ref()))
+}
+
 fn fmsketch_from_json(proto: Option<&JsonFmSketch>) -> Option<tidb_stats::FmSketch> {
     proto.map(|proto| {
         FmSketch::from_raw_parts(
@@ -494,7 +512,7 @@ fn column_from_json(
     Ok(Column {
         cmsketch: cms,
         top_n: topn,
-        fm_sketch: fmsketch_from_json(json.fm_sketch.as_ref()),
+        fm_sketch: decode_json_fm_sketch(json)?,
         info: Some(info.clone()),
         histogram,
         stats_loaded_status: StatsLoadedStatus::full_load(),
@@ -527,7 +545,7 @@ fn index_from_json(
     Ok(Index {
         cmsketch: cms,
         top_n: topn,
-        fm_sketch: fmsketch_from_json(json.fm_sketch.as_ref()),
+        fm_sketch: decode_json_fm_sketch(json)?,
         info: Some(info.clone()),
         histogram,
         stats_loaded_status: StatsLoadedStatus::full_load(),
@@ -1005,6 +1023,7 @@ mod tests {
             FmSketchProto {
                 mask: 7,
                 hashset: vec![11, 13],
+                multi_hashset: vec![],
             }
         );
         assert!(stats
@@ -1105,5 +1124,36 @@ mod tests {
         assert_eq!(stats.hist_coll.realtime_count, 5);
         assert!(stats.hist_coll.get_column(1).is_some());
         assert!(!stats.hist_coll.pseudo);
+    }
+
+    /// Go `dump_test.go`'s sampled sketch case (6e7213df1bb): a sampled sketch
+    /// dumps as its binary envelope under `fm_sketch`, which a legacy reader
+    /// rejects; it loads back unchanged; an unknown version fails the load.
+    #[test]
+    fn sampled_fm_sketch_dumps_as_binary_envelope() {
+        let sketch = tidb_stats::FmSketch::new_sampled(0, &[1, 2], &[], tidb_stats::NdvCounts { rows: 10, samples: 3, nulls: 3 });
+        let histogram = Histogram::new(1, 0, 0, 0, &FieldType::new(FieldTypeCode::LongLong), 0, 0);
+        let column = stats_item_to_json(&histogram, None, None, Some(&sketch), 2, false).unwrap();
+        assert!(column.fm_sketch.is_none());
+        let encoded = serde_json::to_string(&column).unwrap();
+        assert!(encoded.ends_with(&format!(
+            ",\"fm_sketch\":\"{}\"}}",
+            "AAEQAxgKIgYIABABEAJAAw=="
+        )), "{encoded}");
+        // A legacy reader expects an object under fm_sketch.
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(serde_json::from_value::<Option<JsonFmSketch>>(value["fm_sketch"].clone()).is_err());
+        let decoded: JsonColumn = serde_json::from_str(&encoded).unwrap();
+        assert_eq!((&decoded.fm_sketch, &decoded.sampled_fm_sketch), (&column.fm_sketch, &column.sampled_fm_sketch));
+        assert_eq!(decode_json_fm_sketch(&decoded).unwrap(), Some(sketch));
+        let mut unknown = decoded;
+        unknown.sampled_fm_sketch.as_mut().unwrap()[1] = 2;
+        assert!(decode_json_fm_sketch(&unknown).is_err());
+        // A full-input sketch keeps the legacy object.
+        let mut full = tidb_stats::FmSketch::new(tidb_stats::MAX_SKETCH_SIZE);
+        full.insert_hash(4);
+        let column = stats_item_to_json(&histogram, None, None, Some(&full), 2, false).unwrap();
+        assert!(column.sampled_fm_sketch.is_none());
+        assert!(serde_json::to_string(&column).unwrap().contains("\"fm_sketch\":{\"mask\":0,\"hashset\":[4]}"));
     }
 }

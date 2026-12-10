@@ -37,7 +37,7 @@ fn test_ddl_job_err_entry_size_too_large() {
 /// error counted once.
 #[test]
 fn test_ddl_job_error_count() {
-    let mut tk = TestKit::new();
+    let mut tk = TestKit::new_with_schema_lease(std::time::Duration::from_millis(600));
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddl_error_table, new_ddl_error_table");
     tk.must_exec("create table ddl_error_table(a int)");

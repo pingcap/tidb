@@ -332,6 +332,10 @@ pub struct RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
     /// Go `ShouldUpdateNextRefreshUnixSeconds`.
     #[serde(rename = "should_update_next_refresh_unix_seconds", default, skip_serializing_if = "is_false")]
     pub should_update_next_refresh_unix_seconds: bool,
+    /// Go master `OldMViewHasAffinity` (5b1bb528c61): recorded at cutover for
+    /// the post-commit affinity cleanup.
+    #[serde(rename = "old_mview_has_affinity", default, skip_serializing_if = "is_false")]
+    pub old_mview_has_affinity: bool,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -359,6 +363,7 @@ impl JobArgs for RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             typed_value_any(mview_refresh_sources_type(), value.build_sources.clone()),
             ColumnDefaultValue::Int(value.old_mlog_id).into(),
             ColumnDefaultValue::Int(value.new_mlog_id).into(),
+            ColumnDefaultValue::Bool(value.old_mview_has_affinity).into(),
         ])
     }
 
@@ -370,6 +375,7 @@ impl JobArgs for RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
         let revision = GoField::<Option<u64>>::default();
         let sources = GoField::<Option<Vec<MViewRefreshSource>>>::default();
         let (old_mlog, new_mlog) = (GoField::<i64>::default(), GoField::<i64>::default());
+        let has_affinity = GoField::<bool>::default();
         let mut decoder = V1Decoder::new(job)?;
         decoder.decode(&old, builtin_type("int64", GoTypeKind::Int64))?;
         decoder.decode(&shadow, builtin_type("int64", GoTypeKind::Int64))?;
@@ -382,6 +388,7 @@ impl JobArgs for RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
         decoder.decode(&sources, mview_refresh_sources_type())?;
         decoder.decode(&old_mlog, builtin_type("int64", GoTypeKind::Int64))?;
         decoder.decode(&new_mlog, builtin_type("int64", GoTypeKind::Int64))?;
+        decoder.decode(&has_affinity, builtin_type("bool", GoTypeKind::Bool))?;
         decoder.finish(job);
         Ok(Some(GoShared::new(Self {
             old_mlog_id: old_mlog.get(),
@@ -395,6 +402,7 @@ impl JobArgs for RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
             expected_last_success_read_tso_null: expected_null.get(),
             next_refresh_unix_seconds: next.get(),
             should_update_next_refresh_unix_seconds: should_update.get(),
+            old_mview_has_affinity: has_affinity.get(),
         })))
     }
 }

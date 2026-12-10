@@ -1658,7 +1658,7 @@ fn a_view_over_an_information_schema_table_reads_its_rows() {
     );
     assert!(
         plan.iter()
-            .any(|row| row[0].starts_with("MemTableScan") && row[3] == "table:TABLES"),
+            .any(|row| row[0].contains("MemTableScan") && row[3] == "table:TABLES"),
         "{plan:?}"
     );
     assert_eq!(
@@ -1891,9 +1891,10 @@ fn using_join_star_and_no_default_columns_follow_go() {
     assert_eq!(defaults, [["a", "NULL"], ["b", "NULL"]]);
 }
 
-/// Go's preprocessor walks the whole `CREATE VIEW`, so a clause TiDB only
-/// implements as a no-op is refused in the view body too (error 1235), and no
-/// view is left behind.
+/// Go's preprocessor walks the whole `CREATE VIEW`, so a view body's
+/// `SQL_CALC_FOUND_ROWS`, which has no native count outside a top-level
+/// SELECT (Go master 2bb0d68d5da), is refused (error 1235) and no view is
+/// left behind.
 #[test]
 fn create_view_refuses_noop_clauses_in_its_body() {
     let mut session = Session::new();
@@ -1902,7 +1903,7 @@ fn create_view_refuses_noop_clauses_in_its_body() {
         .run("CREATE VIEW v AS SELECT SQL_CALC_FOUND_ROWS a FROM t")
         .expect_err("the gated clause is refused");
     assert!(
-        error.to_string().contains("SQL_CALC_FOUND_ROWS has only noop implementation"),
+        error.to_string().contains("doesn't yet support 'SQL_CALC_FOUND_ROWS outside a top-level SELECT'"),
         "{error}"
     );
     assert!(session.run("SHOW CREATE VIEW v").is_err());

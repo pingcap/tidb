@@ -514,6 +514,20 @@ fn test_materialized_view_refresh_out_of_place_observe_load_shadow_plan_uses_bui
     require_rows_contain_prefix(&profile, "[S03 OUT_OF_PLACE_LOAD_SHADOW]");
     require_rows_contain_any_prefix(&profile, &["  Insert", "  ImportInto"]);
     assert!(!join_rows_as_text(&profile).contains("@@tidb_last_query_info"));
+
+    // Go 1d80de0139b: an output MLog on the view itself (which the real
+    // shadow table does not inherit) leaves the dry run's load plan, the
+    // view and the MLog unchanged (gorun-master: a plain `Insert` plan).
+    must_exec_all(&mut tk, &["create materialized view log on mv_mv_oop_observe (a, s, cnt)"]);
+    let view_rows = rows_of(&mut tk, "select * from mv_mv_oop_observe order by a");
+    for _ in 0..2 {
+        let dry_run = rows_of(&mut tk, "refresh materialized view mv_mv_oop_observe complete out of place dry run");
+        require_rows_contain_prefix(&dry_run, "[S03 OUT_OF_PLACE_LOAD_SHADOW]");
+        require_rows_contain_any_prefix(&dry_run, &["  Insert", "  ImportInto"]);
+        assert!(rows_of(&mut tk, "show warnings").is_empty());
+        assert_eq!(rows_of(&mut tk, "select * from mv_mv_oop_observe order by a"), view_rows);
+        assert_eq!(rows_of(&mut tk, "select count(*) from `$mlog$mv_mv_oop_observe`"), [[Some("0".to_owned())]]);
+    }
 }
 
 /// Go `mustExecRefreshInternal`.

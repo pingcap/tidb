@@ -47,7 +47,7 @@ mod predicate;
 mod window;
 use window::{agg_canonical, window_func_canonical};
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     pub(crate) fn parse_expr(&mut self, min_prec: u8) -> PResult<Expr> {
         // Go's recursive parser runs on a growing goroutine stack. Keep the
         // same nesting limits on Rust's fixed-size caller stack.
@@ -334,7 +334,7 @@ impl Parser {
     fn infix_op(&self) -> Option<(BinaryOp, u8)> {
         let t = self.peek();
         match t.kind {
-            TokenKind::Op => match t.text.as_str() {
+            TokenKind::Op => match t.text.as_ref() {
                 "|" => Some((BinaryOp::BitOr, prec::BIT_OR)),
                 "&" => Some((BinaryOp::BitAnd, prec::BIT_AND)),
                 "^" => Some((BinaryOp::BitXor, prec::BIT_XOR)),
@@ -383,8 +383,8 @@ impl Parser {
                     projection_offset: 0,
                 })
             }
-            TokenKind::IntLit => Ok(Expr::Int(self.bump().text)),
-            TokenKind::DecLit => Ok(Expr::Decimal(self.bump().text)),
+            TokenKind::IntLit => Ok(Expr::Int(self.bump().text.into_owned())),
+            TokenKind::DecLit => Ok(Expr::Decimal(self.bump().text.into_owned())),
             TokenKind::FloatLit => {
                 self.advance();
                 let text = &self.toks[pos].text;
@@ -617,7 +617,7 @@ impl Parser {
                     && self.peek_n(1).kind == TokenKind::Op
                     && self.peek_n(1).text == "(" =>
             {
-                let name = self.bump().text;
+                let name = self.bump().text.into_owned();
                 self.expect_op("(")?;
                 self.expect_op(")")?;
                 Ok(Expr::Func {
@@ -769,7 +769,7 @@ impl Parser {
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
                         self.parse_convert()
                     } else {
-                        Ok(Expr::Column(vec![self.bump().text]))
+                        Ok(Expr::Column(vec![self.bump().text.into_owned()]))
                     }
                 }
                 "BINARY" => self.parse_binary_operator(),
@@ -866,7 +866,7 @@ impl Parser {
                     if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
                         self.parse_char_func()
                     } else {
-                        Ok(Expr::Column(vec![self.bump().text]))
+                        Ok(Expr::Column(vec![self.bump().text.into_owned()]))
                     }
                 }
                 "JSON_SUM_CRC32"
@@ -1003,7 +1003,7 @@ impl Parser {
                 _ if !is_clause_keyword(&t.text) => self.parse_ident_or_func(),
                 _ => Err(self.err_here("unsupported keyword in expression")),
             },
-            TokenKind::Op => match t.text.as_str() {
+            TokenKind::Op => match t.text.as_ref() {
                 "(" => {
                     // `(SELECT ...)` / `(WITH ... SELECT ...)` is a scalar
                     // subquery; otherwise a parenthesized expression OR —
@@ -1183,7 +1183,7 @@ fn bit_literal_digits(text: &str) -> BitLiteralValue {
     BitLiteralValue::from_digits(digits)
 }
 
-impl Parser {
+impl<'sql> Parser<'sql> {
     /// Parses a variable token's text (`@name`, `@@name`, `@@scope.name`) into the
     /// AST. Returns `None` for shapes this phase does not model (e.g. quoted names).
     fn parse_variable(&self, text: &str) -> Option<Expr> {

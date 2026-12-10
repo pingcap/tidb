@@ -182,6 +182,23 @@ impl BaseAggFunc {
             _ => None,
         }
     }
+
+    /// Returns the first argument's column index for a directly stored string/bytes column.
+    pub(crate) fn string_column_index(&self) -> Option<usize> {
+        let Expression::Column(column) = self.args.first()? else {
+            return None;
+        };
+        match column.ret_type.as_ref()?.code() {
+            FieldTypeCode::String
+            | FieldTypeCode::VarString
+            | FieldTypeCode::Varchar
+            | FieldTypeCode::Blob
+            | FieldTypeCode::TinyBlob
+            | FieldTypeCode::MediumBlob
+            | FieldTypeCode::LongBlob => usize::try_from(column.index).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// Go `SlidingWindowAggFunc`: a window function that updates its partial

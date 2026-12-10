@@ -31,6 +31,8 @@ pub struct RecordSet {
     memory: StatementMemory,
     init_cap: usize,
     max_chunk_size: usize,
+    /// Go `e.FoundRows()` of the root executor, read at the successful EOF.
+    found_rows: Option<u64>,
 }
 
 impl RecordSet {
@@ -53,6 +55,7 @@ impl RecordSet {
             output_names: Vec::new(),
             current_db: String::new(),
             memory,
+            found_rows: None,
         })
     }
 
@@ -149,7 +152,18 @@ impl RecordSet {
         })?;
         executor.next(req)?;
         self.memory.check()?;
+        if req.num_rows() == 0 {
+            self.found_rows = executor.found_rows();
+        }
         Ok(())
+    }
+
+    /// Go `recordSet.Next`'s `e.FoundRows()` after a successful EOF: the
+    /// root executor's completed query total, or `None` to count the
+    /// returned rows.
+    #[must_use]
+    pub const fn found_rows(&self) -> Option<u64> {
+        self.found_rows
     }
 
     /// Releases the executor once, including when its Close reports an error.

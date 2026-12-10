@@ -386,6 +386,78 @@ impl DomainMap {
 /// tier (documented deferral).
 use tidb_domain_core::schema_sync::MdlRelatedTableSink;
 
+/// The running statement's metadata-lock mode: Go
+/// `tryLockMDLAndUpdateSchemaIfNecessary`'s early return for an autocommit
+/// read, its lock, and its internal-session skips (fd418040e3b).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MdlStatementLocks {
+    /// The statement records nothing (`IsAutoCommitTxn && IsReadOnly`).
+    #[default]
+    Off,
+    /// The statement locks the tables it binds; an internal session
+    /// (`internal`) skips the DDL framework tables.
+    Lock { internal: bool, read_only: bool },
+    /// A non-pessimistic read-only statement in an internal explicit
+    /// transaction skips MDL so long scans (such as TTL scans) do not stall
+    /// DDL; the skipped tables are validated by schema delta at commit.
+    InternalReadOnlySkip,
+}
+
+impl MdlStatementLocks {
+    /// Go `tryLockMDLAndUpdateSchemaIfNecessary`'s mode for a statement
+    /// that locks: an internal session's read-only statement in a
+    /// non-pessimistic, non-bulk transaction skips MDL.
+    pub(crate) fn locking(internal: bool, read_only: bool, pessimistic: bool, bulk_dml: bool) -> Self {
+        if internal && read_only && !pessimistic && !bulk_dml {
+            Self::InternalReadOnlySkip
+        } else {
+            Self::Lock { internal, read_only }
+        }
+    }
+
+    /// Whether the table is not locked, recording (`record_skipped`, with its
+    /// read-only marker) a skip the commit must validate: internal sessions
+    /// do not take MDL on the DDL framework tables (recording a write's
+    /// skip), and an internal read-only statement skips the tables it has
+    /// not locked already.
+    pub(crate) fn skips_lock(self, ddl_system_table: bool, already_locked: bool, record_skipped: impl FnOnce(bool)) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Lock { internal: true, read_only } if ddl_system_table => {
+                if !read_only {
+                    record_skipped(false);
+                }
+                true
+            }
+            Self::Lock { .. } => false,
+            Self::InternalReadOnlySkip => {
+                if !ddl_system_table && !already_locked {
+                    record_skipped(true);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Go `isDDLSystemTable` (fd418040e3b): the DDL framework tables
+/// (`mysql.tidb_ddl_job`, `tidb_ddl_reorg`, `tidb_ddl_history`,
+/// `tidb_mdl_info`, `tidb_ddl_notifier`), which the DDL framework and MDL
+/// syncer read and write on internal sessions.
+pub(crate) fn is_ddl_system_table(db_lower_name: &str, tbl_lower_name: &str) -> bool {
+    tidb_metadef::db::is_system_db(db_lower_name)
+        && matches!(tbl_lower_name, "tidb_ddl_job" | "tidb_ddl_reorg" | "tidb_ddl_history" | "tidb_mdl_info" | "tidb_ddl_notifier")
+}
+
+/// [`is_ddl_system_table`] by the tables' reserved IDs.
+pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
+    use tidb_metadef::system::*;
+    matches!(
+        table_id,
+        TI_DBDDLJOB_TABLE_ID | TI_DBDDLREORG_TABLE_ID | TI_DBDDLHISTORY_TABLE_ID | TI_DBMDLINFO_TABLE_ID | TI_DBDDLNOTIFIER_TABLE_ID
+    )
+}
+
 pub struct Session {
     /// Go `clientConn.chunkAlloc`: the reusable chunk allocator the session's
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
@@ -806,8 +878,9 @@ pub struct Session {
     mdl_related_tables: Option<std::sync::Arc<dyn MdlRelatedTableSink>>,
     /// Whether the running statement locks the tables it binds (Go's
     /// `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not apply), so
-    /// the planner records them on [`Self::mdl_related_tables`].
-    mdl_statement_locks: bool,
+    /// the planner records them on [`Self::mdl_related_tables`], and how an
+    /// internal session skips some of them (fd418040e3b).
+    mdl_statement_locks: MdlStatementLocks,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
@@ -947,6 +1020,14 @@ pub struct Session {
     /// account/role storage, while authorization readers treat the session
     /// as unrestricted.
     privilege_bypassed: bool,
+    /// Go `ctx.Value(schemaReadOnlyBypassKey{})` (bf712cf67f6): the
+    /// databases a trusted internal operation may write while read-only
+    /// (`WithInternalSchemaReadOnlyBypass`).
+    pub(crate) schema_read_only_bypass: Vec<String>,
+    /// Go `InfoSyncer().GetSessionManager()` for a session with no process
+    /// entry of its own (internal work): the node's process registry, which
+    /// `TIDB_TRX` reads in its place.
+    pub(crate) domain_process_registry: Option<tidb_sessmgr::ProcessRegistry>,
     /// Go `SessionVars.Rng`: the generator unseeded `RAND()` advances, shared
     /// across every statement of this session (unlike constant `RAND(N)`,
     /// which owns a fresh per-statement generator -- see `StmtContext`).
@@ -979,11 +1060,9 @@ pub struct Session {
     /// statement now running planned an Apply. Read by the prepared plan
     /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
     planned_apply: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `StmtCtx.ReadFromTableCache` of the statement now running, which
-    /// `FinishExecuteStmt` counts.
-    read_from_table_cache: Arc<std::sync::atomic::AtomicBool>,
-    /// Go `ExecStmt.PointGet`: the statement took the short point-get path.
-    short_point_get: Arc<std::sync::atomic::AtomicBool>,
+    /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
+    /// (Go `vars.StmtCtx`'s mutable part).
+    pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
     /// Go `doCommit`'s `CommitDetailCtxKey` value for the running
     /// statement, merged into its exec details when it finishes.
     statement_commit_details: tikv_client::util::SharedCommitDetails,
@@ -1023,8 +1102,6 @@ pub struct Session {
     /// Go `StmtCtx.PlanCacheUnqualified()`: why the running statement's
     /// plan cache was refused, the first reason recorded.
     statement_plan_cache_unqualified: Arc<Mutex<String>>,
-    /// Go `SessionVars.RUV2PendingSessionParserTotal`.
-    ruv2_pending_session_parser_total: i64,
     /// Go `SessionVars.RUV2Metrics` once its statement ended: the last
     /// statement's metrics stay readable until the next one starts.
     last_ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
@@ -1220,7 +1297,7 @@ impl Session {
                 tidb_variable::table_delta::TableDeltaMap::new(),
             ),
             mdl_related_tables: None,
-            mdl_statement_locks: false,
+            mdl_statement_locks: MdlStatementLocks::Off,
             mdl_statement_tables: std::sync::Arc::default(),
             stmt_related_table_ids: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
@@ -1261,6 +1338,8 @@ impl Session {
             extension_statement: None,
             auth_plugin_verification: None,
             privilege_bypassed: false,
+            schema_read_only_bypass: Vec::new(),
+            domain_process_registry: None,
             prepared_statements: prepared_statements::PreparedStore::default(),
             protocol_session_states: Default::default(),
             prepared_params: None,
@@ -1270,8 +1349,7 @@ impl Session {
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
             planned_apply: Arc::default(),
-            read_from_table_cache: Arc::default(),
-            short_point_get: Arc::default(),
+            stmt_ctx_shared: Arc::default(),
             statement_commit_details: Arc::default(),
             txn_fair_locking: (false, false),
             telemetry_info: Arc::default(),
@@ -1286,7 +1364,6 @@ impl Session {
             sql_cpu_usages: Arc::default(),
             cursor_tracker: tidb_session_cursor::CursorTracker::new(),
             statement_plan_cache_unqualified: Arc::default(),
-            ruv2_pending_session_parser_total: 0,
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,
@@ -1788,7 +1865,8 @@ impl Session {
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
     pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        if !self.mdl_statement_locks {
+        let mode = self.mdl_statement_locks;
+        if mode == MdlStatementLocks::Off {
             return None;
         }
         let sink = self.mdl_related_tables.clone()?;
@@ -1799,6 +1877,13 @@ impl Session {
             .as_ref()
             .map(|process| (process.registry().clone(), process.id()));
         Some(std::sync::Arc::new(move |table_id: i64| {
+            // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
+            // skips (fd418040e3b); the DDL framework tables have reserved IDs.
+            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+                sink.record_skipped(table_id, read_only);
+            }) {
+                return;
+            }
             if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {
                 return;
             }
@@ -2185,6 +2270,18 @@ impl Session {
     #[must_use]
     pub fn new_on_mock_store() -> Self {
         let domain = crate::domain::mock_store::MockStoreDomain::create()
+            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
+        let mut session = domain
+            .new_session()
+            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
+        session.use_test_database();
+        session
+    }
+
+    /// [`Self::new_on_mock_store`] over a store booted with `lease` as its
+    /// schema lease (Go `testkit.CreateMockStoreAndDomainWithSchemaLease`).
+    pub fn new_on_mock_store_with_schema_lease(lease: std::time::Duration) -> Self {
+        let domain = crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease)
             .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
         let mut session = domain
             .new_session()
@@ -3109,6 +3206,13 @@ impl Session {
         self.node().set_store_send_hook(hook);
     }
 
+    /// Go `UnistoreRPCClientResponseHook` on this session's store (`None`
+    /// removes it).
+    #[cfg(test)]
+    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+        self.node().set_store_response_hook(hook);
+    }
+
     /// Go `mockstore.WithClientHijacker` on this session's store (`None`
     /// removes it).
     #[cfg(test)]
@@ -3273,6 +3377,14 @@ impl Session {
         self.reset_for_retry();
         if std::mem::take(&mut self.retrying_statement) {
             return Ok(());
+        }
+        // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
+        // EXECUTE's included) and before `Compile`. Reuse in place when the
+        // preceding statement's `StmtContext` has already dropped.
+        if let Some(shared) = Arc::get_mut(&mut self.stmt_ctx_shared) {
+            shared.reset_in_place();
+        } else {
+            self.stmt_ctx_shared = Arc::default();
         }
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
@@ -3572,8 +3684,7 @@ impl Session {
     /// Go `StmtCtx.ReadFromTableCache` of the last statement.
     #[must_use]
     pub fn read_from_table_cache(&self) -> bool {
-        self.read_from_table_cache
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.stmt_ctx_shared.read_from_table_cache()
     }
 
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
@@ -3584,10 +3695,7 @@ impl Session {
         self.move_parse_warnings_behind_execution(result.is_ok());
         // Go `FinishExecuteStmt`: a statement that read a cached table's
         // in-memory copy counts once.
-        if self
-            .read_from_table_cache
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.stmt_ctx_shared.read_from_table_cache() {
             tidb_metrics::server::READ_FROM_TABLECACHE_TOTAL.inc();
         }
         // Go ExecStmt.FinishExecuteStmt clears MPPQueryInfo only at completion.
@@ -3853,6 +3961,7 @@ pub mod upgrade_def;
 pub mod upgrade_run;
 pub mod sync_upgrade;
 pub mod bootstrap_publish;
+pub mod starter_bootstrap_file;
 pub mod ddl_session_pool;
 pub mod cluster_sysvar_writer;
 use tidb_variable::sysvar;
@@ -4029,6 +4138,10 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             persist_analyze_options: vars.vardef().persist_analyze_options().load(std::sync::atomic::Ordering::SeqCst),
             default_num_buckets: vars.vardef().analyze_default_num_buckets().load(std::sync::atomic::Ordering::SeqCst),
             default_num_topn: vars.vardef().analyze_default_num_top_n().load(std::sync::atomic::Ordering::SeqCst),
+            analyze_sampled_ndv_threshold: vars
+                .vardef()
+                .analyze_sampled_ndv_threshold()
+                .load(std::sync::atomic::Ordering::SeqCst),
             analyze_column_options: {
                 let value = vars
                     .vardef()
@@ -4060,13 +4173,13 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn get_predicate_columns(&self, table_id: i64) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
+    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
         let Some(services) = self.domain_services() else {
             return Ok(Vec::new());
         };
         services
             .analyze_plan
-            .get_predicate_columns(table_id)
+            .get_predicate_columns(table)
             .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 

@@ -454,6 +454,56 @@ fn test_switch_task_step_in_batch() {
     let error = tm.switch_task_step_in_batch(&tidb_gocontext::Context::background(), &task3, &TASK_STATE_RUNNING, STEP_ONE, &subtasks3[..1]).unwrap_err();
     assert!(error.is(&tidb_dxf_storage::StorageError::UnstableSubtasks));
     assert!(error.to_string().contains("expected 1, got 2"), "{error}");
+
+    // Go master e04f0af14ed: reconcile conflicting pending exec_id from a
+    // concurrent/previous scheduler before making the step runnable, and
+    // ignore stale schedulers after switch.
+    let ctx = tidb_gocontext::Context::background();
+    let (task4, subtasks4) = prepare("key4");
+    let mut conflicting = subtasks4[0].clone();
+    conflicting.base.exec_id = ":4001".to_owned();
+    insert_raw_subtask(&mut tk, &conflicting);
+    tm.switch_task_step_in_batch(&ctx, &task4, &TASK_STATE_RUNNING, STEP_ONE, &subtasks4).unwrap();
+    let task4_after = tm.get_task_by_id(&ctx, task4.base.id).unwrap();
+    check_after_switch_step(start_time, &task4_after, &subtasks4, STEP_ONE);
+
+    // A stale scheduler retrying SwitchTaskStepInBatch with old task state/step
+    // must not overwrite the winning scheduler's subtask assignments.
+    let stale_subtasks: Vec<Subtask> = subtasks4
+        .iter()
+        .map(|st| {
+            let mut cp = st.clone();
+            cp.base.exec_id = ":4001".to_owned();
+            cp
+        })
+        .collect();
+    tm.switch_task_step_in_batch(&ctx, &task4, &TASK_STATE_RUNNING, STEP_ONE, &stale_subtasks).unwrap();
+    check_after_switch_step(start_time, &task4_after, &subtasks4, STEP_ONE);
+
+    // Reconciling large-metadata pending subtasks across transactions must stay
+    // within TxnTotalSizeLimit when all individually valid rows move to a new node.
+    let (task6, _) = prepare("key6");
+    let large_subtasks: Vec<Subtask> = (0..3u8)
+        .map(|i| Subtask::new(STEP_ONE, task6.base.id, TASK_TYPE_EXAMPLE, ":4000", 11, vec![b'a' + i; 70 * 1024], i as isize + 1))
+        .collect();
+    for st in &large_subtasks {
+        let mut on_other = st.clone();
+        on_other.base.exec_id = ":4001".to_owned();
+        insert_raw_subtask(&mut tk, &on_other);
+    }
+    let old_txn_limit = tidb_kv::txn_total_size_limit();
+    tidb_kv::set_txn_total_size_limit(128 * 1024);
+    let result = tm.switch_task_step_in_batch(&ctx, &task6, &TASK_STATE_RUNNING, STEP_ONE, &large_subtasks);
+    tidb_kv::set_txn_total_size_limit(old_txn_limit);
+    result.unwrap();
+    let task6_after = tm.get_task_by_id(&ctx, task6.base.id).unwrap();
+    check_task_state_step(&task6_after, &TASK_STATE_RUNNING, STEP_ONE);
+    let got_large = tm.get_all_subtasks_by_step_and_state(&ctx, task6.base.id, STEP_ONE, &SUBTASK_STATE_PENDING).unwrap();
+    assert_eq!(got_large.len(), large_subtasks.len());
+    for st in &got_large {
+        assert_eq!(st.base.exec_id, ":4000");
+        assert_eq!(st.meta.len(), 70 * 1024);
+    }
 }
 
 /// Go `TestGetTopUnfinishedTasks`.
@@ -1699,6 +1749,141 @@ fn test_task_state() {
     gm.succeed_task(&tidb_gocontext::Context::background(), id).unwrap();
     let task = gm.get_task_by_id(&tidb_gocontext::Context::background(), id).unwrap();
     check_task_state_step(&task, &TASK_STATE_SUCCEED, STEP_DONE);
+}
+
+/// Sets the task's state directly (Go's
+/// `update mysql.tidb_global_task set state = %? where id = %?`).
+fn set_task_state(gm: &TaskManager, id: i64, state: &TaskState) {
+    let state = state.to_string();
+    gm.execute_sql_with_new_session(
+        &tidb_gocontext::Context::background(),
+        "update mysql.tidb_global_task set state = %? where id = %?",
+        &[tidb_sqlescape::SqlArg::String(state.as_bytes()), tidb_sqlescape::SqlArg::Signed(id)],
+    )
+    .unwrap();
+}
+
+/// Go master `TestCancelTaskNonTerminalStatesAndSubtasks` (f964de317be).
+#[test]
+fn test_cancel_task_non_terminal_states_and_subtasks() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    for (key, state) in [
+        ("cancel-pending", TASK_STATE_PENDING),
+        ("cancel-running", TASK_STATE_RUNNING),
+        ("cancel-awaiting", TASK_STATE_AWAITING_RESOLUTION),
+        ("cancel-paused", TASK_STATE_PAUSED),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+        gm.cancel_task(&ctx, id).unwrap();
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, TASK_STATE_CANCELLING, "{key}");
+    }
+
+    // Terminal or already-cancelling states remain idempotent no-ops.
+    for (key, state) in [
+        ("cancel-cancelling", TASK_STATE_CANCELLING),
+        ("cancel-reverting", TASK_STATE_REVERTING),
+        ("cancel-succeed", TASK_STATE_SUCCEED),
+        ("cancel-reverted", TASK_STATE_REVERTED),
+        ("cancel-failed", TASK_STATE_FAILED),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+        gm.cancel_task(&ctx, id).unwrap();
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, state, "{key}");
+    }
+
+    // Verify CancelTaskByKeySession also cancels paused tasks cleanly.
+    let id = gm.create_task(&ctx, "cancel-key-paused", &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+    set_task_state(&gm, id, &TASK_STATE_PAUSED);
+    gm.with_new_txn(&ctx, &mut |se| TaskManager::cancel_task_by_key_session(&ctx, se, "cancel-key-paused")).unwrap();
+    assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, TASK_STATE_CANCELLING);
+
+    // Verify StartSubtask is idempotent if already running for the same execID,
+    // and rejects subtasks that are no longer pending (e.g., canceled).
+    let running_subtask_id = testutil::insert_subtask(&gm, id, STEP_ONE, ":4000", Some(b""), &SUBTASK_STATE_PENDING, &tp("test"), 1);
+    gm.start_subtask(&ctx, running_subtask_id, ":4000").unwrap();
+    gm.start_subtask(&ctx, running_subtask_id, ":4000").unwrap();
+    let pending_subtask_id = testutil::insert_subtask(&gm, id, STEP_ONE, ":4000", Some(b""), &SUBTASK_STATE_PENDING, &tp("test"), 1);
+    gm.cancel_subtask(&ctx, ":4000", id).unwrap();
+    assert!(gm
+        .start_subtask(&ctx, pending_subtask_id, ":4000")
+        .unwrap_err()
+        .is(&tidb_dxf_storage::StorageError::SubtaskNotFound));
+}
+
+/// Go master `TestCancelTaskRejectsIntermediateStates` (f964de317be).
+#[test]
+fn test_cancel_task_rejects_intermediate_states() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    for (key, state) in [
+        ("cancel-pausing", TASK_STATE_PAUSING),
+        ("cancel-resuming", TASK_STATE_RESUMING),
+        ("cancel-modifying", TASK_STATE_MODIFYING),
+    ] {
+        let id = gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+        set_task_state(&gm, id, &state);
+
+        let error = gm.cancel_task(&ctx, id).unwrap_err();
+        assert!(error.is(&tidb_dxf_storage::StorageError::TaskStateNotAllow), "{key}: {error}");
+        let error = gm
+            .with_new_txn(&ctx, &mut |se| TaskManager::cancel_task_by_key_session(&ctx, se, key))
+            .unwrap_err();
+        assert!(error.is(&tidb_dxf_storage::StorageError::TaskStateNotAllow), "{key}: {error}");
+
+        assert_eq!(gm.get_task_by_id(&ctx, id).unwrap().base.state, state, "{key}");
+    }
+}
+
+/// Go master `TestCancelPausedSubtasks` (f964de317be).
+#[test]
+fn test_cancel_paused_subtasks() {
+    let (_stack, gm) = init_table_test();
+    let ctx = tidb_gocontext::Context::background();
+    gm.init_meta(&ctx, ":4000", "").unwrap();
+
+    let id = gm.create_task(&ctx, "cancel-paused-subtasks", &tp("test"), "", 4, "", 0, &ExtraParams::default(), b"test").unwrap();
+    let insert = |step, state: &SubtaskState| testutil::insert_subtask(&gm, id, step, ":4000", Some(b""), state, &tp("test"), 1);
+    let pending_id = insert(STEP_ONE, &SUBTASK_STATE_PENDING);
+    let running_id = insert(STEP_ONE, &SUBTASK_STATE_RUNNING);
+    let paused_step1_id = insert(STEP_ONE, &SUBTASK_STATE_PAUSED);
+    let paused_step2_id = insert(STEP_TWO, &SUBTASK_STATE_PAUSED);
+
+    gm.cancel_paused_subtasks(&ctx, id).unwrap();
+
+    let states_step1: std::collections::HashMap<i64, SubtaskState> = gm
+        .get_subtasks_with_history(&ctx, id, STEP_ONE)
+        .unwrap()
+        .into_iter()
+        .map(|subtask| (subtask.base.id, subtask.base.state))
+        .collect();
+    assert_eq!(states_step1[&pending_id], SUBTASK_STATE_PENDING);
+    assert_eq!(states_step1[&running_id], SUBTASK_STATE_RUNNING);
+    assert_eq!(states_step1[&paused_step1_id], SUBTASK_STATE_CANCELED);
+
+    let subtasks_step2 = gm.get_subtasks_with_history(&ctx, id, STEP_TWO).unwrap();
+    assert_eq!(subtasks_step2.len(), 1);
+    assert_eq!(subtasks_step2[0].base.id, paused_step2_id);
+    assert_eq!(subtasks_step2[0].base.state, SUBTASK_STATE_CANCELED);
+
+    let rows = gm
+        .execute_sql_with_new_session(
+            &ctx,
+            "select id, state_update_time, end_time from mysql.tidb_background_subtask where id in (%?, %?)",
+            &[tidb_sqlescape::SqlArg::Signed(paused_step1_id), tidb_sqlescape::SqlArg::Signed(paused_step2_id)],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(!row[1].is_null(), "{row:?}");
+        assert!(!row[2].is_null(), "{row:?}");
+    }
 }
 
 /// Go `TestWithNewTxnRollbackOnCanceledCtx`: a transaction whose caller is

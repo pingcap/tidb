@@ -555,6 +555,14 @@ pub trait TableSource {
         Vec::new()
     }
 
+    /// Go `buildDataSource`'s EXPLAIN substitution (c09f6278deb):
+    /// `GetHypoIndexTableInfo` added hidden columns for the session's
+    /// hypothetical expression indexes on `table`, so it is planned as
+    /// `TableFromMeta` of that table info. `None`: plan `table` as it is.
+    fn hypo_source_table(&self, _db_name: &str, _table: &SourceTable) -> Option<SourceTable> {
+        None
+    }
+
     /// Go `UsedHypoTiFlashReplicas`: the session declared a hypothetical
     /// TiFlash replica for this table and the statement is an `EXPLAIN`.
     fn uses_hypo_tiflash_replicas(&self, _db_name: &str, _table_name: &str) -> bool {
@@ -802,6 +810,10 @@ pub struct LatestIndexSchema {
     /// Go `InfoSchema.TableByName` / `FindTableByTblOrPartID` as the codec
     /// helpers call them.
     pub codec: std::sync::Arc<crate::TidbDecodeKeySnapshot>,
+    /// Go `InfoSchema.ResourceGroupByName(name).GetBurstLimitAdjusted()`,
+    /// by lower-cased group name, as `resourceGroupAllowsPagingSizeBytes`
+    /// reads it.
+    pub resource_group_burst_limits: BTreeMap<String, i64>,
 }
 impl LatestIndexSchema {
     /// Go `GetLatestIndexInfo`: retrieve only this logical table's indexes.

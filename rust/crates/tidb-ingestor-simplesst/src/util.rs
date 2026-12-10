@@ -251,19 +251,44 @@ pub fn get_all_file_names(
     store: &dyn Storage,
     non_partitioned_dirs: &[&str],
 ) -> Result<Vec<String>> {
+    let mut data = Vec::new();
+    walk_files(
+        ctx,
+        store,
+        &mut |path| {
+            data.push(path.to_owned());
+            Ok(())
+        },
+        non_partitioned_dirs,
+    )?;
+    // in case the external storage does not guarantee the order of walk
+    data.sort();
+    Ok(data)
+}
+
+/// Go `WalkFiles` (e722f8f1541): calls `f` for each file under
+/// `non_partitioned_dirs` (see [`get_all_file_names`] for the layout), in
+/// storage walk order; an error from `f` stops the walk.
+///
+/// # Errors
+/// The storage could not be listed, or `f` failed.
+pub fn walk_files(
+    ctx: &Context,
+    store: &dyn Storage,
+    f: &mut dyn FnMut(&str) -> std::result::Result<(), tidb_objstore::Error>,
+    non_partitioned_dirs: &[&str],
+) -> Result<()> {
     if non_partitioned_dirs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let dirs: HashSet<&str> = non_partitioned_dirs.iter().copied().collect();
-    let mut data = Vec::new();
     store.walk_dir(ctx, Some(&WalkOption::default()), &mut |path, _| {
         let Some(first_idx) = path.find('/') else {
             return Ok(());
         };
         let first_dir = &path[..first_idx];
         if dirs.contains(first_dir) {
-            data.push(path.to_owned());
-            return Ok(());
+            return f(path);
         }
         if !is_valid_partition(first_dir.as_bytes()) {
             return Ok(());
@@ -272,10 +297,9 @@ pub fn get_all_file_names(
             return Ok(());
         };
         if dirs.contains(&path[first_idx + 1..first_idx + 1 + second_idx]) {
-            data.push(path.to_owned());
+            return f(path);
         }
         Ok(())
     })?;
-    data.sort();
-    Ok(data)
+    Ok(())
 }
