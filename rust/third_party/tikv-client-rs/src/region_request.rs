@@ -1432,6 +1432,39 @@ mod send_req_tests {
         assert!(backoffer.lock().await.total_sleep_ms() > 0);
     }
 
+    /// client-go sends with `s.client.SendRequest(bo.GetCtx(), ...)`; a
+    /// transport that finds that ctx past its deadline (unistore's
+    /// `<-ctx.Done()`) answers `ctx.Err()`. `onSendFail`'s backoff then ends
+    /// with the ctx, and `SendReqCtx` answers the send's own error.
+    #[tokio::test]
+    async fn a_send_past_the_backoffers_deadline_answers_the_ctx_error() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |_request: &dyn Any| {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match crate::async_util::rpc_cancellation().and_then(|ctx| ctx.err()) {
+                    Some(error) => Err(error),
+                    None => Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>),
+                }
+            },
+        )));
+        let scope = crate::async_util::Cancellation::default()
+            .with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(20));
+        let error = send_req(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(scope, 20_000))),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::ContextDeadlineExceeded), "{error:?}");
+        assert_eq!(sent.load(AtomicOrdering::SeqCst), 1);
+    }
+
     /// client-go runs the ctx's interceptors (`WithRPCInterceptor` on
     /// `bo.GetCtx()`) around every RPC the sender issues, its own retries
     /// included -- how TiDB's KV-exec counter sees each one.

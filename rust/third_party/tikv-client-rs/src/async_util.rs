@@ -11,6 +11,22 @@ use tokio::sync::Notify;
 
 tokio::task_local! {
     static BACKGROUND_RPC_CANCELLATION: Cancellation;
+    static RPC_CANCELLATION: Cancellation;
+}
+
+/// client-go `Client.SendRequest`'s `ctx`: the sending request's scope (its
+/// Backoffer's context, with the caller's deadline), for a transport that
+/// checks it before serving, like unistore's `<-ctx.Done()`.
+pub fn rpc_cancellation() -> Option<Cancellation> {
+    RPC_CANCELLATION.try_with(Clone::clone).ok()
+}
+
+/// Runs one RPC dispatch under its request scope (see [`rpc_cancellation`]).
+pub(crate) fn with_rpc_cancellation<T>(
+    cancellation: Cancellation,
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    RPC_CANCELLATION.scope(cancellation, future)
 }
 
 /// The operation-owned cancellation scope of the current background RPC.
@@ -201,6 +217,8 @@ pub struct Cancellation {
 struct CancellationInner {
     cancelled: AtomicBool,
     notify: Notify,
+    /// Go `context.WithDeadline`'s own deadline.
+    deadline: Option<std::time::Instant>,
     // Reproduce cancellation between the state check and suspending a waiter.
     #[cfg(test)]
     before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -216,23 +234,77 @@ impl Cancellation {
         }
     }
 
+    /// Go `context.WithDeadline(parent, deadline)`: a child scope that also
+    /// ends once `deadline` passes.
+    pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
+        Self {
+            inner: Arc::new(CancellationInner {
+                deadline: Some(deadline),
+                ..CancellationInner::default()
+            }),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
+    /// Go `ctx.Deadline()`: the earliest deadline of this scope and its
+    /// parents.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        let parent = self.parent.as_ref().and_then(|parent| parent.deadline());
+        match (self.inner.deadline, parent) {
+            (Some(own), Some(parent)) => Some(own.min(parent)),
+            (own, parent) => own.or(parent),
+        }
+    }
+
     /// Cancels current and future waits.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
         self.inner.notify.notify_waiters();
     }
 
-    /// Returns whether cancellation has been requested.
+    /// Returns whether the scope ended: cancelled, or past its deadline.
     pub fn is_cancelled(&self) -> bool {
+        self.err().is_some()
+    }
+
+    /// Go `ctx.Err()`: `ContextCanceled` once cancelled, else
+    /// `ContextDeadlineExceeded` once past the deadline.
+    pub fn err(&self) -> Option<crate::Error> {
+        if self.is_cancel_requested() {
+            Some(crate::Error::ContextCanceled)
+        } else if self
+            .deadline()
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            Some(crate::Error::ContextDeadlineExceeded)
+        } else {
+            None
+        }
+    }
+
+    fn is_cancel_requested(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
             || self
                 .parent
                 .as_ref()
-                .is_some_and(|parent| parent.is_cancelled())
+                .is_some_and(|parent| parent.is_cancel_requested())
     }
 
-    /// Waits for this scope or any parent to be cancelled.
+    /// Waits for this scope or any parent to be cancelled or to pass its
+    /// deadline.
     pub async fn cancelled(&self) {
+        match self.deadline() {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = self.cancel_requested() => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                }
+            }
+            None => self.cancel_requested().await,
+        }
+    }
+
+    async fn cancel_requested(&self) {
         loop {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
@@ -240,7 +312,7 @@ impl Cancellation {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.is_cancelled() {
+            if self.is_cancel_requested() {
                 return;
             }
             #[cfg(test)]
@@ -251,7 +323,7 @@ impl Cancellation {
                 }
             }
             if let Some(parent) = &self.parent {
-                let parent_cancelled = Box::pin(parent.cancelled());
+                let parent_cancelled = Box::pin(parent.cancel_requested());
                 tokio::select! {
                     _ = &mut notified => {}
                     _ = parent_cancelled => {}
@@ -429,6 +501,29 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), cancellation.cancelled())
             .await
             .expect("a cancellation before waiter registration must not be lost");
+    }
+
+    /// Go `context.WithDeadline`: the scope ends at its deadline (or its
+    /// parent's, the earlier one) with `DeadlineExceeded`; an explicit cancel
+    /// reads `Canceled`.
+    #[tokio::test]
+    async fn a_deadline_scope_ends_at_its_deadline() {
+        let parent = Cancellation::default();
+        let deadline = std::time::Instant::now() + Duration::from_millis(30);
+        let scope = parent.with_deadline(deadline);
+        let later = scope.with_deadline(deadline + Duration::from_secs(60));
+        assert_eq!(later.deadline(), Some(deadline));
+        assert!(scope.err().is_none() && !scope.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), later.cancelled())
+            .await
+            .expect("the scope ends at its parent's deadline");
+        assert!(matches!(scope.err(), Some(crate::Error::ContextDeadlineExceeded)));
+        assert!(matches!(later.err(), Some(crate::Error::ContextDeadlineExceeded)));
+        assert!(parent.err().is_none());
+
+        let open = parent.with_deadline(std::time::Instant::now() + Duration::from_secs(60));
+        parent.cancel();
+        assert!(matches!(open.err(), Some(crate::Error::ContextCanceled)));
     }
 
     /// A future whose state keeps a 4 KiB buffer across an await.

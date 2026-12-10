@@ -500,6 +500,11 @@ impl tikv_client::tikv::Client for RpcClient {
                 tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
             }
         }
+        // Go `select { case <-ctx.Done(): return nil, ctx.Err() }`: the
+        // sender's request scope (its backoffer's ctx).
+        if let Some(error) = tikv_client::async_util::rpc_cancellation().and_then(|ctx| ctx.err()) {
+            return Err(error);
+        }
         if self.closed.load(Ordering::Acquire) {
             // Go answers `context.Canceled`, which stops the backoff.
             return Err(Error::ContextCanceled);

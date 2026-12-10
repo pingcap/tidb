@@ -1029,6 +1029,12 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
         false
     }
 
+    /// client-go `bo.GetCtx()`: the request scope each RPC is sent under
+    /// (`Client.SendRequest`'s `ctx`), for states backed by one.
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        None
+    }
+
     /// client-go `Backoffer.CheckKilled`: the query's kill signal and its
     /// `KillSignalHandler`. Legacy strategies carry neither.
     async fn check_killed(&self) -> Result<()> {
@@ -1212,6 +1218,16 @@ impl RegionRetryState for SnapshotRegionBackoff {
             .is_cancelled()
     }
 
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        Some(
+            self.backoff
+                .try_lock()
+                .expect("snapshot retry owner must be idle before dispatch")
+                .cancellation()
+                .clone(),
+        )
+    }
+
     fn snapshot_retry_owner(&self) -> Option<Arc<Mutex<RetryBackoffer>>> {
         Some(self.owner())
     }
@@ -1361,6 +1377,10 @@ impl RegionRetryState for RetryBackoffer {
         RetryBackoffer::is_cancelled(self)
     }
 
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        Some(self.cancellation().clone())
+    }
+
     async fn client_span_slot(&self) -> Option<crate::trace::BoSpanSlot> {
         Some(RetryBackoffer::client_span_slot(self))
     }
@@ -1420,6 +1440,10 @@ impl RegionRetryState for SenderBackoffer {
 
     fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
+    }
+
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        Some(self.cancellation.clone())
     }
 
     async fn client_span_slot(&self) -> Option<crate::trace::BoSpanSlot> {
@@ -1921,7 +1945,12 @@ where
         permits: Option<&Semaphore>,
     ) -> ControlFlow<SendReqOutcome<<Self as Plan>::Result>, RegionWithLeader> {
         if backoff.is_cancelled() {
-            return ControlFlow::Break(SendReqOutcome::Done(Err(Error::ContextCanceled)));
+            // client-go: the context's own error (canceled or past its deadline).
+            let error = backoff
+                .request_cancellation()
+                .and_then(|cancellation| cancellation.err())
+                .unwrap_or(Error::ContextCanceled);
+            return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
         }
         // client-go `sendReqState.next`: an interruptible request stops
         // before each attempt once its query is killed.
@@ -2074,7 +2103,13 @@ where
             None => None,
         };
         let rpc_started_at = Instant::now();
-        let res = plan.execute_attempt().await;
+        // client-go `s.client.SendRequest(bo.GetCtx(), ...)`.
+        let res = match backoff.request_cancellation() {
+            Some(cancellation) => {
+                crate::async_util::with_rpc_cancellation(cancellation, plan.execute_attempt()).await
+            }
+            None => plan.execute_attempt().await,
+        };
         let rpc_duration = rpc_started_at.elapsed();
         drop(permit);
 
@@ -2431,9 +2466,10 @@ where
         if is_request_cancelled_error(&e, backoff.is_cancelled()) {
             return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
         }
-        if let Some(error) = source_shutting_down_error(crate::region_request::load_shutting_down())
-        {
-            return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
+        // client-go `sendReqState.next`: when `onSendFail` fails, `SendReqCtx`
+        // answers the send's own error (`s.vars.err`), not onSendFail's.
+        if source_shutting_down_error(crate::region_request::load_shutting_down()).is_some() {
+            return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
         }
         let invalidate_region = pd_client.clone().on_send_failure(route.as_ref()).await;
         let transport_backoff = source_transport_backoff_config(route.as_ref());
@@ -2478,8 +2514,9 @@ where
                     ControlFlow::Break(SendReqOutcome::Resplit { region_miss: None })
                 }
             }
-            Ok(false) => ControlFlow::Break(SendReqOutcome::Done(Err(e))),
-            Err(error) => ControlFlow::Break(SendReqOutcome::Done(Err(error))),
+            // An exhausted or ended backoff fails `onSendFail`: the send's own
+            // error is the outcome.
+            Ok(false) | Err(_) => ControlFlow::Break(SendReqOutcome::Done(Err(e))),
         }
     }
 }

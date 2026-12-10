@@ -86,3 +86,43 @@ fn a_deadline_spent_while_planning_fails_before_open() {
     session.run("set max_execution_time = 0").unwrap();
     assert_eq!(crate::tests_support::row_text(session.run("select a, (select sleep(0.3)) from tt")), [["1", "0"]]);
 }
+
+/// Go copr's request context carries the statement deadline
+/// (`WithTimeoutCause(..., ErrMaxExecTimeExceeded)`); unistore's
+/// `SendRequest` checks `ctx.Done()` after its hooks, so a cop RPC whose
+/// send outlives `MAX_EXECUTION_TIME` fails with `DeadlineExceeded` and
+/// `recordSet.Next` answers 3024 (b82bed1eca2; Go master testkit probe with
+/// the send hook sleeping 300 ms under `MAX_EXECUTION_TIME(100)`).
+#[test]
+fn a_cop_rpc_that_outlives_the_deadline_answers_the_timeout() {
+    let mut session = Session::new();
+    session.run("create table cop_rpc_deadline (v int)").unwrap();
+    session.run("insert into cop_rpc_deadline values (1)").unwrap();
+    let table_id: i64 = crate::tests_support::row_text(session.run(
+        "select tidb_table_id from information_schema.tables where table_name = 'cop_rpc_deadline'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    let prefix = tidb_tablecodec::table_key::gen_table_prefix(table_id);
+    let slept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_slept = std::sync::Arc::clone(&slept);
+    session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+        let ours = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::coprocessor::Request>()
+            .is_some_and(|request| request.ranges.iter().any(|range| range.start.starts_with(&prefix)));
+        if ours {
+            hook_slept.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    })));
+    let result = session
+        .run("select /*+ MAX_EXECUTION_TIME(100) */ v from cop_rpc_deadline")
+        .map(|result| crate::tests_support::row_text(Ok(result)))
+        .map_err(|error| error.to_mysql_error());
+    session.set_store_send_hook(None);
+    assert!(slept.load(std::sync::atomic::Ordering::SeqCst), "the cop RPC reached the store");
+    let error = result.expect_err("the statement outlived its deadline");
+    assert_eq!(error.code, 3024, "{}", error.message);
+    assert_eq!(crate::tests_support::row_text(session.run("select v from cop_rpc_deadline")), [["1"]]);
+}

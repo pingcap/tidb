@@ -30,6 +30,10 @@ pub enum Error {
     /// The variant, rather than its display text, identifies cancellation.
     #[error("context canceled")]
     ContextCanceled,
+    /// The operation's scope passed its deadline, like Go's
+    /// context.DeadlineExceeded.
+    #[error("context deadline exceeded")]
+    ContextDeadlineExceeded,
     /// A source-compatible singleton error category.
     #[error(transparent)]
     Static(#[from] crate::error::StaticError),

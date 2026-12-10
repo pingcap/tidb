@@ -472,6 +472,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let trace_parent = self.trace_parent.clone();
         let statement_ctx = self.kv_context.trace_context();
         let variables = self.variables.clone();
+        let max_execution_time_ms = self.metadata.max_execution_time_ms;
         Arc::clone(self.backoffers.entry(logical_task_id).or_insert_with(|| {
             // Go `distsql.WithSQLKvExecCounterInterceptor` on the request's
             // ctx: TopSQL's counter sees every RPC the task's sends issue,
@@ -489,11 +490,20 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // ctx: the backoffer's `bo.ctx` is `distsql.Select`'s span and
             // the statement ctx, whose `ExecDetails` its sleeps charge and
             // whose `TxnStartKey` its `retry later` lines report.
-            let backoffer =
+            let mut backoffer =
                 tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
                     crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
                     .with_rpc_interceptor(interceptors)
                 });
+            // Go `copIteratorWorker.handleTaskOnce`'s backoffer: with a
+            // `MaxExecutionTime`, `boCtx` is `context.WithTimeoutCause(ctx,
+            // MaxExecutionTime, ErrMaxExecTimeExceeded)`, and every send and
+            // backoff of the task runs under it.
+            if max_execution_time_ms > 0 {
+                let deadline = std::time::Instant::now() + Duration::from_millis(max_execution_time_ms);
+                let scope = backoffer.cancellation().with_deadline(deadline);
+                backoffer.set_cancellation(scope);
+            }
             Arc::new(tokio::sync::Mutex::new(backoffer))
         }))
     }
@@ -576,6 +586,18 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             Some(Arc::clone(&req_stats)),
             predicted_read_bytes,
         );
+        // Go `context.Cause(bo.GetCtx()) == exeerrors.ErrMaxExecTimeExceeded`:
+        // a send that ended because the backoffer's `MaxExecutionTime` scope
+        // passed its deadline answers the statement timeout.
+        if sent.is_err()
+            && backoffer
+                .try_lock()
+                .is_ok_and(|backoffer| matches!(backoffer.cancellation().err(), Some(tikv_client::Error::ContextDeadlineExceeded)))
+        {
+            return Err(NativeCopError::Terror(
+                tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
+            ));
+        }
         // Go `err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)`.
         let sent = match (sent, &self.metadata.runaway_checker) {
             (Err(error), Some(checker)) => match checker.check_thresholds(None, 0, Some(&error.to_string())) {
