@@ -678,6 +678,11 @@ mod tests {
     #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_reads_the_parsed_keyspace() {
+        // It installs the process-wide config and reads it back: another
+        // test's config must not land in between.
+        if crate::isolate_process_globals() {
+            return;
+        }
         let config = crate::parse_node_config(["tidb-server", "--keyspace-name", "keyspace1"])
             .expect("parse flags");
         assert_eq!(install_and_check_kernel_config(&config), Ok(()));
@@ -687,6 +692,9 @@ mod tests {
     #[cfg(feature = "nextgen")]
     #[test]
     fn nextgen_kernel_check_requires_a_keyspace() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let config = crate::parse_node_config(["tidb-server"]).expect("parse flags");
         assert_eq!(
             install_and_check_kernel_config(&config),
