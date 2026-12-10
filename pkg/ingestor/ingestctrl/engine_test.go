@@ -488,15 +488,32 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 
 	require.NoError(t, f.ingestSSTs([]*sstMeta{
 		{
-			path: sstPath,
+			path:       sstPath,
+			totalCount: 10,
+			totalSize:  40,
 		},
 	}))
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
+	require.Error(t, f.ingestSSTs([]*sstMeta{
+		{
+			path:       path.Join(tmpPath, "missing.sst"),
+			totalCount: 5,
+			totalSize:  20,
+		},
+	}))
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
 	require.NoError(t, f.Close())
 	require.ErrorIs(t, f.ingestSSTs([]*sstMeta{
 		{
-			path: sstPath,
+			path:       sstPath,
+			totalCount: 5,
+			totalSize:  20,
 		},
 	}), errorEngineClosed)
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
 }
 
 func TestDBSSTIngesterUsesCurrentDB(t *testing.T) {
