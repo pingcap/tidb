@@ -145,11 +145,13 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			bitEnclosureNeedsLiteral = true
 		}
 	}
-	// LOAD DATA recognizes unquoted terminators before escapes. Keep the
-	// legacy VECTOR and BIT output when escaping could introduce a terminator.
+	// LOAD DATA recognizes unquoted terminators and enclosures before
+	// escapes. Preserve the legacy output when escaping is ambiguous.
 	escapeIsTerminator := len(s.FieldsEscapedBy) > 0 &&
 		(s.FieldsEscapedBy == s.FieldsTerminatedBy || s.FieldsEscapedBy == s.LinesTerminatedBy)
-	escapeUnquoted := !escapeIsTerminator && len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
+	escapeIsEnclosure := encloseOpt && s.FieldsEscapedBy == s.FieldsEnclosedBy
+	escapeUnquoted := !escapeIsTerminator && !escapeIsEnclosure &&
+		len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
 	nullTerm := []byte("\\N")
 	if len(s.FieldsEscapedBy) > 0 {
 		nullTerm[0] = s.FieldsEscapedBy[0]
@@ -228,13 +230,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 						enclosure = ""
 					}
 				}
-				field := s.fieldBuf
-				if isBit && !s.enclosed && encloseOpt && s.FieldsEscapedBy == s.FieldsEnclosedBy && len(field) > 0 && field[0] == 0 {
-					// LOAD DATA would read the escape byte at the start of the field as an opening enclosure.
-					s.lineBuf = append(s.lineBuf, field[0])
-					field = field[1:]
-				}
-				s.lineBuf = append(s.lineBuf, s.escapeField(field, enclosure, escapeLineTerminator, doubleEnclosure)...)
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
