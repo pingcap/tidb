@@ -352,6 +352,12 @@ fn json_schema_valid_resolves_file_and_http_references() {
                 Err(error) => panic!("accept schema request: {error}"),
             }
         };
+        // On macOS/BSD an accepted socket inherits the listener's
+        // O_NONBLOCK: a request that lands after `accept` returned read as
+        // WouldBlock (gate r725). Block, bounded by the read timeout.
+        stream
+            .set_nonblocking(false)
+            .expect("block on the schema request");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("bound schema request read");
