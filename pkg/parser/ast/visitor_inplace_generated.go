@@ -109,6 +109,16 @@ func (n *ColumnOption) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *FullTextIndexPartSpecification) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if !n.Column.AcceptInPlace(v) {
+		return false
+	}
+	return v.Leave(n)
+}
+
 func (n *IndexOption) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -125,9 +135,18 @@ func (n *Constraint) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
 	}
-	for _, val := range n.Keys {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
+		}
+		n.refreshFullTextKeys()
+	} else {
+		for _, val := range n.Keys {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.Refer != nil {
@@ -291,6 +310,165 @@ func (n *CreateViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *CreateMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	for _, option := range n.Options {
+		if !option.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.Refresh != nil {
+		if n.Refresh.StartWith != nil {
+			if !n.Refresh.StartWith.AcceptInPlace(v) {
+				return false
+			}
+		}
+		if n.Refresh.Next != nil {
+			if !n.Refresh.Next.AcceptInPlace(v) {
+				return false
+			}
+		}
+	}
+	if n.Select != nil {
+		if !n.Select.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *CreateMaterializedViewLogStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Table != nil {
+		if !n.Table.AcceptInPlace(v) {
+			return false
+		}
+	}
+	for _, option := range n.Options {
+		if !option.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.Purge != nil {
+		if n.Purge.StartWith != nil {
+			if !n.Purge.StartWith.AcceptInPlace(v) {
+				return false
+			}
+		}
+		if n.Purge.Next != nil {
+			if !n.Purge.Next.AcceptInPlace(v) {
+				return false
+			}
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *AlterMaterializedViewAction) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Refresh != nil {
+		if n.Refresh.StartWith != nil {
+			if !n.Refresh.StartWith.AcceptInPlace(v) {
+				return false
+			}
+		}
+		if n.Refresh.Next != nil {
+			if !n.Refresh.Next.AcceptInPlace(v) {
+				return false
+			}
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *AlterMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	for _, action := range n.Actions {
+		if !action.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *AlterMaterializedViewLogAction) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Purge != nil {
+		if n.Purge.StartWith != nil {
+			if !n.Purge.StartWith.AcceptInPlace(v) {
+				return false
+			}
+		}
+		if n.Purge.Next != nil {
+			if !n.Purge.Next.AcceptInPlace(v) {
+				return false
+			}
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *AlterMaterializedViewLogStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Table != nil {
+		if !n.Table.AcceptInPlace(v) {
+			return false
+		}
+	}
+	for _, action := range n.Actions {
+		if !action.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *DropMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *DropMaterializedViewLogStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Table != nil {
+		if !n.Table.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
 func (n *CreatePlacementPolicyStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -351,9 +529,18 @@ func (n *CreateIndexStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if !n.Table.AcceptInPlace(v) {
 		return false
 	}
-	for _, val := range n.IndexPartSpecifications {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
+		}
+		n.refreshFullTextIndexParts()
+	} else {
+		for _, val := range n.IndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.IndexOption != nil {
@@ -1498,6 +1685,16 @@ func (n *ColumnName) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *FTSQueryFieldExpr) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if !n.Expr.AcceptInPlace(v) {
+		return false
+	}
+	return v.Leave(n)
+}
+
 func (n *ColumnNameExpr) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -1859,6 +2056,54 @@ func (n *CompactTableStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	}
 	if !n.Table.AcceptInPlace(v) {
 		return false
+	}
+	return v.Leave(n)
+}
+
+func (n *CancelMaterializedViewJobStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	return v.Leave(n)
+}
+
+func (n *PurgeMaterializedViewLogStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.Table != nil {
+		if !n.Table.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *RefreshMaterializedViewImplementStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.RefreshStmt != nil {
+		if !n.RefreshStmt.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *RefreshMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.AsOf != nil {
+		if !n.AsOf.AcceptInPlace(v) {
+			return false
+		}
 	}
 	return v.Leave(n)
 }
@@ -2401,6 +2646,28 @@ func (n *QueryWatchTextOption) AcceptInPlace(v InPlaceVisitor) bool {
 	}
 	if n.PatternExpr != nil {
 		if !n.PatternExpr.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *CompareMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.AsOf != nil {
+		if !n.AsOf.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.OutputTable != nil {
+		if !n.OutputTable.AcceptInPlace(v) {
 			return false
 		}
 	}

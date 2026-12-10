@@ -68,6 +68,22 @@ type singleCleanerCallRecorder struct {
 	cleanupErr error
 }
 
+// waitManagerLoops bounds shutdown so a loop that fails to observe cancellation
+// fails the test instead of leaking a goroutine or hanging indefinitely.
+func waitManagerLoops(t *testing.T, mgr *Manager) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		mgr.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler manager loops did not stop")
+	}
+}
+
 func (r *singleCleanerCallRecorder) Clean(_ context.Context, task *proto.Task) error {
 	r.calls = append(r.calls, task.ID)
 	if task.ID == r.failTaskID {
@@ -132,7 +148,7 @@ func GetTestSchedulerExt(ctrl *gomock.Controller) Extension {
 		},
 	).AnyTimes()
 	mockScheduler.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, _ storage.TaskHandle, _ *proto.Task, _ []string, _ proto.Step) (metas [][]byte, err error) {
+		func(_ context.Context, _ storage.TaskHandle, _ *proto.Task, _ int, _ proto.Step) (metas [][]byte, err error) {
 			return nil, nil
 		},
 	).AnyTimes()
@@ -540,7 +556,7 @@ func newCrossKeyspaceStartCase(t *testing.T, taskID int64, taskKey string) *cros
 
 func (tc *crossKeyspaceStartCase) expectRuntimeAcquiredAndReleased() *sqlsvrapimock.MockKSRuntimeHandle {
 	runtimeHandle := newRuntimeHandle(tc.ctrl, tc.taskStore)
-	runtimeHandle.EXPECT().Release()
+	runtimeHandle.EXPECT().Release(false)
 	tc.server.EXPECT().AcquireKSRuntime(tc.task.Keyspace, tc.holderID()).Return(runtimeHandle, nil)
 	return runtimeHandle
 }

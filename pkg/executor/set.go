@@ -128,21 +128,26 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		semEnabled := sem.IsEnabled()
 		pm := privilege.GetPrivilegeManager(e.Ctx())
 		privs := sysVar.RequireDynamicPrivileges(v.IsGlobal, semEnabled)
-		for _, priv := range privs {
-			if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, priv, false) {
-				msg := priv
-				if !semEnabled {
-					msg = "SUPER or " + msg
+		if pm != nil {
+			for _, priv := range privs {
+				if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, priv, false) {
+					msg := priv
+					if !semEnabled {
+						msg = "SUPER or " + msg
+					}
+					return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
 				}
-				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
 			}
 		}
 	}
 
 	// Check read-only system variables in SEM mode.
 	if semv2.IsEnabled() && semv2.IsReadOnlyVariable(v.Name) {
+		// Internal sessions (for example the sessions of the TTL job manager)
+		// have no privilege manager bound. They must not be blocked here, and
+		// the missing manager must not be dereferenced.
 		pm := privilege.GetPrivilegeManager(e.Ctx())
-		if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
+		if pm != nil && !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
 			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
 		}
 	}
@@ -414,10 +419,12 @@ func (e *SetExecutor) loadSnapshotInfoSchemaIfNeeded(name string, snapshotTS uin
 	if name != vardef.TiDBSnapshot && name != vardef.TiDBTxnReadTS {
 		return nil
 	}
-	return loadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
+	return LoadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
 }
 
-func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
+// LoadSnapshotInfoSchemaIfNeeded loads the historical schema for snapshotTS.
+// A zero timestamp clears the session's snapshot schema.
+func LoadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
 	vars := sctx.GetSessionVars()
 	if snapshotTS == 0 {
 		vars.SnapshotInfoschema = nil
@@ -427,7 +434,7 @@ func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) 
 		zap.Uint64("conn", vars.ConnectionID),
 		zap.Uint64("SnapshotTS", snapshotTS))
 	dom := domain.GetDomain(sctx)
-	snapInfo, err := dom.GetSnapshotInfoSchema(snapshotTS)
+	snapInfo, err := dom.GetHistoricalInfoSchema(snapshotTS)
 	if err != nil {
 		return err
 	}

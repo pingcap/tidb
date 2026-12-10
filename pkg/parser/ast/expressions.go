@@ -30,6 +30,7 @@ var (
 	_ ExprNode = &BinaryOperationExpr{}
 	_ ExprNode = &CaseExpr{}
 	_ ExprNode = &ColumnNameExpr{}
+	_ ExprNode = &FTSQueryFieldExpr{}
 	_ ExprNode = &TableNameExpr{}
 	_ ExprNode = &CompareSubqueryExpr{}
 	_ ExprNode = &DefaultExpr{}
@@ -623,6 +624,54 @@ type ColumnNameExpr struct {
 
 	// Name is the referenced column name.
 	Name *ColumnName
+}
+
+// FTSQueryFieldExpr is a column reference with an optional full-text analyzer
+// selector. It is only produced for FTS_MATCH_WORD arguments.
+type FTSQueryFieldExpr struct {
+	exprNode
+
+	// Expr starts as a column reference. Name resolution may replace it with the expression behind a SELECT alias.
+	Expr       ExprNode
+	ParserName string
+}
+
+// Restore implements Node interface.
+func (n *FTSQueryFieldExpr) Restore(ctx *format.RestoreCtx) error {
+	if err := n.Expr.Restore(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	if n.ParserName != "" {
+		ctx.WriteKeyWord(" WITH PARSER ")
+		ctx.WriteKeyWord(n.ParserName)
+	}
+	return nil
+}
+
+// Format formats the expression into a writer.
+func (n *FTSQueryFieldExpr) Format(w io.Writer) {
+	n.Expr.Format(w)
+	if n.ParserName != "" {
+		fmt.Fprintf(w, " WITH PARSER %s", n.ParserName)
+	}
+}
+
+// Accept implements Node interface.
+func (n *FTSQueryFieldExpr) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*FTSQueryFieldExpr)
+	// Visit through ColumnNameExpr so ORDER BY/HAVING resolvers can append the
+	// referenced column as an auxiliary select field, matching unqualified
+	// column resolution for FTS_MATCH_WORD arguments.
+	node, ok := n.Expr.Accept(v)
+	if !ok {
+		return n, false
+	}
+	n.Expr = node.(ExprNode)
+	return v.Leave(n)
 }
 
 // Restore implements Node interface.
@@ -1696,7 +1745,7 @@ func (e *exprCleaner) BeginRestore() {
 	e.restore = true
 }
 
-func (e *exprCleaner) Enter(n Node) (node Node, skipChildren bool) {
+func (e *exprCleaner) Enter(n Node) bool {
 	if e.restore {
 		n.SetOriginTextPosition(e.oldTextPos[0])
 		e.oldTextPos = e.oldTextPos[1:]
@@ -1704,7 +1753,7 @@ func (e *exprCleaner) Enter(n Node) (node Node, skipChildren bool) {
 			f.FnName.O = e.oldOriginFuncName[0]
 			e.oldOriginFuncName = e.oldOriginFuncName[1:]
 		}
-		return n, false
+		return false
 	}
 	e.oldTextPos = append(e.oldTextPos, n.OriginTextPosition())
 	n.SetOriginTextPosition(0)
@@ -1712,23 +1761,23 @@ func (e *exprCleaner) Enter(n Node) (node Node, skipChildren bool) {
 		e.oldOriginFuncName = append(e.oldOriginFuncName, f.FnName.O)
 		f.FnName.O = f.FnName.L
 	}
-	return n, false
+	return false
 }
 
-func (e *exprCleaner) Leave(n Node) (node Node, ok bool) {
-	return n, true
+func (e *exprCleaner) Leave(Node) bool {
+	return true
 }
 
 // ExpressionDeepEqual compares the equivalence of two expressions.
 func ExpressionDeepEqual(a ExprNode, b ExprNode) bool {
 	cleanerA := &exprCleaner{}
 	cleanerB := &exprCleaner{}
-	a.Accept(cleanerA)
-	b.Accept(cleanerB)
+	Walk(a, cleanerA)
+	Walk(b, cleanerB)
 	result := reflect.DeepEqual(a, b)
 	cleanerA.BeginRestore()
 	cleanerB.BeginRestore()
-	a.Accept(cleanerA)
-	b.Accept(cleanerB)
+	Walk(a, cleanerA)
+	Walk(b, cleanerB)
 	return result
 }

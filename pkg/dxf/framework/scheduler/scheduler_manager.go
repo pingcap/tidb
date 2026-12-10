@@ -157,7 +157,7 @@ func NewManager(ctx context.Context, store kv.Storage, taskMgr TaskManager, serv
 		logger: logger,
 		// finishCh must be able to buffer finish signals for the largest runtime
 		// value of maxConcurrentTask. Otherwise, raising the limit after startup
-		// can make non-blocking sends drop signals until the periodic cleanup loop runs.
+		// can make non-blocking sends drop signals until the cleanup ticker runs.
 		finishCh: make(chan struct{}, proto.MaxConcurrentTaskUpperBound),
 		nodeRes:  nodeRes,
 	}
@@ -174,6 +174,7 @@ func (sm *Manager) Start() {
 	sm.wg.Run(sm.scheduleTaskLoop)
 	sm.wg.Run(sm.gcSubtaskHistoryTableLoop)
 	sm.wg.Run(sm.cleanTaskLoop)
+	sm.startDaemons()
 	sm.wg.Run(sm.collectLoop)
 	sm.wg.Run(func() {
 		sm.nodeMgr.maintainLiveNodesLoop(sm.ctx, sm.taskMgr)
@@ -185,6 +186,25 @@ func (sm *Manager) Start() {
 		sm.balancer.balanceLoop(sm.ctx, sm)
 	})
 	sm.initialized = true
+}
+
+func (sm *Manager) startDaemons() {
+	for name, factory := range getDaemonFactories() {
+		logger := sm.logger.With(zap.String("daemon", name))
+		daemon := factory(DaemonParam{
+			Store:       sm.store,
+			TaskManager: sm.taskMgr,
+			Logger:      logger,
+		})
+		if daemon == nil {
+			continue
+		}
+		sm.wg.Run(func() {
+			logger.Info("daemon started")
+			defer logger.Info("daemon stopped")
+			daemon.Run(sm.ctx)
+		})
+	}
 }
 
 // Cancel cancels the scheduler manager.

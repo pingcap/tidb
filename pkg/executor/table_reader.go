@@ -342,10 +342,20 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		e.resultHandler.open(nil, firstResult)
 		return nil
 	}
+	// Each call to buildRespForGroupedRanges replaces e.kvRanges. Preserve the first part so
+	// UnionScan can read transaction-local rows from both sides of the unsigned handle boundary.
+	firstKVRanges := e.kvRanges
 	var secondResult distsql.SelectResult
 	secondResult, err = e.buildRespForGroupedRanges(ctx, secondPartGroupedRanges)
 	if err != nil {
 		return err
+	}
+	// The split follows scan order, but UnionScan reverses the ranges for descending scans.
+	// Keep the two parts in ascending handle order before passing them to UnionScan.
+	if e.desc {
+		e.kvRanges = append(e.kvRanges, firstKVRanges...)
+	} else {
+		e.kvRanges = append(firstKVRanges, e.kvRanges...)
 	}
 	e.resultHandler.open(firstResult, secondResult)
 	return nil
@@ -390,6 +400,13 @@ func (e *TableReaderExecutor) Close() error {
 		err = e.resultHandler.Close()
 	}
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// ResolveCorrelatedColumns stores rebuilt bounds in the scan as well
+		// as the reader. Drop all aliases after the results have closed.
+		e.ranges = nil
+		e.groupedRanges = nil
+		e.plans[0].(*physicalop.PhysicalTableScan).Ranges = nil
+	}
 	if e.dummy {
 		return nil
 	}

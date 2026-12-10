@@ -18,17 +18,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
-	"github.com/pingcap/tidb/pkg/server/internal"
+	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
@@ -36,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
@@ -91,7 +97,7 @@ func TestIssue46197(t *testing.T) {
 
 	// clientConn setup
 	brc := util.NewBufferedReadConn(&testutil.BytesConn{Buffer: inBuffer})
-	pkt := internal.NewPacketIO(brc)
+	pkt := packetio.New(brc)
 	pkt.SetBufWriter(bufio.NewWriter(bytes.NewBuffer(nil)))
 	cc := &clientConn{
 		server:     server,
@@ -105,8 +111,7 @@ func TestIssue46197(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t1 (a int, b int)")
 
-	// 3 is mysql.ComQuery, followed by the SQL text.
-	require.NoError(t, cc.dispatch(ctx, []byte("\u0003plan replayer dump explain 'a.txt'")))
+	require.NoError(t, cc.dispatch(ctx, packetio.Command{Type: mysql.ComQuery, Data: []byte("plan replayer dump explain 'a.txt'")}))
 
 	// clean up
 	path := testdata.ConvertRowsToStrings(tk.MustQuery("select @@tidb_last_plan_replayer_token").Rows())
@@ -127,7 +132,7 @@ func TestGetConAttrs(t *testing.T) {
 		server:     server,
 		alloc:      arena.NewAllocator(1024),
 		chunkAlloc: chunk.NewAllocator(),
-		pkt:        internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
 		attrs: map[string]string{
 			"_client_name": "tidb_test",
 		},
@@ -137,21 +142,25 @@ func TestGetConAttrs(t *testing.T) {
 	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
 	server.registerConn(cc)
 
+	// Connection IDs come from a process-wide counter, so this session is not
+	// always ID 1 when another test in the same shard creates a testkit first.
+	connID := tk.Session().GetSessionVars().ConnectionID
+
 	// Get attributes for all clients
 	attrs := server.GetConAttrs(nil)
-	require.Equal(t, attrs[1]["_client_name"], "tidb_test")
+	require.Equal(t, "tidb_test", attrs[connID]["_client_name"])
 
-	// Get attributes for userA@foo.example.com, which should have results for connID 1.
+	// Get attributes for userA@foo.example.com, which should have results for this connection.
 	userA := &auth.UserIdentity{Username: "userA", Hostname: "foo.example.com"}
 	attrs = server.GetConAttrs(userA)
-	require.Equal(t, attrs[1]["_client_name"], "tidb_test")
-	_, hasClientName := attrs[1]
+	require.Equal(t, "tidb_test", attrs[connID]["_client_name"])
+	_, hasClientName := attrs[connID]
 	require.True(t, hasClientName)
 
-	// Get attributes for userB@foo.example.com, which should NOT have results for connID 1.
+	// Get attributes for userB@foo.example.com, which should NOT have results for this connection.
 	userB := &auth.UserIdentity{Username: "userB", Hostname: "foo.example.com"}
 	attrs = server.GetConAttrs(userB)
-	_, hasClientName = attrs[1]
+	_, hasClientName = attrs[connID]
 	require.False(t, hasClientName)
 
 	newConn := func(connID uint64, gwConnID string) *clientConn {
@@ -161,7 +170,7 @@ func TestGetConAttrs(t *testing.T) {
 			server:       server,
 			alloc:        arena.NewAllocator(1024),
 			chunkAlloc:   chunk.NewAllocator(),
-			pkt:          internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+			pkt:          packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
 			attrs: map[string]string{
 				tidbGatewayAttrsConnKey: gwConnID,
 			},
@@ -187,6 +196,105 @@ func TestGetConAttrs(t *testing.T) {
 	queryConn := newConn(102, "gw-kill-query")
 	server.KillWithNormalCloseMsg(queryConn.connectionID, true, false, false, normalCloseMsg)
 	require.Empty(t, server.GetNormalClosedConn(keyspaceName, "gw-kill-query"))
+}
+
+type eofObservedConn struct {
+	net.Conn
+	eof chan struct{}
+}
+
+func (c *eofObservedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF {
+		close(c.eof)
+	}
+	return n, err
+}
+
+func TestOnConnStartsReaderBeforeRun(t *testing.T) {
+	extension.Reset()
+	t.Cleanup(extension.Reset)
+	var svr *Server
+	var cc *clientConn
+	eof := make(chan struct{})
+	registered := make(chan bool, 1)
+	eofBeforeRun := make(chan bool, 1)
+	require.NoError(t, extension.Register("reader-startup", extension.WithSessionHandlerFactory(func() *extension.SessionHandler {
+		return &extension.SessionHandler{
+			OnConnectionEvent: func(tp extension.ConnEventTp, _ *extension.ConnEventInfo) {
+				if tp != extension.ConnHandshakeAccepted {
+					return
+				}
+				svr.rwlock.RLock()
+				registered <- svr.clients[cc.connectionID] == cc
+				svr.rwlock.RUnlock()
+				// onConn cannot reach Run until this callback returns. The reader
+				// must already be observing disconnects on this registered connection.
+				select {
+				case <-eof:
+					eofBeforeRun <- true
+				case <-time.After(5 * time.Second):
+					eofBeforeRun <- false
+				}
+			},
+		}
+	})))
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	var err error
+	svr, err = NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+	t.Cleanup(svr.Close)
+	serverConn, peerConn := net.Pipe()
+	cc = svr.newConn(&eofObservedConn{Conn: serverConn, eof: eof})
+	cc.peerHost = "localhost"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svr.onConn(cc)
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, peerConn.Close())
+		require.NoError(t, serverConn.Close())
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("onConn did not finish after the peer closed")
+		}
+	})
+
+	require.NoError(t, peerConn.SetDeadline(time.Now().Add(10*time.Second)))
+	packets := packetio.New(util.NewBufferedReadConn(peerConn))
+	packets.SetReadTimeout(10 * time.Second)
+	_, err = packets.ReadPacket()
+	require.NoError(t, err)
+	response := buildHandshakeResponsePacket(mysql.ClientProtocol41, nil, nil)
+	response[8] = mysql.DefaultCollationID
+	require.NoError(t, packets.WritePacket(append(make([]byte, 4), response...)))
+	require.NoError(t, packets.Flush())
+	response, err = packets.ReadPacket()
+	require.NoError(t, err)
+	require.NotEmpty(t, response)
+	require.Equal(t, mysql.OKHeader, response[0])
+
+	select {
+	case ok := <-registered:
+		require.True(t, ok, "handshake-accepted callback must run after registration")
+	case <-time.After(10 * time.Second):
+		t.Fatal("handshake-accepted callback was not reached")
+	}
+	require.NoError(t, peerConn.Close())
+	select {
+	case observed := <-eofBeforeRun:
+		require.True(t, observed, "reader must observe peer EOF before Run starts")
+	case <-time.After(10 * time.Second):
+		t.Fatal("handshake-accepted callback did not finish")
+	}
 }
 
 func TestSeverHealth(t *testing.T) {
@@ -218,10 +326,12 @@ func TestInitTiDBListenerIsIdempotent(t *testing.T) {
 		RunInGoTest = originalRunInGoTest
 	})
 
+	socketDir := t.TempDir()
+
 	cfg := util.NewTestConfig()
 	cfg.Port = 0
 	cfg.Status.ReportStatus = false
-	cfg.Socket = filepath.Join(t.TempDir(), "tidb.sock")
+	cfg.Socket = filepath.Join(socketDir, "normal.sock")
 	svr := NewTestServer(cfg)
 	t.Cleanup(svr.Close)
 
@@ -233,6 +343,54 @@ func TestInitTiDBListenerIsIdempotent(t *testing.T) {
 	require.NoError(t, svr.initTiDBListener())
 	require.Equal(t, listenAddr, svr.Listener().Addr().String())
 	require.NotNil(t, svr.Socket())
+
+	t.Run("diagnostic skip grant", func(t *testing.T) {
+		if !intest.InTest {
+			t.Skip("diagnosticmode.SetForTest requires the intest build tag")
+		}
+		t.Cleanup(diagnosticmode.SetForTest(true))
+
+		t.Run("socket only", func(t *testing.T) {
+			cfg := util.NewTestConfig()
+			cfg.Security.SkipGrantTable = true
+			cfg.Port = 0
+			cfg.Socket = filepath.Join(socketDir, "diagnostic.sock")
+			svr := NewTestServer(cfg)
+			t.Cleanup(svr.Close)
+
+			require.NoError(t, svr.initTiDBListener())
+			require.Nil(t, svr.Listener())
+			require.NotNil(t, svr.Socket())
+			socket := svr.Socket()
+			require.NoError(t, svr.initTiDBListener())
+			require.Nil(t, svr.Listener())
+			require.Same(t, socket, svr.Socket())
+			require.Zero(t, cfg.Port)
+		})
+
+		for _, name := range []string{"configured TCP", "existing TCP listener", "missing socket"} {
+			t.Run(name, func(t *testing.T) {
+				cfg := util.NewTestConfig()
+				cfg.Security.SkipGrantTable = true
+				cfg.Port = 0
+				cfg.Socket = filepath.Join(socketDir, "diagnostic.sock")
+				svr := NewTestServer(cfg)
+				t.Cleanup(svr.Close)
+				switch name {
+				case "configured TCP":
+					cfg.Port = 4000
+				case "existing TCP listener":
+					var err error
+					svr.listener, err = net.Listen("tcp", "127.0.0.1:0")
+					require.NoError(t, err)
+				case "missing socket":
+					cfg.Socket = ""
+				}
+				require.ErrorContains(t, svr.initTiDBListener(), "requires a Unix socket and no MySQL TCP listener")
+				require.Nil(t, svr.Socket())
+			})
+		}
+	})
 }
 
 func TestServerShutdownFlags(t *testing.T) {

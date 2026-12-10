@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -42,9 +44,13 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
+	tikvutil "github.com/tikv/client-go/v2/util"
 )
 
 func TestAnalyzeBuildSucc(t *testing.T) {
@@ -85,9 +91,38 @@ func TestAnalyzeBuildSucc(t *testing.T) {
 		nodeW := resolve.NewNodeW(stmt)
 		err = core.Preprocess(context.Background(), tk.Session(), nodeW, core.WithPreprocessorReturn(&core.PreprocessorReturn{InfoSchema: is}))
 		require.NoError(t, err)
-		_, _, err = planner.Optimize(context.Background(), tk.Session(), nodeW, is)
+		optimizedPlan, _, err := planner.Optimize(context.Background(), tk.Session(), nodeW, is)
 		if tt.succ {
 			require.NoError(t, err, comment)
+			analyzePlan, ok := optimizedPlan.(*core.Analyze)
+			require.True(t, ok, comment)
+			require.Positive(t, analyzePlan.ID(), comment)
+			require.Equal(t, plancodec.TypeAnalyze, analyzePlan.TP(), comment)
+			require.Same(t, tk.Session().GetPlanCtx(), analyzePlan.SCtx(), comment)
+
+			flat := core.FlattenPhysicalPlan(analyzePlan, false)
+			require.Len(t, flat.Main, 1, comment)
+			require.Same(t, analyzePlan, flat.Main[0].Origin, comment)
+			if i == 0 {
+				runtimeStats := execdetails.NewRuntimeStatsColl(nil)
+				tk.Session().GetSessionVars().StmtCtx.RuntimeStatsColl = runtimeStats
+				runtimeStats.RecordCopStats(
+					analyzePlan.ID(),
+					kv.TiKV,
+					&tikvutil.ScanDetail{ProcessedKeys: 13, TotalKeys: 17, ProcessedKeysSize: 19},
+					tikvutil.TimeDetail{},
+					nil,
+					nil,
+				)
+				binaryPlan := core.BinaryPlanStrFromFlatPlan(analyzePlan.SCtx(), flat, false)
+				require.NotEmpty(t, binaryPlan)
+				decoded, err := plancodec.DecodeBinaryPlan(binaryPlan)
+				require.NoError(t, err)
+				require.Contains(t, decoded, "Analyze")
+				require.Contains(t, decoded, "total_process_keys: 13")
+				require.Contains(t, decoded, "total_process_keys_size: 19")
+				require.Contains(t, decoded, "total_keys: 17")
+			}
 		} else {
 			require.Error(t, err, comment)
 		}
@@ -688,6 +723,19 @@ func TestPhysicalPlanMemoryTrace(t *testing.T) {
 	require.Greater(t, pp.MemoryUsage(), size)
 }
 
+func TestMaskedPointGetPlanMemoryUsage(t *testing.T) {
+	point, batch := &physicalop.PointGetPlan{}, &physicalop.BatchPointGetPlan{}
+	beforePoint, beforeBatch := point.MemoryUsage(), batch.MemoryUsage()
+	expr := &expression.Constant{Value: types.NewStringDatum(strings.Repeat("x", 16384)), RetType: types.NewFieldType(mysql.TypeVarchar)}
+	point.MaskingExprs = []expression.Expression{expr, nil}
+	batch.MaskingExprs = []expression.Expression{expr, nil}
+	require.GreaterOrEqual(t, point.MemoryUsage()-beforePoint, expr.MemoryUsage())
+	require.GreaterOrEqual(t, batch.MemoryUsage()-beforeBatch, expr.MemoryUsage())
+	point.MaskingExprs, batch.MaskingExprs = nil, nil
+	require.Equal(t, beforePoint, point.MemoryUsage())
+	require.Equal(t, beforeBatch, batch.MemoryUsage())
+}
+
 func TestPhysicalTableScanExtractCorrelatedCols(t *testing.T) {
 	testkit.RunTestUnderCascadesWithDomain(t, func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, cascades, caller string) {
 		tk.MustExec("use test")
@@ -871,4 +919,24 @@ func TestExchangeSenderResolveIndices(t *testing.T) {
 
 	// after resolving, the partition col in two different exchange sender should have different index
 	require.NotEqual(t, exchangeSender1.HashCols[0].Col.Index, exchangeSender2.HashCols[0].Col.Index)
+}
+
+func TestReadonlyUserVarsInDML(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set names utf8mb4 collate utf8mb4_0900_ai_ci")
+	tk.MustExec("create table t (id char(1) primary key clustered, v int) charset utf8mb4 collate utf8mb4_0900_ai_ci")
+	tk.MustExec("create table t2 like t")
+	tk.MustExec("set @id = 'a'")
+
+	// Read-only variables allow point lookups.
+	tk.MustQuery("explain update t set v = 1 where id = @ID").CheckContain("Point_Get")
+	tk.MustQuery("explain delete from t where id = @ID").CheckContain("Point_Get")
+	tk.MustQuery("explain insert into t2 select * from t where id = @ID").CheckContain("Point_Get")
+
+	// Variables assigned in the same statement must not become point lookup keys.
+	tk.MustQuery("explain update t set id = (@ID := 'b') where id = @id").CheckContain("TableFullScan")
+	tk.MustQuery("explain delete from t where id = @id and (@ID := id) = id").CheckContain("TableFullScan")
+	tk.MustQuery("explain insert into t2 select id, v from t where id = @id and (@ID := id) = id").CheckContain("TableFullScan")
 }

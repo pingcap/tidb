@@ -3184,6 +3184,7 @@ Insert	Tables	To insert data into tables
 Lock tables	Databases	To use LOCK TABLES (together with SELECT privilege)
 Process	Server Admin	To view the plain text of currently executing queries
 Proxy	Server Admin	To make proxy user possible
+Operate view	Tables	To execute materialized view and materialized view log maintenance operations
 References	Databases,Tables	To have references on tables
 Reload	Server Admin	To reload or refresh tables, logs and privileges
 Replication client	Server Admin	To ask where the slave or master servers are
@@ -3204,6 +3205,9 @@ SYSTEM_VARIABLES_ADMIN	Server Admin
 ROLE_ADMIN	Server Admin	
 CONNECTION_ADMIN	Server Admin	
 PLACEMENT_ADMIN	Server Admin	
+CREATE MASKING POLICY	Server Admin	
+ALTER MASKING POLICY	Server Admin	
+DROP MASKING POLICY	Server Admin	
 DASHBOARD_CLIENT	Server Admin	
 RESTRICTED_TABLES_ADMIN	Server Admin	
 RESTRICTED_STATUS_ADMIN	Server Admin	

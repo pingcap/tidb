@@ -20,8 +20,7 @@ import (
 	"net/url"
 	"strings"
 
-	alicred "github.com/aliyun/alibaba-cloud-sdk-go/sdk/auth/credentials"
-	aliproviders "github.com/aliyun/alibaba-cloud-sdk-go/sdk/auth/credentials/providers"
+	osscredentials "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -40,7 +39,32 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
+
+const s3BaseClientLogMode = aws.LogRetries | aws.LogDeprecatedUsage
+
+// dynamicRequestResponseLogging syncs smithy-go's RequestResponseLogger flags
+// with logger's current level before each operation. Enabling aws.LogRequest
+// statically causes httputil.DumpRequestOut to read and buffer ContentLength
+// placeholder bytes on every upload even when zap drops Debug logs, while
+// snapshotting the level at client creation misses runtime log-level changes.
+func dynamicRequestResponseLogging(logger *zap.Logger) func(*middleware.Stack) error {
+	return func(stack *middleware.Stack) error {
+		m, ok := stack.Deserialize.Get("RequestResponseLogger")
+		if !ok {
+			return nil
+		}
+		rr, ok := m.(*smithyhttp.RequestResponseLogger)
+		if !ok {
+			return nil
+		}
+		debugEnabled := logger.Core().Enabled(zapcore.DebugLevel)
+		rr.LogRequest = debugEnabled
+		rr.LogResponse = debugEnabled
+		return nil
+	}
+}
 
 const (
 	defaultRegion = "us-east-1"
@@ -59,6 +83,13 @@ const (
 
 // NewS3Storage initialize a new s3 storage for metadata.
 func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Options) (obj *s3like.Storage, errRet error) {
+	// url.Parse only checks syntax; SDK endpoint rules can reject URLs it accepts.
+	// Such SDK errors may still expose endpoint credentials, including in retry logs.
+	// Error redaction should be fixed upstream rather than duplicating SDK rules here.
+	if _, err := url.Parse(backend.Endpoint); err != nil {
+		// SDK endpoint errors and retry logs can expose the full URL.
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "invalid S3 endpoint URL")
+	}
 	qs := *backend
 	gcsS3Compatible := isGCSS3Compatible(&qs)
 
@@ -79,7 +110,10 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	configOpts = append(configOpts,
 		config.WithRegion(region),
 		config.WithLogger(newLogger(logger)),
-		config.WithClientLogMode(aws.LogRequest|aws.LogRetries|aws.LogResponse|aws.LogDeprecatedUsage),
+		config.WithClientLogMode(s3BaseClientLogMode),
+		config.WithAPIOptions([]func(*middleware.Stack) error{
+			dynamicRequestResponseLogging(logger),
+		}),
 		config.WithLogConfigurationWarnings(true),
 	)
 
@@ -114,6 +148,12 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	if strings.Contains(qs.Endpoint, domainAliyun) {
+		cfg.Credentials = aws.NewCredentialsCache(&fallbackCredentialsProvider{
+			primary:  cfg.Credentials,
+			fallback: newOssRAMCredentialsProvider(),
+		})
+	}
 
 	// Handle HTTP client configuration
 	if opts.HTTPClient != nil {
@@ -133,8 +173,8 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	s3Opts = append(s3Opts, func(o *s3.Options) {
 		o.Logger = newLogger(logger)
 		o.DisableLogOutputChecksumValidationSkipped = true
-		// These logs will be printed when log level is `DEBUG`.
-		o.ClientLogMode |= aws.LogRetries | aws.LogRequest | aws.LogResponse | aws.LogDeprecatedUsage
+		// Request/response dumping is toggled per operation by dynamicRequestResponseLogging.
+		o.ClientLogMode |= s3BaseClientLogMode
 	})
 	if gcsS3Compatible {
 		s3Opts = append(s3Opts, func(o *s3.Options) {
@@ -379,44 +419,68 @@ func NewS3StorageForTest(svc S3API, options *backuppb.S3, accessRec *recording.A
 	)
 }
 
-// auto access without ak / sk.
+// autoNewCred returns credentials explicitly configured in the backend or
+// Tencent CVM role credentials for COS endpoints. Other credentials are
+// resolved by the AWS SDK's default credential chain.
 func autoNewCred(qs *backuppb.S3) (cred aws.CredentialsProvider, err error) {
 	if qs.AccessKey != "" && qs.SecretAccessKey != "" {
 		return credentials.NewStaticCredentialsProvider(qs.AccessKey, qs.SecretAccessKey, qs.SessionToken), nil
 	}
-	endpoint := qs.Endpoint
-	// if endpoint is empty,return no error and run default(aws) follow.
-	if endpoint == "" {
-		return nil, nil
-	}
-	// if it Contains 'aliyuncs', fetch the sts token.
-	if strings.Contains(endpoint, domainAliyun) {
-		return createOssRAMCred()
-	}
-	if isTencentCOSEndpoint(endpoint) {
+	if isTencentCOSEndpoint(qs.Endpoint) {
 		return createTencentCOSCred()
 	}
-	// other case ,return no error and run default(aws) follow.
 	return nil, nil
 }
 
-// Object Storage Service (OSS) provided by alibaba cloud
-func createOssRAMCred() (aws.CredentialsProvider, error) {
-	cred, err := aliproviders.NewInstanceMetadataProvider().Retrieve()
+type fallbackCredentialsProvider struct {
+	primary  aws.CredentialsProvider
+	fallback aws.CredentialsProvider
+}
+
+func (p *fallbackCredentialsProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	var primaryErr error
+	if p.primary != nil {
+		cred, err := p.primary.Retrieve(ctx)
+		if err == nil {
+			return cred, nil
+		}
+		primaryErr = err
+	}
+	cred, err := p.fallback.Retrieve(ctx)
+	if err != nil && primaryErr != nil {
+		return aws.Credentials{}, errors.Annotatef(err, "AWS credential chain failed (%v), and Alibaba Cloud ECS RAM fallback failed", primaryErr)
+	}
+	return cred, err
+}
+
+// ossRAMCredentialsProvider retrieves credentials from the Alibaba Cloud ECS
+// instance metadata service. It is kept behind fallbackCredentialsProvider so
+// metadata is queried only after the complete AWS credential chain fails.
+type ossRAMCredentialsProvider struct {
+	provider osscredentials.CredentialsProvider
+}
+
+func newOssRAMCredentialsProvider() aws.CredentialsProvider {
+	// The outer AWS CredentialsCache refreshes this provider based on Expires,
+	// so avoid adding a second credential cache here.
+	return &ossRAMCredentialsProvider{provider: osscredentials.NewEcsRoleCredentialsProviderWithoutRefresh()}
+}
+
+func (p *ossRAMCredentialsProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	cred, err := p.provider.GetCredentials(ctx)
 	if err != nil {
 		log.Warn("failed to get aliyun ram credential", zap.Error(err))
-		return nil, nil
+		return aws.Credentials{}, errors.Trace(err)
 	}
-	var aliCred, ok = cred.(*alicred.StsTokenCredential)
-	if !ok {
-		return nil, errors.Errorf("invalid credential type %T", cred)
+	awsCred := aws.Credentials{
+		AccessKeyID:     cred.AccessKeyID,
+		SecretAccessKey: cred.AccessKeySecret,
+		SessionToken:    cred.SecurityToken,
+		Source:          "AlibabaCloudECSRAMRole",
 	}
-	// In AWS SDK v2, we create a static credentials provider with the STS token
-	// The credential chain (env vars, shared credentials, etc.) is already handled
-	// by the LoadDefaultConfig process, so we just return the STS credentials
-	return credentials.NewStaticCredentialsProvider(
-		aliCred.AccessKeyId,
-		aliCred.AccessKeySecret,
-		aliCred.AccessKeyStsToken,
-	), nil
+	if cred.Expires != nil {
+		awsCred.CanExpire = true
+		awsCred.Expires = *cred.Expires
+	}
+	return awsCred, nil
 }
