@@ -819,7 +819,12 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 			return nil, tempRawVal, err
 		}
 		if originHandle.Equal(curElem.Handle) {
-			// The key has been deleted. This is not a duplicated key.
+			if curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge {
+				// A merge-state delete also removes the normal key. If it exists again,
+				// a newer write has reused the handle without updating the temp key.
+				return originHandle, tempRawVal, nil
+			}
+			// Earlier backfill states can leave a stale normal key behind.
 			return nil, tempRawVal, nil
 		}
 		// The inequality means multiple modifications happened in the same key.
