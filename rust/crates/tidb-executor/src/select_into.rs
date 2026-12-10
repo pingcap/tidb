@@ -115,36 +115,53 @@ impl SelectIntoExec {
                 | EvalType::Timestamp
                 | EvalType::Datetime
                 | EvalType::Json
+                | EvalType::VectorFloat32
         )
     }
 
-    /// Go `escapeField`.
-    fn escape_field(&mut self, f: &[u8]) -> Vec<u8> {
+    /// Go `escapeField` (Go master 44fda94bc9): `enclosure` is the byte to
+    /// escape (or double) as the enclosure, `escape_line_terminator` whether
+    /// the line terminator is escaped, `double_enclosure` whether the
+    /// enclosure is doubled -- "LOAD DATA reads a doubled enclosure as one
+    /// literal byte".
+    fn escape_field(
+        &mut self,
+        f: &[u8],
+        enclosure: &[u8],
+        escape_line_terminator: bool,
+        double_enclosure: bool,
+    ) -> Vec<u8> {
         let info = &self.line_fields_info;
         let escaped_by = info.fields_escaped_by.as_bytes();
-        if escaped_by.is_empty() {
+        let has_escape = !escaped_by.is_empty();
+        if !has_escape && !double_enclosure {
             return f.to_vec();
         }
-        let enclosed_by = info.fields_enclosed_by.as_bytes();
         let terminated_by = info.fields_terminated_by.as_bytes();
         let lines_terminated_by = info.lines_terminated_by.as_bytes();
         self.escape_buf.clear();
         for &byte in f {
             let mut b = byte;
-            let escape = if b == 0 {
+            let mut escape = false;
+            if double_enclosure && b == enclosure[0] {
+                // LOAD DATA reads a doubled enclosure as one literal byte.
+                self.escape_buf.push(b);
+            } else if !has_escape {
+                // Copy bytes other than the enclosure verbatim when escaping
+                // is disabled.
+            } else if b == 0 {
                 // we always escape 0
+                escape = true;
                 b = b'0';
-                true
-            } else if b == escaped_by[0] || (!enclosed_by.is_empty() && b == enclosed_by[0]) {
-                true
+            } else if b == escaped_by[0] || (!enclosure.is_empty() && b == enclosure[0]) {
+                escape = true;
             } else if !self.enclosed && !terminated_by.is_empty() && b == terminated_by[0] {
                 // if field is enclosed, we only escape line terminator,
                 // otherwise both field and line terminator will be escaped
-                true
-            } else {
-                // we always escape line terminator
-                !lines_terminated_by.is_empty() && b == lines_terminated_by[0]
-            };
+                escape = true;
+            } else if escape_line_terminator && !lines_terminated_by.is_empty() && b == lines_terminated_by[0] {
+                escape = true;
+            }
             if escape {
                 self.escape_buf.push(escaped_by[0]);
             }
@@ -162,6 +179,29 @@ impl SelectIntoExec {
             Some(&byte) => (true, byte, info.fields_opt_enclosed),
             None => (false, 0, false),
         };
+        let escaped_by = info.fields_escaped_by.as_bytes();
+        let enclosed_by = info.fields_enclosed_by.as_bytes();
+        let lines_terminated_by = info.lines_terminated_by.as_bytes();
+        // "A matching line prefix can swallow the opening enclosure or look
+        // like a doubled closing enclosure to LOAD DATA."
+        let optional_enclosure_starts_line_terminator =
+            enclose_opt && lines_terminated_by.first() == Some(&enclose_byte);
+        // "LOAD DATA decodes these bytes as control characters after an
+        // escape."
+        let bit_enclosure_needs_literal = !escaped_by.is_empty()
+            && enclose_byte != escaped_by[0]
+            && matches!(enclose_byte, b'0' | b'b' | b'n' | b'r' | b't' | b'Z');
+        // "LOAD DATA recognizes unquoted terminators before escapes."
+        let escape_is_terminator = !escaped_by.is_empty()
+            && (info.fields_escaped_by == info.fields_terminated_by
+                || info.fields_escaped_by == info.lines_terminated_by);
+        let escape_unquoted = !escape_is_terminator
+            && info.fields_terminated_by.len() <= 1
+            && info.lines_terminated_by.len() <= 1;
+        // "LOAD DATA recognizes enclosure before escaping, including inside
+        // quoted fields. Preserve legacy BIT bytes when both use the same
+        // character."
+        let keep_bit_literal = enclose_flag && info.fields_escaped_by == info.fields_enclosed_by;
         let null_term: Vec<u8> = match info.fields_escaped_by.as_bytes().first() {
             Some(&escape) => vec![escape, b'N'],
             None => b"NULL".to_vec(),
@@ -180,13 +220,24 @@ impl SelectIntoExec {
                     continue;
                 }
                 let et = col.eval_type();
-                let enclose = (enclose_flag && !enclose_opt)
-                    || (enclose_flag && enclose_opt && Self::consider_enclose_opt(et));
-                if enclose {
+                let is_bit = col.code() == FieldTypeCode::Bit;
+                let keep_vector_literal = et == EvalType::VectorFloat32 && optional_enclosure_starts_line_terminator;
+                // "LOAD DATA treats an escaped N alone or an unquoted NULL as
+                // SQL NULL."
+                let enclose_bit_null_marker = is_bit
+                    && enclose_opt
+                    && enclose_byte == b'N'
+                    && !escaped_by.is_empty()
+                    && !keep_bit_literal
+                    && escape_unquoted
+                    && !optional_enclosure_starts_line_terminator
+                    && matches!(&row.get_bytes(j)[..], b"N" | b"NULL");
+                self.enclosed = enclose_flag
+                    && (!enclose_opt
+                        || enclose_bit_null_marker
+                        || (!keep_vector_literal && Self::consider_enclose_opt(et)));
+                if self.enclosed {
                     self.line_buf.push(enclose_byte);
-                    self.enclosed = true;
-                } else {
-                    self.enclosed = false;
                 }
                 self.field_buf.clear();
                 match col.code() {
@@ -222,8 +273,7 @@ impl SelectIntoExec {
                     | FieldTypeCode::Blob => {
                         self.field_buf.extend_from_slice(&row.get_bytes(j));
                     }
-                    // bit value won't be escaped anyway (verified on MySQL)
-                    FieldTypeCode::Bit => self.line_buf.extend_from_slice(&row.get_bytes(j)),
+                    FieldTypeCode::Bit => self.field_buf.extend_from_slice(&row.get_bytes(j)),
                     FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
                         self.field_buf.extend_from_slice(row.get_time(j).to_string().as_bytes());
                     }
@@ -247,16 +297,34 @@ impl SelectIntoExec {
                     }
                     _ => {}
                 }
-                match et {
-                    EvalType::String | EvalType::Json => {
-                        let field = std::mem::take(&mut self.field_buf);
-                        let escaped = self.escape_field(&field);
-                        self.field_buf = field;
-                        self.line_buf.extend_from_slice(&escaped);
+                let is_vector_or_bit = et == EvalType::VectorFloat32 || is_bit;
+                let use_vector_or_bit_escaping = is_vector_or_bit
+                    && (self.enclosed || escape_unquoted)
+                    && !(is_bit && keep_bit_literal)
+                    && !keep_vector_literal;
+                if et == EvalType::String || et == EvalType::Json || use_vector_or_bit_escaping {
+                    // "LOAD DATA treats line terminators inside enclosed
+                    // fields as data."
+                    let escape_line_terminator = !is_vector_or_bit || !self.enclosed;
+                    // "Doubling an enclosed BIT 'N' avoids the LOAD DATA NULL
+                    // marker."
+                    let mut double_enclosure =
+                        self.enclosed && (et == EvalType::VectorFloat32 || (is_bit && enclose_byte == b'N'));
+                    let mut enclosure = enclosed_by;
+                    if is_bit && bit_enclosure_needs_literal {
+                        double_enclosure = self.enclosed;
+                        if !self.enclosed {
+                            enclosure = b"";
+                        }
                     }
-                    _ => self.line_buf.extend_from_slice(&self.field_buf),
+                    let field = std::mem::take(&mut self.field_buf);
+                    let escaped = self.escape_field(&field, enclosure, escape_line_terminator, double_enclosure);
+                    self.field_buf = field;
+                    self.line_buf.extend_from_slice(&escaped);
+                } else {
+                    self.line_buf.extend_from_slice(&self.field_buf);
                 }
-                if enclose {
+                if self.enclosed {
                     self.line_buf.push(enclose_byte);
                 }
             }
