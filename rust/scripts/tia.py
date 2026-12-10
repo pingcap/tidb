@@ -46,7 +46,9 @@ def build(packages):
     """Instrumented test binaries: [(binary_id, executable, package_dir)]."""
     env = dict(os.environ)
     env["RUSTFLAGS"] = "-Zthreads=8 -C instrument-coverage"
-    env.setdefault("CARGO_INCREMENTAL", "1")
+    # No incremental caches: the instrumented build is a second variant of
+    # the whole graph, and its caches would not fit beside the gate's.
+    env["CARGO_INCREMENTAL"] = "0"
     env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     env.setdefault("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never")
@@ -164,9 +166,17 @@ def record(args):
     head = git("rev-parse", "HEAD")
     if git("status", "--porcelain", "--untracked-files=no", "--", "crates", "third_party", "Cargo.toml", "Cargo.lock"):
         sys.exit("tia record: commit first; the map is stamped with HEAD")
-    binaries = build(args.packages)
+    if args.packages:
+        batches = [args.packages]
+    else:
+        metadata = json.loads(run("cargo", "metadata", "--format-version", "1", "--no-deps", cwd=ROOT))
+        members = sorted(p["name"] for p in metadata["packages"]
+                         if any(t.get("test", True) and set(t["kind"]) & {"lib", "test"} for t in p["targets"]))
+        batches = [members[i:i + 20] for i in range(0, len(members), 20)]
     files, index, tests = [], {}, {}
-    with tempfile.TemporaryDirectory(prefix="tia-") as scratch:
+    for batch in batches:
+      binaries = build(batch)
+      with tempfile.TemporaryDirectory(prefix="tia-") as scratch:
         for binary_id, executable, cwd in binaries:
             names = list_tests(executable, cwd)
             if not names:
@@ -196,6 +206,10 @@ def record(args):
                         ids.add(index[span])
                 tests[f"{binary_id} {name}"] = sorted(ids)
             print(f"tia record: {binary_id}: {len(names)} tests", flush=True)
+        # This batch's instrumented test executables are no other build's.
+        for _, executable, _ in binaries:
+            if os.path.exists(executable):
+                os.remove(executable)
     previous = {}
     if args.packages and os.path.exists(args.map):
         previous = json.load(open(args.map))
