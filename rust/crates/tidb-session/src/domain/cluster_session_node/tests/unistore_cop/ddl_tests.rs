@@ -7385,6 +7385,10 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     );
     rows(&mut tk, "drop database drop_db");
     let mut deleted = deleted.lock().unwrap().clone().expect("the drop deletes label rules");
+    // On a next-generation kernel the rule IDs are the keyspace's
+    // (`keyspace/<id>/schema/...`, multi-keyspace design §6.2), as
+    // information_schema strips them.
+    let mut deleted: Vec<String> = deleted.drain(..).map(|id| tidb_ddl_label::restore_rule_id(&id)).collect();
     deleted.sort();
     expected.sort();
     assert_eq!(deleted, expected);

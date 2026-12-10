@@ -569,9 +569,10 @@ fn a_tenant_cannot_set_process_variables() {
     }
 }
 
-/// A PD affinity client that counts its calls and holds no groups.
+/// A PD affinity client that counts its calls and holds its groups in
+/// memory (upstream checks that PD answers a created group's state).
 #[derive(Default)]
-struct CountingAffinity(std::sync::atomic::AtomicUsize);
+struct CountingAffinity(std::sync::atomic::AtomicUsize, tidb_domain_affinity::MockManager);
 
 impl CountingAffinity {
     fn calls(&self) -> usize {
@@ -585,38 +586,45 @@ impl CountingAffinity {
 impl tidb_domain_affinity::PdAffinityClient for CountingAffinity {
     fn create_affinity_groups(
         &self,
-        _groups: &tidb_domain_affinity::AffinityGroups,
+        groups: &tidb_domain_affinity::AffinityGroups,
         _skip_exist_check: bool,
-        _inherit_policy_from: &std::collections::BTreeMap<String, String>,
+        inherit_policy_from: &std::collections::BTreeMap<String, String>,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
         self.count();
-        Ok(tidb_domain_affinity::AffinityGroupStates::new())
+        self.1.create_replacement_affinity_groups_if_not_exists(groups, inherit_policy_from)?;
+        self.1.get_affinity_groups(&groups.keys().cloned().collect::<Vec<_>>())
     }
     fn get_affinity_groups(
         &self,
-        _ids: &[String],
+        ids: &[String],
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
         self.count();
-        Ok(tidb_domain_affinity::AffinityGroupStates::new())
+        self.1.get_affinity_groups(ids)
     }
     fn get_affinity_groups_by_prefix(
         &self,
-        _prefix: &str,
+        prefix: &str,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
         self.count();
-        Ok(tidb_domain_affinity::AffinityGroupStates::new())
+        self.1.get_affinity_groups_by_prefix(prefix)
     }
     fn update_affinity_group_policies(
         &self,
-        _ids: &[String],
-        _policy: &str,
+        ids: &[String],
+        policy: &str,
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
         self.count();
-        Ok(tidb_domain_affinity::AffinityGroupStates::new())
+        self.1.update_affinity_group_policies(ids, policy)?;
+        self.1.get_affinity_groups(ids)
     }
-    fn batch_delete_affinity_groups(&self, _ids: &[String], _force: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+    fn batch_delete_affinity_groups(&self, ids: &[String], _force: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+        use tidb_domain_affinity::Manager as _;
         self.count();
-        Ok(())
+        self.1.delete_affinity_groups(ids)
     }
 }
 
@@ -700,8 +708,9 @@ fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() 
     };
     let cache = |id| tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(id);
 
-    // Single-keyspace: the cutover deletes the alert, the affinity group
-    // and the progress entry.
+    // Single-keyspace: the cutover deletes the alert and the progress entry.
+    // The old affinity group is not deleted here: since Go 6cc48a0c639 it
+    // waits for delete-range GC.
     let old = physical_id(&mut session, "mv", None);
     session.run(&alert(old)).unwrap();
     tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(old, 0.5);
@@ -709,7 +718,6 @@ fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() 
     assert_ne!(physical_id(&mut session, "mv", None), old);
     assert_eq!(alerts(&mut session, old), [["0"]]);
     assert_eq!(cache(old), None);
-    assert!(affinity.calls() > 0, "the single-keyspace cutover deletes the old affinity group");
     let affinity_calls = affinity.calls();
 
     // Multi-keyspace: another keyspace's progress entry for the same ID survives.
