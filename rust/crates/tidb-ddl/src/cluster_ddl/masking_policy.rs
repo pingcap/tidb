@@ -662,11 +662,16 @@ struct RenameMaskingExprVisitor<'a> {
 
 impl tidb_ast::Visitor for RenameMaskingExprVisitor<'_> {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-        if let Some(tidb_ast::Expr::Column(path)) = node.downcast_mut::<tidb_ast::Expr>() {
-            if let Some(name) = path.last_mut() {
-                if name.to_lowercase() == self.old_col.lowercase() {
-                    *name = self.new_col.original().to_owned();
-                }
+        let path = match node.downcast_mut::<tidb_ast::Expr>() {
+            Some(tidb_ast::Expr::Column(path)) => Some(path),
+            // Go master 2c63032501: "DefaultExpr does not visit its column
+            // name."
+            Some(tidb_ast::Expr::Default(Some(path))) => Some(path),
+            _ => None,
+        };
+        if let Some(name) = path.and_then(|path| path.last_mut()) {
+            if name.to_lowercase() == self.old_col.lowercase() {
+                *name = self.new_col.original().to_owned();
             }
         }
         false
@@ -1307,5 +1312,20 @@ mod tests {
         assert_eq!(involving[0].table, "t2");
         assert_eq!(involving[1].policy, "p");
         assert!(!reschedule_masking_policy_job_for_target(&mut job, &policy));
+    }
+
+    /// Go master 2c63032501 (`TestMaskingPolicyRenameColumnUpdatesPolicy`'s
+    /// DEFAULT() cases): renaming the bound column rewrites `DEFAULT(col)`,
+    /// which the AST visitor does not reach through a column reference.
+    #[test]
+    fn rename_rewrites_default_references() {
+        let (old, new) = (CiString::new("c"), CiString::new("c_new"));
+        for (expr, rewritten) in [
+            ("default(c)", "DEFAULT(`c_new`)"),
+            ("concat(default(c), '-', c)", "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)"),
+            ("default(other)", "DEFAULT(`other`)"),
+        ] {
+            assert_eq!(rewrite_masking_policy_expr_column_name(expr, &old, &new).unwrap(), rewritten, "{expr}");
+        }
     }
 }
