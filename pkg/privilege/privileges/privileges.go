@@ -66,6 +66,9 @@ var dynamicPrivs = []string{
 	"ROLE_ADMIN",
 	"CONNECTION_ADMIN",
 	"PLACEMENT_ADMIN",                 // Can Create/Drop/Alter PLACEMENT POLICY
+	"CREATE MASKING POLICY",           // Can Create MASKING POLICY
+	"ALTER MASKING POLICY",            // Can Alter MASKING POLICY
+	"DROP MASKING POLICY",             // Can Drop MASKING POLICY
 	"DASHBOARD_CLIENT",                // Can login to the TiDB-Dashboard.
 	"RESTRICTED_TABLES_ADMIN",         // Can see system tables when SEM is enabled
 	"RESTRICTED_STATUS_ADMIN",         // Can see all status vars when SEM is enabled.
@@ -419,6 +422,19 @@ func (p *UserPrivileges) MatchUserResourceGroupName(exec sqlexec.RestrictedSQLEx
 	return "", false
 }
 
+// GetUserResourceGroup implements the Manager interface.
+func (p *UserPrivileges) GetUserResourceGroup(user, host string) string {
+	if SkipWithGrant {
+		return ""
+	}
+	terror.Log(p.Handle.ensureActiveUser(context.Background(), user))
+	record := p.Handle.Get().connectionVerification(user, host)
+	if record == nil {
+		return ""
+	}
+	return record.ResourceGroup
+}
+
 // GetAuthWithoutVerification implements the Manager interface.
 func (p *UserPrivileges) GetAuthWithoutVerification(user, host string) (success bool) {
 	if SkipWithGrant {
@@ -666,7 +682,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 
 	// If the user uses session token to log in, skip checking record.AuthPlugin.
 	if user.AuthPlugin == mysql.AuthTiDBSessionToken {
-		if err = sessionstates.ValidateSessionToken(authentication, user.Username); err != nil {
+		if err = sessionstates.ValidateSessionToken(authentication, authUser, authHost); err != nil {
 			logutil.BgLogger().Warn("verify session token failed", zap.String("username", user.Username), zap.Error(err))
 			return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 		}

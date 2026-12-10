@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -89,8 +88,8 @@ func (j *StaticPartitionedTableAnalysisJob) GetTableID() int64 {
 
 // Analyze analyzes the specified static partition or indexes.
 func (j *StaticPartitionedTableAnalysisJob) Analyze(
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	pool statsutil.SessionPool,
+	runner *exec.Runner,
 ) error {
 	success := true
 	defer func() {
@@ -105,12 +104,12 @@ func (j *StaticPartitionedTableAnalysisJob) Analyze(
 		}
 	}()
 
-	return statsutil.CallWithSCtx(statsHandle.SPool(), func(sctx sessionctx.Context) error {
+	return statsutil.CallWithSCtx(pool.SPool(), func(sctx sessionctx.Context) error {
 		switch j.getAnalyzeType() {
 		case analyzeStaticPartition:
-			success = j.analyzeStaticPartition(sctx, statsHandle, sysProcTracker)
+			success = j.analyzeStaticPartition(sctx, runner)
 		case analyzeStaticPartitionIndex:
-			success = j.analyzeStaticPartitionIndexes(sctx, statsHandle, sysProcTracker)
+			success = j.analyzeStaticPartitionIndexes(sctx, runner)
 		}
 		return nil
 	})
@@ -166,6 +165,10 @@ func (j *StaticPartitionedTableAnalysisJob) ValidateAndPrepare(
 	if !ok {
 		callFailureHook(false)
 		return false, schemaNotExist
+	}
+	if valid, failReason, needRetry := checkTableReadyForAnalyze(tableInfo); !valid {
+		callFailureHook(needRetry)
+		return false, failReason
 	}
 	partitionInfo := tableInfo.GetPartitionInfo()
 	if partitionInfo == nil {
@@ -259,17 +262,15 @@ func (j *StaticPartitionedTableAnalysisJob) getAnalyzeType() analyzeType {
 
 func (j *StaticPartitionedTableAnalysisJob) analyzeStaticPartition(
 	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	runner *exec.Runner,
 ) bool {
 	sql, params := j.GenSQLForAnalyzeStaticPartition()
-	return exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
+	return runner.AutoAnalyze(sctx, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
 }
 
 func (j *StaticPartitionedTableAnalysisJob) analyzeStaticPartitionIndexes(
 	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	runner *exec.Runner,
 ) bool {
 	if len(j.IndexNames) == 0 {
 		return true
@@ -278,7 +279,7 @@ func (j *StaticPartitionedTableAnalysisJob) analyzeStaticPartitionIndexes(
 	// Therefore, to avoid redundancy, only analyze the first index.
 	firstIndex := j.IndexNames[0]
 	sql, params := j.GenSQLForAnalyzeStaticPartitionIndex(firstIndex)
-	return exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
+	return runner.AutoAnalyze(sctx, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
 }
 
 // GenSQLForAnalyzeStaticPartition generates the SQL for analyzing the specified static partition.

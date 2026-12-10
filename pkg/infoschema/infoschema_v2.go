@@ -38,12 +38,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/tracing"
-	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -143,7 +141,12 @@ type Data struct {
 	tableInfoResident atomic.Pointer[btree.BTreeG[tableInfoItem]]
 
 	// the minimum ts of the recent used infoschema
-	recentMinTS atomic.Uint64
+	recentMinTS           atomic.Uint64
+	recentMinTSLowerLimit atomic.Uint64
+
+	// writeMu serializes B-tree Clone/update operations across DDL apply and background GC.
+	// Readers remain lock-free via atomic.Pointer.Load.
+	writeMu sync.Mutex
 }
 
 type tableInfoItem struct {
@@ -195,9 +198,9 @@ func (isd *Data) SetCacheCapacity(capacity uint64) {
 }
 
 func (isd *Data) add(item tableItem, tbl table.Table) {
+	isd.writeMu.Lock()
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
-	isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
 	ti := tbl.Meta()
 	if pi := ti.GetPartitionInfo(); pi != nil {
 		for _, def := range pi.Definitions {
@@ -212,6 +215,8 @@ func (isd *Data) add(item tableItem, tbl table.Table) {
 			tableInfo:     ti,
 			tomb:          false})
 	}
+	isd.writeMu.Unlock()
+	isd.tableCache.Set(tableCacheKey{item.tableID, item.schemaVersion}, tbl)
 }
 
 func (isd *Data) addSpecialDB(di *model.DBInfo, tables *schemaTables) {
@@ -220,27 +225,50 @@ func (isd *Data) addSpecialDB(di *model.DBInfo, tables *schemaTables) {
 
 func (isd *Data) addDB(schemaVersion int64, dbInfo *model.DBInfo) {
 	dbInfo.Deprecated.Tables = nil
+	isd.writeMu.Lock()
 	btreeSet(&isd.schemaID2Name, schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name})
 	btreeSet(&isd.schemaMap, schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo})
+	isd.writeMu.Unlock()
+}
+
+func hasTableInfoResident(bt *btree.BTreeG[tableInfoItem], dbName ast.CIStr, tableID, schemaVersion int64) bool {
+	found := false
+	bt.DescendLessOrEqual(tableInfoItem{
+		dbName:        dbName,
+		tableID:       tableID,
+		schemaVersion: schemaVersion,
+	}, func(item tableInfoItem) bool {
+		if item.dbName.L == dbName.L && item.tableID == tableID {
+			found = !item.tomb
+		}
+		return false
+	})
+	return found
 }
 
 func (isd *Data) remove(item tableItem) {
 	item.tomb = true
+	isd.writeMu.Lock()
 	btreeSet(&isd.byID, &item)
 	btreeSet(&isd.byName, &item)
-	btreeSet(&isd.tableInfoResident, tableInfoItem{
-		dbName:        item.dbName,
-		tableID:       item.tableID,
-		schemaVersion: item.schemaVersion,
-		tableInfo:     nil,
-		tomb:          true})
+	if hasTableInfoResident(isd.tableInfoResident.Load(), item.dbName, item.tableID, item.schemaVersion) {
+		btreeSet(&isd.tableInfoResident, tableInfoItem{
+			dbName:        item.dbName,
+			tableID:       item.tableID,
+			schemaVersion: item.schemaVersion,
+			tableInfo:     nil,
+			tomb:          true})
+	}
+	isd.writeMu.Unlock()
 	isd.tableCache.Remove(tableCacheKey{item.tableID, item.schemaVersion})
 }
 
 func (isd *Data) deleteDB(dbInfo *model.DBInfo, schemaVersion int64) {
 	item := schemaItem{schemaVersion: schemaVersion, dbInfo: dbInfo, tomb: true}
+	isd.writeMu.Lock()
 	btreeSet(&isd.schemaMap, item)
 	btreeSet(&isd.schemaID2Name, schemaIDName{schemaVersion: schemaVersion, id: dbInfo.ID, name: dbInfo.Name, tomb: true})
+	isd.writeMu.Unlock()
 }
 
 type referredForeignKeysHelper struct {
@@ -286,6 +314,8 @@ func (isd *Data) hasForeignKeyReference(refs []*model.ReferredFKInfo, schema, ta
 }
 
 func (isd *Data) addReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInfo, schemaMetaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
@@ -328,6 +358,8 @@ func (isd *Data) addReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInf
 }
 
 func (isd *Data) deleteReferredForeignKeys(schema ast.CIStr, tbInfo *model.TableInfo, schemaMetaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
@@ -373,110 +405,245 @@ func (isd *Data) deleteReferredForeignKeys(schema ast.CIStr, tbInfo *model.Table
 	}
 }
 
-// gcCollectTableItem returns up to maxItems old tableItem versions for GC.
-func gcCollectTableItem(bt *btree.BTreeG[*tableItem], cutVer int64, maxItems int) []*tableItem {
-	var dels []*tableItem
-	var prev *tableItem
+func gcCollectOldItems[T any](
+	bt *btree.BTreeG[T],
+	cutVer int64,
+	maxItems int,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+) []T {
+	var result []T
+	gcVisitOldItems(bt, cutVer, maxItems, sameGroup, version, isTomb, func(batch []T) bool {
+		result = batch
+		return false
+	})
+	return result
+}
+
+func gcVisitOldItems[T any](
+	bt *btree.BTreeG[T],
+	cutVer int64,
+	batchSize int,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+	onBatch func([]T) bool,
+) {
+	var (
+		dels         []T
+		prev         T
+		tombPivot    T
+		hasPrev      = false
+		hasTombPivot = false
+		stoppedEarly = false
+	)
+	appendDel := func(item T) bool {
+		dels = append(dels, item)
+		if len(dels) >= batchSize {
+			if !onBatch(dels) {
+				stoppedEarly = true
+				return false
+			}
+			dels = dels[:0]
+		}
+		return true
+	}
+	flushTombPivot := func() bool {
+		if hasTombPivot {
+			hasTombPivot = false
+			return appendDel(tombPivot)
+		}
+		return true
+	}
 	// Example:
 	// gcOldVersion to v4
 	//	db3 tbl1 v5
 	//	db3 tbl1 v4
-	//	db3 tbl1 v3    <- delete, because v3 < v4
+	//	db3 tbl1 v3    <- keep, conservative pivot (previous v4 is not < v4)
 	//	db2 tbl2 v1    <- keep, need to keep the latest version if all versions are less than v4
 	//	db2 tbl2 v0    <- delete, because v0 < v4
 	//	db1 tbl3 v4
 	//	...
-	// So the rule can be simplify to "remove all items whose (version < cutVer && previous item is same table && previous
-	// item is also < cutVer)". This keeps the pivot record (latest version < cutVer) for every table name, which is still
+	// So the rule can be simplify to "remove all items whose (version < cutVer && previous item is same group && previous
+	// item is also < cutVer)". This keeps the pivot record (latest version < cutVer) for every group, which is still
 	// needed to serve requests whose schemaVersion is in [cutVer, next_change_of_the_table).
-	bt.Descend(func(item *tableItem) bool {
-		if item.schemaVersion < cutVer &&
-			prev != nil &&
-			prev.dbName.L == item.dbName.L &&
-			prev.tableName.L == item.tableName.L &&
-			prev.schemaVersion < cutVer {
-			dels = append(dels, item)
-			if len(dels) >= maxItems {
+	// If that pivot is itself a tombstone and no older entries remain in the group, the tombstone is also removed.
+	bt.Descend(func(item T) bool {
+		inSameGroup := hasPrev && sameGroup(prev, item)
+		if !inSameGroup {
+			if !flushTombPivot() {
 				return false
 			}
 		}
-		prev = item
-		return true
-	})
-	return dels
-}
-
-// gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem versions for GC.
-func gcCollectReferredForeignKeyItem(bt *btree.BTreeG[*referredForeignKeyItem], cutVer int64, maxItems int) []*referredForeignKeyItem {
-	var dels []*referredForeignKeyItem
-	var prev *referredForeignKeyItem
-	bt.Descend(func(item *referredForeignKeyItem) bool {
-		if item.schemaVersion < cutVer &&
-			prev != nil &&
-			prev.dbName == item.dbName &&
-			prev.tableName == item.tableName &&
-			prev.schemaVersion < cutVer {
-			dels = append(dels, item)
-			if len(dels) >= maxItems {
-				return false
+		if version(item) < cutVer {
+			if inSameGroup && version(prev) < cutVer {
+				if !appendDel(item) {
+					return false
+				}
+			} else if isTomb(item) {
+				tombPivot = item
+				hasTombPivot = true
 			}
 		}
 		prev = item
+		hasPrev = true
 		return true
 	})
-	return dels
+	if !stoppedEarly {
+		if flushTombPivot() && len(dels) > 0 {
+			onBatch(dels)
+		}
+	}
 }
 
-// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
+func gcCollectTableInfoResident(bt *btree.BTreeG[tableInfoItem], cutVer int64, maxItems int) []tableInfoItem {
+	return gcCollectOldItems(
+		bt, cutVer, maxItems,
+		func(a, b tableInfoItem) bool { return a.dbName.L == b.dbName.L && a.tableID == b.tableID },
+		func(item tableInfoItem) int64 { return item.schemaVersion },
+		func(item tableInfoItem) bool { return item.tomb },
+	)
+}
+
+func gcBTree[T comparable](mu *sync.Mutex, ptr *atomic.Pointer[btree.BTreeG[T]], dels []T) int {
+	if len(dels) == 0 {
+		return 0
+	}
+	mu.Lock()
+	newTree := ptr.Load().Clone()
+	deleted := 0
+	for _, item := range dels {
+		// Re-check under writeMu so a live replacement sharing the same key (e.g. TRUNCATE TABLE) is not deleted.
+		if cur, ok := newTree.Get(item); ok && cur == item {
+			newTree.Delete(item)
+			deleted++
+		}
+	}
+	ptr.Store(newTree)
+	mu.Unlock()
+	return deleted
+}
+
+const gcBatchSize = 1024
+
+func gcDrainBTree[T comparable](
+	mu *sync.Mutex,
+	ptr *atomic.Pointer[btree.BTreeG[T]],
+	cutVer int64,
+	batchSize int,
+	drainAll bool,
+	sameGroup func(prev, cur T) bool,
+	version func(T) int64,
+	isTomb func(T) bool,
+	afterBatch func([]T),
+) int {
+	deleted := 0
+	// Scan a single COW snapshot once outside writeMu, flushing each bounded batch under writeMu.
+	gcVisitOldItems(ptr.Load(), cutVer, batchSize, sameGroup, version, isTomb, func(batch []T) bool {
+		deleted += gcBTree(mu, ptr, batch)
+		if afterBatch != nil {
+			afterBatch(batch)
+		}
+		return drainAll
+	})
+	return deleted
+}
+
+// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to gcBatchSize.
 func (isd *Data) gcOldFKVersion(schemaVersion int64) int {
-	rfOld := isd.referredForeignKeys.Load()
-	rfNew := rfOld.Clone()
-	rfDels := gcCollectReferredForeignKeyItem(rfOld, schemaVersion, 1024)
-	for _, fk := range rfDels {
-		rfNew.Delete(fk)
-	}
-	if !isd.referredForeignKeys.CompareAndSwap(rfOld, rfNew) {
-		logutil.BgLogger().Info("infoschema v2 GCOldVersion() referredForeignKeys gc conflict")
-	}
-	return len(rfDels)
+	return gcDrainBTree(
+		&isd.writeMu, &isd.referredForeignKeys, schemaVersion, gcBatchSize, false,
+		func(a, b *referredForeignKeyItem) bool { return a.dbName == b.dbName && a.tableName == b.tableName },
+		func(item *referredForeignKeyItem) int64 { return item.schemaVersion },
+		func(item *referredForeignKeyItem) bool { return item.tomb },
+		nil,
+	)
 }
 
-// GCOldVersion compacts btree nodes by removing items older than schema version.
+// GCOldVersion compacts btree nodes by removing up to one batch of items older than schema version.
 // exported for testing
 func (isd *Data) GCOldVersion(schemaVersion int64) (int, int64) {
-	if isd.byName.Load().Len() == 0 {
-		return 0, 0
-	}
+	return isd.gcOldVersion(schemaVersion, false)
+}
 
-	// collect and remove old tableItems
-	dels := gcCollectTableItem(isd.byName.Load(), schemaVersion, 1024)
-	byNameOld := isd.byName.Load()
-	byNameNew := byNameOld.Clone()
-	byIDOld := isd.byID.Load()
-	byIDNew := byIDOld.Clone()
-	for _, ti := range dels {
-		byNameNew.Delete(ti)
-		byIDNew.Delete(ti)
-	}
-	succ1 := isd.byID.CompareAndSwap(byIDOld, byIDNew)
-	var succ2 bool
-	if succ1 {
-		succ2 = isd.byName.CompareAndSwap(byNameOld, byNameNew)
-	}
-	if !succ1 || !succ2 {
-		logutil.BgLogger().Info("infoschema v2 GCOldVersion() writes conflict",
-			zap.Bool("byID", succ1), zap.Bool("byName", succ2))
-	}
+func (isd *Data) gcOldVersionAll(schemaVersion int64) (int, int64) {
+	return isd.gcOldVersion(schemaVersion, true)
+}
 
-	// collect and remove old referredForeignKeyItems
-	_ = isd.gcOldFKVersion(schemaVersion)
+func (isd *Data) gcOldVersion(schemaVersion int64, drainAll bool) (int, int64) {
+	deleted := 0
 
-	return len(dels), int64(isd.byName.Load().Len())
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.byName, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *tableItem) bool { return a.dbName.L == b.dbName.L && a.tableName.L == b.tableName.L },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+		nil,
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.byID, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *tableItem) bool { return a.tableID == b.tableID },
+		func(item *tableItem) int64 { return item.schemaVersion },
+		func(item *tableItem) bool { return item.tomb },
+		func(batch []*tableItem) {
+			for _, ti := range batch {
+				if !ti.tomb {
+					isd.tableCache.Remove(tableCacheKey{ti.tableID, ti.schemaVersion})
+				}
+			}
+		},
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.tableInfoResident, schemaVersion, gcBatchSize, drainAll,
+		func(a, b tableInfoItem) bool { return a.dbName.L == b.dbName.L && a.tableID == b.tableID },
+		func(item tableInfoItem) int64 { return item.schemaVersion },
+		func(item tableInfoItem) bool { return item.tomb },
+		nil,
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.pid2tid, schemaVersion, gcBatchSize, drainAll,
+		func(a, b partitionItem) bool { return a.partitionID == b.partitionID },
+		func(item partitionItem) int64 { return item.schemaVersion },
+		func(item partitionItem) bool { return item.tomb },
+		nil,
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.schemaMap, schemaVersion, gcBatchSize, drainAll,
+		func(a, b schemaItem) bool { return a.Name() == b.Name() },
+		func(item schemaItem) int64 { return item.schemaVersion },
+		func(item schemaItem) bool { return item.tomb },
+		nil,
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.schemaID2Name, schemaVersion, gcBatchSize, drainAll,
+		func(a, b schemaIDName) bool { return a.id == b.id },
+		func(item schemaIDName) int64 { return item.schemaVersion },
+		func(item schemaIDName) bool { return item.tomb },
+		nil,
+	)
+
+	deleted += gcDrainBTree(
+		&isd.writeMu, &isd.referredForeignKeys, schemaVersion, gcBatchSize, drainAll,
+		func(a, b *referredForeignKeyItem) bool { return a.dbName == b.dbName && a.tableName == b.tableName },
+		func(item *referredForeignKeyItem) int64 { return item.schemaVersion },
+		func(item *referredForeignKeyItem) bool { return item.tomb },
+		nil,
+	)
+
+	return deleted, int64(isd.byName.Load().Len())
 }
 
 // resetBeforeFullLoad is called before a full recreate operation within builder.InitWithDBInfos().
 // TODO: write a generics version to avoid repeated code.
 func (isd *Data) resetBeforeFullLoad(schemaVersion int64) {
+	isd.writeMu.Lock()
+	defer isd.writeMu.Unlock()
 	resetTableInfoResidentBeforeFullLoad(&isd.tableInfoResident, schemaVersion)
 
 	resetByIDBeforeFullLoad(&isd.byID, schemaVersion)
@@ -904,6 +1071,7 @@ func (is *infoschemaV2) TableByID(ctx context.Context, id int64) (val table.Tabl
 // TableItemByID implements the InfoSchema interface.
 // It only contains memory operations, no worries about accessing the storage.
 func (is *infoschemaV2) TableItemByID(tableID int64) (TableItem, bool) {
+	is.keepAlive()
 	itm, ok := is.searchTableItemByID(tableID)
 	if !ok {
 		return TableItem{}, false
@@ -921,6 +1089,7 @@ type TableItem struct {
 // Used by executor/infoschema_reader.go to handle reading from INFORMATION_SCHEMA.TABLES.
 // If visit return false, stop the iterate process.
 func (is *infoschemaV2) IterateAllTableItems(visit func(TableItem) bool) {
+	is.keepAlive()
 	maxv, ok := is.byName.Load().Max()
 	if !ok {
 		return
@@ -1006,6 +1175,15 @@ func (h *tableByNameHelper) onItem(item *tableItem) bool {
 	return true
 }
 
+func (is *infoschemaV2) searchTableItemByName(schema, name ast.CIStr) (*tableItem, bool) {
+	h := tableByNameHelper{
+		end:           tableItem{dbName: schema, tableName: name, schemaVersion: math.MaxInt64},
+		schemaVersion: is.schemaMetaVersion,
+	}
+	is.byName.Load().DescendLessOrEqual(&h.end, h.onItem)
+	return h.res, h.found
+}
+
 // TableByName implements the InfoSchema interface.
 // When schema cache miss, it will fetch the TableInfo from TikV and refill cache.
 func (is *infoschemaV2) TableByName(ctx context.Context, schema, tbl ast.CIStr) (t table.Table, err error) {
@@ -1021,15 +1199,10 @@ func (is *infoschemaV2) TableByName(ctx context.Context, schema, tbl ast.CIStr) 
 
 	is.keepAlive()
 	start := time.Now()
-	var h tableByNameHelper
-	h.end = tableItem{dbName: schema, tableName: tbl, schemaVersion: math.MaxInt64}
-	h.schemaVersion = is.infoSchema.schemaMetaVersion
-	is.byName.Load().DescendLessOrEqual(&h.end, h.onItem)
-
-	if !h.found {
+	itm, ok := is.searchTableItemByName(schema, tbl)
+	if !ok {
 		return nil, ErrTableNotExists.FastGenByArgs(schema, tbl)
 	}
-	itm := h.res
 
 	// Get from the cache with old key
 	oldKey := tableCacheKey{itm.tableID, itm.schemaVersion}
@@ -1057,6 +1230,60 @@ func (is *infoschemaV2) TableByName(ctx context.Context, schema, tbl ast.CIStr) 
 	return ret, nil
 }
 
+// tableInfosByNames reuses cached definitions and batches only the missing ones.
+func (is *infoschemaV2) tableInfosByNames(ctx context.Context, schema ast.CIStr, names []ast.CIStr) ([]*model.TableInfo, error) {
+	is.keepAlive()
+	db, ok := is.SchemaByName(schema)
+	if !ok {
+		return nil, nil
+	}
+	cached := make([]*model.TableInfo, 0, len(names))
+	missing := make([]int64, 0, len(names))
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		item, ok := is.searchTableItemByName(schema, name)
+		if !ok {
+			continue
+		}
+		if tbl, found := is.tableCache.Get(tableCacheKey{item.tableID, item.schemaVersion}); found && tbl != nil {
+			cached = append(cached, tbl.Meta())
+		} else {
+			missing = append(missing, item.tableID)
+		}
+	}
+	if len(missing) == 0 {
+		return cached, nil
+	}
+	// Keep the existing metadata-load region for SQL trace consumers.
+	defer tracing.StartRegion(ctx, "infoschema.loadTableInfo").End()
+	return retryOnFlashbackInProgress(ctx, func() ([]*model.TableInfo, error) {
+		// Keep partial results local to an attempt so flashback retries cannot
+		// return duplicates. Bound each response for large table-name lists.
+		const batchSize = 128
+		tables := slices.Clone(cached)
+		snapshot := is.r.Store().GetSnapshot(kv.NewVersion(is.ts))
+		snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000))
+		m := meta.NewReader(snapshot)
+		for start := 0; start < len(missing); start += batchSize {
+			batch, err := m.GetTables(ctx, db.ID, missing[start:min(start+batchSize, len(missing))])
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			for _, tbl := range batch {
+				if tbl == nil {
+					continue
+				}
+				ConvertCharsetCollateToLowerCaseIfNeed(tbl)
+				ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbl)
+				tables = append(tables, tbl)
+			}
+		}
+		return tables, nil
+	})
+}
+
 // TableInfoByName implements InfoSchema.TableInfoByName
 func (is *infoschemaV2) TableInfoByName(schema, table ast.CIStr) (*model.TableInfo, error) {
 	tbl, err := is.TableByName(context.Background(), schema, table)
@@ -1073,6 +1300,9 @@ func (is *infoschemaV2) TableInfoByID(id int64) (*model.TableInfo, bool) {
 // It works by collecting the min TS of the during infoschem v2 API calls, and
 // reports the min TS to info.InfoSyncer.
 func (is *infoschemaV2) keepAlive() {
+	if is.ts == 0 || is.ts <= is.Data.recentMinTSLowerLimit.Load() {
+		return
+	}
 	for {
 		v := is.Data.recentMinTS.Load()
 		if v <= is.ts {
@@ -1085,51 +1315,85 @@ func (is *infoschemaV2) keepAlive() {
 	}
 }
 
+// retryOnFlashbackInProgress retries fn while table metadata cannot be read during flashback.
+// fn must return a fresh result for each attempt so a partial attempt is never reused.
+func retryOnFlashbackInProgress[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	const flashbackRetryInterval = 200 * time.Millisecond
+	for {
+		result, err := fn()
+		if err == nil || !strings.Contains(err.Error(), "in flashback progress") {
+			return result, err
+		}
+
+		select {
+		case <-time.After(flashbackRetryInterval):
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+}
+
 // SchemaTableInfos implements MetaOnlyInfoSchema.
 func (is *infoschemaV2) SchemaTableInfos(ctx context.Context, schema ast.CIStr) ([]*model.TableInfo, error) {
+	return retryOnFlashbackInProgress(ctx, func() ([]*model.TableInfo, error) {
+		var tableInfos []*model.TableInfo
+		if err := is.iterSchemaTableInfos(ctx, schema, func(tableInfo *model.TableInfo) error {
+			tableInfos = append(tableInfos, tableInfo)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return tableInfos, nil
+	})
+}
+
+// iterSchemaTableInfos makes one streaming pass over all table infos in the schema.
+func (is *infoschemaV2) iterSchemaTableInfos(
+	ctx context.Context,
+	schema ast.CIStr,
+	visit func(*model.TableInfo) error,
+) error {
 	if IsSpecialDB(schema.L) {
 		raw, ok := is.Data.specials.Load(schema.L)
 		if ok {
 			schTbls := raw.(*schemaTables)
-			tables := make([]table.Table, 0, len(schTbls.tables))
 			for _, tbl := range schTbls.tables {
-				tables = append(tables, tbl)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := visit(tbl.Meta()); err != nil {
+					return err
+				}
 			}
-			return getTableInfoList(tables), nil
+			return nil
 		}
-		return nil, nil // something wrong?
+		return nil // something wrong?
 	}
 
 	is.keepAlive()
-retry:
 	dbInfo, ok := is.SchemaByName(schema)
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	snapshot := is.r.Store().GetSnapshot(kv.NewVersion(is.ts))
 	// Using the KV timeout read feature to address the issue of potential DDL lease expiration when
 	// the meta region leader is slow.
 	snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000)) // 3000ms.
 	m := meta.NewReader(snapshot)
-	tblInfos, err := m.ListTables(ctx, dbInfo.ID)
+	err := m.IterTables(dbInfo.ID, func(tableInfo *model.TableInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return visit(tableInfo)
+	})
 	if err != nil {
 		if meta.ErrDBNotExists.Equal(err) {
-			return nil, nil
+			return nil
 		}
-		// Flashback statement could cause such kind of error.
-		// In theory that error should be handled in the lower layer, like client-go.
-		// But it's not done, so we retry here.
-		if strings.Contains(err.Error(), "in flashback progress") {
-			select {
-			case <-time.After(200 * time.Millisecond):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			goto retry
-		}
-		return nil, errors.Trace(err)
+		return errors.Trace(err)
 	}
-	return tblInfos, nil
+	return nil
 }
 
 // SchemaSimpleTableInfos implements MetaOnlyInfoSchema.
@@ -1152,6 +1416,7 @@ func (is *infoschemaV2) SchemaSimpleTableInfos(ctx context.Context, schema ast.C
 
 	// Ascend is much more difficult than Descend.
 	// So the data is taken out first and then dedup in Descend order.
+	is.keepAlive()
 	var tableItems []*tableItem
 	is.byName.Load().AscendGreaterOrEqual(&tableItem{dbName: schema}, func(item *tableItem) bool {
 		if item.dbName.L != schema.L {
@@ -1200,6 +1465,7 @@ func (is *infoschemaV2) SchemaByName(schema ast.CIStr) (val *model.DBInfo, ok bo
 		return schTbls.dbInfo, ok
 	}
 
+	is.keepAlive()
 	var dbInfo model.DBInfo
 	dbInfo.Name = schema
 	is.Data.schemaMap.Load().DescendLessOrEqual(schemaItem{
@@ -1223,6 +1489,7 @@ func (is *infoschemaV2) SchemaByName(schema ast.CIStr) (val *model.DBInfo, ok bo
 }
 
 func (is *infoschemaV2) allSchemas(visit func(*model.DBInfo)) {
+	is.keepAlive()
 	var last *model.DBInfo
 	is.Data.schemaMap.Load().Descend(func(item schemaItem) bool {
 		if item.schemaVersion > is.infoSchema.schemaMetaVersion {
@@ -1269,6 +1536,7 @@ func (is *infoschemaV2) SchemaExists(schema ast.CIStr) bool {
 }
 
 func (is *infoschemaV2) searchPartitionItemByPartitionID(partitionID int64) (pi partitionItem, ok bool) {
+	is.keepAlive()
 	is.pid2tid.Load().DescendLessOrEqual(partitionItem{partitionID: partitionID, schemaVersion: math.MaxInt64},
 		func(item partitionItem) bool {
 			if item.partitionID != partitionID {
@@ -1361,6 +1629,7 @@ func (is *infoschemaV2) SchemaByID(id int64) (*model.DBInfo, bool) {
 		}
 		return st.dbInfo, true
 	}
+	is.keepAlive()
 	var ok bool
 	var name ast.CIStr
 	is.Data.schemaID2Name.Load().DescendLessOrEqual(schemaIDName{
@@ -1399,23 +1668,16 @@ func (is *infoschemaV2) loadTableInfo(ctx context.Context, tblID, dbID int64, ts
 	})
 	// Try to avoid repeated concurrency loading.
 	res, err, _ := loadTableSF.Do(fmt.Sprintf("%d-%d-%d", dbID, tblID, schemaVersion), func() (any, error) {
-	retry:
-		snapshot := is.r.Store().GetSnapshot(kv.NewVersion(ts))
-		// Using the KV timeout read feature to address the issue of potential DDL lease expiration when
-		// the meta region leader is slow.
-		snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000)) // 3000ms.
-		m := meta.NewReader(snapshot)
-
-		tblInfo, err := m.GetTable(dbID, tblID)
+		// Keep retry independent of an individual singleflight caller's cancellation.
+		tblInfo, err := retryOnFlashbackInProgress(context.Background(), func() (*model.TableInfo, error) {
+			snapshot := is.r.Store().GetSnapshot(kv.NewVersion(ts))
+			// Using the KV timeout read feature to address the issue of potential DDL lease expiration when
+			// the meta region leader is slow.
+			snapshot.SetOption(kv.TiKVClientReadTimeout, uint64(3000)) // 3000ms.
+			m := meta.NewReader(snapshot)
+			return m.GetTable(dbID, tblID)
+		})
 		if err != nil {
-			// Flashback statement could cause such kind of error.
-			// In theory that error should be handled in the lower layer, like client-go.
-			// But it's not done, so we retry here.
-			if strings.Contains(err.Error(), "in flashback progress") {
-				time.Sleep(200 * time.Millisecond)
-				goto retry
-			}
-
 			return nil, errors.Trace(err)
 		}
 
@@ -1468,11 +1730,11 @@ func applyCreateSchema(b *Builder, m meta.Reader, diff *model.SchemaDiff) error 
 	return b.applyCreateSchema(m, diff)
 }
 
-func applyDropSchema(b *Builder, diff *model.SchemaDiff) []int64 {
+func applyDropSchema(b *Builder, diff *model.SchemaDiff) ([]int64, error) {
 	if b.enableV2 {
 		return b.applyDropSchemaV2(diff)
 	}
-	return b.applyDropSchema(diff)
+	return b.applyDropSchema(diff), nil
 }
 
 func applyRecoverSchema(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int64, error) {
@@ -1527,6 +1789,13 @@ func applyModifySchemaDefaultPlacement(b *Builder, m meta.Reader, diff *model.Sc
 		return b.applyModifySchemaDefaultPlacementV2(m, diff)
 	}
 	return b.applyModifySchemaDefaultPlacement(m, diff)
+}
+
+func applyModifySchemaReadOnly(b *Builder, m meta.Reader, diff *model.SchemaDiff) error {
+	if b.enableV2 {
+		return b.applyModifySchemaReadOnlyV2(m, diff)
+	}
+	return b.applyModifySchemaReadOnly(m, diff)
 }
 
 func applyDropTable(b *Builder, diff *model.SchemaDiff, dbInfo *model.DBInfo, tableID int64, affected []int64) []int64 {
@@ -1603,20 +1872,27 @@ func (b *Builder) applyTableUpdateV2(m meta.Reader, diff *model.SchemaDiff) ([]i
 			return nil, errors.Trace(err)
 		}
 	}
+	if needRefreshMaskingPoliciesForTableDiff(diff) {
+		if err := refreshMaskingPoliciesForTableIDs(b, oldTableID, newTableID); err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
 	return tblIDs, nil
 }
 
-func (b *Builder) applyDropSchemaV2(diff *model.SchemaDiff) []int64 {
+func (b *Builder) applyDropSchemaV2(diff *model.SchemaDiff) ([]int64, error) {
 	di, ok := b.infoschemaV2.SchemaByID(diff.SchemaID)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
-	tableIDs := make([]int64, 0, len(di.Deprecated.Tables))
-	tables, err := b.infoschemaV2.SchemaTableInfos(context.Background(), di.Name)
-	terror.Log(err)
-	for _, tbl := range tables {
-		tableIDs = appendAffectedIDs(tableIDs, tbl)
+	tableIDs, err := retryOnFlashbackInProgress(context.Background(), func() ([]int64, error) {
+		return collectPhysicalTableIDs(func(visit func(*model.TableInfo) error) error {
+			return b.infoschemaV2.iterSchemaTableInfos(context.Background(), di.Name, visit)
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	for _, id := range tableIDs {
@@ -1624,7 +1900,19 @@ func (b *Builder) applyDropSchemaV2(diff *model.SchemaDiff) []int64 {
 		b.applyDropTableV2(diff, di, id, nil)
 	}
 	b.infoData.deleteDB(di, diff.Version)
-	return tableIDs
+	return tableIDs, nil
+}
+
+func collectPhysicalTableIDs(iter func(func(*model.TableInfo) error) error) ([]int64, error) {
+	var tableIDs []int64
+	err := iter(func(tableInfo *model.TableInfo) error {
+		tableIDs = appendAffectedIDs(tableIDs, tableInfo)
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return tableIDs, nil
 }
 
 func (b *Builder) applyDropTableV2(diff *model.SchemaDiff, dbInfo *model.DBInfo, tableID int64, affected []int64) []int64 {
@@ -1635,12 +1923,12 @@ func (b *Builder) applyDropTableV2(diff *model.SchemaDiff, dbInfo *model.DBInfo,
 
 	table, ok := b.infoschemaV2.TableByID(context.Background(), tableID)
 	if !ok {
-		return nil
+		return affected
 	}
 	tblInfo := table.Meta()
 	item, ok := b.infoschemaV2.searchTableItemByID(tableID)
 	if !ok {
-		return nil
+		return affected
 	}
 
 	// The old DBInfo still holds a reference to old table info, we need to remove it.
@@ -1648,9 +1936,11 @@ func (b *Builder) applyDropTableV2(diff *model.SchemaDiff, dbInfo *model.DBInfo,
 	b.infoschemaV2.Data.deleteReferredForeignKeys(dbInfo.Name, tblInfo, diff.Version)
 
 	if pi := table.Meta().GetPartitionInfo(); pi != nil {
+		b.infoData.writeMu.Lock()
 		for _, def := range pi.Definitions {
 			btreeSet(&b.infoData.pid2tid, partitionItem{def.ID, diff.Version, table.Meta().ID, true})
 		}
+		b.infoData.writeMu.Unlock()
 	}
 
 	b.infoData.remove(tableItem{
@@ -1704,6 +1994,28 @@ func (b *Builder) applyModifySchemaDefaultPlacementV2(m meta.Reader, diff *model
 	return nil
 }
 
+func (b *Builder) applyModifySchemaReadOnlyV2(m meta.Reader, diff *model.SchemaDiff) error {
+	di, err := m.GetDatabase(diff.SchemaID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if di == nil {
+		// This should never happen.
+		return ErrDatabaseNotExists.GenWithStackByArgs(
+			fmt.Sprintf("(Schema ID %d)", diff.SchemaID),
+		)
+	}
+	oldDBInfo, ok := b.infoschemaV2.SchemaByID(diff.SchemaID)
+	if !ok || oldDBInfo == nil {
+		return ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", diff.SchemaID))
+	}
+	newDBInfo := oldDBInfo.Clone()
+	newDBInfo.ReadOnly = di.ReadOnly
+	b.infoschemaV2.deleteDB(di, diff.Version)
+	b.infoschemaV2.addDB(diff.Version, newDBInfo)
+	return nil
+}
+
 func (b *bundleInfoBuilder) updateInfoSchemaBundlesV2(is *infoschemaV2) {
 	if b.deltaUpdate {
 		b.completeUpdateTablesV2(is)
@@ -1742,45 +2054,32 @@ func (b *bundleInfoBuilder) completeUpdateTablesV2(is *infoschemaV2) {
 }
 
 func (is *infoschemaV2) ListTablesWithSpecialAttribute(filter infoschemacontext.SpecialAttributeFilter) []infoschemacontext.TableInfoResult {
+	is.keepAlive()
 	ret := make([]infoschemacontext.TableInfoResult, 0, 10)
-	var currDB string
+	var lastDB string
 	var lastTableID int64
-	var res infoschemacontext.TableInfoResult
 	is.Data.tableInfoResident.Load().Descend(func(item tableInfoItem) bool {
 		if item.schemaVersion > is.infoSchema.schemaMetaVersion {
-			// Skip the versions that we are not looking for.
 			return true
 		}
-		// Dedup the same record of different versions.
-		if lastTableID != 0 && lastTableID == item.tableID {
+		// The old database's tombstone after a cross-database rename
+		// only hides earlier versions in that database.
+		if lastTableID == item.tableID && lastDB == item.dbName.L {
 			return true
 		}
-		lastTableID = item.tableID
+		lastDB, lastTableID = item.dbName.L, item.tableID
 
-		if item.tomb {
-			return true
-		}
-
-		if !filter(item.tableInfo) {
+		if item.tomb || !filter(item.tableInfo) {
 			return true
 		}
 
-		if currDB == "" {
-			currDB = item.dbName.L
-			res = infoschemacontext.TableInfoResult{DBName: item.dbName}
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
-		} else if currDB == item.dbName.L {
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
-		} else {
-			ret = append(ret, res)
-			res = infoschemacontext.TableInfoResult{DBName: item.dbName}
-			res.TableInfos = append(res.TableInfos, item.tableInfo)
+		if len(ret) == 0 || ret[len(ret)-1].DBName.L != item.dbName.L {
+			ret = append(ret, infoschemacontext.TableInfoResult{DBName: item.dbName})
 		}
+		result := &ret[len(ret)-1]
+		result.TableInfos = append(result.TableInfos, item.tableInfo)
 		return true
 	})
-	if len(res.TableInfos) > 0 {
-		ret = append(ret, res)
-	}
 	return ret
 }
 

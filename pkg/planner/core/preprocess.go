@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -80,6 +82,12 @@ func WithPreprocessorReturn(ret *PreprocessorReturn) PreprocessOpt {
 	return func(p *preprocessor) {
 		p.PreprocessorReturn = ret
 	}
+}
+
+// useProvidedInfoSchemaAsIs keeps table resolution on the infoschema selected
+// by the caller instead of upgrading table metadata through MDL.
+func useProvidedInfoSchemaAsIs(p *preprocessor) {
+	p.useInfoSchemaAsIs = true
 }
 
 // TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
@@ -145,7 +153,7 @@ func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.Node
 	if v.PreprocessorReturn == nil {
 		v.PreprocessorReturn = &PreprocessorReturn{}
 	}
-	ast.Walk(node.Node, &v)
+	preprocessSQLCalcFoundRows(node.Node, &v)
 	// InfoSchema must be non-nil after preprocessing
 	v.ensureInfoSchema()
 	sctx.GetPlanCtx().SetReadonlyUserVarMap(v.varsReadonly)
@@ -163,7 +171,8 @@ const (
 	// inTxnRetry is set when visiting in transaction retry.
 	inTxnRetry
 	// inCreateOrDropTable is set when visiting create/drop table/view/sequence,
-	// rename table, alter table add foreign key, alter table in prepare stmt, and BR restore.
+	// rename table, complete out-of-place materialized view refresh, alter table add
+	// foreign key, alter table in prepare stmt, and BR restore.
 	// TODO need a better name to clarify it's meaning
 	inCreateOrDropTable
 	// parentIsJoin is set when visiting node's parent is join.
@@ -254,6 +263,367 @@ type preprocessor struct {
 	err error
 
 	resolveCtx *resolve.Context
+
+	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
+	// caller, instead of upgrading table metadata to the latest domain schema.
+	useInfoSchemaAsIs bool
+	// readOnlyDefaultDB preserves PREPARE's binding for multi-delete targets.
+	readOnlyDefaultDB string
+}
+
+type tableSourceCollector struct {
+	tableName []*ast.TableName
+}
+
+func (t *tableSourceCollector) Enter(in ast.Node) (out ast.Node, skipChildren bool) {
+	if ts, ok := in.(*ast.TableSource); ok {
+		if tblName, ok := ts.Source.(*ast.TableName); ok {
+			t.tableName = append(t.tableName, tblName)
+		}
+	}
+	return in, false
+}
+
+func (*tableSourceCollector) Leave(in ast.Node) (out ast.Node, ok bool) {
+	return in, true
+}
+
+func getAllDBNames(node *ast.TableRefsClause) []ast.CIStr {
+	if node == nil {
+		return nil
+	}
+	dbNames := make([]ast.CIStr, 0)
+	collector := tableSourceCollector{
+		tableName: make([]*ast.TableName, 0),
+	}
+	node.Accept(&collector)
+
+	for _, tblName := range collector.tableName {
+		dbNames = append(dbNames, tblName.Schema)
+	}
+	return dbNames
+}
+
+// resolveUpdatableTables collects updatable table names and registers synthesized
+// alias table names in resolveCtx.
+func (p *preprocessor) resolveUpdatableTables(node *ast.TableRefsClause) []*ast.TableName {
+	if node == nil {
+		return nil
+	}
+	resolver := &updatableTableListResolver{resolveCtx: p.resolveCtx}
+	ast.Walk(node, resolver)
+	return resolver.updatableTableList
+}
+
+func (p *preprocessor) schemasForMatchingTables(
+	tables []*ast.TableName,
+	match func(*ast.TableName, *resolve.TableNameW) bool,
+) []ast.CIStr {
+	dbNames := make([]ast.CIStr, 0, 1)
+	for _, tbl := range tables {
+		tblW := p.resolveCtx.GetTableName(tbl)
+		if tblW == nil || tblW.DBInfo == nil || !match(tbl, tblW) {
+			continue
+		}
+		dbNames = append(dbNames, tblW.DBInfo.Name)
+		p.checkLocalTemporaryTableReadOnly(tblW)
+	}
+	return dbNames
+}
+
+func (p *preprocessor) checkLocalTemporaryTableReadOnly(tbl *resolve.TableNameW) {
+	if tbl == nil || tbl.DBInfo == nil || tbl.TableInfo == nil || tbl.TableInfo.TempTableType != model.TempTableLocal {
+		return
+	}
+	// Local tables are not protected by MDL or database transaction draining.
+	// A write must therefore use the current flag even in an older transaction.
+	db, exists := p.sctx.GetLatestISWithoutSessExt().SchemaByName(tbl.DBInfo.Name)
+	if exists && db.ReadOnly && !privilege.CanWriteReadOnlySchema(p.sctx, db.Name.L) {
+		p.err = infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
+	}
+}
+
+func (p *preprocessor) checkLocalTemporaryWriteTargets(refs *ast.TableRefsClause) {
+	if refs == nil {
+		return
+	}
+	collector := &tableSourceCollector{}
+	refs.Accept(collector)
+	for _, name := range collector.tableName {
+		p.checkLocalTemporaryTableReadOnly(p.resolveCtx.GetTableName(name))
+	}
+}
+
+func updateAssignmentTargetsTable(tableInfo *model.TableInfo, columnName string) bool {
+	if columnName == model.ExtraHandleName.L {
+		// _tidb_rowid is a synthesized handle rather than a public column and is
+		// only assignable when the table uses an implicit row ID.
+		return !tableInfo.PKIsHandle && !tableInfo.IsCommonHandle
+	}
+	for _, column := range tableInfo.Columns {
+		if column.State == model.StatePublic && column.Name.L == columnName {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *preprocessor) extractUpdateSchemas(node *ast.UpdateStmt) []ast.CIStr {
+	dbNames := make([]ast.CIStr, 0, len(node.List))
+	tables := p.resolveUpdatableTables(node.TableRefs)
+	for _, assignment := range node.List {
+		column := assignment.Column
+		if column.Schema.L != "" {
+			dbNames = append(dbNames, column.Schema)
+			for _, tbl := range tables {
+				resolved := p.resolveCtx.GetTableName(tbl)
+				if resolved != nil && resolved.DBInfo != nil && resolved.DBInfo.Name.L == column.Schema.L &&
+					(column.Table.L == "" || column.Table.L == tbl.Name.L) {
+					p.checkLocalTemporaryTableReadOnly(resolved)
+				}
+			}
+			continue
+		}
+
+		// Check every matching schema so name-resolution ambiguity cannot bypass
+		// the read-only guard. The planner reports invalid ambiguous assignments later.
+		dbNames = append(dbNames, p.schemasForMatchingTables(tables, func(tbl *ast.TableName, tblW *resolve.TableNameW) bool {
+			if tblW.TableInfo == nil || !updateAssignmentTargetsTable(tblW.TableInfo, column.Name.L) {
+				return false
+			}
+			return column.Table.L == "" || column.Table.L == tbl.Name.L
+		})...)
+	}
+	return dbNames
+}
+
+func (p *preprocessor) extractMultiDeleteSchemas(node *ast.DeleteStmt) []ast.CIStr {
+	dbNames := make([]ast.CIStr, 0, len(node.Tables.Tables))
+	defaultDB := p.sctx.GetSessionVars().CurrentDB
+	if p.readOnlyDefaultDB != "" {
+		defaultDB = p.readOnlyDefaultDB
+	}
+	updatableList := make(map[string]bool)
+	tableNameByKey := make(map[string]*ast.TableName)
+	collectTableName(node.TableRefs.TableRefs, &updatableList, &tableNameByKey)
+	for _, target := range node.Tables.Tables {
+		tbl, canUpdate, foundMatch := resolveMultiDeleteTarget(
+			target,
+			defaultDB,
+			updatableList,
+			tableNameByKey,
+		)
+		if !foundMatch || !canUpdate {
+			// The planner reports the corresponding unknown or non-updatable table error.
+			continue
+		}
+		tblW := p.resolveCtx.GetTableName(tbl)
+		if tblW != nil && tblW.DBInfo != nil {
+			dbNames = append(dbNames, tblW.DBInfo.Name)
+			p.checkLocalTemporaryTableReadOnly(tblW)
+		}
+	}
+	return dbNames
+}
+
+// mayHaveSchemaReadOnlyTarget reports whether extractSchema can return a schema
+// for the node. The answer depends only on the node itself, never on the
+// session, so it stays valid for every execution of a prepared statement.
+// extractSchema returns early for any other node: a statement kind added there
+// has to be added here as well.
+func mayHaveSchemaReadOnlyTarget(in ast.Node) bool {
+	switch node := in.(type) {
+	case *ast.SelectStmt:
+		// Whether a lock clause writes depends on its type and on the session.
+		return node.LockInfo != nil
+	case *ast.CreateTableStmt, *ast.CreateViewStmt, *ast.CreateMaterializedViewStmt,
+		*ast.CreateMaterializedViewLogStmt, *ast.DropMaterializedViewStmt, *ast.DropMaterializedViewLogStmt,
+		*ast.AlterMaterializedViewLogStmt, *ast.AlterMaterializedViewStmt, *ast.RefreshMaterializedViewStmt,
+		*ast.PurgeMaterializedViewLogStmt, *ast.AdminStmt, *ast.DropTableStmt, *ast.RenameTableStmt,
+		*ast.AlterDatabaseStmt, *ast.DropDatabaseStmt, *ast.CreateIndexStmt, *ast.AlterTableStmt,
+		*ast.ImportIntoStmt, *ast.TruncateTableStmt, *ast.DropIndexStmt, *ast.LoadDataStmt,
+		*ast.CreateSequenceStmt, *ast.AlterSequenceStmt, *ast.DropSequenceStmt,
+		*ast.InsertStmt, *ast.DeleteStmt, *ast.UpdateStmt:
+		return true
+	}
+	return false
+}
+
+// schemaReadOnlyTargetFinder looks for a node that may need a read-only check.
+type schemaReadOnlyTargetFinder struct {
+	found bool
+}
+
+func (f *schemaReadOnlyTargetFinder) Enter(in ast.Node) bool {
+	f.found = f.found || mayHaveSchemaReadOnlyTarget(in)
+	return f.found
+}
+
+func (f *schemaReadOnlyTargetFinder) Leave(ast.Node) bool { return !f.found }
+
+// stmtMayHaveSchemaReadOnlyTarget reports whether any node of the statement may
+// need a database read-only check.
+func stmtMayHaveSchemaReadOnlyTarget(stmt ast.Node) bool {
+	finder := &schemaReadOnlyTargetFinder{}
+	ast.Walk(stmt, finder)
+	return finder.found
+}
+
+// extractSchema extracts the schemas modified by the statement for database read-only checks.
+func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
+	// This runs for every node of every statement: return before allocating.
+	if !mayHaveSchemaReadOnlyTarget(in) {
+		return nil
+	}
+	dbNames := make([]ast.CIStr, 0, 1)
+
+	switch node := in.(type) {
+	case *ast.CreateTableStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.CreateViewStmt:
+		dbNames = append(dbNames, node.ViewName.Schema)
+	case *ast.CreateMaterializedViewStmt:
+		dbNames = append(dbNames, node.ViewName.Schema)
+	case *ast.CreateMaterializedViewLogStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.DropMaterializedViewStmt:
+		dbNames = append(dbNames, node.ViewName.Schema)
+	case *ast.DropMaterializedViewLogStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.AlterMaterializedViewLogStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.AlterMaterializedViewStmt:
+		dbNames = append(dbNames, node.ViewName.Schema)
+	case *ast.RefreshMaterializedViewStmt:
+		dbNames = append(dbNames, node.ViewName.Schema)
+	case *ast.PurgeMaterializedViewLogStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.AdminStmt:
+		if node.Tp == ast.AdminRecoverIndex || node.Tp == ast.AdminCleanupIndex {
+			for _, tbl := range node.Tables {
+				dbNames = append(dbNames, tbl.Schema)
+			}
+		}
+	case *ast.DropTableStmt:
+		for _, tbl := range node.Tables {
+			dbNames = append(dbNames, tbl.Schema)
+		}
+	case *ast.RenameTableStmt:
+		for _, tbl := range node.TableToTables {
+			dbNames = append(dbNames, tbl.OldTable.Schema)
+			dbNames = append(dbNames, tbl.NewTable.Schema)
+		}
+	case *ast.AlterDatabaseStmt:
+		dbName := node.Name
+		if node.AlterDefaultDatabase {
+			// buildDDL writes the resolved CurrentDB back to Name, so a prepared
+			// AST may retain the database used by an earlier plan build.
+			dbName = ast.NewCIStr(p.sctx.GetSessionVars().CurrentDB)
+		}
+		for _, opt := range node.Options {
+			// Allow changing READ ONLY itself so a read-only database can be
+			// switched back to writable.
+			if opt.Tp != ast.DatabaseOptionReadOnly {
+				dbNames = append(dbNames, dbName)
+			}
+		}
+	case *ast.DropDatabaseStmt:
+		dbNames = append(dbNames, node.Name)
+	case *ast.CreateIndexStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.AlterTableStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+		for _, spec := range node.Specs {
+			if spec.NewTable != nil {
+				dbNames = append(dbNames, spec.NewTable.Schema)
+			}
+		}
+	case *ast.ImportIntoStmt:
+		// An in-flight physical import may keep writing after a later read-only
+		// transition succeeds. This is expected behavior in the current version:
+		// read-only mode is checked only at statement entry. This behavior may
+		// change in future versions.
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.TruncateTableStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.DropIndexStmt:
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.LoadDataStmt:
+		p.checkLocalTemporaryTableReadOnly(p.resolveCtx.GetTableName(node.Table))
+		dbNames = append(dbNames, node.Table.Schema)
+	case *ast.CreateSequenceStmt:
+		dbNames = append(dbNames, node.Name.Schema)
+	case *ast.AlterSequenceStmt:
+		dbNames = append(dbNames, node.Name.Schema)
+	case *ast.DropSequenceStmt:
+		for _, sequence := range node.Sequences {
+			dbNames = append(dbNames, sequence.Schema)
+		}
+	case *ast.InsertStmt:
+		p.checkLocalTemporaryWriteTargets(node.Table)
+		dbNames = append(dbNames, getAllDBNames(node.Table)...)
+	case *ast.DeleteStmt:
+		if node.Tables != nil {
+			dbNames = append(dbNames, p.extractMultiDeleteSchemas(node)...)
+		} else {
+			// single table delete statement
+			p.checkLocalTemporaryWriteTargets(node.TableRefs)
+			dbNames = append(dbNames, getAllDBNames(node.TableRefs)...)
+		}
+	case *ast.UpdateStmt:
+		dbNames = append(dbNames, p.extractUpdateSchemas(node)...)
+	case *ast.SelectStmt:
+		if node.LockInfo != nil {
+			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
+				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
+				allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
+				dbNames = append(dbNames, p.schemasForMatchingTables(node.LockInfo.Tables, allTables)...)
+				if len(dbNames) == 0 {
+					// No OF clause, or only CTE targets: the executor locks all
+					// direct tables in this query block. Inner SELECTs check their
+					// own locks; their read sources are not outer lock targets.
+					dbNames = append(dbNames, p.schemasForMatchingTables(p.resolveUpdatableTables(node.From), allTables)...)
+				}
+			}
+		}
+	}
+	return dbNames
+}
+
+func (p *preprocessor) checkSchemaReadOnlyInStmt(in ast.Node) {
+	dbNames := p.extractSchema(in)
+	for _, dbName := range dbNames {
+		p.checkSchemaReadOnly(dbName)
+	}
+}
+
+// schemaReadOnlyChecker rechecks session-dependent permissions without repeating
+// name resolution or mutating the prepared statement's other preprocessing state.
+type schemaReadOnlyChecker struct {
+	*preprocessor
+}
+
+func (*schemaReadOnlyChecker) Enter(ast.Node) bool { return false }
+
+func (c *schemaReadOnlyChecker) Leave(in ast.Node) bool {
+	c.checkSchemaReadOnlyInStmt(in)
+	return c.err == nil
+}
+
+func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
+	if p.err != nil {
+		return
+	}
+
+	dbInfo, exists := p.ensureInfoSchema().SchemaByName(dbName)
+	if exists && dbInfo.ReadOnly {
+		// Accept an explicit replica-writer grant or a trusted operation's scoped
+		// authorization. Internal or unauthenticated sessions alone stay blocked.
+		if privilege.CanWriteReadOnlySchema(p.sctx, dbName.L) {
+			return
+		}
+		p.err = errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(dbName.O))
+	}
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
@@ -267,7 +637,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		if node.With != nil {
 			p.preprocessWith.cteStack = append(p.preprocessWith.cteStack, node.With.CTEs)
 		}
-		p.checkSelectNoopFuncs(node)
+		if p.err == nil {
+			p.checkSelectNoopFuncs(node)
+		}
 		// ast.Walk visits FROM before LockInfo, so one per-SELECT context can collect FROM
 		// table refs during traversal and later bind LockInfo targets without re-walking the FROM tree.
 		p.pushLockSelectCtx(node)
@@ -277,11 +649,15 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 	case *ast.UpdateStmt:
 		p.stmtTp = TypeUpdate
+		p.err = checkCommitTSWrite(nil, node.List)
 	case *ast.InsertStmt:
 		p.stmtTp = TypeInsert
 		// handle the insert table name imminently
 		// insert into t with t ..., the insert can not see t here. We should hand it before the CTE statement
 		p.handleTableName(node.Table.TableRefs.Left.(*ast.TableSource).Source.(*ast.TableName))
+		if p.err == nil {
+			p.err = checkCommitTSWrite(node.Columns, node.OnDuplicate)
+		}
 	case *ast.ExecuteStmt:
 		p.stmtTp = TypeExecute
 		p.resolveExecuteStmt(node)
@@ -329,12 +705,24 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.checkAlterTableGrammar(node)
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
-		// The view name is not an existing table. Avoid resolving it as a normal table name.
+		// ALTER MATERIALIZED VIEW validates its target during DDL handling; do not
+		// register it as an ordinary table dependency during preprocessing.
 		p.flag |= inCreateOrDropTable
 	case *ast.AlterMaterializedViewLogStmt:
 		p.stmtTp = TypeAlter
 	case *ast.PurgeMaterializedViewLogStmt:
 		p.stmtTp = TypeAlter
+	case *ast.CompareMaterializedViewStmt:
+		// Resolve the MV and its output table separately from historical data reads.
+		p.flag |= inCreateOrDropTable
+	case *ast.RefreshMaterializedViewStmt:
+		if node.Type == ast.RefreshMaterializedViewTypeComplete &&
+			node.CompleteType == ast.RefreshMaterializedViewCompleteTypeOutOfPlace {
+			// Complete out-of-place refresh validates its target in the refresh
+			// executor and manages cutover separately. Do not register the target as
+			// a normal table dependency in the refresh session's MDL-related table set.
+			p.flag |= inCreateOrDropTable
+		}
 	case *ast.CreateDatabaseStmt:
 		p.stmtTp = TypeCreate
 		p.checkCreateDatabaseGrammar(node)
@@ -410,6 +798,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.checkDropSequenceGrammar(node)
 	case *ast.FuncCastExpr:
 		p.checkFuncCastExpr(node)
+	case *ast.JSONSumCrc32Expr:
+		if node.Tp.ArrayType().GetType() == mysql.TypeGeometry {
+			p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("spatial type casts")
+		}
 	case *ast.FuncCallExpr:
 		if node.FnName.L == ast.NextVal || node.FnName.L == ast.LastVal || node.FnName.L == ast.SetVal {
 			p.flag |= inSequenceFunction
@@ -432,6 +824,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		if v, ok := node.Source.(*ast.TableName); ok && v.TableSample != nil {
 			switch v.TableSample.SampleMethod {
 			case ast.SampleMethodTypeTiDBRegion:
+				if v.TableSample.Expr != nil || v.TableSample.RepeatableSeed != nil {
+					p.err = expression.ErrInvalidTableSample.GenWithStackByArgs("REGIONS sampling does not support sample size or REPEATABLE")
+				}
 			default:
 				p.err = expression.ErrInvalidTableSample.GenWithStackByArgs("Only supports REGIONS sampling method")
 			}
@@ -486,17 +881,24 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 	case *ast.Constraint:
 		// Used in ALTER TABLE or CREATE TABLE
 		p.checkConstraintGrammar(node)
-	case *ast.ColumnName:
-		if node.Name.L == model.ExtraCommitTSName.L &&
-			(p.stmtTp == TypeSelect || p.stmtTp == TypeSetOpr || p.stmtTp == TypeUpdate || p.stmtTp == TypeDelete) &&
-			!p.sctx.GetSessionVars().EnableMView {
-			p.err = plannererrors.ErrInternal.GenWithStack("Usage of column name '%s' is not supported for now",
-				model.ExtraCommitTSName.O)
-		}
 	default:
 		p.flag &= ^parentIsJoin
 	}
 	return p.err != nil
+}
+
+// checkCommitTSWrite checks the explicit write targets of INSERT and UPDATE.
+func checkCommitTSWrite(columns []*ast.ColumnName, assignments []*ast.Assignment) error {
+	checkCommitTSColumnFunc := func(col *ast.ColumnName) bool {
+		return col.Name.L == model.ExtraCommitTSName.L
+	}
+	if slices.ContainsFunc(columns, checkCommitTSColumnFunc) || slices.ContainsFunc(assignments, func(assign *ast.Assignment) bool {
+		return checkCommitTSColumnFunc(assign.Column)
+	}) {
+		return plannererrors.ErrInternal.GenWithStack("Usage of column name '%s' is not supported for now",
+			model.ExtraCommitTSName.O)
+	}
+	return nil
 }
 
 // EraseLastSemicolon removes last semicolon of sql.
@@ -574,7 +976,7 @@ func (p *preprocessor) tableByName(tn *ast.TableName) (table.Table, error) {
 	is := p.ensureInfoSchema()
 
 	// for 'SHOW CREATE VIEW/SEQUENCE ...' statement, ignore local temporary tables.
-	if p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence) {
+	if p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence || p.showTp == ast.ShowCreateMaterializedView || p.showTp == ast.ShowCreateMaterializedViewLog || p.showTp == ast.ShowMaterializedViewRemainLogs || p.showTp == ast.ShowMaterializedViewLogWaitPurge) {
 		is = temptable.DetachLocalTemporaryTableInfoSchema(is)
 	}
 
@@ -665,7 +1067,7 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 		p.flag &= ^inCreateOrDropTable
 	case *ast.CreateMaterializedViewStmt:
 		p.flag &= ^inCreateOrDropTable
-	case *ast.AlterMaterializedViewStmt, *ast.DropMaterializedViewStmt, *ast.DropTableStmt, *ast.AlterTableStmt, *ast.RenameTableStmt:
+	case *ast.AlterMaterializedViewStmt, *ast.DropMaterializedViewStmt, *ast.RefreshMaterializedViewStmt, *ast.CompareMaterializedViewStmt, *ast.DropTableStmt, *ast.AlterTableStmt, *ast.RenameTableStmt:
 		p.flag &= ^inCreateOrDropTable
 	case *driver.ParamMarkerExpr:
 		if p.flag&inPrepare == 0 {
@@ -773,6 +1175,8 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 			p.preprocessWith.cteStack = p.preprocessWith.cteStack[0 : len(p.preprocessWith.cteStack)-1]
 		}
 	}
+
+	p.checkSchemaReadOnlyInStmt(in)
 
 	return p.err == nil
 }
@@ -1244,8 +1648,11 @@ func checkIndexOptions(isColumnar bool, indexOptions *ast.IndexOption) error {
 		case ast.IndexTypeVector, ast.IndexTypeInverted:
 			// Accepted
 		case ast.IndexTypeFulltext:
-			if indexOptions.ParserName.L != "" && model.GetFullTextParserTypeBySQLName(indexOptions.ParserName.L) == model.FullTextParserTypeInvalid {
-				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.ParserName.O)
+			if indexOptions.FullTextParser != nil && indexOptions.FullTextParser.ParserType == ast.FullTextParserTypeInvalid {
+				if indexOptions.FullTextParser.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", indexOptions.FullTextParser.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
 			}
 		case ast.IndexTypeInvalid:
 			return dbterror.ErrUnsupportedIndexType.FastGen("COLUMNAR INDEX must specify 'USING <index_type>'")
@@ -1283,8 +1690,27 @@ func checkIndexSpecs(indexOptions *ast.IndexOption, partSpecs []*ast.IndexPartSp
 			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("COLUMNAR INDEX of INVERTED type must specify one column name")
 		}
 	case ast.IndexTypeFulltext:
-		if len(partSpecs) != 1 || partSpecs[0].Column == nil {
-			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify one column name")
+		if len(partSpecs) == 0 {
+			return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify at least one column name")
+		}
+		for _, partSpec := range partSpecs {
+			if partSpec.Column == nil {
+				return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index must specify column names")
+			}
+		}
+	}
+	return nil
+}
+
+func checkFullTextColumnParserNames(parts []*ast.FullTextIndexPartSpecification) error {
+	for _, part := range parts {
+		for _, spec := range part.ParserSpecs {
+			if spec != nil && spec.ParserType == ast.FullTextParserTypeInvalid {
+				if spec.ParserName.O != "" {
+					return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported parser '%s'", spec.ParserName.O)
+				}
+				return dbterror.ErrUnsupportedIndexType.FastGen("Unsupported FULLTEXT parser")
+			}
 		}
 	}
 	return nil
@@ -1299,6 +1725,13 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 	if stmt.IndexName == "" {
 		p.err = dbterror.ErrWrongNameForIndex.GenWithStackByArgs(stmt.IndexName)
 		return
+	}
+	if stmt.KeyType == ast.IndexKeyTypeFulltext {
+		stmt.IndexPartSpecifications = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 	}
 	p.err = checkIndexInfo(stmt.IndexName, stmt.IndexPartSpecifications)
 	if p.err != nil {
@@ -1332,6 +1765,10 @@ func (p *preprocessor) checkCreateIndexGrammar(stmt *ast.CreateIndexStmt) {
 }
 
 func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
+	if stmt.Tp == ast.ConstraintSpatial {
+		p.err = dbterror.ErrUnsupportedIndexType.FastGen("SPATIAL index is not supported")
+		return
+	}
 	// Rewrite VECTOR INDEX into COLUMNAR INDEX
 	if stmt.Tp == ast.ConstraintVector {
 		if stmt.Option.Tp != ast.IndexTypeInvalid && stmt.Option.Tp != ast.IndexTypeHNSW {
@@ -1342,6 +1779,11 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 		stmt.Option.Tp = ast.IndexTypeVector
 	}
 	if stmt.Tp == ast.ConstraintFulltext {
+		stmt.Keys = ast.FullTextIndexPartsToIndexParts(stmt.FullTextIndexPartSpecifications)
+		if err := checkFullTextColumnParserNames(stmt.FullTextIndexPartSpecifications); err != nil {
+			p.err = err
+			return
+		}
 		if stmt.Option.Tp != ast.IndexTypeInvalid {
 			p.err = dbterror.ErrUnsupportedIndexType.FastGen("'USING %s' is not supported for FULLTEXT INDEX", stmt.Option.Tp)
 			return
@@ -1370,16 +1812,6 @@ func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 		}
 		return
 	}
-	if stmt.SelectStmtOpts != nil && stmt.SelectStmtOpts.CalcFoundRows {
-		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("SQL_CALC_FOUND_ROWS")
-		if noopFuncsMode == variable.OffInt {
-			p.err = err
-			return
-		}
-		// NoopFuncsMode is Warn, append an error
-		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-	}
-
 	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
 	// executed as `for update` statements.
 	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
@@ -1835,7 +2267,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		return
 	}
 
-	if !p.skipLockMDL() {
+	if !p.skipLockMDL() && !p.useInfoSchemaAsIs {
 		table, err = tryLockMDLAndUpdateSchemaIfNecessary(p.ctx, p.sctx.GetPlanCtx(), ast.NewCIStr(tn.Schema.L), table, p.ensureInfoSchema())
 		if err != nil {
 			p.err = err
@@ -1940,15 +2372,36 @@ func (p *preprocessor) popLockSelectCtx() {
 // checkLockClauseTables validates/attaches tables referenced by SELECT ... FOR UPDATE/LOCK IN SHARE MODE.
 // It binds lock targets to the tables in FROM and keeps backward compatibility by accepting
 // base-table names even when aliases exist, with a warning to guide users to explicit aliases.
+// It rejects MV-related lock targets within the current SELECT.
 func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lockSelectCtx) {
-	if stmt.LockInfo == nil || stmt.LockInfo.LockType == ast.SelectLockNone || len(stmt.LockInfo.Tables) == 0 {
+	if stmt.LockInfo == nil || stmt.LockInfo.LockType == ast.SelectLockNone {
 		return
 	}
 	if lockCtx == nil {
 		emptyCtx := newLockSelectCtx(nil)
 		lockCtx = &emptyCtx
 	}
+	checkMViewLockTarget := func(target *ast.TableName) error {
+		tNameW := p.resolveCtx.GetTableName(target)
+		if tNameW == nil {
+			// CTE references have no resolved table metadata.
+			return nil
+		}
+		return CheckMViewUpdatable(p.sctx.GetSessionVars(), tNameW.TableInfo, target.Name.O, "SELECT")
+	}
+	if len(stmt.LockInfo.Tables) == 0 {
+		// Derived queries and CTE bodies have their own SELECT contexts, so their
+		// underlying tables must not become lock targets of this SELECT.
+		for _, ref := range lockCtx.orderedRefs {
+			if err := checkMViewLockTarget(ref.table); err != nil {
+				p.err = err
+				return
+			}
+		}
+		return
+	}
 	warnedCompatRefs := make(map[string]struct{})
+	hasResolvedLockTarget := false
 
 	for _, ref := range stmt.LockInfo.Tables {
 		name := ref.Name.L
@@ -2017,12 +2470,33 @@ func (p *preprocessor) checkLockClauseTables(stmt *ast.SelectStmt, lockCtx *lock
 			// CTE has no *model.HintedTable, we need to skip it.
 			continue
 		}
+		hasResolvedLockTarget = true
 
 		p.resolveCtx.AddTableName(&resolve.TableNameW{
 			TableName: ref,
 			DBInfo:    tNameW.DBInfo,
 			TableInfo: tNameW.TableInfo,
 		})
+	}
+	if p.err != nil {
+		return
+	}
+
+	for _, target := range stmt.LockInfo.Tables {
+		if err := checkMViewLockTarget(target); err != nil {
+			p.err = err
+			return
+		}
+	}
+	if !hasResolvedLockTarget {
+		// CTE-only OF targets leave the executor's lock-all fallback active. Check
+		// this SELECT's direct references without descending into derived queries or CTE bodies.
+		for _, ref := range lockCtx.orderedRefs {
+			if err := checkMViewLockTarget(ref.table); err != nil {
+				p.err = err
+				return
+			}
+		}
 	}
 }
 
@@ -2128,6 +2602,10 @@ func (p *preprocessor) resolveCreateSequenceStmt(stmt *ast.CreateSequenceStmt) {
 }
 
 func (p *preprocessor) checkFuncCastExpr(node *ast.FuncCastExpr) {
+	if node.Tp.ArrayType().GetType() == mysql.TypeGeometry {
+		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("spatial type casts")
+		return
+	}
 	if node.Tp.EvalType() == types.ETDecimal {
 		if node.Tp.GetFlen() >= node.Tp.GetDecimal() && node.Tp.GetFlen() <= mysql.MaxDecimalWidth && node.Tp.GetDecimal() <= mysql.MaxDecimalScale {
 			// valid
@@ -2254,6 +2732,23 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 	}()
 
 	if !sctx.GetSessionVars().TxnCtx.EnableMDL {
+		vars := sctx.GetSessionVars()
+		if vars.SnapshotInfoschema != nil || vars.TxnCtx.IsStaleness || tbl.Meta().TempTableType == model.TempTableLocal {
+			return tbl, nil
+		}
+		// Publish the first access before checking the latest flag. Either the
+		// DDL sees this transaction, or this access sees its published flag.
+		tables := vars.GetRelatedTableForReadOnly()
+		if _, loaded := tables.LoadOrStore(tbl.Meta().ID, dbName); !loaded {
+			dbInfo, exists := is.SchemaByName(dbName)
+			latestIS := sctx.GetLatestISWithoutSessExt()
+			latestDB, latestExists := latestIS.SchemaByName(dbName)
+			if exists && latestExists && dbInfo.ReadOnly != latestDB.ReadOnly {
+				tables.Delete(tbl.Meta().ID)
+				return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+			}
+		}
+		failpoint.InjectCall("afterCheckSchemaReadOnlyWithoutMDL", dbName)
 		return tbl, nil
 	}
 	if is.SchemaMetaVersion() == 0 {
@@ -2274,7 +2769,52 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 	if IsAutoCommitTxn(sctx.GetSessionVars()) && sctx.GetSessionVars().StmtCtx.IsReadOnly {
 		return tbl, nil
 	}
+	// Internal sessions do not take MDL on DDL framework system tables
+	// (`mysql.tidb_ddl_job`, `tidb_ddl_reorg`, `tidb_ddl_history`, `tidb_mdl_info`,
+	// `tidb_ddl_notifier`): the DDL framework and MDL syncer read/write them on
+	// internal sessions, so taking MDL there risks circular blocking when upgrade
+	// DDL alters those tables (for example `mysql.tidb_mdl_info`). Place this above
+	// the read-only skip so optimistic DDL transactions keep retry eligibility and
+	// latest-table refresh, and validate non-readonly writes at commit via schema
+	// deltas. Other system and user tables still take MDL, see issue #71055.
+	if sctx.GetSessionVars().InRestrictedSQL && isDDLSystemTable(dbName.L, tbl.Meta().Name.L) {
+		skipLock = true
+		if !sctx.GetSessionVars().StmtCtx.IsReadOnly && tbl.Meta().TempTableType == model.TempTableNone {
+			sctx.GetSessionVars().RecordSkippedMDL(tbl.Meta(), false)
+		}
+	}
+	// Non-pessimistic read-only statements in internal explicit transactions skip MDL so
+	// long scans (such as TTL scans) do not stall DDL. Active internal sessions keep GC
+	// blocked at their startTS, keeping snapshot reads safe; if the transaction later
+	// writes, the recorded table IDs are validated against schema deltas at commit and
+	// transparent write-only retry is disabled.
+	if sctx.GetSessionVars().InRestrictedSQL &&
+		sctx.GetSessionVars().StmtCtx.IsReadOnly &&
+		!sctx.GetSessionVars().TxnCtx.IsPessimistic &&
+		!sctx.GetSessionVars().BulkDMLEnabled &&
+		!isTxnPipelined(sctx) &&
+		!skipLock {
+		if _, locked := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tbl.Meta().ID); locked {
+			return tbl, nil
+		}
+		roTables := sctx.GetSessionVars().GetRelatedTableForReadOnly()
+		if _, loaded := roTables.LoadOrStore(tbl.Meta().ID, dbName); !loaded {
+			dbInfo, exists := is.SchemaByName(dbName)
+			latestIS := sctx.GetLatestISWithoutSessExt()
+			latestDB, latestExists := latestIS.SchemaByName(dbName)
+			if exists && latestExists && dbInfo.ReadOnly != latestDB.ReadOnly {
+				roTables.Delete(tbl.Meta().ID)
+				return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+			}
+		}
+		sctx.GetSessionVars().RecordSkippedMDL(tbl.Meta(), true)
+		return tbl, nil
+	}
 	tableInfo := tbl.Meta()
+	dbInfo, _ := is.SchemaByName(dbName)
+	// Activation must recheck these accesses even with MDL: a database-level
+	// read-only job does not acquire the table's metadata lock.
+	sctx.GetSessionVars().GetRelatedTableForReadOnly().Store(tableInfo.ID, dbName)
 	if _, ok := sctx.GetSessionVars().GetRelatedTableForMDL().Load(tableInfo.ID); !ok {
 		if se, ok := is.(*infoschema.SessionExtendedInfoSchema); ok && skipLock && se.MdlTables != nil {
 			if _, ok := se.MdlTables.TableByID(tableInfo.ID); ok {
@@ -2296,6 +2836,10 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		tbl, err = latestIS.TableByName(ctx, dbName, tableInfo.Name)
 		if err != nil {
 			return nil, err
+		}
+		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
+		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
 		}
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
@@ -2352,10 +2896,28 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			logutil.BgLogger().Error("InfoSchema is not SessionExtendedInfoSchema", zap.Stack("stack"))
 			return nil, errors.New("InfoSchema is not SessionExtendedInfoSchema")
 		}
+		if se.MdlTables != nil {
+			if attachedTbl, attached := se.MdlTables.TableByID(tbl.Meta().ID); attached {
+				if attachedTbl.Meta().Revision != tbl.Meta().Revision {
+					return nil, domain.ErrInfoSchemaChanged.GenWithStack("table %s.%s has changed", dbName.L, tbl.Meta().Name.L)
+				}
+				return attachedTbl, nil
+			}
+		}
 		db, _ := infoschema.SchemaByTable(latestIS, tbl.Meta())
 		err = se.UpdateTableInfo(db, tbl)
 		if err != nil {
 			return nil, err
+		}
+		if tbl.Meta().ID != tableInfo.ID || hasNewColumnID(tableInfo, tbl.Meta()) {
+			// The table was replaced under a new ID, for example by TRUNCATE
+			// TABLE or EXCHANGE PARTITION, or has a column under an ID the
+			// transaction's schema does not have, for example after a MODIFY
+			// COLUMN that rewrites the rows. The DDL moved the masking policies
+			// to the new IDs, which the transaction's schema has no policy for,
+			// so resolve the policies of the table in the schema it was taken
+			// from.
+			se.SetMaskingPolicySchema(tableInfo.ID, tbl.Meta().ID, latestIS)
 		}
 		curTxn, err := sctx.Txn(false)
 		if err != nil {
@@ -2364,9 +2926,73 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		if curTxn.Valid() {
 			curTxn.SetOption(kv.TableToColumnMaps, nil)
 		}
-		return tbl, nil
+	}
+	if mvBase := tbl.Meta().MaterializedViewBase; !skipLock && !sctx.GetSessionVars().StmtCtx.IsReadOnly &&
+		tbl.Meta().State == model.StatePublic && mvBase != nil && mvBase.MLogID != 0 {
+		// Writes also depend on the implicit MLog schema. Pin it in the same
+		// transaction InfoSchema so execution and cached plans use the schema
+		// protected by MDL until the transaction ends.
+		mlogTable, ok := is.TableByID(ctx, mvBase.MLogID)
+		if !ok {
+			// The base table may have been upgraded to include a MLog that was
+			// created after this transaction's original InfoSchema.
+			mlogTable, ok = sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema).TableByID(ctx, mvBase.MLogID)
+		}
+		if !ok {
+			return nil, errors.Errorf("cannot get materialized view log table id=%d (base=%s id=%d)",
+				mvBase.MLogID, tbl.Meta().Name.O, tbl.Meta().ID)
+		}
+		if _, err = tryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx, dbName, mlogTable, is); err != nil {
+			return nil, err
+		}
 	}
 	return tbl, nil
+}
+
+// hasNewColumnID reports whether newInfo has a public column whose ID is not
+// a public column of oldInfo. During an online MODIFY COLUMN the new column
+// takes its ID before it becomes public, and the policy moves to that ID only
+// when it does, so only public columns are compared.
+func hasNewColumnID(oldInfo, newInfo *model.TableInfo) bool {
+	if oldInfo == newInfo || oldInfo.UpdateTS == newInfo.UpdateTS {
+		return false
+	}
+	public := make(map[int64]struct{}, len(oldInfo.Columns))
+	for _, col := range oldInfo.Columns {
+		if col.State == model.StatePublic {
+			public[col.ID] = struct{}{}
+		}
+	}
+	for _, col := range newInfo.Columns {
+		if col.State != model.StatePublic {
+			continue
+		}
+		if _, ok := public[col.ID]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isTxnPipelined(sctx base.PlanContext) bool {
+	txn, err := sctx.Txn(false)
+	return err == nil && txn != nil && txn.Valid() && txn.IsPipelined()
+}
+
+func isDDLSystemTable(dbLowerName, tblLowerName string) bool {
+	if !metadef.IsSystemDB(dbLowerName) {
+		return false
+	}
+	switch tblLowerName {
+	case metadef.TiDBDDLJobTableName,
+		metadef.TiDBDDLReorgTableName,
+		metadef.TiDBDDLHistoryTableName,
+		metadef.TiDBMDLInfoTableName,
+		metadef.TiDBDDLNotifierTableName:
+		return true
+	default:
+		return false
+	}
 }
 
 // skipLockMDL returns true if the preprocessor should skip the lock of MDL.

@@ -15,6 +15,7 @@
 package ddl_test
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -152,7 +154,6 @@ func createTTLExternalWorkloadTestKit(t *testing.T, mgr *recordingExternalWorklo
 	vardef.SetSchemaLease(500 * time.Millisecond)
 	session.DisableStats4Test()
 	domain.DisablePlanReplayerBackgroundJob4Test()
-	domain.DisableDumpHistoricalStats4Test()
 
 	dom, err := session.BootstrapSessionWithExternalWorkloadManager(store, mgr)
 	require.NoError(t, err)
@@ -312,8 +313,14 @@ func TestExternalWorkloadTTLDDLIntegration(t *testing.T) {
 
 		require.ElementsMatch(t, []int64{enabledTbl1.Meta().ID, enabledTbl2.Meta().ID}, mgr.activeTTLTableIDs())
 
+		// DROP DATABASE visits tables in the byte order of their meta keys, so
+		// fail the enabled table that comes second in that order.
+		firstTbl, secondTbl := enabledTbl1, enabledTbl2
+		if bytes.Compare(meta.TableKey(secondTbl.Meta().ID), meta.TableKey(firstTbl.Meta().ID)) < 0 {
+			firstTbl, secondTbl = secondTbl, firstTbl
+		}
 		mgr.deleteErrFn = func(tableID int64) error {
-			if tableID == enabledTbl2.Meta().ID {
+			if tableID == secondTbl.Meta().ID {
 				return context.DeadlineExceeded
 			}
 			return nil
@@ -323,7 +330,7 @@ func TestExternalWorkloadTTLDDLIntegration(t *testing.T) {
 		require.ErrorContains(t, err, context.DeadlineExceeded.Error())
 
 		require.Len(t, mgr.registeredTTLTables(), 3)
-		require.ElementsMatch(t, []int64{enabledTbl1.Meta().ID, enabledTbl1.Meta().ID, enabledTbl2.Meta().ID}, mgr.registeredTTLTables())
+		require.ElementsMatch(t, []int64{enabledTbl1.Meta().ID, enabledTbl2.Meta().ID, firstTbl.Meta().ID}, mgr.registeredTTLTables())
 		require.ElementsMatch(t, []int64{enabledTbl1.Meta().ID, enabledTbl2.Meta().ID}, mgr.activeTTLTableIDs())
 
 		currentEnabledTbl1 := external.GetTableByName(t, tk, dbName, "t_enabled_1")
