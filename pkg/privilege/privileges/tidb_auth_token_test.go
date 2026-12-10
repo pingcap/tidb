@@ -32,8 +32,30 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwt/openid"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
+	const user = "tls_test"
+	newRecord := func(host string, sslType SSLType) globalPrivRecord {
+		chars, types := stringutil.CompilePatternBinary(host, '\\')
+		return globalPrivRecord{
+			baseRecord: baseRecord{User: user, Host: host, patChars: chars, patTypes: types},
+			Priv:       GlobalPrivValue{SSLType: sslType},
+		}
+	}
+
+	wildcard := newRecord("%", SslTypeAny)
+	exact := newRecord("client.example", SslTypeX509)
+	p := NewMySQLPrivilege()
+	for _, records := range [][]globalPrivRecord{{wildcard, exact}, {exact, wildcard}} {
+		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: records})
+		require.Equal(t, &exact, p.matchGlobalPriv(user, exact.Host))
+		require.Equal(t, &wildcard, p.matchGlobalPriv(user, wildcard.Host))
+		require.Nil(t, p.matchGlobalPriv(user, "other.example"))
+	}
+}
 
 var (
 	privateKeyStrings = []string{`-----BEGIN RSA PRIVATE KEY-----

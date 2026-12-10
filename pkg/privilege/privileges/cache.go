@@ -1495,6 +1495,7 @@ func (p *MySQLPrivilege) connectionVerification(user, host string) *UserRecord {
 	return nil
 }
 
+// matchGlobalPriv finds the TLS policy for the account selected by matchIdentity.
 func (p *MySQLPrivilege) matchGlobalPriv(user, host string) *globalPrivRecord {
 	item, exists := p.globalPriv.Get(itemGlobalPriv{username: user})
 	if !exists {
@@ -1503,7 +1504,7 @@ func (p *MySQLPrivilege) matchGlobalPriv(user, host string) *globalPrivRecord {
 	uGlobal := item.data
 	for i := range uGlobal {
 		record := &uGlobal[i]
-		if record.match(user, host) {
+		if record.fullyMatch(user, host) {
 			return record
 		}
 	}
