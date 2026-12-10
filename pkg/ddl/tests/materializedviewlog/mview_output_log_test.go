@@ -436,21 +436,31 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			// OOP would wait on shadow DDL while holding the lock needed by resume.
 			const beforeHistFailpoint = "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist"
 			testfailpoint.Enable(t, beforeHistFailpoint, `return("OOP passed the intermediate MLog schema")`)
-			if tc.stale {
-				dom.InfoCache().Upsert(oldIS, 0)
-			}
-			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
-			testfailpoint.Enable(t, reloadFailure, "return(true)")
-			err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
-			testfailpoint.Disable(t, reloadFailure)
-			require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
-			require.ErrorContains(t, err, "materialized view log schema change is in progress")
-			require.False(t, shadowCreated.Load())
+			func() {
+				const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+				testfailpoint.Enable(t, reloadFailure, "return(true)")
+				defer testfailpoint.Disable(t, reloadFailure)
+				require.ErrorContains(t, dom.Reload(), "mock reload failed")
+				if tc.stale {
+					dom.InfoCache().Upsert(oldIS, 0)
+				}
+				var reloadCalls atomic.Int32
+				const beforeReload = "github.com/pingcap/tidb/pkg/domain/beforeDomainReload"
+				testfailpoint.EnableCall(t, beforeReload, func() {
+					reloadCalls.Add(1)
+				})
+				defer testfailpoint.Disable(t, beforeReload)
+				err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
+				require.Zero(t, reloadCalls.Load(), "precheck must not attempt a synchronous Domain reload")
+				require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
+				require.ErrorContains(t, err, "materialized view log schema change is in progress")
+				require.False(t, shadowCreated.Load())
+				if tc.stale {
+					require.Equal(t, oldIS.SchemaMetaVersion(), dom.InfoSchema().SchemaMetaVersion(), "precheck must not reload the Domain schema")
+				}
+			}()
 			testfailpoint.Disable(t, shadowFailpoint)
 			testfailpoint.Disable(t, beforeHistFailpoint)
-			if tc.stale {
-				require.Equal(t, oldIS.SchemaMetaVersion(), dom.InfoSchema().SchemaMetaVersion(), "precheck must not reload the Domain schema")
-			}
 			require.NoError(t, tkCtl.Session().GetAdvisoryLock(lockName, 1), "rejected refresh must release its lock")
 			require.True(t, tkCtl.Session().ReleaseAdvisoryLock(lockName))
 			tkCtl.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())

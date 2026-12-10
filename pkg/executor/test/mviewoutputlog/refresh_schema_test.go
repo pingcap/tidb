@@ -43,6 +43,9 @@ func TestMaterializedViewRefreshCompleteInPlaceRejectsMLog(t *testing.T) {
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload", "return(true)")
 			tk.MustExec("create materialized view log on mv (a, s, cnt)")
 			tk.MustExec("insert into t values (3, 30)")
+			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+			testfailpoint.Enable(t, reloadFailure, "return(true)")
+			require.ErrorContains(t, dom.Reload(), "mock reload failed")
 			if schemaUpdate != "current" {
 				currentIS := dom.InfoSchema()
 				dom.InfoCache().Upsert(oldIS, 0)
@@ -55,8 +58,6 @@ func TestMaterializedViewRefreshCompleteInPlaceRejectsMLog(t *testing.T) {
 					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", updateSchema)
 				}
 			}
-			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed", "return(true)")
-
 			err := tk.ExecToErr("refresh materialized view mv complete in place")
 			require.ErrorContains(t, err, "complete IN PLACE is not supported")
 			require.ErrorContains(t, err, "with a materialized view log")
@@ -80,8 +81,10 @@ func TestMaterializedViewRefreshStaleSchema(t *testing.T) {
 				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload", "return(true)")
 				oldIS := dom.InfoSchema()
 				tk.MustExec("alter table t_schema add column c int")
+				const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+				testfailpoint.Enable(t, reloadFailure, "return(true)")
+				require.ErrorContains(t, dom.Reload(), "mock reload failed")
 				dom.InfoCache().Upsert(oldIS, 0)
-				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed", "return(true)")
 
 				tk.MustExec("refresh materialized view mv_schema " + mode)
 				tk.MustQuery("select * from mv_schema order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
@@ -132,12 +135,15 @@ func TestMaterializedViewRefreshStaleSchema(t *testing.T) {
 			case "index":
 				tk.MustExec("create index idx_new on mv_schema (s)")
 			}
+			// Drain any in-flight reload before rewinding the cache. The failure
+			// also blocks subsequent ticker and global-version reloads until entry.
+			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+			testfailpoint.Enable(t, reloadFailure, "return(true)")
+			require.ErrorContains(t, dom.Reload(), "mock reload failed")
 			if scenario != "current" {
 				require.Greater(t, dom.InfoSchema().SchemaMetaVersion(), oldIS.SchemaMetaVersion())
 				dom.InfoCache().Upsert(oldIS, 0)
 			}
-			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
-			testfailpoint.Enable(t, reloadFailure, "return(true)")
 			var entryReached atomic.Bool
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", func() {
 				if entryReached.CompareAndSwap(false, true) {
