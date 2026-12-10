@@ -53,13 +53,17 @@ def build(packages):
     env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     env.setdefault("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "never")
-    args = ["cargo", "test", "-j12", "--profile", PROFILE, "--no-run", "--message-format", "json"]
+    # Only the build takes the workspace's one-cargo-at-a-time lock
+    # (TIA_CARGO_WRAPPER, e.g. tidb-wt/scripts/cargo-serial.sh): a gate can
+    # run between batches while the record runs its tests.
+    wrapper = [os.environ["TIA_CARGO_WRAPPER"]] if os.environ.get("TIA_CARGO_WRAPPER") else []
+    args = wrapper + ["cargo", "test", "-j12", "--profile", PROFILE, "--no-run", "--message-format", "json"]
     args += [a for p in packages for a in ("-p", p)] if packages else ["--workspace"]
     out = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
     if out.returncode != 0:
         sys.stderr.write(out.stderr[-4000:])
         sys.exit("tia record: instrumented build failed")
-    metadata = json.loads(run("cargo", "metadata", "--format-version", "1", "--no-deps", cwd=ROOT))
+    metadata = json.loads(run("cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", cwd=ROOT))
     names = {p["manifest_path"]: p["name"] for p in metadata["packages"]}
     binaries = []
     for line in out.stdout.splitlines():
@@ -152,11 +156,13 @@ def function_spans(executable, profdata, scratch):
     """Function name -> [(workspace file, first line, last line)], streamed
     from `llvm-cov export` JSON so a large binary's mapping is never held
     whole."""
-    out = os.path.join(scratch, "export.json")
+    out = os.path.join(scratch, f"export-{abs(hash(executable))}.json")
     with open(out, "w") as sink:
+        # Workspace files are relative in the mapping; dependencies and std
+        # are absolute and never selected on.
         subprocess.run([os.path.join(LLVM, "llvm-cov"), "export", "-format=text", "-skip-expansions",
-                        f"-instr-profile={profdata}", executable], cwd=ROOT, stdout=sink,
-                       stderr=subprocess.DEVNULL)
+                        "-ignore-filename-regex=^/", f"-instr-profile={profdata}", executable],
+                       cwd=ROOT, stdout=sink, stderr=subprocess.DEVNULL)
     decoder = json.JSONDecoder()
     spans = {}
     with open(out) as source:
@@ -209,70 +215,78 @@ def record(args):
         members = sorted(p["name"] for p in metadata["packages"]
                          if any(t.get("test", True) and set(t["kind"]) & {"lib", "test"} for t in p["targets"]))
         batches = [members[i:i + 20] for i in range(0, len(members), 20)]
-    files, index, tests = [], {}, {}
+    # A map of this same commit resumes: its binaries are not recorded again.
+    tia = {"commit": head, "spans": [], "tests": {}, "binaries": []}
+    if os.path.exists(args.map):
+        previous = json.load(open(args.map))
+        if previous.get("commit") == head or args.packages:
+            tia = previous
+            tia.setdefault("binaries", [])
+    spans_list = [tuple(span) for span in tia["spans"]]
+    index = {span: i for i, span in enumerate(spans_list)}
+    done = set(tia["binaries"])
+
+    def intern(span):
+        if span not in index:
+            index[span] = len(spans_list)
+            spans_list.append(span)
+        return index[span]
+
+    def save():
+        tia["spans"] = spans_list
+        tia["binaries"] = sorted(done)
+        tmp = args.map + ".tmp"
+        json.dump(tia, open(tmp, "w"))
+        os.replace(tmp, args.map)
+
     for batch in batches:
-      binaries = build(batch)
-      with tempfile.TemporaryDirectory(prefix="tia-") as scratch:
-        for binary_id, executable, cwd in binaries:
-            names = list_tests(executable, cwd)
-            if not names:
-                continue
-            per_test, keep = {}, None
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                futures = {pool.submit(executed_functions, executable, n, cwd, scratch): n for n in names}
-                for future in concurrent.futures.as_completed(futures):
-                    funcs, sparse = future.result()
-                    per_test[futures[future]] = funcs
+        binaries = [b for b in build(batch) if b[0] not in done or args.packages]
+        if not binaries:
+            continue
+        with tempfile.TemporaryDirectory(prefix="tia-") as scratch, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as tests_pool, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=4) as export_pool:
+            pending = {}
+            for binary_id, executable, cwd in binaries:
+                names = list_tests(executable, cwd)
+                futures = [(n, tests_pool.submit(executed_functions, executable, n, cwd, scratch)) for n in names]
+                if binary_id == "tidb-server":
+                    # The corpus replay's topics, each as the gate runs it.
+                    futures += [(REPLAY + t, tests_pool.submit(topic_functions, executable, t, cwd, scratch))
+                                for t in enrolled_topics()]
+                pending[binary_id] = (executable, futures)
+
+            def finish(binary_id, executable, futures):
+                per_test, keep = {}, None
+                for name, future in futures:
+                    funcs, sparse = future.result() if not name.startswith(REPLAY) else (future.result(), None)
+                    per_test[name] = funcs
                     if sparse:
                         if keep is None:
                             keep = sparse
                         else:
                             os.remove(sparse)
-                if binary_id == "tidb-server":
-                    # The corpus replay's topics, each as the gate runs it.
-                    topics = {pool.submit(topic_functions, executable, t, cwd, scratch): t
-                              for t in enrolled_topics()}
-                    for future in concurrent.futures.as_completed(topics):
-                        per_test[REPLAY + topics[future]] = future.result()
-            if keep is None:
-                continue
-            spans = function_spans(executable, keep, scratch)
-            os.remove(keep)
-            for name, funcs in per_test.items():
-                ids = set()
-                for func in funcs:
-                    for span in spans.get(func, ()):
-                        if span not in index:
-                            index[span] = len(files)
-                            files.append(span)
-                        ids.add(index[span])
-                key = name if name.startswith(REPLAY) else f"{binary_id} {name}"
-                tests[key] = sorted(ids)
-            print(f"tia record: {binary_id}: {len(names)} tests", flush=True)
+                spans = function_spans(executable, keep, scratch) if keep else {}
+                if keep:
+                    os.remove(keep)
+                return binary_id, per_test, spans
+
+            exports = [export_pool.submit(finish, b, e, f) for b, (e, f) in pending.items()]
+            for future in concurrent.futures.as_completed(exports):
+                binary_id, per_test, spans = future.result()
+                for name, funcs in per_test.items():
+                    ids = {intern(tuple(span)) for func in funcs for span in spans.get(func, ())}
+                    key = name if name.startswith(REPLAY) else f"{binary_id} {name}"
+                    tia["tests"][key] = sorted(ids)
+                done.add(binary_id)
+                print(f"tia record: {binary_id}: {len(per_test)} tests", flush=True)
         # This batch's instrumented test executables are no other build's.
         for _, executable, _ in binaries:
             if os.path.exists(executable):
                 os.remove(executable)
-    previous = {}
-    if args.packages and os.path.exists(args.map):
-        previous = json.load(open(args.map))
-    if previous:
-        # A partial record refreshes its packages' tests in the existing map.
-        old_files = [tuple(span) for span in previous["spans"]]
-        for key, ids in previous["tests"].items():
-            if key in tests:
-                continue
-            new_ids = set()
-            for i in ids:
-                span = old_files[i]
-                if span not in index:
-                    index[span] = len(files)
-                    files.append(span)
-                new_ids.add(index[span])
-            tests[key] = sorted(new_ids)
-        head = previous["commit"] if previous["commit"] != head else head
-    json.dump({"commit": head, "spans": files, "tests": tests}, open(args.map, "w"))
-    print(f"tia record: {len(tests)} tests, {len(files)} function spans -> {args.map} @ {head[:12]}")
+        save()
+    save()
+    print(f"tia record: {len(tia['tests'])} tests, {len(spans_list)} function spans -> {args.map} @ {tia['commit'][:12]}")
 
 
 # --- select ---------------------------------------------------------------
