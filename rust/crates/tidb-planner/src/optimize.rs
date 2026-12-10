@@ -744,7 +744,7 @@ pub fn build_logical_plan(
     parts: &BuilderParts<'_>,
     query: &tidb_ast::QueryStmt,
     building_view: Option<(&str, &str)>,
-) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>), PlanError> {
+) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), PlanError> {
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
         let node = tidb_resolve::NodeW::new(query.clone());
@@ -767,6 +767,7 @@ pub fn build_logical_plan(
             builder.found_rows_plan.take(),
             builder.get_opt_flag(),
             std::mem::take(&mut builder.visit_info),
+            std::mem::take(&mut builder.table_mode_check_tables),
         ))
     })
 }
@@ -792,10 +793,14 @@ pub enum BuildVisits<'a> {
     /// The read of a DML, which Go builds inside the same `PlanBuilder` as
     /// the write: its visits join the DML's, checked once the DML is built.
     Collect(&'a mut Vec<VisitInfo>),
-    /// A build that is no statement's: a cached plan's (whose statement
-    /// checks the visit infos PREPARE kept, Go `checkPreparedPriv`) or an
-    /// inspection's.
+    /// A build that is no statement's: PREPARE's (Go builds it with the
+    /// plan builder alone) or an inspection's.
     Discard,
+    /// A cached plan's build (Go `generateNewPlan` -> `Optimize`): its
+    /// statement checks the visit infos PREPARE kept (Go
+    /// `checkPreparedPriv`), and `CheckTableMode` checks the tables its
+    /// views expanded to.
+    Cached,
 }
 
 /// The part of Go `buildAndOptimizeLogicalPlanRound` every query build runs,
@@ -818,7 +823,8 @@ pub fn build_and_optimize_logical_plan_round(
     // `DurationRewrite` is the time `builder.Build` took.
     ctx.phase_durations().reset_rewrite_phase_info();
     let begin_rewrite = std::time::Instant::now();
-    let (plan, found_rows_plan, opt_flag, built_visits) = build_logical_plan(parts, query, None)?;
+    let (plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
+        build_logical_plan(parts, query, None)?;
     ctx.phase_durations()
         .set_duration_rewrite(begin_rewrite.elapsed());
     // Go `buildAndOptimizeLogicalPlanRound`: `CheckPrivilege` and
@@ -832,7 +838,16 @@ pub fn build_and_optimize_logical_plan_round(
                     .map_err(driver_error_to_plan)?
             }
             BuildVisits::Collect(collected) => collected.extend(built_visits),
-            BuildVisits::Discard => {}
+            BuildVisits::Discard | BuildVisits::Cached => {}
+        }
+        // Go `CheckTableMode(node, builder.GetTableModeCheckTables()...)`'s
+        // extra tables, in each build `buildAndOptimizeLogicalPlanRound`
+        // runs for a statement, a cached plan's included; not PREPARE's,
+        // which Go builds without optimizing.
+        if matches!(visits, BuildVisits::Check | BuildVisits::Cached) {
+            for (table, mode) in &table_mode_check_tables {
+                tidb_infoschema::check_table_mode_is_normal(table, *mode).map_err(PlanError::from)?;
+            }
         }
         *checked = true;
     }

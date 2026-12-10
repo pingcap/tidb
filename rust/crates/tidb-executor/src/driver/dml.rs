@@ -153,11 +153,12 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
                 None => super::planner_bridge::cached_insert_expressions(&crate::driver::planner_bridge::driver_hooks(catalog), insert, physical, catalog, current_db, ctx,
                 ).map_err(super::planner_error_to_driver)?,
             };
-            PlannedInsert::new(expressions, physical, Vec::new(), Vec::new())
+            PlannedInsert::new(expressions, physical, Vec::new(), Vec::new(), Vec::new())
         }
     };
     if check_visits {
         crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
+        tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     }
     optimize.end();
     execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned)
@@ -182,6 +183,7 @@ pub fn compile_insert_plan(
     ctx.advise_txn_warmup();
     let (physical, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
+    tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     optimize.end();
     Ok(CompiledInsert { physical, planned })
 }
@@ -263,7 +265,7 @@ pub(crate) fn build_insert_plan(
     ctx: &crate::StmtContext,
     use_plan_cache: bool,
 ) -> Result<(tidb_planner_core_operator_physicalop::PhysicalPlan, PlannedInsert), DriverError> {
-    let (built, visits, scalar_subqueries) =
+    let (built, visits, scalar_subqueries, table_mode_check_tables) =
         super::planner_bridge::insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, use_plan_cache)
             .map_err(super::planner_error_to_driver)?;
     let mut physical = built;
@@ -272,7 +274,7 @@ pub(crate) fn build_insert_plan(
     };
     let expressions = root.insert_expressions.take().expect("a fresh INSERT has expressions");
     super::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
-    let planned = PlannedInsert::new(expressions, &physical, visits, scalar_subqueries);
+    let planned = PlannedInsert::new(expressions, &physical, visits, scalar_subqueries, table_mode_check_tables);
     Ok((physical, planned))
 }
 
@@ -665,6 +667,10 @@ pub(crate) struct PlannedInsert {
     pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
     /// Go `PlanBuilder.GetVisitInfo`, in the order this builder collected it.
     pub(crate) visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
+    /// Go `PlanBuilder.GetTableModeCheckTables` (Go master 53dfbb9d6d): the
+    /// tables a view in the statement expanded to, which `CheckTableMode`
+    /// checks after `CheckPrivilege`.
+    pub(crate) table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
 }
 
 impl PlannedInsert {
@@ -674,6 +680,7 @@ impl PlannedInsert {
         physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
         visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
         scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
+        table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
     ) -> Self {
         let actual_col_len = match physical {
             tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
@@ -687,6 +694,7 @@ impl PlannedInsert {
             actual_col_len,
             visits,
             scalar_subqueries,
+            table_mode_check_tables,
         }
     }
 }

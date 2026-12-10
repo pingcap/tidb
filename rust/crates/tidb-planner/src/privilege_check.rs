@@ -385,17 +385,19 @@ pub fn check_plan_privilege(
     if let Some((table, mode)) = ctx.protected_table_mode() {
         tidb_infoschema::check_table_mode_is_normal(table, *mode)?;
     }
-    check_table_mode_check_tables(ctx)
+    Ok(())
 }
 
 /// Go `CheckTableMode(node, builder.GetTableModeCheckTables()...)`'s extra
-/// tables (Go master 53dfbb9d6d): those the build resolved while expanding a
-/// view, recorded in the statement's context.
+/// tables (Go master 53dfbb9d6d): those a statement's build resolved while
+/// expanding a view, checked after the statement's own names.
 ///
 /// # Errors
 /// `ErrProtectedTableMode` for the first not in `TableModeNormal`.
-pub fn check_table_mode_check_tables(ctx: &tidb_sessionctx::StmtContext) -> Result<(), tidb_driver_error::DriverError> {
-    for (table, mode) in ctx.table_mode_check_tables().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+pub fn check_table_mode_check_tables(
+    tables: &[(String, tidb_model::TableMode)],
+) -> Result<(), tidb_driver_error::DriverError> {
+    for (table, mode) in tables {
         tidb_infoschema::check_table_mode_is_normal(table, *mode)?;
     }
     Ok(())

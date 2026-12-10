@@ -510,13 +510,29 @@ fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
         "explain select * from t1_restore_import_view",
         "desc select * from t1_restore_import_view",
         "insert into t2 select * from t1_restore_import_view",
+        // Go builds a DML's subqueries in the DML's own `PlanBuilder`, whose
+        // `tableModeCheckTables` `buildAndOptimizeLogicalPlanRound` checks.
+        "insert into t2 values((select max(c1) from t1_restore_import_view), 1, 1)",
+        "update t2 set c2 = 1 where c1 in (select c1 from t1_restore_import_view)",
+        "delete from t2 where c1 in (select c1 from t1_restore_import_view)",
+        "explain insert into t2 values((select max(c1) from t1_restore_import_view), 1, 1)",
+        "explain analyze insert into t2 select * from t1_restore_import_view",
     ] {
         assert_eq!(refusal(&mut session, protected).as_deref(), protected_restore, "{protected}");
     }
-    rows(&mut session, "prepare stmt_view from 'select * from t1_restore_import_view where c1 = ?'");
     rows(&mut session, "set @v = 1");
-    assert_eq!(refusal(&mut session, "execute stmt_view using @v").as_deref(), protected_restore);
-    rows(&mut session, "deallocate prepare stmt_view");
+    // EXECUTE's `generateNewPlan` -> `Optimize` checks a view's tables for a
+    // query and a DML alike.
+    for (name, sql) in [
+        ("stmt_view", "select * from t1_restore_import_view where c1 = ?"),
+        ("stmt_ins", "insert into t2 select * from t1_restore_import_view where c1 = ?"),
+        ("stmt_upd", "update t2 set c2 = ? where c1 in (select c1 from t1_restore_import_view)"),
+    ] {
+        // Go's PREPARE builds without `CheckTableMode`.
+        assert_eq!(refusal(&mut session, &format!("prepare {name} from '{sql}'")), None, "prepare {sql}");
+        assert_eq!(refusal(&mut session, &format!("execute {name} using @v")).as_deref(), protected_restore, "{sql}");
+        rows(&mut session, &format!("deallocate prepare {name}"));
+    }
 
     rows(
         &mut session,

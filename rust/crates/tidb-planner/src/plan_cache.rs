@@ -559,9 +559,6 @@ pub fn cached_physical_query_plan(
             .1
         }
     };
-    // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode(node,
-    // builder.GetTableModeCheckTables()...)`: a view's tables.
-    crate::privilege_check::check_table_mode_check_tables(ctx)?;
     if ctx.skip_plan_cache() {
         return Ok(Some((physical, false)));
     }
@@ -1628,9 +1625,11 @@ pub fn cached_dml_physical_plan(
         // Go `generateNewPlan` -> `Optimize`'s warm-up: an INSERT has no fast
         // plan (`optimize.go:361`).
         ctx.advise_txn_warmup();
-        let (built, _, _) =
+        let (built, _, _, table_mode_check_tables) =
             crate::statement_plan::insert_plan(hooks, insert, catalog, current_database, ctx, true)
                 .map_err(crate::optimize::planner_error_to_driver)?;
+        // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode`'s view tables.
+        crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
         let mut root = built;
         hooks.prepare_plan(&mut root, ctx)?;
         if ctx.skip_plan_cache() {
@@ -1684,7 +1683,7 @@ pub fn cached_dml_physical_plan(
         true,
         std::slice::from_ref(&fk_spec),
         crate::dml_optimize::DmlKeep::Auto,
-        crate::optimize::BuildVisits::Discard,
+        crate::optimize::BuildVisits::Cached,
         None,
     )?;
     if ctx.skip_plan_cache() {

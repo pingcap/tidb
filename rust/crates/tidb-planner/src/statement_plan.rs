@@ -87,7 +87,7 @@ pub fn planner_physical_query(
         use_plan_cache,
         &plan_ids,
         &column_ids,
-        BuildVisits::Discard,
+        if use_plan_cache { BuildVisits::Cached } else { BuildVisits::Discard },
         QueryBuild::Statement,
     )
 }
@@ -746,6 +746,7 @@ pub fn insert_plan(
         PhysicalPlan,
         Vec<crate::plan_builder::visit_info::VisitInfo>,
         Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<(String, tidb_model::TableMode)>,
     ),
     tidb_planner_core_base::PlanError,
 > {
@@ -809,10 +810,14 @@ pub fn insert_plan(
             },
         )?;
         ctx.set_block_as_names(builder.statement_block_as_names());
-        Ok((built, std::mem::take(&mut builder.visit_info)))
+        Ok((
+            built,
+            (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
+        ))
     })?;
+    let (visits, table_mode_check_tables) = visits;
     let registered = registry.borrow().clone();
-    Ok((built, visits, registered))
+    Ok((built, visits, registered, table_mode_check_tables))
 }
 
 /// Go `buildInsert`'s expression phase over a SELECT supplied by the prepared

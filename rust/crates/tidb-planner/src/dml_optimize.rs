@@ -411,6 +411,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     let checking = matches!(visits, BuildVisits::Check);
     let collecting = !matches!(visits, BuildVisits::Discard);
     let mut statement_visits = Vec::new();
+    let mut statement_table_modes = Vec::new();
     let mut fast_plan_checked = false;
 
     let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
@@ -604,6 +605,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 .map_err(crate::optimize::planner_error_to_driver)?;
                 scalar_subqueries = built.scalar_subqueries;
                 statement_visits.extend(built.visit_info);
+                statement_table_modes = built.table_mode_check_tables;
                 update_expressions = built.update_expressions;
                 delete_col_pos = built.delete_col_pos;
                 delete_tables = built.delete_tables;
@@ -650,10 +652,14 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     fk_triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
     // Go `planner.optimize`'s `CheckPrivilege` / `CheckTableLock` once
     // `buildUpdate` / `buildDelete` returned.
+    // Then `CheckTableMode` with the tables the read's views expanded to,
+    // which a cached plan's build checks too; PREPARE's does not.
     match visits {
         BuildVisits::Check if !fast_plan_checked => {
             crate::privilege_check::check_plan_privilege(ctx, catalog, &statement_visits)?;
+            crate::privilege_check::check_table_mode_check_tables(&statement_table_modes)?;
         }
+        BuildVisits::Cached => crate::privilege_check::check_table_mode_check_tables(&statement_table_modes)?,
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
         BuildVisits::Check | BuildVisits::Discard => {}
     }
@@ -1338,6 +1344,7 @@ pub fn physical_dml_source_plan_with_allocators(
                 update_assigns: std::mem::take(&mut builder.update_assigns),
                 visit_info,
                 scalar_subqueries: Vec::new(),
+                table_mode_check_tables: std::mem::take(&mut builder.table_mode_check_tables),
             })
         })
     }?;
@@ -1373,6 +1380,9 @@ pub struct DmlSourcePlan {
     /// The scalar subqueries the read evaluated while it was built (Go
     /// `SessionVars.MapScalarSubQ`), which EXPLAIN renders after the plan.
     pub scalar_subqueries: Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+    /// Go `builder.GetTableModeCheckTables()`: the tables the read's views
+    /// expanded to.
+    pub table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
 }
 
 /// Go `buildOrderedList` for the fast point UPDATE (`tryUpdatePointPlan`): the

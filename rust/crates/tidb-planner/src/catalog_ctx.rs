@@ -59,7 +59,6 @@ impl PlannerCatalogContext for PlannerCatalog {
     fn with_statement_related_tables_for_mdl(self, ctx: &StmtContext) -> Self {
         self.with_related_tables_for_mdl(ctx.mdl_related_table().cloned())
             .with_related_table_ids(ctx.related_table_ids().cloned())
-            .with_table_mode_check(Some(std::sync::Arc::clone(ctx.table_mode_check_tables())))
     }
 
     fn with_statement_hypo_state(self, ctx: &StmtContext) -> Self {
