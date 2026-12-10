@@ -222,7 +222,28 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
 	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
-		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		globalIS := domain.GetDomain(sctx).InfoSchema()
+		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
+		// Reuse only when the statement uses the global schema without session overrides.
+		if ok && globalIS != nil && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly && extended.InfoSchema == globalIS &&
+			extended.LocalTemporaryTables == nil && extended.MdlTables == nil {
+			globalVersion := globalIS.SchemaMetaVersion()
+			if !schemaChanged && stmt.cachedSnapshotVersion != nil && stmt.cachedSnapshotGlobalVersion == globalVersion && infoschema.MaskingPoliciesLoaded(globalIS) {
+				if hasPolicies, err := globalIS.HasMaskingPolicies(ctx); err == nil && !hasPolicies {
+					stmt.snapshotVersion = stmt.cachedSnapshotVersion
+				}
+			}
+			if stmt.snapshotVersion == nil {
+				stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+			}
+			stmt.cachedSnapshotVersion = stmt.snapshotVersion
+			stmt.cachedSnapshotGlobalVersion = globalVersion
+		} else {
+			stmt.cachedSnapshotVersion = nil
+			stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		}
+	} else {
+		stmt.cachedSnapshotVersion = nil
 	}
 
 	// step 5: handle expiration
