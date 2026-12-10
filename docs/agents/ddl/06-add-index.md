@@ -71,7 +71,7 @@ At each boundary, the worker updates table metadata and schema version so all no
    - State machine: `job.ReorgMeta.AnalyzeState` (see `pkg/ddl/index.go:onCreateIndex`)
    - Execution: `pkg/ddl/index.go:startAnalyzeAndWait`
 
-Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job. The worker waits for the analyze with no time limit; `timeout` occurs only in jobs from earlier versions. The analyze scans with the `tidb_distsql_scan_concurrency` of the session that submitted the DDL, which the job records, not with `tidb_sysproc_scan_concurrency`. Jobs from earlier versions do not record it and use the default, 15.
+Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job. The worker waits for the analyze with no time limit; `timeout` occurs only in jobs from earlier versions. If the job finishes first, for example after a cancel, the worker stops the analyze (`pkg/ddl/ddl.go:removeJobCtx`). The analyze scans with the `tidb_distsql_scan_concurrency` of the session that submitted the DDL, which the job records, not with `tidb_sysproc_scan_concurrency`. Jobs from earlier versions do not record it and use the default, 15.
 
 ## Reorg meta: what controls backfill mode
 

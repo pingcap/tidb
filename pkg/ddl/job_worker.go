@@ -234,6 +234,8 @@ type ReorgContext struct {
 	resourceGroupName string
 	cloudStorageURI   string
 	analyzeDone       chan error
+	// analyzeCancel stops the ANALYZE that reports to analyzeDone.
+	analyzeCancel context.CancelFunc
 }
 
 // NewReorgContext returns a new ddl job context.

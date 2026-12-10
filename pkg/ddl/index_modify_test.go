@@ -453,6 +453,47 @@ func TestDDLAnalyzeScanConcurrency(t *testing.T) {
 	}
 }
 
+// TestCancelDDLStopsAnalyze checks that cancelling a DDL that waits for its
+// ANALYZE also stops the ANALYZE.
+func TestCancelDDLStopsAnalyze(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+
+	oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
+	ddl.DefaultAnalyzeCheckInterval = 50 * time.Millisecond
+	t.Cleanup(func() { ddl.DefaultAnalyzeCheckInterval = oldCheckInterval })
+
+	// The ANALYZE runs until its context is cancelled.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2", "return(true)")
+	var jobID atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
+		jobID.Store(job.ID)
+	})
+	analyzeErr := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", func(err *error) {
+		analyzeErr <- *err
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := tk.Session().Execute(context.Background(), "alter table t add index idx_a(a)")
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return jobID.Load() != 0 }, time.Minute, 10*time.Millisecond)
+	testkit.NewTestKit(t, store).MustExec(fmt.Sprintf("admin cancel ddl jobs %d", jobID.Load()))
+	require.ErrorContains(t, <-done, "Cancelled DDL job")
+	select {
+	case err := <-analyzeErr:
+		require.Error(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the ANALYZE did not stop after its DDL was cancelled")
+	}
+}
+
 func TestAnalyzeTableWithQuotedIdentifiers(t *testing.T) {
 	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
 	tk := testkit.NewTestKit(t, store)

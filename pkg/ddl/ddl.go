@@ -480,7 +480,7 @@ func (dc *ddlCtx) getResourceGroupTaggerForTopSQL(jobID int64) *kv.ResourceGroup
 	return ctx.getResourceGroupTaggerForTopSQL()
 }
 
-func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
+func (dc *ddlCtx) setRunningAnalyze(jobID int64, ch chan error, cancel context.CancelFunc) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
@@ -489,6 +489,7 @@ func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeDone = ch
+	ctx.analyzeCancel = cancel
 }
 
 func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
@@ -504,6 +505,9 @@ func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
 func (dc *ddlCtx) removeJobCtx(job *model.Job) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
+	if ctx, exists := dc.jobCtx.jobCtxMap[job.ID]; exists && ctx.analyzeCancel != nil {
+		ctx.analyzeCancel()
+	}
 	delete(dc.jobCtx.jobCtxMap, job.ID)
 }
 

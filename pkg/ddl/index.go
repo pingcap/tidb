@@ -1844,6 +1844,9 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 		// Use a buffered channel so that the analyze goroutine can always report an
 		// error, also after its job finished, for example after a cancel.
 		doneCh = make(chan error, 1)
+		// removeJobCtx cancels analyzeCtx if the job finishes first, so that the
+		// ANALYZE does not scan the whole table for nothing.
+		analyzeCtx, cancelAnalyze := context.WithCancel(w.ctx)
 		eg := util.NewErrorGroupWithRecover()
 		eg.Go(func() error {
 			sessCtx, err := w.sessPool.Get()
@@ -1872,7 +1875,7 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			defer sessVars.SetAnalyzeDistSQLScanConcurrency(sessVars.AnalyzeDistSQLScanConcurrency())
 			sessVars.SetAnalyzeDistSQLScanConcurrency(scanConcurrency)
 			failpoint.InjectCall("beforeAnalyzeTable")
-			_, _, err = exec.ExecRestrictedSQL(w.ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
+			_, _, err = exec.ExecRestrictedSQL(analyzeCtx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
 			failpoint.InjectCall("afterAnalyzeTable", &err)
 			if err != nil {
 				logutil.DDLLogger().Warn("analyze table failed",
@@ -1886,7 +1889,7 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			}
 			return nil
 		})
-		w.ddlCtx.setAnalyzeDoneCh(job.ID, doneCh)
+		w.ddlCtx.setRunningAnalyze(job.ID, doneCh, cancelAnalyze)
 	}
 	select {
 	case err := <-doneCh:
