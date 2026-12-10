@@ -34,21 +34,21 @@ runnable `tidb-session` test 14 s (cargo start 2 s, planner 2.1, executor 1.6,
 session lib 2.2, session lib-test 6.1 of which link 0.6) plus 1.5 s macOS
 first-run scan of each new binary.
 
-## Milestones
+## Milestones (remaining)
 
-1. Overlap the replay with the test run: build every test binary first, then run
-   nextest and the replay binary concurrently (no cargo in between).
-2. Drop test targets that hold no tests (`[lib] test = false` where `cargo
-   nextest list` reports zero tests), and merge small integration-test targets.
-3. Coverage map + selection:
-   a. prototype: instrumented build of one crate's tests, per-test profiles,
-      file sets; measure overhead;
-   b. a script that builds the map for the whole workspace (run off the
-      critical path) and one that, given `git diff`, lists the tests to run;
-   c. gate-scoped.sh runs the selected tests; a full gate runs every N gates
-      and whenever the map is older than the change base or a non-Rust input
-      (testdata, Cargo.toml, build scripts) changed.
-4. Split `tidb-session`'s in-crate tests (~200k lines) into several test
+1. Measure the overlapped replay (`GATE_REPLAY=1` in gate-scoped.sh: test
+   binaries built first, the replay binary runs beside nextest).
+2. Test-impact selection:
+   a. finish the workspace record (`python3 -I scripts/tia.py record`, ~1 h,
+      map at `~/.cargo/tidb-tia-map.json`) and validate it with panic
+      mutations in several crates (every failing test must be selected);
+   b. first selected gates: gate-scoped.sh runs the selection whenever a map
+      exists, a full run every tenth gate (`~/.cargo/tidb-tia-gates`) or with
+      `GATE_FULL=1`; measure gate wall time;
+   c. refresh policy: re-record when the map's commit falls far behind
+      (selection widens as the diff from the map grows), off the critical
+      path.
+3. Split `tidb-session`'s in-crate tests (~200k lines) into several test
    crates so the post-edit test build parallelizes.
 
 ## Findings
@@ -63,6 +63,13 @@ first-run scan of each new binary.
   every test the full suite failed was selected (0 missed). File granularity is
   coarse for files every test runs (column_resolver.rs: all 997); function
   granularity (the map already holds executed functions) is the next step.
+
+- Selection rule (scripts/tia.py): a changed line inside a recorded
+  function's span selects exactly the tests that executed it; a changed line
+  anywhere else (a type, a const, a signature, a macro, a function no test
+  ran) and any non-Rust, new or deleted file fall back to the crate, whose
+  dependents run whole; a change outside the crates runs everything. Replay
+  topics are selected the same way, all of them when any crate falls back.
 
 ## Decision Log
 
