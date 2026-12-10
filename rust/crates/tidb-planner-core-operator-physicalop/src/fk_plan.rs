@@ -180,6 +180,18 @@ pub fn build_fk_triggers(
             {
                 continue;
             }
+            // Go master 53dfbb9d6d `buildFKCheck` -> `pinAndCheckFKTable`:
+            // a referenced table not in `TableModeNormal` refuses the
+            // child's write.
+            if let Some(parent) = catalog.table(fk.ref_schema.original(), fk.ref_table.original()) {
+                let parent = parent.read();
+                if parent.mode != tidb_model::TableMode::NORMAL {
+                    return Err(FkPlanError::ProtectedTableMode(
+                        parent.name.original().to_owned(),
+                        parent.mode,
+                    ));
+                }
+            }
             if let Some(node) = compile_trigger(
                 catalog,
                 &spec.database,

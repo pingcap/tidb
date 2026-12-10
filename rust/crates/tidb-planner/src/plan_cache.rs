@@ -559,6 +559,9 @@ pub fn cached_physical_query_plan(
             .1
         }
     };
+    // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode(node,
+    // builder.GetTableModeCheckTables()...)`: a view's tables.
+    crate::privilege_check::check_table_mode_check_tables(ctx)?;
     if ctx.skip_plan_cache() {
         return Ok(Some((physical, false)));
     }

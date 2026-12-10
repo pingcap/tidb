@@ -165,6 +165,12 @@ pub fn try_fast_plan_checked(
     ctx: &tidb_sessionctx::StmtContext,
     check: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Option<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
+    // Go `TryFastPlan` (ff28966df4): "Fast plans return before the normal
+    // planner's table-mode check. A table that is not in Normal mode must
+    // remain inaccessible on these paths too."
+    if ctx.protected_table_mode().is_some() {
+        return Ok(None);
+    }
     let plan = try_fast_point_physical_plan_with_allocator_mode(
         select,
         catalog,

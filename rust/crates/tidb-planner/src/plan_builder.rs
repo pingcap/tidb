@@ -3693,6 +3693,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .gen_with_stack_by_args(&[(&table_name).into()]),
             ));
         }
+        // Go master 53dfbb9d6d: a table a view expands to is outside the
+        // statement's resolve context; `CheckTableMode` checks it after the
+        // build.
+        if !self.building_view_stack.is_empty() && !self.is_create_view {
+            if let Some(info) = &table.table_info {
+                let info = info.read();
+                self.source.record_table_mode_check(info.name.original(), info.mode);
+            }
+        }
         self.append_select_visit(&db_name, &table.table_name());
 
         if self.resolve_ctx.read().table_name(table_ref).is_none() {

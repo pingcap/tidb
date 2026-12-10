@@ -2085,6 +2085,11 @@ pub struct StmtContextData {
     /// beside the plan privilege check
     /// ([`Self::with_protected_table_mode`]).
     protected_table_mode: Option<(String, tidb_model::TableMode)>,
+    /// Go `PlanBuilder.tableModeCheckTables` (Go master 53dfbb9d6d): the
+    /// tables a build resolved outside the statement's resolve context (the
+    /// tables a view expands to), checked by `CheckTableMode` after the
+    /// statement's own names.
+    table_mode_check_tables: Arc<std::sync::Mutex<Vec<(String, tidb_model::TableMode)>>>,
     /// Go expression BuildContext.NewCollationEnabled, captured for this task.
     new_collation_enabled: bool,
     /// Go `SessionVars.Rng`: the SESSION-scoped generator unseeded `RAND()`
@@ -4693,6 +4698,7 @@ impl StmtContext {
             stmt_safe_ts: cells.stmt_safe_ts,
             locked_tables: session.locked_tables,
             protected_table_mode: None,
+            table_mode_check_tables: Arc::default(),
             new_collation_enabled: tidb_datatype::new_collation_enabled(),
             rand_session: None,
             builtin_function_usage_inc: None,
@@ -6269,6 +6275,12 @@ impl StmtContext {
     /// The statement's table not in `TableModeNormal` (see the field).
     pub fn protected_table_mode(&self) -> Option<&(String, tidb_model::TableMode)> {
         self.protected_table_mode.as_ref()
+    }
+
+    /// Go `PlanBuilder.tableModeCheckTables` (see the field): where the
+    /// build records a table a view expands to, with its mode.
+    pub fn table_mode_check_tables(&self) -> &Arc<std::sync::Mutex<Vec<(String, tidb_model::TableMode)>>> {
+        &self.table_mode_check_tables
     }
 
     /// Installs the statement's table not in `TableModeNormal` (see the

@@ -46,6 +46,8 @@ pub struct PlannerCatalog {
     /// The statement's `StmtCtx.RelatedTableIDs`, which `buildDataSource`
     /// fills.
     related_table_ids: Option<MdlRelatedTableRecorder>,
+    /// Go `PlanBuilder.tableModeCheckTables`, the statement's list.
+    table_mode_check: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, tidb_model::TableMode)>>>>,
 }
 
 /// [`crate::table_source::PrivilegeVerifier`] over the
@@ -118,6 +120,14 @@ impl PlannerCatalog {
     /// The statement's `StmtCtx.RelatedTableIDs`, which the planner fills
     /// with every object it resolves, a view's body included.
     #[must_use]
+    pub fn with_table_mode_check(
+        mut self,
+        tables: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, tidb_model::TableMode)>>>>,
+    ) -> Self {
+        self.table_mode_check = tables;
+        self
+    }
+
     pub fn with_related_table_ids(mut self, recorder: Option<MdlRelatedTableRecorder>) -> Self {
         self.related_table_ids = recorder;
         self
@@ -604,6 +614,12 @@ impl crate::table_source::TableSource for PlannerCatalog {
         }
     }
 
+    fn record_table_mode_check(&self, table: &str, mode: tidb_model::TableMode) {
+        if let Some(tables) = &self.table_mode_check {
+            tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((table.to_owned(), mode));
+        }
+    }
+
     fn find_sequence(&self, db_name: &str, table_name: &str) -> Option<&str> {
         self.view
             .find_sequence(&CatalogTableKey::new(db_name, table_name))
@@ -635,6 +651,7 @@ impl SessionExtendedInfoSchema {
             privilege_verifier: None,
             mdl_related_table: None,
             related_table_ids: None,
+            table_mode_check: None,
         }
     }
 

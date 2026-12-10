@@ -464,3 +464,137 @@ fn test_table_mode_plan_cache_hit() {
     );
     table.write().mode = TableMode::NORMAL;
 }
+
+/// Go master 53dfbb9d6d (`TestTableModeBasic`): a LIKE copy of a protected
+/// table is a normal table; a view over one (nested, explained, inserted
+/// from, prepared) and a child's FK check against one are protected; the
+/// fast point-get plans are too.
+#[test]
+fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2114)).unwrap();
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS test",
+        "USE test",
+        "create table t2(id int, c1 int, c2 int, index idx1(c1))",
+        "create table t1_restore_import(id int, c1 int, c2 int, index idx1(c1))",
+        "create table t_pk_protected(id int primary key, u int unique, v int)",
+    ] {
+        rows(&mut session, sql);
+    }
+    set_table_mode(&stack, "t1_restore_import", TableMode::RESTORE);
+    set_table_mode(&stack, "t_pk_protected", TableMode::IMPORT);
+    let protected_restore = Some("8258|Table t1_restore_import is in mode Restore");
+
+    for (like, of) in [("t1_restore_import_2", "t1_restore_import"), ("t_pk_like", "t_pk_protected")] {
+        assert_eq!(refusal(&mut session, &format!("create table {like} like {of}")), None);
+        let (_, info) = stack.factory.catalog_snapshot().table_info_by_name("test", like).unwrap();
+        assert_eq!(info.read().mode, TableMode::NORMAL, "{like}");
+        let row = if like == "t_pk_like" { "1, 10, 100" } else { "1, 1, 1" };
+        assert_eq!(refusal(&mut session, &format!("insert into {like} values({row})")), None, "{like}");
+        assert_eq!(refusal(&mut session, &format!("drop table {like}")), None);
+    }
+
+    rows(&mut session, "create view t1_restore_import_view as select * from t1_restore_import");
+    rows(&mut session, "create view t1_restore_import_nested_view as select * from t1_restore_import_view");
+    for allowed in [
+        "show create view t1_restore_import_view",
+        "show columns from t1_restore_import_view",
+        "describe t1_restore_import_view",
+    ] {
+        assert_eq!(refusal(&mut session, allowed), None, "{allowed}");
+    }
+    for protected in [
+        "select * from t1_restore_import_view",
+        "select * from t1_restore_import_nested_view",
+        "explain select * from t1_restore_import_view",
+        "desc select * from t1_restore_import_view",
+        "insert into t2 select * from t1_restore_import_view",
+    ] {
+        assert_eq!(refusal(&mut session, protected).as_deref(), protected_restore, "{protected}");
+    }
+    rows(&mut session, "prepare stmt_view from 'select * from t1_restore_import_view where c1 = ?'");
+    rows(&mut session, "set @v = 1");
+    assert_eq!(refusal(&mut session, "execute stmt_view using @v").as_deref(), protected_restore);
+    rows(&mut session, "deallocate prepare stmt_view");
+
+    rows(
+        &mut session,
+        "create table foreign_key_child(id int primary key, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)",
+    );
+    for protected in ["insert into foreign_key_child values(1, 1)", "update foreign_key_child set pid = 2 where id = 1"] {
+        assert_eq!(refusal(&mut session, protected).as_deref(), protected_restore, "{protected}");
+    }
+    rows(&mut session, "drop table foreign_key_child");
+
+    for protected in [
+        "select * from t_pk_protected where id = 1",
+        "select * from t_pk_protected where id in (1, 2)",
+        "select * from t_pk_protected where u = 10",
+        "explain select * from t_pk_protected where id = 1",
+        "update t_pk_protected set v = 200 where id = 1",
+        "update t_pk_protected set v = 200 where id in (1, 2)",
+        "delete from t_pk_protected where id = 1",
+        "delete from t_pk_protected where id in (1, 2)",
+    ] {
+        assert_eq!(
+            refusal(&mut session, protected).as_deref(),
+            Some("8258|Table t_pk_protected is in mode Import"),
+            "{protected}"
+        );
+    }
+
+    // Out-of-place refresh rejects a materialized view not in
+    // `TableModeNormal`.
+    for sql in [
+        "set tidb_mview_enable = on",
+        "create table t_mv_base(a int not null, b int not null)",
+        "insert into t_mv_base values(1, 10)",
+        "create materialized view log on t_mv_base(a, b)",
+        "create materialized view mv_mode_protected(a, s, cnt) as select a, sum(b), count(1) from t_mv_base group by a",
+    ] {
+        rows(&mut session, sql);
+    }
+    set_table_mode(&stack, "mv_mode_protected", TableMode::IMPORT);
+    assert_eq!(
+        refusal(&mut session, "refresh materialized view mv_mode_protected complete out of place").as_deref(),
+        Some("8258|Table mv_mode_protected is in mode Import"),
+    );
+}
+
+/// Go master 53dfbb9d6d (`TestTableModeBasic`'s shadow-table cases): a
+/// shadow of a materialized view not in `TableModeNormal` is refused by the
+/// DDL executor (`CreateMaterializedViewShadowTable`).
+#[test]
+fn a_shadow_of_a_protected_materialized_view_is_refused_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(2115)).unwrap();
+    for sql in [
+        "create database if not exists test",
+        "use test",
+        "set tidb_mview_enable = on",
+        "create table t_mv_base(a int not null, b int not null)",
+        "insert into t_mv_base values(1, 10)",
+        "create materialized view log on t_mv_base(a, b)",
+        "create materialized view mv_mode_protected(a, s, cnt) as select a, sum(b), count(1) from t_mv_base group by a",
+    ] {
+        rows(&mut tk, sql);
+    }
+    set_table_mode(&stack, "mv_mode_protected", TableMode::IMPORT);
+    let (schema, mv) = stack.factory.catalog_snapshot().table_info_by_name("test", "mv_mode_protected").unwrap();
+    let mut shadow = mv.read().clone();
+    shadow.id = 0;
+    shadow.name = tidb_ast::CiString::new("__mv_shadow_blocked");
+    shadow.mode = TableMode::NORMAL;
+    shadow.materialized_view = None;
+    shadow.materialized_view_base = None;
+    shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
+        source_mview_id: mv.read().id,
+        ..Default::default()
+    }));
+    let ddl = std::sync::Arc::clone(&tk.domain_services().unwrap().ddl);
+    let error = ddl
+        .create_materialized_view_shadow_table(schema.read().id, "test", shadow, &tk.ddl_statement_context())
+        .unwrap_err();
+    assert!(error.to_string().contains("is in mode Import"), "{error}");
+}

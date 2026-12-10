@@ -639,6 +639,11 @@ pub trait TableSource {
     /// joins the statement's related tables. The default records nothing.
     fn record_related_table(&self, _table_id: i64) {}
 
+    /// Go `PlanBuilder.tableModeCheckTables` (Go master 53dfbb9d6d): a table
+    /// `buildDataSource` resolved while expanding a view, which
+    /// `CheckTableMode` checks after the build. The default records nothing.
+    fn record_table_mode_check(&self, _table: &str, _mode: tidb_model::TableMode) {}
+
     /// [`Self::find_view`] over the same detached schema.
     fn find_view_ignoring_local_temporary(
         &self,

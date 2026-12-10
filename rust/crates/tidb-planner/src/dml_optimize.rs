@@ -462,7 +462,10 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 && !matches!(visits, BuildVisits::Collect(_))
                 && cascade_plan_ids.is_none()
                 && ctx.isolation_read_contains_tikv()
-                && update.is_none_or(|update| try_update_point_plan(update));
+                && update.is_none_or(|update| try_update_point_plan(update))
+                // Go `TryFastPlan` (ff28966df4): no fast plan on a table
+                // not in `TableModeNormal`.
+                && ctx.protected_table_mode().is_none();
             // Go `tryUpdatePointPlan` / `tryDeletePointPlan`'s
             // `checkFastPlanPrivilege(..., SelectPriv, UpdatePriv /
             // DeletePriv)`.

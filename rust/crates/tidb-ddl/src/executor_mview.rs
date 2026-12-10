@@ -1695,6 +1695,9 @@ pub(crate) fn create_materialized_view_shadow_table_job(
     let mut refresh_target = shadow.name.original().to_owned();
     if let Some(source) = catalog.table_info_by_id(source_mview_id) {
         let source = source.read();
+        // Go master 53dfbb9d6d `checkTableModeIsNormal(sourceMView.Meta())`.
+        tidb_infoschema::check_table_mode_is_normal(source.name.original(), source.mode)
+            .map_err(|error| MysqlError::from_terror(&error))?;
         refresh_target = source.name.original().to_owned();
         involving_schemas.push(involving(source.name.lowercase(), tidb_model::InvolvingSchemaInfoMode::SHARED));
     }
@@ -1764,6 +1767,9 @@ fn build_mview_refresh_out_of_place_cutover_involving_schema_info(
             "refresh materialized view complete OUT OF PLACE cutover: old materialized view metadata missing".to_owned(),
         ));
     };
+    // Go master 53dfbb9d6d `checkTableModeIsNormal(oldMView)`.
+    tidb_infoschema::check_table_mode_is_normal(old.name.original(), old.mode)
+        .map_err(|error| MysqlError::from_terror(&error))?;
     let mut input_mlog_ids = Vec::new();
     for &id in old_mview.base_table_ids.iter() {
         let base = add_table(id, &mut involving)?;
