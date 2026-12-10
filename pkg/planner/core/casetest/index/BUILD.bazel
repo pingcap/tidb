@@ -14,6 +14,9 @@ go_test(
     deps = [
         "//pkg/domain",
         "//pkg/domain/infosync",
+        "//pkg/kv",
+        "//pkg/meta",
+        "//pkg/meta/model",
         "//pkg/parser/ast",
         "//pkg/planner/util",
         "//pkg/session/sessmgr",
@@ -23,6 +26,7 @@ go_test(
         "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
+        "//pkg/util/dbterror",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_goleak//:goleak",

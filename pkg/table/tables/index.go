@@ -48,6 +48,10 @@ var indexConditionECtx *exprstatic.ExprContext
 // indexPartialCondition is a data structure to help implement the partial index.
 type indexPartialCondition struct {
 	conditionExpr expression.Expression
+	// utcTimestampColOffset records the column offset when the predicate is a
+	// UTC-normalized TIMESTAMP comparison so runtime evaluation can convert that
+	// column from the writer's timezone into UTC. It is -1 otherwise.
+	utcTimestampColOffset int
 	// conditionEvalBufferPool stores many eval buffer to avoid allocating chunk
 	// for evaluating partial index condition for each time.
 	// It's only initialized if the `partialConditionExpr` is not nil.
@@ -97,6 +101,7 @@ func newIndex(physicalID int64, tblInfo *model.TableInfo, indexInfo *model.Index
 }
 
 func (c *index) initPartialCondition() error {
+	c.utcTimestampColOffset = -1
 	conditionString := c.idxInfo.ConditionExprString
 	if len(conditionString) == 0 {
 		return nil
@@ -107,6 +112,9 @@ func (c *index) initPartialCondition() error {
 		return errors.Trace(err)
 	}
 	c.conditionExpr = conditionExpr
+	if colOffset, ok := table.UTCTimestampPartialConditionColOffset(c.tblInfo, conditionString); ok {
+		c.utcTimestampColOffset = colOffset
+	}
 	c.conditionEvalBufferPool = sync.Pool{
 		New: func() any {
 			// For INSERT path, it'll only pass all writable columns.
@@ -257,7 +265,7 @@ out:
 }
 
 // MeetPartialCondition checks whether the row meets the partial index condition of the index.
-func (c *index) MeetPartialCondition(row []types.Datum) (meet bool, err error) {
+func (c *index) MeetPartialCondition(loc *time.Location, row []types.Datum) (meet bool, err error) {
 	if c.conditionExpr == nil {
 		return true, nil
 	}
@@ -266,10 +274,37 @@ func (c *index) MeetPartialCondition(row []types.Datum) (meet bool, err error) {
 	defer c.conditionEvalBufferPool.Put(evalBuffer)
 	evalBuffer.SetDatums(row...)
 
-	return c.MeetPartialConditionWithChunk(evalBuffer.ToRow())
+	if c.utcTimestampColOffset >= 0 && loc != nil && loc != time.UTC && c.utcTimestampColOffset < len(row) {
+		dt := row[c.utcTimestampColOffset]
+		if !dt.IsNull() && dt.Kind() == types.KindMysqlTime {
+			return c.evalPartialConditionWithConvertedTS(loc, evalBuffer, dt.GetMysqlTime())
+		}
+	}
+
+	return c.evalPartialCondition(evalBuffer.ToRow())
 }
 
-func (c *index) MeetPartialConditionWithChunk(row chunk.Row) (meet bool, err error) {
+func (c *index) MeetPartialConditionWithChunk(loc *time.Location, row chunk.Row) (meet bool, err error) {
+	if c.conditionExpr == nil {
+		return true, nil
+	}
+	if c.utcTimestampColOffset >= 0 && loc != nil && loc != time.UTC && !row.IsNull(c.utcTimestampColOffset) {
+		evalBuffer := c.conditionEvalBufferPool.Get().(*chunk.MutRow)
+		defer c.conditionEvalBufferPool.Put(evalBuffer)
+		return c.evalPartialConditionWithConvertedTS(loc, evalBuffer, row.GetTime(c.utcTimestampColOffset))
+	}
+	return c.evalPartialCondition(row)
+}
+
+func (c *index) evalPartialConditionWithConvertedTS(loc *time.Location, evalBuffer *chunk.MutRow, ts types.Time) (bool, error) {
+	if err := ts.ConvertTimeZone(loc, time.UTC); err != nil {
+		return false, err
+	}
+	evalBuffer.SetValue(c.utcTimestampColOffset, ts)
+	return c.evalPartialCondition(evalBuffer.ToRow())
+}
+
+func (c *index) evalPartialCondition(row chunk.Row) (meet bool, err error) {
 	defer func() {
 		r := recover()
 		if r != nil {

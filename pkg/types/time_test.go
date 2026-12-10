@@ -2409,3 +2409,64 @@ func BenchmarkStrToDate(b *testing.B) {
 	benchmarkStrToDate(b, "strToDate %r ddMMyyyy", typeCtx, "04:13:56 AM 13/05/2019", "%r %d/%c/%Y")
 	benchmarkStrToDate(b, "strToDate %T ddMMyyyy", typeCtx, " 4:13:56 13/05/2019", "%T %d/%c/%Y")
 }
+
+func TestHasExplicitTimeZone(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"2025-07-28", false},
+		{"2025-07-28 12:34:56", false},
+		{"2025-07-28 12:34:56.123456", false},
+		{"2025-07-28-12", false},
+		{"20250728123456", false},
+		{"2025-07-28 12:34:56Z", true},
+		{"2025-07-28T12:34:56+00:00", true},
+		{"2025-07-28 12:34:56+08:00", true},
+		{"2025-07-28 12:34:56-05:00", true},
+		{"2025-07-28 12:34:56.123+08:00", true},
+		{"20250728123456+08:00", true},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, types.HasExplicitTimeZone(tc.input), tc.input)
+	}
+}
+
+func TestParseTimestampToUTC(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	shLoc := time.FixedZone("UTC+8", 8*3600)
+
+	t.Run("fixed offset", func(t *testing.T) {
+		ctx := types.NewContext(types.StrictFlags, shLoc, contextutil.IgnoreWarn)
+		tm, err := types.ParseTimestampToUTC(ctx, "2025-01-01 00:00:00", types.MaxFsp)
+		require.NoError(t, err)
+		require.Equal(t, "2024-12-31 16:00:00.000000", tm.String())
+
+		tm, err = types.ParseTimestampToUTC(ctx, "2025-01-01 00:00:00.123000+00:00", types.MaxFsp)
+		require.NoError(t, err)
+		require.Equal(t, "2025-01-01 00:00:00.123000", tm.String())
+	})
+
+	t.Run("explicit offsets not corrupted by session DST", func(t *testing.T) {
+		ctx := types.NewContext(types.StrictFlags, nyLoc, contextutil.IgnoreWarn)
+		tmEDT, err := types.ParseTimestampToUTC(ctx, "2025-11-02 01:30:00-04:00", types.MaxFsp)
+		require.NoError(t, err)
+		require.Equal(t, "2025-11-02 05:30:00.000000", tmEDT.String())
+
+		tmEST, err := types.ParseTimestampToUTC(ctx, "2025-11-02 01:30:00-05:00", types.MaxFsp)
+		require.NoError(t, err)
+		require.Equal(t, "2025-11-02 06:30:00.000000", tmEST.String())
+	})
+
+	t.Run("DST spring-forward gap and range bounds rejected", func(t *testing.T) {
+		ctx := types.NewContext(types.StrictFlags, nyLoc, contextutil.IgnoreWarn)
+		_, err := types.ParseTimestampToUTC(ctx, "2025-03-09 02:30:00", types.MaxFsp)
+		require.Error(t, err)
+
+		_, err = types.ParseTimestampToUTC(ctx, "1969-12-31 23:59:59+00:00", types.MaxFsp)
+		require.Error(t, err)
+		_, err = types.ParseTimestampToUTC(ctx, "2038-01-19 03:14:08+00:00", types.MaxFsp)
+		require.Error(t, err)
+	})
+}

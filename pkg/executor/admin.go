@@ -390,7 +390,7 @@ func (e *RecoverIndexExec) fetchRecoverRows(ctx context.Context, srcResult dists
 
 			// TODO: it's possible to push down the condition.
 			if e.index.Meta().HasCondition() {
-				ok, err := e.index.MeetPartialConditionWithChunk(row)
+				ok, err := e.index.MeetPartialConditionWithChunk(e.Ctx().GetSessionVars().Location(), row)
 				if err != nil {
 					return nil, err
 				}

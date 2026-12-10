@@ -25,6 +25,9 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
@@ -32,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
 
@@ -917,12 +921,49 @@ func TestCorrelatedColumnPathNotPrunedByRisk(t *testing.T) {
 		"000000000000000000000000000000000007 <nil>"))
 }
 
+func setLegacyPartialIndexCondition(t *testing.T, tk *testkit.TestKit, tableName, condStr string) {
+	t.Helper()
+	dom := domain.GetDomain(tk.Session())
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tableName))
+	require.NoError(t, err)
+	legacyInfo := tbl.Meta().Clone()
+	legacyInfo.Indices[0].ConditionExprString = condStr
+	require.NoError(t, kv.RunInNewTxn(context.Background(), tk.Session().GetStore(), true, func(_ context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		if err := m.UpdateTable(db.ID, legacyInfo); err != nil {
+			return err
+		}
+		ver, err := m.GenSchemaVersion()
+		if err != nil {
+			return err
+		}
+		return m.SetSchemaDiff(&model.SchemaDiff{
+			Version:  ver,
+			Type:     model.ActionModifyTableComment,
+			SchemaID: db.ID,
+			TableID:  legacyInfo.ID,
+		})
+	}))
+	require.NoError(t, dom.Reload())
+	reloaded, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tableName))
+	require.NoError(t, err)
+	require.Equal(t, condStr, reloaded.Meta().Indices[0].ConditionExprString)
+}
+
 func TestPartialIndexInvalidTimestampRange(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec("use test")
 		tk.MustExec("set time_zone = 'UTC'")
 		tk.MustExec("set sql_mode = 'ALLOW_INVALID_DATES'")
-		tk.MustExec("create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')")
+		tk.MustGetDBError("create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')",
+			dbterror.ErrUnsupportedAddPartialIndex)
+
+		// Simulate a legacy table created before DDL rejected invalid zero-date predicates.
+		tk.MustExec("create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '1970-01-01 00:00:01')")
+		setLegacyPartialIndexCondition(t, tk, "t_invalid_timestamp", "`ts` < '0000-00-00 12:00:00'")
+
 		tk.MustExec("insert into t_invalid_timestamp values (0, '0000-00-00 00:00:00'), (1, '2017-03-01 00:00:00')")
 		tk.MustQuery("select k from t_invalid_timestamp ignore index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
 		tk.MustQuery("select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
@@ -1194,5 +1235,92 @@ func TestSingleScanUnderJoin(t *testing.T) {
 			}
 			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.result...))
 		}
+	})
+}
+
+func TestPartialIndexTemporalTimezone(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		defer tk.MustExec("set time_zone = default")
+
+		// 1. Issue #70099: TIMESTAMP partial index created in +08:00, queried and modified across TZs.
+		tk.MustExec("set time_zone = '+08:00'")
+		tk.MustExec("create table t_ts_tz (id int primary key, k int, ts timestamp(3), key idx_k(k) where ts >= '2025-01-01 00:00:00', key idx_rev(k) where '2025-01-01 00:00:00.123' <= ts)")
+		show := tk.MustQuery("show create table t_ts_tz").Rows()[0][1].(string)
+		require.Contains(t, show, "WHERE `ts` >= _utf8mb4'2024-12-31 16:00:00+00:00'")
+		require.Contains(t, show, "WHERE _utf8mb4'2024-12-31 16:00:00.123+00:00' <= `ts`")
+
+		tk.MustExec("insert into t_ts_tz values (1, 10, '2025-01-01 00:00:00'), (2, 10, '2025-01-01 00:00:00.123'), (3, 10, '2024-12-31 23:59:59')")
+		tk.MustExec("set time_zone = '+00:00'")
+		tk.MustExec("insert into t_ts_tz values (4, 10, '2024-12-31 16:00:00'), (5, 10, '2024-12-31 15:59:59')")
+		tk.MustExec("set time_zone = '-05:00'")
+		tk.MustExec("insert into t_ts_tz values (6, 10, '2024-12-31 11:00:00'), (7, 10, '2024-12-31 11:00:00.123')")
+		tk.MustExec("update t_ts_tz set ts = '2024-12-31 10:59:59' where id = 6")
+		tk.MustExec("delete from t_ts_tz where id = 5")
+
+		for _, tc := range []struct {
+			tz      string
+			geQuery string
+		}{
+			{"+08:00", "2025-01-01 00:00:00"},
+			{"+00:00", "2024-12-31 16:00:00"},
+			{"-05:00", "2024-12-31 11:00:00"},
+			{"America/New_York", "2024-12-31 11:00:00"},
+		} {
+			tk.MustExec("set time_zone = '" + tc.tz + "'")
+			q := fmt.Sprintf("select id from t_ts_tz force index(idx_k) where k = 10 and ts >= '%s' order by id", tc.geQuery)
+			tk.MustQuery("explain " + q).CheckContain("index:idx_k")
+			tk.MustQuery(q).Check(testkit.Rows("1", "2", "4", "7"))
+			qRev := fmt.Sprintf("select id from t_ts_tz force index(idx_rev) where k = 10 and ts >= '%s.123' order by id", tc.geQuery)
+			tk.MustQuery("explain " + qRev).CheckContain("index:idx_rev")
+			tk.MustQuery(qRev).Check(testkit.Rows("2", "7"))
+			// Weaker query must not use idx_k.
+			tk.MustQuery(fmt.Sprintf("explain select id from t_ts_tz force index(idx_k) where k = 10 and ts >= '%s'", "2024-01-01 00:00:00")).CheckNotContain("index:idx_k")
+			tk.MustExec("admin check table t_ts_tz")
+		}
+
+		// 2. Issue #73747: DATETIME / DATE / TIME offset literals normalize to offset-less wall clock.
+		tk.MustExec("set time_zone = '+08:00'")
+		tk.MustExec(`create table t_wall_tz (
+			id int primary key,
+			k int,
+			dt datetime,
+			d date,
+			tm time,
+			key idx_dt(k) where dt > '2026-01-01 00:00:00+00:00',
+			key idx_d(k) where d >= '2025-12-31 16:00:00+00:00',
+			key idx_tm(k) where tm > '2026-01-01 00:00:00+00:00'
+		)`)
+		showWall := tk.MustQuery("show create table t_wall_tz").Rows()[0][1].(string)
+		require.Contains(t, showWall, "WHERE `dt` > _utf8mb4'2026-01-01 08:00:00'")
+		require.Contains(t, showWall, "WHERE `d` >= _utf8mb4'2026-01-01'")
+		require.Contains(t, showWall, "WHERE `tm` > _utf8mb4'08:00:00'")
+
+		tk.MustExec("insert into t_wall_tz values (1, 1, '2026-01-01 07:00:00', '2025-12-31', '07:00:00'), (2, 1, '2026-01-01 09:00:00', '2026-01-01', '09:00:00')")
+		for _, tz := range []string{"+08:00", "+00:00", "-05:00"} {
+			tk.MustExec("set time_zone = '" + tz + "'")
+			qDT := "select id from t_wall_tz force index(idx_dt) where k = 1 and dt > '2026-01-01 08:00:00' order by id"
+			tk.MustQuery("explain " + qDT).CheckContain("index:idx_dt")
+			tk.MustQuery(qDT).Check(testkit.Rows("2"))
+			qD := "select id from t_wall_tz force index(idx_d) where k = 1 and d >= '2026-01-01' order by id"
+			tk.MustQuery("explain " + qD).CheckContain("index:idx_d")
+			tk.MustQuery(qD).Check(testkit.Rows("2"))
+			qTM := "select id from t_wall_tz force index(idx_tm) where k = 1 and tm > '08:00:00' order by id"
+			tk.MustQuery("explain " + qTM).CheckContain("index:idx_tm")
+			tk.MustQuery(qTM).Check(testkit.Rows("2"))
+			tk.MustExec("admin check table t_wall_tz")
+		}
+
+		// 3. Backward compatibility for legacy offset-less TIMESTAMP partial indexes.
+		tk.MustExec("set time_zone = '+08:00'")
+		tk.MustExec("create table t_legacy_ts (id int primary key, k int, ts timestamp, key idx_leg(k) where ts >= '2025-01-01 00:00:00')")
+		setLegacyPartialIndexCondition(t, tk, "t_legacy_ts", "`ts` >= '2025-01-01 00:00:00'")
+
+		tk.MustExec("insert into t_legacy_ts values (1, 1, '2024-12-31 23:59:59'), (2, 1, '2025-01-01 00:00:00')")
+		qLeg := "select id from t_legacy_ts force index(idx_leg) where k = 1 and ts >= '2025-01-01 00:00:00' order by id"
+		tk.MustQuery("explain " + qLeg).CheckContain("index:idx_leg")
+		tk.MustQuery(qLeg).Check(testkit.Rows("2"))
+		tk.MustExec("admin check table t_legacy_ts")
 	})
 }

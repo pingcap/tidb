@@ -572,7 +572,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 			continue
 		}
 
-		oldDataMeetPartialCondition, err := idx.MeetPartialCondition(oldData)
+		oldDataMeetPartialCondition, err := idx.MeetPartialCondition(ctx.GetExprCtx().GetEvalCtx().Location(), oldData)
 		if err != nil {
 			return err
 		}
@@ -636,7 +636,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 		if untouched && opt.SkipWriteUntouchedIndices() {
 			continue
 		}
-		newDataMeetPartialCondition, err := idx.MeetPartialCondition(newData)
+		newDataMeetPartialCondition, err := idx.MeetPartialCondition(ctx.GetExprCtx().GetEvalCtx().Location(), newData)
 		if err != nil {
 			return err
 		}
@@ -1008,7 +1008,7 @@ func (t *TableCommon) addIndices(sctx table.MutateContext, recordID kv.Handle, r
 			continue
 		}
 
-		meetPartialCondition, err := v.MeetPartialCondition(r)
+		meetPartialCondition, err := v.MeetPartialCondition(sctx.GetExprCtx().GetEvalCtx().Location(), r)
 		if err != nil {
 			return nil, err
 		}
@@ -1280,7 +1280,7 @@ func (t *TableCommon) removeRowIndices(ctx table.MutateContext, txn kv.Transacti
 			// if the index is partial index, it shouldn't have index layout.
 			return !(opt.HasIndexesLayout() && v.Meta().HasCondition())
 		})
-		meetPartialCondition, err := v.MeetPartialCondition(rec)
+		meetPartialCondition, err := v.MeetPartialCondition(ctx.GetExprCtx().GetEvalCtx().Location(), rec)
 		if err != nil {
 			return err
 		}

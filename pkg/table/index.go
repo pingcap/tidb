@@ -89,9 +89,9 @@ type Index interface {
 	// TableMeta returns TableInfo
 	TableMeta() *model.TableInfo
 	// MeetPartialCondition returns true if the row meets the partial index condition of the index.
-	MeetPartialCondition(row []types.Datum) (bool, error)
+	MeetPartialCondition(loc *time.Location, row []types.Datum) (bool, error)
 	// MeetPartialConditionWithChunk returns true if the row meets the partial index condition of the index.
-	MeetPartialConditionWithChunk(row chunk.Row) (bool, error)
+	MeetPartialConditionWithChunk(loc *time.Location, row chunk.Row) (bool, error)
 	// Create supports insert into statement.
 	// The `Create` inserts the index without considering the partial index condition. The caller should call `MeetPartialCondition` to check whether the
 	// row meets the partial index condition before calling `Create` to avoid unnecessary index creation.
