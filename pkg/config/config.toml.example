@@ -309,7 +309,7 @@ max-txn-ttl = 3600000
 # The Go GC trigger factor, you can get more information about it at https://golang.org/pkg/runtime.
 # If you encounter OOM when executing large query, you can decrease this value to trigger GC earlier.
 # If you find the CPU used by GC is too high or GC is too frequent and impact your business you can increase this value.
-gogc = 100
+gogc = 400
 
 # Whether to use the lite mode of init stats.
 lite-init-stats = true

@@ -18,31 +18,34 @@ import "os"
 
 var (
 	// ArchLockHandover coordinates same-store pessimistic locks before sending the TiKV request.
-	ArchLockHandover = envFlagDefaultTrue("TIDB_ARCH_LOCK_HANDOVER")
+	ArchLockHandover = envFlag("TIDB_ARCH_LOCK_HANDOVER", false)
 	// ArchParallelCommit enables 1PC and async commit for sessions without a persisted commit-mode setting.
-	ArchParallelCommit = envFlagDefaultTrue("TIDB_ARCH_PARALLEL_COMMIT")
+	ArchParallelCommit = envFlag("TIDB_ARCH_PARALLEL_COMMIT", false)
 	// ArchIOBatch enables inline command reads and larger socket buffers.
-	ArchIOBatch = envFlagDefaultTrue("TIDB_ARCH_IO_BATCH")
+	ArchIOBatch = envFlag("TIDB_ARCH_IO_BATCH", true)
 	// ArchPointPrefetch batches independent handle reads in a statement snapshot.
-	ArchPointPrefetch = envFlagDefaultTrue("TIDB_ARCH_POINT_PREFETCH")
+	ArchPointPrefetch = envFlag("TIDB_ARCH_POINT_PREFETCH", true)
 	// ArchExecEngine enables Layer 1: Compiled OLTP Direct Execution Engine (bypassing Volcano/Builder/AST).
-	ArchExecEngine = envFlagDefaultTrue("TIDB_ARCH_EXEC")
+	ArchExecEngine = envFlag("TIDB_ARCH_EXEC", true)
 	// ArchNetProtocol enables Layer 2: Pre-framed wire header caching, encoder reuse, and 32KB packet coalescing.
-	ArchNetProtocol = envFlagDefaultTrue("TIDB_ARCH_NET")
+	ArchNetProtocol = envFlag("TIDB_ARCH_NET", true)
 	// ArchMemArenaGC enables Layer 3: Session-reusable Datum/Decimal arenas and direct unindexed row encoding.
-	ArchMemArenaGC = envFlagDefaultTrue("TIDB_ARCH_MEM")
+	ArchMemArenaGC = envFlag("TIDB_ARCH_MEM", true)
 	// ArchConcLockFree enables Layer 4: Already-locked pessimistic key skip, fast in-txn MDL, and session-batched summary/TopSQL locks.
-	ArchConcLockFree = envFlagDefaultTrue("TIDB_ARCH_CONC")
+	ArchConcLockFree = envFlag("TIDB_ARCH_CONC", true)
 	// ArchObsZeroLoss enables Layer 5: Zero-loss precomputed SQL/Plan digests, single-pass TopSQL labels, and bound Prometheus handles.
-	ArchObsZeroLoss = envFlagDefaultTrue("TIDB_ARCH_OBS")
+	ArchObsZeroLoss = envFlag("TIDB_ARCH_OBS", true)
 	// ArchBatchPoint enables compiled execution of BatchPointGet OLTP queries (e.g., SELECT ... WHERE pk IN (...) [FOR UPDATE]).
-	ArchBatchPoint = os.Getenv("TIDB_ARCH_BATCH_POINT") == "1"
+	ArchBatchPoint = envFlag("TIDB_ARCH_BATCH_POINT", true)
 )
 
-func envFlagDefaultTrue(name string) bool {
-	v, ok := os.LookupEnv(name)
-	if !ok {
+func envFlag(name string, defaultValue bool) bool {
+	switch os.Getenv(name) {
+	case "1", "true", "on", "ON":
 		return true
+	case "0", "false", "off", "OFF":
+		return false
+	default:
+		return defaultValue
 	}
-	return v != "0" && v != "false" && v != "off" && v != "OFF"
 }

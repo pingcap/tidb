@@ -1041,6 +1041,25 @@ func TestDisableGCConfig(t *testing.T) {
 	}
 }
 
+func TestOLTPImageDefaults(t *testing.T) {
+	for _, key := range []string{
+		"TIDB_ARCH_EXEC", "TIDB_ARCH_BATCH_POINT", "TIDB_ARCH_NET", "TIDB_ARCH_MEM",
+		"TIDB_ARCH_OBS", "TIDB_ARCH_CONC", "TIDB_ARCH_POINT_PREFETCH", "TIDB_ARCH_IO_BATCH",
+		"TIDB_ARCH_PARALLEL_COMMIT", "TIDB_ARCH_LOCK_HANDOVER", "CLIENT_GO_LOCK_HANDOVER",
+	} {
+		if _, set := os.LookupEnv(key); set {
+			t.Skipf("%s overrides the defaults", key)
+		}
+	}
+	require.True(t, ArchExecEngine && ArchBatchPoint && ArchNetProtocol && ArchMemArenaGC)
+	require.True(t, ArchObsZeroLoss && ArchConcLockFree && ArchPointPrefetch && ArchIOBatch)
+	require.False(t, ArchParallelCommit)
+	require.False(t, ArchLockHandover)
+	cfg := NewConfig()
+	require.False(t, cfg.GetTiKVConfig().EnableLockHandover)
+	require.Equal(t, 400, cfg.Performance.GOGC)
+}
+
 func TestConfig(t *testing.T) {
 	t.Run("cross AZ weight is not configurable", func(t *testing.T) {
 		conf := NewConfig()

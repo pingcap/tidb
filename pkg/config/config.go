@@ -75,6 +75,8 @@ const (
 	DefIndexLimit = 64
 	// DefMaxOfIndexLimit is the maximum limitation of index on a single table for TiDB.
 	DefMaxOfIndexLimit = 64 * 8
+	// DefGOGC is the default GC target before adaptive tuning.
+	DefGOGC = 400
 	// DefPort is the default port of TiDB
 	DefPort = 4000
 	// DefStatusPort is the default status port of TiDB
@@ -1258,7 +1260,7 @@ var defaultConf = Config{
 		ProjectionPushDown:                true,
 		CommitterConcurrency:              defTiKVCfg.CommitterConcurrency,
 		MaxTxnTTL:                         defTiKVCfg.MaxTxnTTL, // 1hour
-		GOGC:                              100,
+		GOGC:                              DefGOGC,
 		EnforceMPP:                        false,
 		PlanReplayerGCLease:               "10m",
 		StatsLoadConcurrency:              0, // 0 is auto mode.

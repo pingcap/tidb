@@ -20,13 +20,14 @@ import (
 	"strconv"
 	"sync/atomic"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/metrics"
 )
 
 var gogcValue int64
 
 func init() {
-	gogcValue = 100
+	gogcValue = config.DefGOGC
 	if val, err := strconv.Atoi(os.Getenv("GOGC")); err == nil {
 		gogcValue = int64(val)
 	}

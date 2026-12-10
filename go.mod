@@ -382,4 +382,4 @@ replace (
 	sourcegraph.com/sourcegraph/appdash-data => github.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67
 )
 
-replace github.com/tikv/client-go/v2 => /home/joechenrh/pingcap/worktrees/client-go/task-go-tpcc-arch
+replace github.com/tikv/client-go/v2 => github.com/joechenrh/client-go/v2 v2.0.8-0.20261210072830-ab9d61d28542

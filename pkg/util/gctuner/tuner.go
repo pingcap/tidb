@@ -16,8 +16,6 @@ package gctuner
 
 import (
 	"math"
-	"os"
-	"strconv"
 	"sync/atomic"
 
 	"github.com/pingcap/tidb/pkg/util"
@@ -29,7 +27,7 @@ var (
 
 	// EnableGOGCTuner is to control whether enable the GOGC tuner.
 	EnableGOGCTuner  atomic.Bool
-	defaultGCPercent uint32 = 100
+	defaultGCPercent = uint32(util.GetGOGC())
 )
 
 const (
@@ -58,9 +56,6 @@ func MinGCPercent() uint32 {
 }
 
 func init() {
-	if val, err := strconv.Atoi(os.Getenv("GOGC")); err == nil {
-		defaultGCPercent = uint32(val)
-	}
 	SetMinGCPercent(defaultMinGCPercent)
 	SetMaxGCPercent(defaultMaxGCPercent)
 }
