@@ -772,12 +772,6 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 		fieldPatternsLike = e.Extractor.FieldPatternLike()
 	}
 
-	checker := privilege.GetPrivilegeManager(e.Ctx())
-	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
-	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", mysql.InsertPriv|mysql.SelectPriv|mysql.UpdatePriv|mysql.ReferencesPriv) {
-		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
-	}
-
 	var cols []*table.Column
 	// The optional EXTENDED keyword causes the output to include information about hidden columns that MySQL uses internally and are not accessible by users.
 	// See https://dev.mysql.com/doc/refman/8.0/en/show-columns.html
@@ -785,6 +779,22 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 		cols = tb.Cols()
 	} else {
 		cols = tb.VisibleCols()
+	}
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	columnPrivs := mysql.InsertPriv | mysql.SelectPriv | mysql.UpdatePriv | mysql.ReferencesPriv
+	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", columnPrivs) {
+		// Check visibility before applying LIKE so an empty match does not become an access denial.
+		accessibleCols := make([]*table.Column, 0, len(cols))
+		for _, col := range cols {
+			if checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, columnPrivs) {
+				accessibleCols = append(accessibleCols, col)
+			}
+		}
+		if len(accessibleCols) == 0 {
+			return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+		}
+		cols = accessibleCols
 	}
 	if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
 		return err

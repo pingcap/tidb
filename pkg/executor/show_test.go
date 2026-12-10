@@ -186,6 +186,30 @@ func TestShow(t *testing.T) {
 	tk.MustQuery("show variables like 'tidb_redact_log'").Check(testkit.Rows())
 	tk.MustQuery("show session variables like 'tidb_redact_log'").Check(testkit.Rows())
 	tk.MustQuery("show global variables like 'tidb_redact_log'").Check(testkit.Rows("tidb_redact_log OFF"))
+
+	tk.MustExec("create table test.show_columns_priv (a int, b int)")
+	tk.MustExec("create user 'show_columns_col'@'%'")
+	tk.MustExec("create user 'show_columns_none'@'%'")
+	tk.MustExec("grant select(a) on test.show_columns_priv to 'show_columns_col'@'%'")
+
+	columnUser := testkit.NewTestKit(t, store)
+	require.NoError(t, columnUser.Session().Auth(&auth.UserIdentity{Username: "show_columns_col", Hostname: "%"}, nil, nil, nil))
+	columnUser.MustQuery("show columns from test.show_columns_priv").Check(testkit.RowsWithSep(",", "a,int(11),YES,,<nil>,"))
+	columnUser.MustQuery("show columns from test.show_columns_priv like 'zzz'").Check(testkit.Rows())
+	columnUser.MustQuery("show columns from test.show_columns_priv like 'zzz%'").Check(testkit.Rows())
+	columnUser.MustQuery("show columns from test.show_columns_priv like 'a'").Check(testkit.RowsWithSep(",", "a,int(11),YES,,<nil>,"))
+	columnUser.MustQuery("show columns from test.show_columns_priv where Field = 'zzz'").Check(testkit.Rows())
+	columnUser.MustQuery("desc test.show_columns_priv b").Check(testkit.Rows())
+
+	noPrivilegeUser := testkit.NewTestKit(t, store)
+	require.NoError(t, noPrivilegeUser.Session().Auth(&auth.UserIdentity{Username: "show_columns_none", Hostname: "%"}, nil, nil, nil))
+	for _, sql := range []string{
+		"show columns from test.show_columns_priv",
+		"show columns from test.show_columns_priv like 'zzz'",
+	} {
+		err := noPrivilegeUser.QueryToErr(sql)
+		require.ErrorContains(t, err, "SELECT command denied to user 'show_columns_none'@'%' for table 'show_columns_priv'", sql)
+	}
 }
 
 func TestAdminShowSlowIARemoteReadStats(t *testing.T) {
