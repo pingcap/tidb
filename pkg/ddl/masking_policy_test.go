@@ -84,7 +84,6 @@ func TestMaskingPolicyCaseExpression(t *testing.T) {
 }
 
 func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
-
 	operations := []struct {
 		name           string
 		existingPolicy bool
