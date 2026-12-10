@@ -1895,3 +1895,69 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustExec("insert into parent_4 values (5, 'parent_55') on duplicate key update id =55")
 	tk.MustQuery("select * from child_update_set_null").Check(testkit.Rows("444 <nil>", "555 <nil>"))
 }
+
+func TestModifyForeignKeyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	collations := func() []string {
+		rows := tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and column_name='k' and table_name in ('parent', 'child') order by table_name desc").Rows()
+		require.Len(t, rows, 2)
+		return []string{rows[0][0].(string), rows[1][0].(string)}
+	}
+	reset := func() {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists child, parent")
+		tk.MustExec("create table parent (id int primary key, k varchar(20), v varchar(20), unique key(k), key(v)) charset utf8 collate utf8_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), label varchar(20), key(label), constraint fk foreign key (k) references parent(k)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into parent values (1, 'a', 'A')")
+		tk.MustExec("insert into child values (1, 'a', 'L')")
+	}
+
+	// Changing the charset or collation of either side of a foreign key would leave
+	// the referencing and referenced columns incompatible, like in MySQL.
+	for _, alter := range []string{
+		// CONVERT TO that rebuilds the indexes.
+		"alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		// CONVERT TO that only changes the metadata.
+		"alter table parent convert to character set utf8mb4 collate utf8mb4_bin",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_bin",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_bin, add column c int",
+		// MODIFY COLUMN.
+		"alter table parent modify k varchar(20) collate utf8_general_ci",
+		"alter table child modify k varchar(20) collate utf8_general_ci",
+		"alter table parent modify k varchar(20) character set utf8mb4 collate utf8mb4_bin",
+		"alter table child change k k varchar(30) character set utf8mb4 collate utf8mb4_bin",
+	} {
+		reset()
+		tk.MustGetErrCode(alter, errno.ErrFKIncompatibleColumns)
+		require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations(), alter)
+	}
+
+	// Collation changes of columns outside the foreign key, and changes that keep
+	// the charset and collation of a foreign key column, are not affected.
+	reset()
+	tk.MustExec("alter table parent modify v varchar(20) collate utf8_general_ci")
+	tk.MustExec("alter table child modify label varchar(20) collate utf8_general_ci")
+	tk.MustExec("alter table child modify k varchar(30)")
+	require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations())
+
+	// With foreign_key_checks disabled, both sides can be converted one at a time.
+	// Converting the second side makes the columns compatible again, so it is also
+	// allowed with foreign_key_checks enabled.
+	reset()
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	require.Equal(t, []string{"utf8mb4_0900_ai_ci", "utf8_bin"}, collations())
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("alter table child convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	require.Equal(t, []string{"utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"}, collations())
+	tk.MustExec("insert into child values (2, 'A', 'L')")
+	tk.MustGetErrCode("insert into child values (3, 'b', 'L')", errno.ErrNoReferencedRow2)
+	tk.MustExec("admin check table parent")
+	tk.MustExec("admin check table child")
+}

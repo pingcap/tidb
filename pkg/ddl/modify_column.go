@@ -2271,7 +2271,7 @@ func buildModifyColumnJob(ctx context.Context, sctx sessionctx.Context, is infos
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
+	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo, sctx.GetSessionVars().ForeignKeyChecks); err != nil {
 		return nil, errors.Trace(err)
 	}
 

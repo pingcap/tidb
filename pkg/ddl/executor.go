@@ -4343,6 +4343,11 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
+	if needsOverwriteCols {
+		if err := checkConvertCharsetWithForeignKeys(is, schema.Name.L, tb.Meta(), toCharset, toCollate, ctx.GetSessionVars().ForeignKeyChecks); err != nil {
+			return err
+		}
+	}
 	if rebuildIndexes {
 		if err := e.collectCollationColumnJobs(ctx, ident, schema, tb, toCharset, toCollate); err != nil {
 			return err
@@ -4370,6 +4375,26 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	}
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
+}
+
+// checkConvertCharsetWithForeignKeys checks that CONVERT TO does not leave a foreign key whose
+// referencing and referenced columns have different charsets or collations.
+func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string, tblInfo *model.TableInfo, toCharset, toCollate string, fkCheck bool) error {
+	if !fkCheck {
+		return nil
+	}
+	for _, col := range tblInfo.Columns {
+		if !parser_types.HasCharset(&col.FieldType) || col.GetCharset() == toCharset && col.GetCollate() == toCollate {
+			continue
+		}
+		newCol := col.Clone()
+		newCol.SetCharset(toCharset)
+		newCol.SetCollate(toCollate)
+		if err := checkModifyColumnWithForeignKeyConstraint(is, dbName, tblInfo, col, newCol, fkCheck); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 // collectCollationColumnJobs uses the same online rebuild and rollback as explicit

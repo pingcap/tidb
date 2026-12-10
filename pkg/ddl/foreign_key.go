@@ -355,8 +355,14 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 	return nil
 }
 
-func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo) error {
-	if newCol.GetType() == originalCol.GetType() && newCol.GetFlen() == originalCol.GetFlen() && newCol.GetDecimal() == originalCol.GetDecimal() {
+// checkModifyColumnWithForeignKeyConstraint checks that changing originalCol to newCol keeps
+// every foreign key that uses the column valid, on both the referencing and the referenced side.
+// Like MySQL, a charset or collation change that makes the column differ from the related column
+// is rejected only when fkCheck (foreign_key_checks) is enabled.
+func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo, fkCheck bool) error {
+	typeChanged := newCol.GetType() != originalCol.GetType() || newCol.GetFlen() != originalCol.GetFlen() || newCol.GetDecimal() != originalCol.GetDecimal()
+	collationChanged := fkCheck && (newCol.GetCharset() != originalCol.GetCharset() || newCol.GetCollate() != originalCol.GetCollate())
+	if !typeChanged && !collationChanged {
 		return nil
 	}
 	// WARN: is maybe nil.
@@ -373,6 +379,12 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 				referCol := model.FindColumnInfo(referTable.Meta().Columns, fkInfo.RefCols[i].L)
 				if referCol == nil {
 					return infoschema.ErrColumnNotExists.GenWithStackByArgs(fkInfo.RefCols[i].L, referTable.Meta().Name.L)
+				}
+				if collationChanged && !sameCharsetAndCollation(newCol, referCol) {
+					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
+				}
+				if !typeChanged {
+					continue
 				}
 				if newCol.GetType() != referCol.GetType() {
 					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
@@ -399,6 +411,12 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 				if childCol == nil {
 					continue
 				}
+				if collationChanged && !sameCharsetAndCollation(newCol, childCol) {
+					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
+				}
+				if !typeChanged {
+					continue
+				}
 				if newCol.GetType() != childCol.GetType() {
 					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
 				}
@@ -410,6 +428,10 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 	}
 
 	return nil
+}
+
+func sameCharsetAndCollation(col, relatedCol *model.ColumnInfo) bool {
+	return col.GetCharset() == relatedCol.GetCharset() && col.GetCollate() == relatedCol.GetCollate()
 }
 
 func isAcceptableForeignKeyColumnChange(newCol, originalCol, relatedCol *model.ColumnInfo) bool {
