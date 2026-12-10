@@ -565,11 +565,21 @@ fn replay_topics() {
 /// notifier (Go `NewDDLNotifier`'s 1s poll) has delivered CREATE TABLE's
 /// event, whose `mysql.stats_histograms` rows the `ANALYZE`'s cache refresh
 /// (`statsHandle.Update`) then keeps as index metadata; before that the
-/// global table is loaded without them (`TableStatsFromStorage`). Neither
-/// counts as a divergence.
+/// global table is loaded without them (`TableStatsFromStorage`). Likewise
+/// `explain_easy_stats`' statuses of the never-analyzed `t1.c2` and `t2.c1`:
+/// when CREATE TABLE's event lands before LOAD STATS refreshes the cache, the
+/// event's uninitialized `stats_histograms` row is loaded as a column object
+/// and the EXPLAIN prints `unInitialized` instead of the recorded `missing`
+/// (a Go master tidb-server prints it too when the topic runs with a 0.3 s
+/// pause after each statement, 2026-12-11; under gate load the topic takes
+/// seconds). Neither counts as a divergence.
 const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
     "[planner/core/casetest/partition/partition_pruner] explain format = 'brief' select * from t where b in (1,2);",
     "[planner/core/casetest/partition/partition_pruner] explain format = 'brief' select * from t where b in (1,2) and a like '%a%';",
+    "[explain_easy_stats] explain format = 'plan_tree' select t1.c1, t1.c2 from t1 where t1.c2 = 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select * from t1 left join t2 on t1.c2 = t2.c1 where t1.c1 > 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' delete from t1 where t1.c2 = 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select * from t1 where c1 > 1 and c2 = 1 and c3 < 1;",
 ];
 
 /// Statements whose recording is older than the Go this rewrite follows,
