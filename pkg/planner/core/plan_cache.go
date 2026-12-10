@@ -264,6 +264,9 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		}
 		is = extended.InfoSchema
 	}
+	if !reuseTables {
+		stmt.cachedSnapshotVersion = nil
+	}
 	if is == nil || len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.RelateVersion) {
 		return nil
 	}
@@ -277,6 +280,9 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
 		return nil
 	}
+	if reuseTables && stmt.cachedSnapshotVersion != nil && stmt.cachedSnapshotSchemaVersion == is.SchemaMetaVersion() {
+		return stmt.cachedSnapshotVersion
+	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
 	for i, tbl := range stmt.tbls {
@@ -287,6 +293,7 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		// Without session overrides, a read-only autocommit execution uses the
 		// original schema table from the first lookup; MDL does not replace it.
 		if !reuseTables || stmt.tblName[i].L != tbl.Meta().Name.L {
+			reuseTables = false
 			var err error
 			snapshotTable, err = is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
 			if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
@@ -297,6 +304,10 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 			return nil
 		}
 		versions[snapshotTable.Meta().ID] = snapshotTable.Meta().Revision
+	}
+	if reuseTables {
+		stmt.cachedSnapshotVersion = versions
+		stmt.cachedSnapshotSchemaVersion = is.SchemaMetaVersion()
 	}
 	return versions
 }
