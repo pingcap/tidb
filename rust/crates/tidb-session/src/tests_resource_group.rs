@@ -194,8 +194,11 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         group(bundle)
     };
 
+    // The bootstrap writes the keyspace's cutover (checked by
+    // `journal_records`) and no PD object: since Go 32438d055a8 it leaves
+    // PD's default resource group alone.
     let bootstrapped = journal_records(store.as_ref());
-    assert!(bootstrapped.contains_key(&tidb_ddl_pdjournal::ObjectKey::resource_group("default")), "{bootstrapped:?}");
+    assert!(!bootstrapped.contains_key(&tidb_ddl_pdjournal::ObjectKey::resource_group("default")), "{bootstrapped:?}");
 
     run(&mut session, "use test");
     for sql in [

@@ -90,6 +90,32 @@ fn close_pd_schedule(state: &str, closed: impl FnOnce()) -> Result<(), DdlPlanEr
     Ok(())
 }
 
+/// Cancels the job in the `DELETE_ONLY` step, which may have closed PD's
+/// schedule limits (`closed`). A cancelled step's job goes back to its entry
+/// bytes (the step-savepoint contract), and those bytes still say
+/// [`PD_SCHEDULE_CLOSING`]. So when this step closed the limits, the step's
+/// raw arguments, which record [`PD_SCHEDULE_CLOSED`], are carried onto the
+/// restored job. `finish_flashback_cluster` then restores the limits instead
+/// of handing them off to the operator.
+fn cancel_after_close(
+    txn: &JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    closed: bool,
+    error: DdlPlanError,
+) -> DdlPlanError {
+    let error = cancel_ddl_job(active, error);
+    if closed {
+        let keep_closed: super::step_savepoint::ApplyJobDelta = Box::new(|restored: &mut Job, post_step: &Job| {
+            restored.raw_args = post_step.raw_args.clone();
+        });
+        super::step_savepoint::set_step_outcome(
+            txn,
+            super::step_savepoint::discard_step_outcome(Some(error.clone()), Some(keep_closed)),
+        );
+    }
+    error
+}
+
 /// Go `savePDSchedule`.
 fn save_pd_schedule(args: &mut FlashbackClusterArgs) -> Result<(), DdlPlanError> {
     if !super::step_pd_write("FLASHBACK CLUSTER")? {
@@ -812,12 +838,12 @@ pub(super) fn on_flashback_cluster(
                 PD_SCHEDULE_CLOSED.clone_into(&mut args.write().pd_schedule_state);
                 fill_args(&mut active.job, &args)?;
             }
-            checked.map_err(|error| cancel_ddl_job(active, error))?;
+            checked.map_err(|error| cancel_after_close(txn, active, closed, error))?;
             // We should get startTS here to avoid lost startTS when TiDB
             // crashed during send prepare flashback RPC.
             let start_ts = pool
                 .current_version()
-                .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+                .map_err(|error| cancel_after_close(txn, active, closed, DdlPlanError::from_mysql_error(error)))?;
             let store = sessions
                 .store
                 .as_deref()

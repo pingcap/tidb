@@ -412,6 +412,12 @@ fn forget_pd_schedule_state(job: &mut Job) {
     job.encode(true).unwrap();
 }
 
+/// `ADMIN CANCEL DDL JOBS` on a job between its steps: the next step
+/// cancels it.
+fn request_cancel(job: &mut Job) {
+    job.state = JobState::CANCELLING;
+}
+
 fn cancel(job: &mut Job) {
     job.state = JobState::CANCELLED;
     job.error = Some(tidb_model::GoShared::new(tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone()));
@@ -526,11 +532,14 @@ fn flashback_between_the_intent_and_the_recorded_close_hands_off_to_the_operator
 
     let schedule = RecordedSchedule::install(4);
     let manager = schedule.0.clone();
-    let after = enable_call("afterRunOneJobStep", move |job| {
+    // The step that persisted the intent has committed: the next step finds
+    // it, and the cancellation comes before that step runs (a step's own
+    // cancellation would take the job back to its entry bytes).
+    let after = enable_call("beforeRunOneJobStep", move |job| {
         if job.schema_state == SchemaState::DELETE_ONLY && pd_schedule_state(job) == tidb_model::PD_SCHEDULE_CLOSING {
             // The close that reached PD before the node went away.
             manager.config.lock().unwrap().insert("merge-schedule-limit".to_owned(), serde_json::json!(0));
-            cancel(job);
+            request_cancel(job);
         }
     });
     assert_eq!(error_of(session, &flashback_to(ts)), (8214, "Cancelled DDL job".to_owned()));
@@ -553,10 +562,10 @@ fn flashback_without_a_pd_schedule_record_restores_only_past_delete_only() {
     let _mock = mock_flashback(session, ts);
 
     let schedule = RecordedSchedule::install(6);
-    let after = enable_call("afterRunOneJobStep", |job| {
+    let after = enable_call("beforeRunOneJobStep", |job| {
         if job.schema_state == SchemaState::DELETE_ONLY && pd_schedule_state(job) == tidb_model::PD_SCHEDULE_SAVED {
             forget_pd_schedule_state(job);
-            cancel(job);
+            request_cancel(job);
         }
     });
     assert_eq!(error_of(session, &flashback_to(ts)), (8214, "Cancelled DDL job".to_owned()));
