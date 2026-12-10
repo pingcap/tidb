@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 )
 
 // SelectIntoExec represents a SelectInto executor.
@@ -179,6 +180,12 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 				mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
 				s.fieldBuf = append(s.fieldBuf, row.GetBytes(j)...)
+			case mysql.TypeGeometry:
+				bare, err := geocodec.StoredToBare(row.GetBytes(j))
+				if err != nil {
+					return errors.Trace(err)
+				}
+				s.fieldBuf = append(s.fieldBuf, bare...)
 			case mysql.TypeBit:
 				// bit value won't be escaped anyway (verified on MySQL, test case added)
 				s.lineBuf = append(s.lineBuf, row.GetBytes(j)...)
