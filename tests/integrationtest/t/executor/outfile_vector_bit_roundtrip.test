@@ -65,6 +65,23 @@ LOAD DATA LOCAL INFILE 'outfile_vector_enclosure_line.txt' INTO TABLE vector_lin
 SELECT COUNT(*) AS row_count FROM vector_line_dst;
 SELECT emb FROM vector_line_dst;
 --remove_file outfile_vector_enclosure_line.txt
+TRUNCATE TABLE vector_line_dst;
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_opening_line_prefix.txt'
+  FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0[';
+LOAD DATA LOCAL INFILE 'outfile_vector_opening_line_prefix.txt' INTO TABLE vector_line_dst
+  FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0[';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+SELECT emb FROM vector_line_dst;
+--remove_file outfile_vector_opening_line_prefix.txt
+
+TRUNCATE TABLE vector_line_dst;
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_closing_line_prefix.txt'
+  FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0|';
+LOAD DATA LOCAL INFILE 'outfile_vector_closing_line_prefix.txt' INTO TABLE vector_line_dst
+  FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0|';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+SELECT emb FROM vector_line_dst;
+--remove_file outfile_vector_closing_line_prefix.txt
 DROP TABLE vector_line_dst;
 
 INSERT INTO bit_src VALUES (5, x'30');

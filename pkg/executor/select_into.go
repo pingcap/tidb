@@ -137,8 +137,10 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 		encloseFlag = true
 		encloseOpt = s.FieldsOptEnclosed
 	}
-	// LOAD DATA checks for a line terminator before recognizing an opening enclosure.
-	vectorEnclosureIsLineTerminator := encloseOpt && s.FieldsEnclosedBy == s.LinesTerminatedBy
+	// A matching line prefix can swallow the opening enclosure or look like
+	// a doubled closing enclosure to LOAD DATA.
+	vectorEnclosureStartsLineTerminator := encloseOpt && len(s.LinesTerminatedBy) > 0 &&
+		s.LinesTerminatedBy[0] == encloseByte
 	// LOAD DATA decodes these bytes as control characters after an escape.
 	bitEnclosureNeedsLiteral := false
 	if len(s.FieldsEscapedBy) > 0 && encloseByte != s.FieldsEscapedBy[0] {
@@ -176,7 +178,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			}
 			typeInfo := col.GetType(s.Ctx().GetExprCtx().GetEvalCtx())
 			et := typeInfo.EvalType()
-			keepVectorLiteral := et == types.ETVectorFloat32 && vectorEnclosureIsLineTerminator
+			keepVectorLiteral := et == types.ETVectorFloat32 && vectorEnclosureStartsLineTerminator
 			s.enclosed = encloseFlag && (!encloseOpt || (!keepVectorLiteral && s.considerEncloseOpt(et)))
 			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
