@@ -814,6 +814,31 @@ func TestGetModifyColumnType(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
+	for _, tc := range []struct {
+		source, target, value, wantHex string
+		wantType                       model.ModifyColumnType
+	}{
+		{"tinytext", "char(255)", "'a '", "61", model.ModifyTypeReorg},
+		{"tinyblob", "binary(255)", "'a'", "61" + strings.Repeat("00", 254), model.ModifyTypeReorg},
+		{"binary(4)", "binary(4)", "'a'", "61000000", model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table padding (c " + tc.source + ")")
+			defer tk.MustExec("drop table padding")
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table padding modify c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			tk.MustQuery("select hex(c) from padding").Check(testkit.Rows(tc.wantHex, tc.wantHex))
+		})
+	}
+
 	tcs := []testCase{
 		// integer
 		{
@@ -1766,26 +1791,43 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
-	t.Run("indexReorgPreservesOriginDefault", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("drop table if exists t")
-		tk.MustExec("create table t (id int)")
-		tk.MustExec("insert into t values (1)")
-		tk.MustExec("alter table t add column c char(10) collate utf8mb4_bin default 'saved'")
-		tk.MustExec("alter table t add index idx(c)")
-
-		var gotType model.ModifyColumnType
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
-			gotType = tp
+	for _, tc := range []struct {
+		target   string
+		indexed  bool
+		wantType model.ModifyColumnType
+	}{
+		{"varchar(20) collate utf8mb4_bin default 'future'", true, model.ModifyTypeIndexReorg},
+		{"tinytext collate utf8mb4_bin", false, model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add column c char(10) collate utf8mb4_bin default 'saved '")
+			tk.MustExec("insert into t values (2, 'saved ')")
+			if tc.indexed {
+				tk.MustExec("alter table t add index idx(c)")
+			}
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table t modify column c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			want := testkit.Rows("1 7361766564", "2 7361766564")
+			if tc.indexed {
+				tk.MustQuery("select id, hex(c) from t force index(idx) order by id").Check(want)
+				tk.MustQuery("select id, hex(c) from t ignore index(idx) order by id").Check(want)
+				tk.MustExec("insert into t (id) values (3)")
+				tk.MustQuery("select c from t where id=3").Check(testkit.Rows("future"))
+			} else {
+				tk.MustQuery("select id, hex(c) from t order by id").Check(want)
+			}
+			tk.MustExec("admin check table t")
 		})
-		tk.MustExec("alter table t modify column c varchar(20) collate utf8mb4_bin")
-		require.Equal(t, model.ModifyTypeIndexReorg, gotType)
-
-		tk.MustExec("insert into t (id) values (2)")
-		tk.MustQuery("select id, c from t order by id").Check(testkit.Rows("1 saved", "2 <nil>"))
-		tk.MustExec("admin check table t")
-	})
+	}
 
 	t.Run("emptyTableClearsOutOfRangeOriginDefault", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
