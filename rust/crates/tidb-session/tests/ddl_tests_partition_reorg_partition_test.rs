@@ -21,6 +21,7 @@ use crate::support::testkit::{enable_failpoint, TestKit};
 /// instead of using the missing info.
 #[test]
 fn test_reorg_partition_handle_not_exist_no_panic() {
+    crate::support::partition_test_main();
     let mut tk = TestKit::new();
     let schema_name = "ReorgPartHandleNotExist";
     tk.must_exec(&format!("create database {schema_name}"));
@@ -137,6 +138,7 @@ fn test_reorganize_partition_failures(
 /// Go `TestReorgPartitionFailures` (its failure matrix).
 #[test]
 fn test_reorg_partition_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned PRIMARY KEY, b varchar(255), c int, key (b), key (c,b)) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30), partition pMax values less than (MAXVALUE))";
     let alter = "alter table t reorganize partition p1,p2 into (partition p1 values less than (17), partition p1b values less than (24), partition p2 values less than (30))";
     let before_dml = [
@@ -179,6 +181,7 @@ const PARTITION_BY_AFTER: [&str; 6] = ["1 1 1", "101 101 101", "2 2 2", "3 3 3",
 /// Go `TestRemovePartitionFailures`.
 #[test]
 fn test_remove_partition_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered, b int not null, c varchar(255)) partition by range(a) (partition p0 values less than (100), partition p1 values less than (200))";
     test_reorganize_partition_failures(
         create,
@@ -193,6 +196,7 @@ fn test_remove_partition_failures() {
 /// Go `TestPartitionByFailures`.
 #[test]
 fn test_partition_by_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered, b int not null, c varchar(255)) partition by range(a) (partition p0 values less than (100), partition p1 values less than (200))";
     test_reorganize_partition_failures(
         create,
@@ -225,6 +229,7 @@ const LIST_AFTER: [&str; 5] = ["1 1 1", "2 2 2", "6 6 9", "7 7 7", "8 8 8"];
 /// Go `TestReorganizePartitionListFailures` (its failure matrix).
 #[test]
 fn test_reorganize_partition_list_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (c) global) partition by list(b) (partition p0 values in (1,2,3), partition p1 values in (4,5,6), partition p2 values in (7,8,9))";
     test_reorganize_partition_failures(
         create,
@@ -239,6 +244,7 @@ fn test_reorganize_partition_list_failures() {
 /// Go `TestPartitionByListFailures`.
 #[test]
 fn test_partition_by_list_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (b), unique index (c) global) partition by list(b) (partition p0 values in (1,2,3,4,5,6), partition p1 values in (11,10,9,8,7))";
     test_reorganize_partition_failures(
         create,
@@ -253,6 +259,7 @@ fn test_partition_by_list_failures() {
 /// Go `TestAddHashPartitionFailures`.
 #[test]
 fn test_add_hash_partition_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (c) global) partition by hash(b) partitions 3";
     test_reorganize_partition_failures(create, "alter table t add partition partitions 2", &LIST_BEFORE_DML, &LIST_BEFORE, &LIST_AFTER_DML, &LIST_AFTER);
 }
@@ -260,6 +267,7 @@ fn test_add_hash_partition_failures() {
 /// Go `TestCoalesceKeyPartitionFailures`.
 #[test]
 fn test_coalesce_key_partition_failures() {
+    crate::support::partition_test_main();
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (b) global, unique index (c)) partition by key(c) partitions 5";
     test_reorganize_partition_failures(create, "alter table t coalesce partition 2", &LIST_BEFORE_DML, &LIST_BEFORE, &LIST_AFTER_DML, &LIST_AFTER);
 }
@@ -267,6 +275,7 @@ fn test_coalesce_key_partition_failures() {
 /// Go `TestPartitionByNonPartitionedTable`.
 #[test]
 fn test_partition_by_non_partitioned_table() {
+    crate::support::partition_test_main();
     test_reorganize_partition_failures(
         "create table t (a int)",
         "alter table t partition by range (a) (partition p0 values less than (20))",
@@ -283,6 +292,7 @@ fn test_partition_by_non_partitioned_table() {
 /// also checks no new table keys are left (`noNewTablesAfter`).
 #[test]
 fn test_reorg_partition_rollback() {
+    crate::support::partition_test_main();
     let mut tk = TestKit::new();
     let schema_name = "ReorgPartRollback";
     tk.must_exec(&format!("create database {schema_name}"));
@@ -328,6 +338,7 @@ fn test_reorg_partition_rollback() {
 /// after the final update.
 #[test]
 fn test_reorg_partition_failures_notify_after_finalization_retry() {
+    crate::support::partition_test_main();
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use tidb_model::{ActionType, SchemaState};

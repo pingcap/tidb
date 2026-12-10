@@ -875,6 +875,22 @@ use tidb_ddl_util::DDL_OWNER_KEY;
 const ADDING_DDL_JOB_NOTIFY_KEY: &[u8] = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes();
 const DDL_SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Go `WaitTimeWhenErrorOccurred` (job_worker.go): how long a job waits
+/// before retrying a step that failed, in nanoseconds.
+static WAIT_TIME_WHEN_ERROR_OCCURRED: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(1_000_000_000);
+
+/// Go `GetWaitTimeWhenErrorOccurred`.
+#[must_use]
+pub fn get_wait_time_when_error_occurred() -> Duration {
+    Duration::from_nanos(WAIT_TIME_WHEN_ERROR_OCCURRED.load(Ordering::Relaxed).max(0).unsigned_abs())
+}
+
+/// Go `SetWaitTimeWhenErrorOccurred`.
+pub fn set_wait_time_when_error_occurred(dur: Duration) {
+    WAIT_TIME_WHEN_ERROR_OCCURRED.store(i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX), Ordering::Relaxed);
+}
+
 /// Go `generalWorkerCnt`.
 const GENERAL_WORKER_CNT: usize = 10;
 /// Go `reorgWorkerCnt`.

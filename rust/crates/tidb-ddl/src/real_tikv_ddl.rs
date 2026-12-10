@@ -1315,10 +1315,11 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                         tidb_vardef::ddl_error_count_limit(),
                     ) || roll_forward {
                         check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                        // Go WaitTimeWhenErrorOccurred defaults to one second.
-                        // This wait belongs to the committed job step, not the
+                        // Go `GetWaitTimeWhenErrorOccurred()`. This wait
+                        // belongs to the committed job step, not the
                         // scheduler's scan cadence or the submitting session.
-                        wait_retry(Duration::from_secs(1)).map_err(ClusterDdlError::SchemaSync)?;
+                        wait_retry(crate::worker::get_wait_time_when_error_occurred())
+                            .map_err(ClusterDdlError::SchemaSync)?;
                     }
                 }
                 if schema_state.pending_version.is_none() {

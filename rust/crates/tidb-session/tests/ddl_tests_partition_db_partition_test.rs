@@ -21,6 +21,7 @@ use crate::support::testkit::*;
 /// table while the exchange runs moves both tables' auto IDs past it.
 #[test]
 fn test_exchange_partition_auto_id() {
+    crate::support::partition_test_main();
     let mut tk = TestKit::new();
     tk.must_exec("set @@tidb_enable_exchange_partition=1");
     tk.must_exec("use test");

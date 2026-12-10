@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 /// an element nobody took over is still cleaned. The decision is per element.
 #[test]
 fn test_global_index_truncate_partition_mv_index_keep_takeover_entry() {
+    crate::support::partition_test_main();
     let mut tk = TestKit::new();
     tk.must_exec(
         "CREATE TABLE t (
@@ -125,6 +126,7 @@ fn index_version(tk: &TestKit, table: &str, index: &str) -> (bool, u8) {
 /// ones the legacy format.
 #[test]
 fn test_global_index_version0() {
+    crate::support::partition_test_main();
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec(
