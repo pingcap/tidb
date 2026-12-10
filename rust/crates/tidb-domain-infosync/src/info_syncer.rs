@@ -34,6 +34,9 @@ use tidb_proto::resource_manager as rmpb;
 use tikv_client::pd_http;
 use tikv_client::request::{ApiV2Codec, KeyMode};
 
+use tidb_domain_serverinfo::serverinfo::ServerInfo;
+use tidb_domain_serverinfo::serverinfo_syncer::Syncer as ServerInfoSyncer;
+
 use crate::label_manager::{LabelRuleManager, MockLabelManager};
 use crate::pd_http::PdHttpClient;
 use crate::placement_manager::{self, MockPlacementManager, PlacementManager};
@@ -56,6 +59,9 @@ pub struct InfoSyncer {
     tiflash_replica_manager: RwLock<Arc<dyn TiFlashReplicaManager>>,
     resource_manager_client: RwLock<Arc<dyn ResourceManagerClient>>,
     pd_http_cli: RwLock<Option<Arc<dyn PdHttpClient>>>,
+    /// Go `InfoSyncer.serverInfoSyncer`: the domain's server-info syncer,
+    /// which reads its keyspace's TiDB members.
+    server_info_syncer: RwLock<Option<Arc<ServerInfoSyncer>>>,
 }
 
 impl std::fmt::Debug for InfoSyncer {
@@ -74,6 +80,7 @@ impl Default for InfoSyncer {
             tiflash_replica_manager: RwLock::new(Arc::new(MockTiFlashReplicaManagerCtx::default())),
             resource_manager_client: RwLock::new(Arc::new(MockResourceManagerClient::new())),
             pd_http_cli: RwLock::new(None),
+            server_info_syncer: RwLock::new(None),
         }
     }
 }
@@ -259,6 +266,17 @@ impl InfoSyncer {
     pub fn pd_http_cli(&self) -> Option<Arc<dyn PdHttpClient>> {
         read(&self.pd_http_cli)
     }
+
+    /// Go `InfoSyncer.serverInfoSyncer`: installs the domain's server-info
+    /// syncer.
+    pub fn init_server_info_syncer(&self, syncer: Option<Arc<ServerInfoSyncer>>) {
+        write(&self.server_info_syncer, syncer);
+    }
+
+    /// The domain's server-info syncer, if installed.
+    pub fn server_info_syncer(&self) -> Option<Arc<ServerInfoSyncer>> {
+        read(&self.server_info_syncer)
+    }
 }
 
 /// Go `store.GetCodec()` as a keyspace codec: the transaction codec of a store
@@ -326,6 +344,23 @@ pub fn get() -> Arc<InfoSyncer> {
     ENTERED
         .with(|entered| entered.borrow().clone())
         .unwrap_or_else(global_info_syncer)
+}
+
+/// Go `infosync.GetAllServerInfo`: every TiDB member of the keyspace whose
+/// info syncer this thread reads ([`get`]), so a statement or DDL job step
+/// sees its own keyspace's members, not the configured keyspace's. An info
+/// syncer without a server-info syncer reads the process's
+/// (`serverinfo_syncer::get_all_server_info_global`).
+///
+/// # Errors
+///
+/// The syncer's read error, or "infoSyncer is not initialized" where none
+/// is installed.
+pub fn get_all_server_info() -> Result<HashMap<String, ServerInfo>, String> {
+    match get().server_info_syncer() {
+        Some(syncer) => syncer.get_all_server_info(),
+        None => tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global(),
+    }
 }
 
 // Label rules (Go `info.go`'s label-rule calls).

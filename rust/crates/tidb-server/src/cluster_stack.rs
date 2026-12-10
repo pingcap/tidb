@@ -1070,6 +1070,10 @@ fn new_cluster_domain(
     if !users.global_vars().vardef().is_per_keyspace() {
         tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
     }
+    // Go `InfoSyncer.serverInfoSyncer`: every runtime's own, so a statement
+    // or DDL job step of this keyspace checks this keyspace's TiDB members
+    // (`infosync::get_all_server_info`), whichever keyspace is the process's.
+    info_syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
     let mut server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
         Arc::clone(&server_info),
         tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),

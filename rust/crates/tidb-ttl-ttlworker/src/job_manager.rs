@@ -303,7 +303,9 @@ impl JobManager {
     /// Go `NewJobManager` without options.
     ///
     /// `vardef` holds the keyspace's TTL settings (design §6.3): the
-    /// keyspace's domain's (`Domain::vardef`).
+    /// keyspace's domain's (`Domain::vardef`). `server_info` is the
+    /// domain's server-info syncer, whose members the job version check
+    /// compares (design §6.2); `None` reads the process's.
     pub fn new<C: SysSessionContext + ?Sized + 'static>(
         id: &str,
         sess_pool: Arc<dyn tidb_syssession::Pool<C>>,
@@ -311,13 +313,24 @@ impl JobManager {
         etcd_cli: Option<Arc<EtcdClient>>,
         leader_func: Box<dyn Fn() -> bool + Send + Sync>,
         vardef: Arc<tidb_vardef::VardefSnapshot>,
+        server_info: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     ) -> Arc<Self> {
-        Self::new_with_external_workload_manager(id, sess_pool, store, etcd_cli, leader_func, None, vardef)
+        Self::new_with_external_workload_manager(
+            id,
+            sess_pool,
+            store,
+            etcd_cli,
+            leader_func,
+            None,
+            vardef,
+            server_info,
+        )
     }
 
     /// Go `NewJobManager(..., WithExternalWorkloadManager(extWorkloadMgr))`:
     /// the external workload manager the job manager recycles its finished
     /// TTL tasks through.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_external_workload_manager<C: SysSessionContext + ?Sized + 'static>(
         id: &str,
         sess_pool: Arc<dyn tidb_syssession::Pool<C>>,
@@ -326,6 +339,7 @@ impl JobManager {
         leader_func: Box<dyn Fn() -> bool + Send + Sync>,
         ext_workload: Option<Arc<dyn tidb_extworkload::Manager>>,
         vardef: Arc<tidb_vardef::VardefSnapshot>,
+        server_info: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     ) -> Arc<Self> {
         let base = BaseWorker::new(());
         let mut logger = bg_logger().with_fields(&[field("ttl-worker", "job-manager")]);
@@ -400,7 +414,7 @@ impl JobManager {
             leader_func,
             owner_manager,
             ext_workload,
-            job_version_checker: crate::job_version_checker::TtlJobVersionChecker::default(),
+            job_version_checker: crate::job_version_checker::TtlJobVersionChecker::new(server_info),
         };
         let state = Mutex::new(Some(state));
         base.set_loop(Box::new(move || {

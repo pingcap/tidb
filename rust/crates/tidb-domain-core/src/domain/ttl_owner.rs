@@ -86,6 +86,9 @@ impl Domain {
             Box::new(move || ddl.is_owner()),
             // The keyspace's TTL settings (design §6.3).
             self.vardef(),
+            // The keyspace's TiDB members, which the job version check
+            // compares (design §6.2).
+            self.server_info(),
         );
         if self.ttl_job_manager.set(Arc::clone(&manager)).is_err() {
             return None;

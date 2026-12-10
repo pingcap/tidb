@@ -7550,6 +7550,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-domain-affinity",
+ "tidb-domain-serverinfo",
  "tidb-encrypt",
  "tidb-errno",
  "tidb-expression-aggregation",

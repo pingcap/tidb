@@ -17,9 +17,11 @@
 //! are created only while every TiDB server runs the same build.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_domain_serverinfo::serverinfo::{ServerInfo, VersionInfo};
+use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
 use tidb_gocontext::Context;
 use tidb_logutil::bg_logger;
 
@@ -61,36 +63,79 @@ fn in_test() -> bool {
     cfg!(test) || tidb_intest::in_test()
 }
 
-/// Go `getServerInfoForTTLJob`.
-fn get_server_info_for_ttl_job(ctx: &Context) -> Result<Option<ServerInfo>, String> {
+/// Go `getServerInfoForTTLJob`: through `syncer`, the job manager's
+/// keyspace's, else the process's.
+fn get_server_info_for_ttl_job(
+    ctx: &Context,
+    syncer: Option<&Syncer>,
+) -> Result<Option<ServerInfo>, String> {
     if in_test() {
         if let Some(getter) = ctx.value::<GetServerInfoForTestContextKey, GetServerInfoForTest>() {
             return getter();
         }
     }
-    tidb_domain_serverinfo::serverinfo_syncer::get_server_info_global().map(Some)
+    match syncer {
+        Some(syncer) => Ok(Some(syncer.get_local_server_info())),
+        None => tidb_domain_serverinfo::serverinfo_syncer::get_server_info_global().map(Some),
+    }
 }
 
-/// Go `getAllServerInfoForTTLJob`.
-fn get_all_server_info_for_ttl_job(ctx: &Context) -> Result<HashMap<String, Option<ServerInfo>>, String> {
+/// Go `getAllServerInfoForTTLJob`: the members of the job manager's
+/// keyspace (`syncer`), else the process's.
+fn get_all_server_info_for_ttl_job(
+    ctx: &Context,
+    syncer: Option<&Syncer>,
+) -> Result<HashMap<String, Option<ServerInfo>>, String> {
     if in_test() {
         if let Some(getter) = ctx.value::<GetAllServerInfoForTestContextKey, GetAllServerInfoForTest>() {
             return getter(ctx);
         }
     }
-    tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
-        .map(|infos| infos.into_iter().map(|(id, info)| (id, Some(info))).collect())
+    match syncer {
+        Some(syncer) => syncer.get_all_server_info(),
+        None => tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global(),
+    }
+    .map(|infos| {
+        infos
+            .into_iter()
+            .map(|(id, info)| (id, Some(info)))
+            .collect()
+    })
 }
 
 /// Go `ttlJobVersionChecker`: enables TTL index scans only while all TiDB
 /// servers have the same build. Not safe for concurrent use.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct TtlJobVersionChecker {
     last_check_time: Option<Instant>,
     last_check_result: TtlJobVersionCheckResult,
+    /// The server-info syncer of the job manager's domain (Go's domain
+    /// `InfoSyncer`): the TiDB members serving its keyspace (multi-keyspace
+    /// design §6.2). `None` reads the process's.
+    server_info: Option<Arc<Syncer>>,
+}
+
+impl std::fmt::Debug for TtlJobVersionChecker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TtlJobVersionChecker")
+            .field("last_check_time", &self.last_check_time)
+            .field("last_check_result", &self.last_check_result)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TtlJobVersionChecker {
+    /// A checker over the members `server_info` reads (the job manager's
+    /// domain's), or the process's with `None`.
+    #[must_use]
+    pub fn new(server_info: Option<Arc<Syncer>>) -> Self {
+        Self {
+            server_info,
+            ..Self::default()
+        }
+    }
+
     /// Go `cachedResult`.
     fn cached_result(&self, now: Instant) -> Option<TtlJobVersionCheckResult> {
         let last = self.last_check_time?;
@@ -121,7 +166,7 @@ impl TtlJobVersionChecker {
         if let Some(result) = self.cached_result(now) {
             return result;
         }
-        let local_info = match get_server_info_for_ttl_job(ctx) {
+        let local_info = match get_server_info_for_ttl_job(ctx, self.server_info.as_deref()) {
             Ok(Some(info)) => info,
             Ok(None) => {
                 bg_logger().warn("current TiDB server info is nil, create TTL job with PK scan", &[]);
@@ -135,7 +180,7 @@ impl TtlJobVersionChecker {
                 return self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk);
             }
         };
-        let server_infos = match get_all_server_info_for_ttl_job(ctx) {
+        let server_infos = match get_all_server_info_for_ttl_job(ctx, self.server_info.as_deref()) {
             Ok(infos) => infos,
             Err(err) => {
                 bg_logger().warn("failed to get TiDB server versions, create TTL job with PK scan", &[field("error", err)]);
@@ -374,5 +419,30 @@ mod tests {
             assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::FallbackToPk, "{name}");
             assert_eq!(calls.load(Ordering::SeqCst), expected_all_calls, "{name}");
         }
+    }
+
+    /// A mixed fleet: this node serves keyspaces A (the process's) and B,
+    /// and a TiDB of an older build serves only B. B's job manager compares
+    /// B's members, so its TTL jobs wait for B's upgrade; A's do not.
+    #[test]
+    fn job_version_check_reads_the_job_managers_keyspace() {
+        use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers};
+        let current = version("8.0.11-TiDB-v9.0.0", "1111111");
+        let old = version("8.0.11-TiDB-v8.5.0", "2222222");
+        let keyspace = |members: Vec<ServerInfo>| {
+            let etcd = Arc::new(StaticMembers::new(members.clone()));
+            Arc::new(Syncer::new(members[0].clone(), Some(etcd)))
+        };
+        let a = keyspace(vec![server_info("node", current.clone())]);
+        let b = keyspace(vec![
+            server_info("node", current),
+            server_info("b-only-old", old),
+        ]);
+        set_global_syncer(Some(Arc::clone(&a)));
+        let in_a = TtlJobVersionChecker::new(Some(a)).check(&Context::background());
+        let in_b = TtlJobVersionChecker::new(Some(b)).check(&Context::background());
+        set_global_syncer(None);
+        assert_eq!(in_a, TtlJobVersionCheckResult::AllowIndexScan);
+        assert_eq!(in_b, TtlJobVersionCheckResult::BlockJob);
     }
 }

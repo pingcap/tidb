@@ -975,6 +975,70 @@ fn decode_entries(entries: &[(String, Vec<u8>)]) -> Result<HashMap<String, Serve
     Ok(all)
 }
 
+/// A fixed etcd view holding the server-info entries of `members`, for a
+/// syncer whose membership is not this node alone (a keyspace served by
+/// other TiDB members, in tests). Writes are accepted and dropped.
+pub struct StaticMembers(Vec<(String, Vec<u8>)>);
+
+impl StaticMembers {
+    /// The entries `members` would publish.
+    ///
+    /// # Panics
+    ///
+    /// A member whose info does not marshal.
+    #[must_use]
+    pub fn new(members: impl IntoIterator<Item = ServerInfo>) -> Self {
+        Self(
+            members
+                .into_iter()
+                .map(|mut info| {
+                    let key = server_info_key_path(&info.static_info.id);
+                    (key, info.marshal().expect("server info marshals"))
+                })
+                .collect(),
+        )
+    }
+}
+
+impl EtcdOps for StaticMembers {
+    fn lease_grant(&self, _ttl_seconds: i64) -> Result<i64, String> {
+        Ok(1)
+    }
+
+    fn lease_keep_alive_once(&self, _lease: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn lease_revoke(&self, _lease: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn put_with_lease(&self, _key: &str, _value: &[u8], _lease: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    fn delete(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn put(&self, _key: &str, _value: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn delete_prefix(&self, _prefix: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
