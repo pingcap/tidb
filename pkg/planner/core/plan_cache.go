@@ -222,7 +222,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
 	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
-		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		reuseTables := !schemaChanged && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly
+		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt, reuseTables)
 	}
 
 	// step 5: handle expiration
@@ -252,11 +253,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
-func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
+func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt, reuseTables bool) map[int64]uint64 {
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
+		}
+		if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+			reuseTables = false
 		}
 		is = extended.InfoSchema
 	}
@@ -279,9 +283,15 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 		if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
 			return nil
 		}
-		snapshotTable, err := is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
-		if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
-			return nil
+		snapshotTable := tbl
+		// Without session overrides, a read-only autocommit execution uses the
+		// original schema table from the first lookup; MDL does not replace it.
+		if !reuseTables || stmt.tblName[i].L != tbl.Meta().Name.L {
+			var err error
+			snapshotTable, err = is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
+			if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
+				return nil
+			}
 		}
 		if _, ok := stmt.RelateVersion[tbl.Meta().ID]; !ok {
 			return nil
