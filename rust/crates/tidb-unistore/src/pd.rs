@@ -363,6 +363,56 @@ impl RetryClientTrait for PdClient {
         Ok(self.keyspaces.get_all_keyspaces(start_id, limit))
     }
 
+    /// Go `GetGCStatesClient(keyspace).SetGCBarrier` (unistore
+    /// `gcStatesClient.SetGCBarrier`): the simulator ignores the TTL, and the
+    /// barrier it reports never expires.
+    async fn set_gc_barrier(
+        self: Arc<Self>,
+        keyspace_id: u32,
+        barrier_id: String,
+        barrier_ts: u64,
+        ttl_seconds: i64,
+    ) -> Result<pdpb::SetGcBarrierResponse> {
+        let ttl = std::time::Duration::from_secs(u64::try_from(ttl_seconds).unwrap_or(0));
+        let info = self
+            .mock_pd
+            .gc_states()
+            .gc_states_client(keyspace_id)
+            .set_gc_barrier(&barrier_id, barrier_ts, ttl)
+            .map_err(gc_error)?;
+        Ok(pdpb::SetGcBarrierResponse {
+            header: None,
+            new_barrier_info: Some(pdpb::GcBarrierInfo {
+                barrier_id: info.barrier_id,
+                barrier_ts: info.barrier_ts,
+                // `TTLNeverExpire`, which PD's client saturates back.
+                ttl_seconds: i64::MAX,
+            }),
+        })
+    }
+
+    /// Go `GetGCStatesClient(keyspace).DeleteGCBarrier`: no barrier info
+    /// when none existed.
+    async fn delete_gc_barrier(
+        self: Arc<Self>,
+        keyspace_id: u32,
+        barrier_id: String,
+    ) -> Result<pdpb::DeleteGcBarrierResponse> {
+        let deleted = self
+            .mock_pd
+            .gc_states()
+            .gc_states_client(keyspace_id)
+            .delete_gc_barrier(&barrier_id);
+        Ok(pdpb::DeleteGcBarrierResponse {
+            header: None,
+            deleted_barrier_info: deleted.map(|info| pdpb::GcBarrierInfo {
+                barrier_id: info.barrier_id,
+                barrier_ts: info.barrier_ts,
+                ttl_seconds: i64::MAX,
+            }),
+        })
+    }
+
     /// Go `GetGCStatesClient(keyspace).GetGCState`, barriers included.
     async fn get_gc_state(self: Arc<Self>, keyspace_id: u32) -> Result<pdpb::GetGcStateResponse> {
         let state = self.gc_state(keyspace_id);
@@ -523,6 +573,30 @@ mod tests {
     }
 
     /// Go `TestMockKeyspaceManager` (`unistore/pd_test.go`), whole.
+    /// Go unistore `gcStatesClient.SetGCBarrier` / `DeleteGCBarrier`: the
+    /// PD client serves them (recovering a table under NextGen set and
+    /// deleted a barrier here, and "Unimplemented" retried the job forever).
+    #[test]
+    fn gc_barriers_are_set_and_deleted() {
+        let (_, pd, _) = crate::mock::new(Vec::new()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let set = Arc::clone(&pd).set_gc_barrier(7, "ddl-recover-7-1".to_owned(), 100, 3600).await.unwrap();
+            let info = set.new_barrier_info.unwrap();
+            assert_eq!((info.barrier_id.as_str(), info.barrier_ts), ("ddl-recover-7-1", 100));
+            let state = Arc::clone(&pd).get_gc_state(7).await.unwrap().gc_state.unwrap();
+            assert_eq!(state.gc_barriers.iter().map(|b| (b.barrier_id.as_str(), b.barrier_ts)).collect::<Vec<_>>(), [("ddl-recover-7-1", 100)]);
+            // A zero TTL is an invalid argument, as Go's simulator says.
+            assert!(Arc::clone(&pd).set_gc_barrier(7, "zero-ttl".to_owned(), 100, 0).await.is_err());
+            let deleted = Arc::clone(&pd).delete_gc_barrier(7, "ddl-recover-7-1".to_owned()).await.unwrap();
+            assert_eq!(deleted.deleted_barrier_info.map(|b| b.barrier_ts), Some(100));
+            // Deleting a barrier that does not exist is no error.
+            let again = Arc::clone(&pd).delete_gc_barrier(7, "ddl-recover-7-1".to_owned()).await.unwrap();
+            assert!(again.deleted_barrier_info.is_none());
+            assert!(Arc::clone(&pd).get_gc_state(7).await.unwrap().gc_state.unwrap().gc_barriers.is_empty());
+        });
+    }
+
     #[test]
     fn test_mock_keyspace_manager() {
         let m = MockKeyspaceManager::new(Vec::new()).unwrap();
