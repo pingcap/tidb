@@ -378,6 +378,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err != nil {
 		return err
 	}
+	if !vardef.IsMDLEnabled() {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 	targetRefreshReadTSO, err := evaluateRefreshMaterializedViewTargetTSO(kctx, e.Ctx(), s)
 	if err != nil {
 		return err
@@ -699,6 +702,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 
 	failpoint.InjectCall("refreshMaterializedViewAfterBegin")
 	failpoint.Inject("pauseRefreshMaterializedViewAfterBegin", func() {})
+	if !sessVars.TxnCtx.EnableMDL {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 
 	mviewID = tblInfo.ID
 	var lockedRefreshInfo refreshInfoSnapshot

@@ -29,6 +29,8 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/server"
+	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -1173,6 +1175,131 @@ func TestSwitchMDL(t *testing.T) {
 
 	tk.MustExec("set global tidb_enable_metadata_lock=0")
 	tk.MustQuery("show global variables like 'tidb_enable_metadata_lock'").Check(testkit.Rows("tidb_enable_metadata_lock OFF"))
+}
+
+func TestMaterializedViewRequiresMDL(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("MDL is always enabled and read only in nextgen")
+	}
+	for _, operation := range []string{"create", "disable_with_mlog", "disable_with_mv"} {
+		t.Run(operation, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			originalMDL := vardef.IsMDLEnabled()
+			t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+			tk.MustExec("set tidb_mview_enable = on")
+			tk.MustExec("use test")
+			switch operation {
+			case "create":
+				tk.MustExec("create table t_mdl (a int not null, b int not null)")
+				tk.MustExec("set global tidb_enable_metadata_lock = off")
+				for _, sql := range []string{
+					"create materialized view log on t_mdl (a, b)",
+					"create materialized view mv_mdl (a, s, cnt) as select a, sum(b), count(*) from t_mdl group by a",
+				} {
+					require.ErrorContains(t, tk.ExecToErr(sql), "require tidb_enable_metadata_lock to be ON")
+				}
+				tk.MustQuery("show tables").Check(testkit.Rows("t_mdl"))
+			case "disable_with_mlog":
+				tk.MustExec("create table t_mdl (a int not null, b int not null)")
+				tk.MustExec("create materialized view log on t_mdl (a, b)")
+				require.ErrorContains(t, tk.ExecToErr("set global tidb_enable_metadata_lock = off"), "materialized views or materialized view logs exist")
+				tk.MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
+				tk.MustExec("drop materialized view log on t_mdl")
+			case "disable_with_mv":
+				// A refresh-info row also blocks disabling MDL independently of MLog rows.
+				tk.MustExec("insert into mysql.tidb_mview_refresh_info (mview_id) values (123)")
+				require.ErrorContains(t, tk.ExecToErr("set global tidb_enable_metadata_lock = off"), "materialized views or materialized view logs exist")
+				tk.MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
+				tk.MustExec("delete from mysql.tidb_mview_refresh_info where mview_id = 123")
+			}
+			tk.MustExec("set global tidb_enable_metadata_lock = on")
+			tk.MustExec("set global tidb_enable_metadata_lock = off")
+			tk.MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("0"))
+		})
+	}
+}
+
+func TestMaterializedViewRefreshRequiresMDL(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("MDL is always enabled and read only in nextgen")
+	}
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("use test")
+	tk.MustExec("create table t_mdl (a int not null, b int not null)")
+	tk.MustExec("insert into t_mdl values (1, 10)")
+	tk.MustExec("create materialized view log on t_mdl (a, b)")
+	tk.MustExec("create materialized view mv_mdl (a, s, cnt) as select a, sum(b), count(*) from t_mdl group by a")
+	tk.MustExec("insert into t_mdl values (2, 20)")
+	watermark := tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Rows()
+
+	pool := dom.AdvancedSysSessionPool()
+	se, err := pool.Get()
+	require.NoError(t, err)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
+	defer func() {
+		rs, _ := se.ExecuteInternal(ctx, "rollback")
+		if rs != nil {
+			_ = rs.Close()
+		}
+		pool.Put(se)
+	}()
+	execInternal := func(sql string) error {
+		rs, err := se.ExecuteInternal(ctx, sql)
+		if rs != nil {
+			require.NoError(t, rs.Close())
+		}
+		return err
+	}
+	require.NoError(t, execInternal("begin pessimistic"))
+	require.NoError(t, se.WithSessionContext(func(sctx sessionctx.Context) error {
+		require.True(t, sctx.GetSessionVars().TxnCtx.EnableMDL)
+		return nil
+	}))
+	require.NoError(t, execInternal("rollback"))
+
+	// Simulate an upgraded installation that already has MV/MLog with MDL OFF.
+	// Keep the same internal session obtained before the global flag changed.
+	vardef.SetEnableMDL(false)
+	require.NoError(t, execInternal("begin pessimistic"))
+	require.NoError(t, se.WithSessionContext(func(sctx sessionctx.Context) error {
+		require.False(t, sctx.GetSessionVars().TxnCtx.EnableMDL)
+		return nil
+	}))
+	require.NoError(t, execInternal("rollback"))
+	for _, mode := range []string{"fast", "complete in place", "complete delta apply", "complete out of place"} {
+		t.Run(mode, func(t *testing.T) {
+			sql := "refresh materialized view test.mv_mdl " + mode
+			require.ErrorContains(t, tk.ExecToErr(sql), "requires tidb_enable_metadata_lock to be ON")
+			require.ErrorContains(t, execInternal(sql), "requires tidb_enable_metadata_lock to be ON")
+		})
+	}
+	tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1"))
+	tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Check(watermark)
+	tk.MustQuery("select count(*) from information_schema.tables where table_schema='test' and table_name like '__mv_shadow_%'").Check(testkit.Rows("0"))
+
+	// New transactions on the same pooled session must also observe re-enabling MDL.
+	vardef.SetEnableMDL(true)
+	require.NoError(t, execInternal("refresh materialized view test.mv_mdl fast"))
+	tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+
+	t.Run("transaction_started_without_mdl", func(t *testing.T) {
+		tk.MustExec("insert into t_mdl values (3, 30)")
+		watermark := tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Rows()
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock", func() {
+			vardef.SetEnableMDL(false)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", func() {
+			vardef.SetEnableMDL(true)
+		})
+		require.ErrorContains(t, tk.ExecToErr("refresh materialized view test.mv_mdl complete in place"), "requires tidb_enable_metadata_lock to be ON")
+		tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+		tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Check(watermark)
+	})
 }
 
 func TestSetMDLInNextGen(t *testing.T) {
