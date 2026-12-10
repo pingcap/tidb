@@ -4965,3 +4965,27 @@ func TestGetLockIsNotRunWhilePlanning(t *testing.T) {
 	// Nothing is left to release.
 	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("0"))
 }
+
+func TestIssue74468CastLongDigitsToDatetime(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create temporary table cp (c2 bigint unsigned)")
+	tk.MustExec("insert into cp values (671308091757274955)")
+	tk.MustExec("create table pc (c2 bigint unsigned)")
+	tk.MustExec("insert into pc values (671308091757274955)")
+
+	// The temporary table is read row by row in TiDB, the normal table is
+	// evaluated vectorized in the coprocessor. Both must return the same result
+	// and the same warning text. Warnings from the coprocessor lose their error
+	// code (reported as 1105), so the code is only checked for the temporary table.
+	query := func(tbl string) string {
+		return "select exists (select 1 from (select c2 from " + tbl + ") as x " +
+			"where (cast(concat_ws(7, x.c2, '2013-08-17', x.c2) as datetime) is null))"
+	}
+	const msg = "Incorrect datetime value: '67130809175727495572013-08-177671308091757274955'"
+	tk.MustQuery(query("pc")).Check(testkit.Rows("1"))
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1105 " + msg))
+	tk.MustQuery(query("cp")).Check(testkit.Rows("1"))
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 8034 " + msg))
+}
