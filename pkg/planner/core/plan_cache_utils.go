@@ -371,6 +371,9 @@ func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding
 	// this variable might affect the plan
 	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
 
+	// tidb_max_keys_read disables index lookup push-down when the plan is built.
+	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
+
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {
 		if !vars.EnablePlanCacheForParamLimit {

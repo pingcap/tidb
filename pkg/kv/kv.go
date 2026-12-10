@@ -653,9 +653,10 @@ type Request struct {
 	TiKVClientReadTimeout uint64
 	// MaxKeysRead is the per-statement cap on storage engine keys examined (0 = unlimited).
 	MaxKeysRead uint64
-	// MaxKeysReadCounter, when non-nil, is shared across all coprocessor iterators
-	// of the same statement so that the cap is enforced statement-wide.
-	// nil means the caller does not need cross-iterator accounting.
+	// MaxKeysReadCounter, when non-nil, is the shared atomic accumulator used by
+	// copIterator to enforce a statement-wide max_keys_read budget across
+	// multiple coprocessor iterators belonging to the same statement. It also
+	// feeds tidb_keys_examined.
 	MaxKeysReadCounter *atomic.Uint64
 
 	RunawayChecker resourcegroup.RunawayChecker
