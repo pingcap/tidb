@@ -1829,6 +1829,39 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct{ source, target string }{
+		{"char(4)", "char(0)"},
+		{"char(4)", "varchar(0)"},
+		{"varchar(4)", "varchar(0)"},
+		{"binary(4)", "varbinary(0)"},
+		{"varbinary(4)", "varbinary(0)"},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add c " + tc.source + " default 'a'")
+			tk.MustExec("insert into t values (2, 'a')")
+			before := tk.MustQuery("select id, hex(c) from t order by id").Rows()
+			tk.MustGetErrCode("alter table t modify c "+tc.target, mysql.WarnDataTruncated)
+			require.Equal(t, before, tk.MustQuery("select id, hex(c) from t order by id").Rows())
+		})
+	}
+
+	t.Run("emptyOriginDefaultFitsZeroLength", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key)")
+		tk.MustExec("insert into t values (1)")
+		tk.MustExec("alter table t add c varchar(4) default ''")
+		tk.MustExec("insert into t values (2, ''), (3, null)")
+		tk.MustExec("alter table t modify c varchar(0)")
+		tk.MustQuery("select id, length(c) from t order by id").Check(testkit.Rows("1 0", "2 0", "3 <nil>"))
+	})
+
 	t.Run("emptyTableClearsOutOfRangeOriginDefault", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")

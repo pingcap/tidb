@@ -304,7 +304,7 @@ func stringLengthInBytes(col *model.ColumnInfo) bool {
 // retains the historical unrestricted-length behavior.
 func preservesColumnRange(oldCol, newCol *model.ColumnInfo) bool {
 	return mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag()) &&
-		(newCol.GetFlen() <= 0 ||
+		(newCol.GetFlen() == types.UnspecifiedLength ||
 			(newCol.GetFlen() >= oldCol.GetFlen() && newCol.GetDecimal() >= oldCol.GetDecimal()))
 }
 
