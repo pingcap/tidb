@@ -1233,7 +1233,7 @@ func TestMaterializedViewRefreshRequiresMDL(t *testing.T) {
 	tk.MustExec("create table t_mdl (a int not null, b int not null)")
 	tk.MustExec("insert into t_mdl values (1, 10)")
 	tk.MustExec("create materialized view log on t_mdl (a, b)")
-	tk.MustExec("create materialized view mv_mdl (a, s, cnt) as select a, sum(b), count(*) from t_mdl group by a")
+	tk.MustExec("create materialized view mv_mdl (a, s, cnt) refresh fast attributes='mview_alert_refresh_failed=yes' as select a, sum(b), count(*) from t_mdl group by a")
 	tk.MustExec("insert into t_mdl values (2, 20)")
 	watermark := tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Rows()
 
@@ -1273,9 +1273,15 @@ func TestMaterializedViewRefreshRequiresMDL(t *testing.T) {
 	require.NoError(t, execInternal("rollback"))
 	for _, mode := range []string{"fast", "complete in place", "complete delta apply", "complete out of place"} {
 		t.Run(mode, func(t *testing.T) {
+			tk := testkit.NewTestKitWithSession(t, store, tk.Session())
 			sql := "refresh materialized view test.mv_mdl " + mode
 			require.ErrorContains(t, tk.ExecToErr(sql), "requires tidb_enable_metadata_lock to be ON")
+			tk.MustQuery(fmt.Sprintf("select REFRESH_STATUS, REFRESH_END_TIME is not null, REFRESH_FAILED_REASON like '%%requires tidb_enable_metadata_lock to be ON%%' from mysql.tidb_mview_refresh_hist where REFRESH_METHOD = '%s manual'", mode)).Check(testkit.Rows("failed 1 1"))
+			tk.MustQuery("select REFRESH_FAILED from mysql.tidb_mview_refresh_alert").Check(testkit.Rows("YES"))
+			tk.MustExec("delete from mysql.tidb_mview_refresh_alert")
 			require.ErrorContains(t, execInternal(sql), "requires tidb_enable_metadata_lock to be ON")
+			tk.MustQuery(fmt.Sprintf("select REFRESH_STATUS, REFRESH_END_TIME is not null, REFRESH_FAILED_REASON like '%%requires tidb_enable_metadata_lock to be ON%%' from mysql.tidb_mview_refresh_hist where REFRESH_METHOD = '%s auto'", mode)).Check(testkit.Rows("failed 1 1"))
+			tk.MustQuery("select REFRESH_FAILED from mysql.tidb_mview_refresh_alert").Check(testkit.Rows("YES"))
 		})
 	}
 	tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1"))
@@ -1286,6 +1292,7 @@ func TestMaterializedViewRefreshRequiresMDL(t *testing.T) {
 	vardef.SetEnableMDL(true)
 	require.NoError(t, execInternal("refresh materialized view test.mv_mdl fast"))
 	tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+	tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_alert").Check(testkit.Rows("0"))
 
 	t.Run("transaction_started_without_mdl", func(t *testing.T) {
 		tk.MustExec("insert into t_mdl values (3, 30)")
@@ -1300,6 +1307,58 @@ func TestMaterializedViewRefreshRequiresMDL(t *testing.T) {
 		tk.MustQuery("select * from mv_mdl order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
 		tk.MustQuery("select last_success_read_tso from mysql.tidb_mview_refresh_info").Check(watermark)
 	})
+}
+
+func TestMaterializedViewLogPurgeRequiresMDL(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("MDL is always enabled and read only in nextgen")
+	}
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("use test")
+	tk.MustExec("create table t_purge_mdl (a int not null, b int not null)")
+	tk.MustExec("create materialized view log on t_purge_mdl (a, b)")
+	tk.MustExec("insert into t_purge_mdl values (1, 10), (2, 20)")
+	checkpoint := tk.MustQuery("select LAST_PURGED_TSO, NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info").Rows()
+
+	pool := dom.AdvancedSysSessionPool()
+	se, err := pool.Get()
+	require.NoError(t, err)
+	defer pool.Put(se)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
+	execInternal := func(sql string) error {
+		rs, err := se.ExecuteInternal(ctx, sql)
+		if rs != nil {
+			require.NoError(t, rs.Close())
+		}
+		return err
+	}
+	// Cover existing installations with MDL OFF using an already allocated session.
+	vardef.SetEnableMDL(false)
+	for _, method := range []string{"manual", "auto"} {
+		t.Run(method, func(t *testing.T) {
+			tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+			const sql = "purge materialized view log on test.t_purge_mdl"
+			var err error
+			if method == "manual" {
+				err = tk.ExecToErr(sql)
+			} else {
+				err = execInternal(sql)
+			}
+			require.ErrorContains(t, err, "requires tidb_enable_metadata_lock to be ON")
+			tk.MustQuery(fmt.Sprintf("select PURGE_STATUS, PURGE_ROWS, PURGE_END_TIME is not null, PURGE_FAILED_REASON like '%%requires tidb_enable_metadata_lock to be ON%%' from mysql.tidb_mlog_purge_hist where PURGE_METHOD = '%s'", method)).Check(testkit.Rows("failed 0 1 1"))
+			tk.MustQuery("select count(*) from `$mlog$t_purge_mdl`").Check(testkit.Rows("2"))
+			tk.MustQuery("select LAST_PURGED_TSO, NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info").Check(checkpoint)
+			tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_alert").Check(testkit.Rows("0"))
+		})
+	}
+	vardef.SetEnableMDL(true)
+	require.NoError(t, execInternal("purge materialized view log on test.t_purge_mdl"))
+	tk.MustQuery("select count(*) from `$mlog$t_purge_mdl`").Check(testkit.Rows("0"))
+	tk.MustQuery("select LAST_PURGED_TSO > 0 from mysql.tidb_mlog_purge_info").Check(testkit.Rows("1"))
 }
 
 func TestSetMDLInNextGen(t *testing.T) {

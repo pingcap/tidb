@@ -378,9 +378,6 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err != nil {
 		return err
 	}
-	if !vardef.IsMDLEnabled() {
-		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
-	}
 	targetRefreshReadTSO, err := evaluateRefreshMaterializedViewTargetTSO(kctx, e.Ctx(), s)
 	if err != nil {
 		return err
@@ -436,6 +433,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		)
 	}()
 
+	if !vardef.IsMDLEnabled() {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 	refreshSctx, err := e.GetSysSession()
 	if err != nil {
 		return err
