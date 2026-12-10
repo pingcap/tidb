@@ -584,15 +584,13 @@ func (*Loader) fetchSchemasWithTables(ctx context.Context, schemas []*model.DBIn
 				return err
 			}
 		}
-		// If TreatOldVersionUTF8AsUTF8MB4 was enable, need to convert the old version schema UTF8 charset to UTF8MB4.
-		if config.GetGlobalConfig().TreatOldVersionUTF8AsUTF8MB4 {
-			for _, tbInfo := range tables {
-				infoschema.ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbInfo)
-			}
-		}
 		diTables := make([]*model.TableInfo, 0, len(tables))
 		for _, tbl := range tables {
+			// Match incremental loads: normalize case before the case-sensitive legacy UTF8 conversion.
 			infoschema.ConvertCharsetCollateToLowerCaseIfNeed(tbl)
+			if config.GetGlobalConfig().TreatOldVersionUTF8AsUTF8MB4 {
+				infoschema.ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbl)
+			}
 			// Check whether the table is in repair mode.
 			if domainutil.RepairInfo.InRepairMode() && domainutil.RepairInfo.CheckAndFetchRepairedTable(di, tbl) {
 				if tbl.State != model.StatePublic {
