@@ -378,8 +378,12 @@ def select(args):
     executed it; any other change (a type, a const, a signature, a macro, a
     manifest, a fixture, a new or deleted file) falls back to the crate: the
     caller runs every test of the crates that link it."""
-    def answer(filter_, crates=(), note="", replay="all"):
-        print(json.dumps({"filter": filter_, "fallback_crates": sorted(crates), "replay": replay}))
+    def answer(filter_, crates=(), note="", replay="all", packages=None):
+        out = {"filter": filter_, "fallback_crates": sorted(crates), "replay": replay}
+        if args.packages_only:
+            out = {"packages": "all" if packages is None else sorted(packages),
+                   "fallback_crates": sorted(crates), "replay": replay}
+        print(json.dumps(out))
         if note:
             sys.stderr.write(note + "\n")
 
@@ -425,6 +429,29 @@ def select(args):
             else:
                 unpinned()
                 break
+    def replay_topics():
+        # Replay topics: the ones that ran a changed function, and every
+        # topic when any change falls back to a crate (the replay drives
+        # them all).
+        if crates:
+            return "all"
+        recorded = {key[len(REPLAY):]: ids for key, ids in tia["tests"].items() if key.startswith(REPLAY)}
+        if not recorded:
+            return "all"
+        topics = [t for t, ids in recorded.items() if hit.intersection(ids)]
+        return topics if topics else "none"
+
+    if args.packages_only:
+        # The packages whose test binaries hold the selected tests, before
+        # any test binary is built: recorded tests that ran a changed
+        # function, plus the crates of test-only files and of fallbacks (the
+        # caller adds the fallbacks' dependents).
+        packages = {key.split(" ")[0].split("::")[0] for key, ids in tia["tests"].items()
+                    if not key.startswith(REPLAY) and hit.intersection(ids)}
+        packages |= {scope[1] for scope in scopes}
+        return answer("", crates, replay=replay_topics(), packages=packages,
+                      note=f"tia select: {len(hit)} changed functions in {len(packages)} packages; "
+                           f"{len(crates)} crates fall back since {tia['commit'][:12]}")
     listing = json.load(open(args.list))
     selected = {}
     total = 0
@@ -486,9 +513,11 @@ def main():
     rec.add_argument("--map", default=DEFAULT_MAP)
     rec.add_argument("--jobs", type=int, default=12)
     sel = sub.add_parser("select")
-    sel.add_argument("--list", required=True)
+    sel.add_argument("--list", help="nextest list JSON (required unless --packages-only)")
     sel.add_argument("--map", default=DEFAULT_MAP)
     sel.add_argument("--base", help="the commit the change is verified against (the gate's merge base)")
+    sel.add_argument("--packages-only", action="store_true",
+                     help="print the packages whose tests are selected, from the map alone (no --list)")
     args = parser.parse_args()
     {"record": record, "select": select}[args.cmd](args)
 
