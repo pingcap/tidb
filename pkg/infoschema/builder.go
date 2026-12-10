@@ -1230,10 +1230,18 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 	// Initialize virtual tables.
 	for _, driver := range drivers {
 		dbInfo := driver.DBInfo
-		if dbInfo.ID == autoid.InformationSchemaDBID {
+		if dbInfo.ID == autoid.InformationSchemaDBID && !config.GetGlobalConfig().EnableStorageClass {
 			// Filter after startup configuration is loaded, without changing the shared driver.
 			dbInfo = dbInfo.Copy()
-			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, isGatedOffInfoSchemaTable)
+			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
+				return tbl.Name.O == TableStorageClassTransitions
+			})
+		}
+		if dbInfo.ID == autoid.InformationSchemaDBID && !types.GeometryEnabled {
+			dbInfo = dbInfo.Copy()
+			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
+				return tbl.Name.O == TableSTSpatialReferenceSystems
+			})
 		}
 		err := b.createSchemaTablesForDB(dbInfo, driver.TableFromMeta, schemaVersion)
 		if err != nil {
@@ -1241,18 +1249,6 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 		}
 	}
 	return nil
-}
-
-// isGatedOffInfoSchemaTable reports whether tbl is an information_schema table of a feature
-// that is off, which hides the table.
-func isGatedOffInfoSchemaTable(tbl *model.TableInfo) bool {
-	switch tbl.Name.O {
-	case TableStorageClassTransitions:
-		return !config.GetGlobalConfig().EnableStorageClass
-	case TableSTSpatialReferenceSystems:
-		return !types.GeometryEnabled
-	}
-	return false
 }
 
 func (b *Builder) sortAllTablesByID() {
