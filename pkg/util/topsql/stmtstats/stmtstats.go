@@ -87,7 +87,6 @@ func CreateStatementStats() *StatementStats {
 	return stats
 }
 
-// OnExecutionBegin implements StatementObserver.OnExecutionBegin.
 // OnExecutionBatch merges a micro-batch of completed fast-path executions under a single lock acquisition.
 func (s *StatementStats) OnExecutionBatch(
 	sqlDigest, planDigest []byte,
@@ -109,6 +108,7 @@ func (s *StatementStats) OnExecutionBatch(
 	item.NetworkOutBytes += outNetworkBytes
 }
 
+// OnExecutionBegin implements StatementObserver.OnExecutionBegin.
 func (s *StatementStats) OnExecutionBegin(sqlDigest, planDigest []byte, info *ExecBeginInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

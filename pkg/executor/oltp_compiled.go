@@ -2099,9 +2099,9 @@ func (c *CompiledOLTPStmt) runPKUpdate(
 		}
 		if isPessimistic && sessVars.InTxn() && (touchedIndexedCol || (sessVars.LockUnchangedKeys && k.hasSecondaryUniqueIdx)) {
 			if pTxn, ok := txn.(pessimisticTxn); ok {
-				keys, kErr := pTxn.KeysNeedToLock()
-				if kErr != nil {
-					return retryCount, kErr
+				keys, keysErr := pTxn.KeysNeedToLock()
+				if keysErr != nil {
+					return retryCount, keysErr
 				}
 				keys = sessVars.TxnCtx.CollectUnchangedKeysForXLock(keys)
 				keys = sessVars.TxnCtx.CollectUnchangedKeysForSLock(keys)
@@ -2366,9 +2366,9 @@ func (c *CompiledOLTPStmt) runInsertValues(
 
 		if isPessimisticInTxn {
 			if pTxn, ok := txn.(pessimisticTxn); ok {
-				keys, kErr := pTxn.KeysNeedToLock()
-				if kErr != nil {
-					return retryCount, kErr
+				keys, keysErr := pTxn.KeysNeedToLock()
+				if keysErr != nil {
+					return retryCount, keysErr
 				}
 				keys = sessVars.TxnCtx.CollectUnchangedKeysForXLock(keys)
 				keys = sessVars.TxnCtx.CollectUnchangedKeysForSLock(keys)
@@ -2654,6 +2654,7 @@ type FastTxnControlMeta struct {
 	StmtNode      ast.StmtNode
 }
 
+// These transaction-control statements share their parsed metadata across sessions.
 var (
 	FastMetaBegin            = newFastTxnControlMeta(false, "Begin", "BEGIN")
 	FastMetaStartTransaction = newFastTxnControlMeta(false, "Begin", "START TRANSACTION")
@@ -3263,11 +3264,11 @@ func (k *compiledBatchPointGetKernel) buildKeys(
 			if err != nil {
 				return false, err
 			}
-			kStart := len(k.keyArena)
+			keyStart := len(k.keyArena)
 			k.keyArena = appendRecordKeyToArena(k.keyArena, recordPrefix, h)
-			kEnd := len(k.keyArena)
+			keyEnd := len(k.keyArena)
 			k.handles[k.nUnique] = h
-			k.keys[k.nUnique] = k.keyArena[kStart:kEnd:kEnd]
+			k.keys[k.nUnique] = k.keyArena[keyStart:keyEnd:keyEnd]
 			k.nUnique++
 		}
 	}
@@ -3843,9 +3844,9 @@ func (c *CompiledOLTPStmt) runPKDelete(
 		}
 		if isPessimistic && sessVars.InTxn() && k.hasSecondaryUniqueIdx {
 			if pTxn, ok := txn.(pessimisticTxn); ok {
-				keys, kErr := pTxn.KeysNeedToLock()
-				if kErr != nil {
-					return retryCount, kErr
+				keys, keysErr := pTxn.KeysNeedToLock()
+				if keysErr != nil {
+					return retryCount, keysErr
 				}
 				keys = filterLockTableKeys(sc, keys)
 				if len(keys) > 0 {

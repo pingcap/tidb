@@ -3415,7 +3415,6 @@ func compareNull(lhsIsNull, rhsIsNull bool) int64 {
 // CompareFunc defines the compare function prototype.
 type CompareFunc = func(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row) (int64, bool, error)
 
-// CompareInt compares two integers.
 func exprHasUnsignedFlag(sctx EvalContext, expr Expression) bool {
 	if con, ok := expr.(*Constant); ok && con.ParamMarker != nil {
 		if u, fast := con.IsParamUnsigned(sctx); fast {
@@ -3425,6 +3424,7 @@ func exprHasUnsignedFlag(sctx EvalContext, expr Expression) bool {
 	return mysql.HasUnsignedFlag(expr.GetType(sctx).GetFlag())
 }
 
+// CompareInt compares two integers.
 func CompareInt(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row) (int64, bool, error) {
 	arg0, isNull0, err := lhsArg.EvalInt(sctx, lhsRow)
 	if err != nil {
