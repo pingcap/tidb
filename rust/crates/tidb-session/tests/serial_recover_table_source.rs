@@ -293,3 +293,26 @@ fn a_failed_recover_step_keeps_the_delete_ranges() {
     tk.must_query(&ranges).check(["0"]);
     tk.must_query("select * from t_recover").check(["1", "2", "3"]);
 }
+
+/// Go `TestFlashbackClusterRejectedInNextGen` (`recover_test.go`, Go master
+/// 872f496b83): next-gen refuses FLASHBACK CLUSTER before any job exists.
+#[test]
+fn test_flashback_cluster_rejected_in_next_gen() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is supported in classic
+        return;
+    }
+    let mut tk = TestKit::new();
+    let expected = tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
+        .fast_gen_by_args(&["FLASHBACK CLUSTER".into()])
+        .to_string();
+    tk.must_get_err_msg("flashback cluster to timestamp ''", &expected);
+    tk.must_get_err_msg("flashback cluster to tso 1", &expected);
+    tk.must_query(&format!(
+        "select job_id from mysql.tidb_ddl_job where type = {}",
+        tidb_model::ActionType::ACTION_FLASHBACK_CLUSTER.0
+    ))
+    .check(std::iter::empty::<&str>());
+    tk.must_query("admin show ddl jobs 100 where job_type = 'flashback cluster'")
+        .check(std::iter::empty::<&str>());
+}

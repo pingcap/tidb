@@ -429,6 +429,10 @@ fn ts_time_fsp_format(ts: u64) -> String {
 /// Go `TestTiFlashFlashbackCluster`.
 #[test]
 fn test_tiflash_flashback_cluster() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");

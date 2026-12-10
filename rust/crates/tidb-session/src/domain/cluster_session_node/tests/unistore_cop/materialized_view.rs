@@ -3326,6 +3326,10 @@ fn oracle_timestamp(session: &mut Session) -> u64 {
 /// region.
 #[test]
 fn test_flashback_cluster_with_materialized_views() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     const CREATE_LOG: &str = "create materialized view log on mv_guard.base (a)";
     const CREATE_MV: &str = "create materialized view mv_guard.mv (a, cnt) as select a, count(*) from mv_guard.base group by a";
     const DROP_LOG: &str = "drop materialized view log on mv_guard.base";

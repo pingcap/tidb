@@ -117,6 +117,10 @@ fn mock_store_session() -> Session {
 /// Go `TestFlashbackCloseAndResetPDSchedule`.
 #[test]
 fn flashback_close_and_reset_pd_schedule_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     set_pd_schedule_config(&HashMap::from([("merge-schedule-limit".to_owned(), serde_json::json!(1))])).unwrap();
@@ -150,6 +154,10 @@ fn flashback_close_and_reset_pd_schedule_like_go() {
 /// Go `TestAddDDLDuringFlashback`.
 #[test]
 fn add_ddl_during_flashback_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     exec(session, "use test");
@@ -176,6 +184,10 @@ fn add_ddl_during_flashback_like_go() {
 /// Go `TestGlobalVariablesOnFlashback`.
 #[test]
 fn global_variables_on_flashback_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     exec(session, "use test");
@@ -241,6 +253,10 @@ fn cancel_job_hook(session: &Session, state: SchemaState) -> (tidb_failpoint::Gu
 /// Go `TestCancelFlashbackCluster`.
 #[test]
 fn cancel_flashback_cluster_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -284,10 +300,13 @@ fn flashback_to_timestamp_refusals_like_go() {
         (8200, "Unsupported FLASHBACK database TO TIMESTAMP".to_owned())
     );
     exec(session, "set global tidb_ttl_job_enable = off");
-    assert_eq!(
-        error_of(session, &flashback_to(ts)),
+    // Next-gen refuses FLASHBACK CLUSTER before the job (Go 872f496b83).
+    let refusal = if tidb_config_kerneltype::is_next_gen() {
+        (1235, "FLASHBACK CLUSTER is not supported in the next generation of TiDB".to_owned())
+    } else {
         (1105, "Not support flashback cluster in non-TiKV env".to_owned())
-    );
+    };
+    assert_eq!(error_of(session, &flashback_to(ts)), refusal);
     // Go `finishFlashbackCluster`: a job that failed in StateNone saved
     // nothing, so nothing is restored from the arguments it was queued with
     // (`EnableTTLJob: true`).
@@ -298,6 +317,10 @@ fn flashback_to_timestamp_refusals_like_go() {
 /// flashback timestamp refuses the flashback.
 #[test]
 fn a_ddl_job_at_the_flashback_timestamp_is_refused_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     exec(session, "use test");
@@ -330,6 +353,10 @@ fn a_ddl_job_at_the_flashback_timestamp_is_refused_like_go() {
 /// timestamp ahead of the store's is refused and the job cancelled.
 #[test]
 fn flashback_to_a_future_timestamp_is_refused_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     let ts = get_timestamp(session);
@@ -643,6 +670,10 @@ impl AffinityFlashbackTest {
 /// Go `TestFlashbackClusterWithAffinityChanges` (8430b212fe5).
 #[test]
 fn flashback_cluster_with_affinity_changes_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut test = new_affinity_flashback_test();
     let cli = Arc::clone(&test.cli);
     test.exec("use test");
@@ -1091,6 +1122,10 @@ fn flashback_cluster_with_affinity_changes_like_go() {
 /// treating a legacy dropped database as having no affinity tables.
 #[test]
 fn flashback_cluster_with_affinity_missing_pre_drop_metadata_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut test = new_affinity_flashback_test();
     test.exec("create database db_missing_meta");
     test.exec("create table db_missing_meta.x(a int) affinity = 'table'");
@@ -1130,6 +1165,10 @@ fn flashback_cluster_with_affinity_missing_pre_drop_metadata_like_go() {
 /// falsely reject flashback when another unrelated DDL runs.
 #[test]
 fn flashback_cluster_with_affinity_expired_gc_safe_point_drop_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut test = new_affinity_flashback_test();
     test.exec("use test");
     test.exec("create table t_gc_expired(a int) affinity = 'table'");
