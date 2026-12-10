@@ -61,6 +61,8 @@ const defaultWriterSize = 16 * 1024
 // PacketIO is a helper to read and write data in packet format.
 // MySQL Packets: https://dev.mysql.com/doc/internals/en/mysql-packet.html
 type PacketIO struct {
+	cmdScratch       [4096]byte
+	commandData      []byte
 	readLoop         *packetReadLoop
 	bufReadConn      *util.BufferedReadConn
 	bufWriter        *bufio.Writer
@@ -137,7 +139,11 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 // The connection must be set before StartReadLoop.
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
-	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
+	wSize := defaultWriterSize
+	if config.ArchNetProtocol {
+		wSize = 32 * 1024
+	}
+	p.bufWriter = bufio.NewWriterSize(bufReadConn, wSize)
 }
 
 // SetReadTimeout sets the read timeout of PacketIO.
@@ -145,7 +151,7 @@ func (p *PacketIO) SetReadTimeout(timeout time.Duration) {
 	p.readTimeout = timeout
 }
 
-func (p *PacketIO) readOnePacket() ([]byte, error) {
+func (p *PacketIO) readOnePacket(scratch []byte) ([]byte, error) {
 	var header [4]byte
 	r := io.NopCloser(p.bufReadConn)
 	if p.readTimeout > 0 {
@@ -184,7 +190,12 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 		return nil, server_err.ErrNetPacketTooLarge
 	}
 
-	data := make([]byte, length)
+	var data []byte
+	if length > 0 && length <= len(scratch) {
+		data = scratch[:length:length]
+	} else {
+		data = make([]byte, length)
+	}
 	if p.readTimeout > 0 {
 		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
 			return nil, err
@@ -218,17 +229,17 @@ func (p *PacketIO) ReadPacket() ([]byte, error) {
 		result := p.requestRead(readPacketPayload)
 		return result.data, result.err
 	}
-	return p.readPacket()
+	return p.readPacket(nil)
 }
 
-func (p *PacketIO) readPacket() ([]byte, error) {
+func (p *PacketIO) readPacket(scratch []byte) ([]byte, error) {
 	p.accumulatedLength = 0
 	if p.readTimeout == 0 {
 		if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {
 			return nil, errors.Trace(err)
 		}
 	}
-	data, err := p.readOnePacket()
+	data, err := p.readOnePacket(scratch)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -237,10 +248,9 @@ func (p *PacketIO) readPacket() ([]byte, error) {
 		server_metrics.InPacketBytes.Add(float64(len(data)))
 		return data, nil
 	}
-
 	// handle multi-packet
 	for {
-		buf, err := p.readOnePacket()
+		buf, err := p.readOnePacket(nil)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -308,6 +318,28 @@ func (p *PacketIO) WritePacket(data []byte) error {
 		return errors.Trace(mysql.ErrBadConn)
 	}
 	p.sequence++
+	return nil
+}
+
+// IsUncompressed reports whether PacketIO writes directly to bufWriter without protocol compression.
+func (p *PacketIO) IsUncompressed() bool {
+	return p.compressionAlgorithm == mysql.CompressionNone
+}
+
+// WriteRawPackets writes pre-framed MySQL packets starting at sequence 1 in a single buffer copy.
+func (p *PacketIO) WriteRawPackets(raw []byte, pktCount uint8) error {
+	server_metrics.OutPacketBytes.Add(float64(len(raw)))
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		if n, err := p.compressedWriter.Write(raw); err != nil || n != len(raw) {
+			return errors.Trace(mysql.ErrBadConn)
+		}
+		p.sequence += pktCount
+		return nil
+	}
+	if n, err := p.bufWriter.Write(raw); err != nil || n != len(raw) {
+		return errors.Trace(mysql.ErrBadConn)
+	}
+	p.sequence += pktCount
 	return nil
 }
 

@@ -324,3 +324,24 @@ func TestPacketIOReadLoopCachedWakeTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineCommandsKeepOwnedData(t *testing.T) {
+	wire := bytes.NewBuffer(nil)
+	for _, typ := range []byte{mysql.ComQuery, mysql.ComStmtPrepare, mysql.ComStmtExecute, mysql.ComStmtSendLongData} {
+		wire.Write([]byte{4, 0, 0, 0, typ, typ, 2, 3})
+	}
+	conn := util.NewBufferedReadConn(&testutil.BytesConn{Buffer: *wire})
+	defer conn.Close()
+	p := New(conn)
+	var commands []Command
+	for range 4 {
+		p.SetSequence(0)
+		cmd, err := p.ReadCommand()
+		require.NoError(t, err)
+		commands = append(commands, cmd)
+	}
+	for _, cmd := range commands {
+		require.Equal(t, []byte{cmd.Type, 2, 3}, cmd.Data)
+		require.Equal(t, len(cmd.Data), cap(cmd.Data))
+	}
+}

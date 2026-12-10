@@ -567,6 +567,11 @@ func doDMLWorks(s sessionapi.Session) {
 		if !v.HasGlobalScope() {
 			continue
 		}
+		// Leave implicit commit modes out of persistent storage so SET GLOBAL
+		// (including OFF) can be distinguished from a process default.
+		if config.ArchParallelCommit && (v.Name == vardef.TiDBEnableAsyncCommit || v.Name == vardef.TiDBEnable1PC) {
+			continue
+		}
 		vVal := variable.GlobalSystemVariableInitialValue(v.Name, v.Value)
 
 		// sanitize k and vVal

@@ -171,6 +171,11 @@ func (c *Compiler) Compile(ctx context.Context, stmtNode ast.StmtNode) (_ *ExecS
 			}
 		}
 	}
+	if preparedObj != nil && preparedObj.CompiledOLTP == nil {
+		if execStmt, isExecStmt := stmtNode.(*ast.ExecuteStmt); isExecStmt {
+			TryCompileOLTPStmt(c.Ctx, is, preparedObj, execStmt.PrepStmtId, finalPlan, names)
+		}
+	}
 
 	// Perform optimization and initialization related to the transaction level.
 	if err = sessiontxn.AdviseOptimizeWithPlanAndThenWarmUp(c.Ctx, stmt.Plan); err != nil {

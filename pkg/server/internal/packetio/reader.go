@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
+
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
@@ -177,7 +179,11 @@ func (p *PacketIO) requestRead(kind packetReadKind) packetReadResult {
 }
 
 func (p *PacketIO) decodeRead(kind packetReadKind) packetReadResult {
-	data, err := p.readPacket()
+	var scratch []byte
+	if kind == readCommandPacket && p.readLoop == nil && config.ArchIOBatch && p.compressionAlgorithm == mysql.CompressionNone {
+		scratch = p.cmdScratch[:]
+	}
+	data, err := p.readPacket(scratch)
 	result := packetReadResult{data: data, err: err}
 	if kind != readCommandPacket || err != nil {
 		return result
@@ -187,6 +193,20 @@ func (p *PacketIO) decodeRead(kind packetReadKind) packetReadResult {
 		return result
 	}
 	result.commandType, result.data = data[0], data[1:]
+	// lastCommand, prepared parameters and SQL strings may survive the next read.
+	if len(data) <= len(scratch) {
+		size := len(result.data)
+		if size == 0 {
+			result.data = []byte{}
+		} else {
+			if len(p.commandData) < size {
+				p.commandData = make([]byte, len(p.cmdScratch))
+			}
+			copy(p.commandData, result.data)
+			result.data = p.commandData[:size:size]
+			p.commandData = p.commandData[size:]
+		}
+	}
 	return result
 }
 

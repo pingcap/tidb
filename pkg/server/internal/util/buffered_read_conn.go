@@ -20,7 +20,10 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"github.com/pingcap/tidb/pkg/config"
 
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 )
@@ -39,6 +42,7 @@ type BufferedReadConn struct {
 	deadline        time.Time     // Protected by mu.
 	readLoopWG      tidbutil.WaitGroupWrapper
 	mu              sync.Mutex // Serializes Close, deadlines, and permanent interruption.
+	inlineSocket    syscall.RawConn
 	alive           atomic.Int32
 	interrupted     atomic.Bool
 	started         bool // Only accessed by the connection owner during startup.
@@ -46,9 +50,13 @@ type BufferedReadConn struct {
 
 // NewBufferedReadConn creates a BufferedReadConn.
 func NewBufferedReadConn(conn net.Conn) *BufferedReadConn {
+	size := DefaultReaderSize
+	if config.ArchIOBatch {
+		size = 32 * 1024
+	}
 	buffered := &BufferedReadConn{
 		Conn: conn,
-		rb:   bufio.NewReaderSize(conn, DefaultReaderSize),
+		rb:   bufio.NewReaderSize(conn, size),
 		done: make(chan struct{}),
 	}
 	buffered.alive.Store(-1)
@@ -180,6 +188,9 @@ func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 	if err := conn.readStopped(); err != nil {
 		return err
 	}
+	if config.ArchIOBatch && deadline.IsZero() && conn.deadline.IsZero() {
+		return nil
+	}
 	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
 		return err
 	}
@@ -223,5 +234,24 @@ func (conn *BufferedReadConn) Close() error {
 // alive, and 0 after a terminal read error, reader exit, or Close. A full prefetch
 // buffer can delay EOF detection until the protocol reader consumes buffered bytes.
 func (conn *BufferedReadConn) IsAlive() int {
+	if conn.inlineSocket != nil && conn.alive.Load() == 1 && inlineSocketDisconnected(conn.inlineSocket) {
+		conn.alive.Store(0)
+	}
 	return int(conn.alive.Load())
+}
+
+// MarkInlineAlive enables inline reads when SQLKiller can still detect peer closure
+// while the handler is executing SQL. TLS close_notify needs the protocol reader.
+func (conn *BufferedReadConn) MarkInlineAlive() bool {
+	socket, ok := conn.Conn.(*net.TCPConn)
+	if !ok || !inlineSocketSupported {
+		return false
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return false
+	}
+	conn.inlineSocket = raw
+	conn.alive.CompareAndSwap(-1, 1)
+	return true
 }

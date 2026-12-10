@@ -4602,6 +4602,9 @@ func SysVarCacheValues(tableContents map[string]string) (session, global map[str
 	global = make(map[string]string)
 	for _, sv := range GetSysVars() {
 		value := sv.Value
+		if config.ArchParallelCommit && (sv.Name == vardef.TiDBEnableAsyncCommit || sv.Name == vardef.TiDBEnable1PC) {
+			value = vardef.On
+		}
 		if tableValue, ok := tableContents[sv.Name]; ok && !sv.IsInitedFromConfig {
 			value = tableValue
 		}

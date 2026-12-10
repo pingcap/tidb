@@ -71,6 +71,7 @@ import (
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -213,6 +214,13 @@ type clientConn struct {
 
 	// Proxy Protocol Enabled
 	ppEnabled bool
+
+	binaryArgsBuf     []param.BinaryParam
+	activePrepStmt    *TiDBStatement
+	lastResultCharset string
+	lastInputCharset  string
+	hasInitResultEnc  bool
+	hasInitInputDec   bool
 }
 
 type userResourceLimits struct {
@@ -1112,7 +1120,11 @@ func (cc *clientConn) initResultEncoder(ctx context.Context) {
 		chs = ""
 		logutil.Logger(ctx).Warn("get character_set_results system variable failed", zap.Error(err))
 	}
-	cc.rsEncoder = textrow.NewResultEncoder(chs)
+	if !config.ArchNetProtocol || !cc.hasInitResultEnc || cc.rsEncoder == nil || cc.lastResultCharset != chs {
+		cc.rsEncoder = textrow.NewResultEncoder(chs)
+		cc.lastResultCharset = chs
+		cc.hasInitResultEnc = true
+	}
 }
 
 func (cc *clientConn) initInputEncoder(ctx context.Context) {
@@ -1121,7 +1133,11 @@ func (cc *clientConn) initInputEncoder(ctx context.Context) {
 		chs = ""
 		logutil.Logger(ctx).Warn("get character_set_client system variable failed", zap.Error(err))
 	}
-	cc.inputDecoder = util2.NewInputDecoder(chs)
+	if !config.ArchNetProtocol || !cc.hasInitInputDec || cc.inputDecoder == nil || cc.lastInputCharset != chs {
+		cc.inputDecoder = util2.NewInputDecoder(chs)
+		cc.lastInputCharset = chs
+		cc.hasInitInputDec = true
+	}
 }
 
 // initConnect runs the initConnect SQL statement if it has been specified.
@@ -1877,6 +1893,14 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	sessVars := cc.ctx.GetSessionVars()
 	// Reset before parsing so empty queries and parse errors cannot reuse the last request's flag.
 	sessVars.InMultiStmts = false
+	if config.ArchExecEngine && cc.extensions == nil {
+		if handled, fastErr := (&cc.ctx).TryExecuteSimpleTxnControlFast(ctx, sql); handled {
+			if fastErr != nil {
+				return fastErr
+			}
+			return cc.writeOK(ctx)
+		}
+	}
 	sc := sessVars.StmtCtx
 	prevWarns := sc.GetWarnings()
 	var stmts []ast.StmtNode
@@ -2532,6 +2556,55 @@ func (cc *clientConn) writeResultSet(ctx context.Context, rs resultset.ResultSet
 }
 
 func (cc *clientConn) writeColumnInfo(columns []*column.Info) error {
+	if ts := cc.activePrepStmt; config.ArchNetProtocol && ts != nil && len(columns) > 0 && len(columns) < 250 &&
+		cc.pkt != nil && cc.pkt.Sequence() == 1 && cc.pkt.IsUncompressed() {
+		if ts.colHeaderWire != nil && ts.colHeaderColsPtr == columns[0] && ts.colHeaderCharset == cc.lastResultCharset {
+			if cc.getCtx() != nil {
+				cc.ctx.GetSessionVars().OutPacketBytes.Add(uint64(len(ts.colHeaderWire)))
+			}
+			return cc.pkt.WriteRawPackets(ts.colHeaderWire, ts.colHeaderPkts)
+		}
+		buf := ts.colHeaderWire[:0]
+		if cap(buf) < (1+len(columns))*96 {
+			buf = make([]byte, 0, (1+len(columns))*96)
+		}
+		seq := uint8(1)
+		pktStart := len(buf)
+		buf = append(buf, 0, 0, 0, seq)
+		buf = dump.LengthEncodedInt(buf, uint64(len(columns)))
+		pLen := len(buf) - pktStart - 4
+		buf[pktStart] = byte(pLen)
+		buf[pktStart+1] = byte(pLen >> 8)
+		buf[pktStart+2] = byte(pLen >> 16)
+		seq++
+
+		cacheable := true
+		for _, v := range columns {
+			pktStart = len(buf)
+			buf = append(buf, 0, 0, 0, seq)
+			buf = v.Dump(buf, cc.rsEncoder)
+			pLen = len(buf) - pktStart - 4
+			if pLen >= mysql.MaxPayloadLen {
+				cacheable = false
+				break
+			}
+			buf[pktStart] = byte(pLen)
+			buf[pktStart+1] = byte(pLen >> 8)
+			buf[pktStart+2] = byte(pLen >> 16)
+			seq++
+		}
+		if cacheable {
+			ts.colHeaderWire = buf
+			ts.colHeaderPkts = uint8(1 + len(columns))
+			ts.colHeaderColsPtr = columns[0]
+			ts.colHeaderCharset = cc.lastResultCharset
+			if cc.getCtx() != nil {
+				cc.ctx.GetSessionVars().OutPacketBytes.Add(uint64(len(buf)))
+			}
+			return cc.pkt.WriteRawPackets(buf, ts.colHeaderPkts)
+		}
+	}
+
 	data := cc.alloc.AllocWithLen(4, 1024)
 	data = dump.LengthEncodedInt(data, uint64(len(columns)))
 	if err := cc.writePacket(data); err != nil {

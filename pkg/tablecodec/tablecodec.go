@@ -120,6 +120,19 @@ func CutRowKeyPrefix(key kv.Key) []byte {
 	return key[prefixLen:]
 }
 
+// AppendRecordKey appends the encoded record key into buf without allocating a temporary handle buffer.
+func AppendRecordKey(buf []byte, recordPrefix kv.Key, h kv.Handle) kv.Key {
+	if ph, ok := h.(kv.PartitionHandle); ok {
+		recordPrefix = GenTableRecordPrefix(ph.PartitionID)
+		h = ph.Handle
+	}
+	buf = append(buf[:0], recordPrefix...)
+	if h.IsInt() {
+		return codec.EncodeInt(buf, h.IntValue())
+	}
+	return append(buf, h.Encoded()...)
+}
+
 // EncodeRecordKey encodes the recordPrefix, row handle into a kv.Key.
 func EncodeRecordKey(recordPrefix kv.Key, h kv.Handle) kv.Key {
 	buf := make([]byte, 0, len(recordPrefix)+h.Len())

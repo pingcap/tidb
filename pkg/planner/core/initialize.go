@@ -15,10 +15,18 @@
 package core
 
 import (
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/baseimpl"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
+
+// InitSimple initializes a Simple plan with the given PlanContext.
+func (p *Simple) InitSimple(ctx base.PlanContext, stmt ast.StmtNode) *Simple {
+	p.Plan = baseimpl.NewBasePlan(ctx, "Simple", 0)
+	p.Statement = stmt
+	return p
+}
 
 // Init initializes Analyze.
 func (p Analyze) Init(ctx base.PlanContext, offset int) *Analyze {

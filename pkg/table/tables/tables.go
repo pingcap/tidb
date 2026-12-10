@@ -427,6 +427,41 @@ func (t *TableCommon) RecordKey(h kv.Handle) kv.Key {
 	return tablecodec.EncodeRecordKey(t.recordPrefix, h)
 }
 
+// FastUpdateRecordUnindexed writes a modified public-column record directly to memBuffer when the caller
+// has already verified: normal non-temp public table, no writable constraints, and no secondary index column touched.
+func (t *TableCommon) FastUpdateRecordUnindexed(sctx table.MutateContext, txn kv.Transaction, h kv.Handle, oldData, newData []types.Datum) error {
+	if sctx.EnableMutationChecker() {
+		return t.UpdateRecord(sctx, txn, h, oldData, newData, make([]bool, len(newData)))
+	}
+	memBuffer := txn.GetMemBuffer()
+	encodeRowBuffer := sctx.GetMutateBuffers().GetEncodeRowBufferWithCap(len(newData) + 1)
+	for _, col := range t.Columns {
+		value := newData[col.Offset]
+		if !t.canSkip(col, &value) {
+			encodeRowBuffer.AddColVal(col.ID, value)
+		}
+	}
+	key := t.RecordKey(h)
+	evalCtx := sctx.GetExprCtx().GetEvalCtx()
+	tc, ec := evalCtx.TypeCtx(), evalCtx.ErrCtx()
+	if err := encodeRowBuffer.WriteMemBufferEncoded(sctx.GetRowEncodingConfig(), tc.Location(), ec, memBuffer, key, h); err != nil {
+		return err
+	}
+	var err error
+	if t.skipAssert {
+		err = setAssertion(txn, key, kv.AssertUnknown)
+	} else {
+		err = setAssertion(txn, key, kv.AssertExist)
+	}
+	if err != nil {
+		return err
+	}
+	if s, ok := sctx.GetStatisticsSupport(); ok {
+		s.UpdatePhysicalTableDelta(t.physicalTableID, 0, 1)
+	}
+	return nil
+}
+
 // UpdateRecord implements table.Table UpdateRecord interface.
 // `touched` means which columns are really modified, used for secondary indices.
 // Length of `oldData` and `newData` equals to length of `t.WritableCols()`.

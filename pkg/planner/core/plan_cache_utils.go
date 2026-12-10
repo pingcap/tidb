@@ -588,6 +588,8 @@ type PlanCacheValue struct {
 	OptimizerEnvHash string             // other environment information that might affect the plan like "time_zone", "sql_mode".
 	ParseValues      string             // the actual values used when parsing/compiling this plan.
 	PlanDigest       string             // digest of the plan, used to identify the plan in the cache.
+	NormalizedPlan   string             // normalized flat plan text for TopSQL / stmt summary.
+	PlanDigestObj    *parser.Digest     // precomputed plan digest object to avoid re-flattening on cache hit.
 	BinaryPlan       string             // binary of this Plan, use tidb_decode_binary_plan to decode this.
 	Memory           int64              // the memory usage of this plan, in bytes.
 	LoadTime         time.Time          // the time when this plan is loaded into the cache.
@@ -738,6 +740,8 @@ func NewPlanCacheValue(
 		OptimizerEnvHash: optEnvHash,
 		ParseValues:      types.DatumsToStrNoErr(sctx.GetSessionVars().PlanCacheParams.AllParamValues()),
 		PlanDigest:       stmt.PlanDigest.String(),
+		NormalizedPlan:   stmt.NormalizedPlan,
+		PlanDigestObj:    stmt.PlanDigest,
 		BinaryPlan:       binaryPlan,
 
 		LoadTime:                 time.Now(),
@@ -865,6 +869,37 @@ type PlanCacheStmt struct {
 	dbName  []ast.CIStr
 	tblName []ast.CIStr
 	tbls    []table.Table
+
+	// CompiledOLTP holds a session-bound compiled OLTP fast-path executor built by pkg/executor.
+	// Cleared whenever SchemaVersion changes or the session plan cache is invalidated.
+	CompiledOLTP any
+
+	readOnlySchemaCheckedVer int64
+	hasReadOnlySchema        bool
+	fastHit                  *fastSessionPlanHit
+}
+
+type fastSessionPlanHit struct {
+	schemaVersion int64
+	currentDB     string
+	sqlMode       mysql.SQLMode
+	timeZone      *time.Location
+	isolation     string
+	inTxn         bool
+	isPessimistic bool
+	dirtyMask     uint64
+	paramTypes    []*types.FieldType
+	pcv           *PlanCacheValue
+}
+
+// ResolvedTables returns the resolved database names and tables for a prepared statement.
+func (s *PlanCacheStmt) ResolvedTables() ([]ast.CIStr, []table.Table) {
+	return s.dbName, s.tbls
+}
+
+// HasDynamicLimitsOrSubquery reports whether the prepared statement contains parameterized LIMIT or subqueries.
+func (s *PlanCacheStmt) HasDynamicLimitsOrSubquery() bool {
+	return len(s.limits) > 0 || s.hasSubquery
 }
 
 // PrepareStmtCacheEntry is stored in the session-level prepare dedup cache.

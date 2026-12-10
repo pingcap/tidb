@@ -289,7 +289,7 @@ func TestBufferedReadConnPrefetchIsBounded(t *testing.T) {
 		buffered = conn.Buffered()
 	})
 	require.NoError(t, err)
-	require.Equal(t, DefaultReaderSize, buffered)
+	require.Equal(t, conn.Size(), buffered)
 	select {
 	case <-writeDone:
 		t.Fatal("prefetch exceeded the fixed buffer capacity")
@@ -410,4 +410,17 @@ func TestBufferedReadConnStartReadLoopAfterClose(t *testing.T) {
 	require.Equal(t, 0, conn.IsAlive())
 	_, err := conn.Peek(1)
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestInlineDisconnectDuringExecution(t *testing.T) {
+	if !inlineSocketSupported {
+		t.Skip("inline socket liveness unavailable")
+	}
+	peer, socket := testutil.NewTCPConnPair(t)
+	conn := NewBufferedReadConn(socket)
+	defer conn.Close()
+	require.True(t, conn.MarkInlineAlive())
+	require.Equal(t, 1, conn.IsAlive())
+	require.NoError(t, peer.Close())
+	require.Eventually(t, func() bool { return conn.IsAlive() == 0 }, time.Second, time.Millisecond)
 }

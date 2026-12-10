@@ -365,6 +365,7 @@ type StatementContext struct {
 		sync.Once
 		normalized string
 		digest     *parser.Digest
+		digestStr  string
 	}
 	// BindSQL used to construct the key for plan cache. It records the binding used by the stmt.
 	// If the binding is not used by the stmt, the value is empty
@@ -972,20 +973,41 @@ func (sc *StatementContext) ResetStmtCache() {
 func (sc *StatementContext) SQLDigest() (normalized string, sqlDigest *parser.Digest) {
 	sc.digestMemo.Do(func() {
 		sc.digestMemo.normalized, sc.digestMemo.digest = parser.NormalizeDigest(sc.OriginalSQL)
+		sc.digestMemo.digestStr = sc.digestMemo.digest.String()
 	})
 	return sc.digestMemo.normalized, sc.digestMemo.digest
+}
+
+// SQLDigestStr returns the cached hex string representation of SQLDigest without re-allocating.
+func (sc *StatementContext) SQLDigestStr() string {
+	sc.SQLDigest()
+	return sc.digestMemo.digestStr
 }
 
 // InitSQLDigest sets the normalized and digest for sql.
 func (sc *StatementContext) InitSQLDigest(normalized string, digest *parser.Digest) {
 	sc.digestMemo.Do(func() {
 		sc.digestMemo.normalized, sc.digestMemo.digest = normalized, digest
+		sc.digestMemo.digestStr = digest.String()
+	})
+}
+
+// InitSQLDigestWithStr sets the normalized SQL, digest, and precomputed hex digest string.
+func (sc *StatementContext) InitSQLDigestWithStr(normalized string, digest *parser.Digest, digestStr string) {
+	sc.digestMemo.Do(func() {
+		sc.digestMemo.normalized, sc.digestMemo.digest = normalized, digest
+		if digestStr != "" || digest == nil {
+			sc.digestMemo.digestStr = digestStr
+		} else {
+			sc.digestMemo.digestStr = digest.String()
+		}
 	})
 }
 
 // ResetSQLDigest sets the normalized and digest for sql anyway, **DO NOT USE THIS UNLESS YOU KNOW WHAT YOU ARE DOING NOW**.
 func (sc *StatementContext) ResetSQLDigest(s string) {
 	sc.digestMemo.normalized, sc.digestMemo.digest = parser.NormalizeDigest(s)
+	sc.digestMemo.digestStr = sc.digestMemo.digest.String()
 }
 
 // GetPlanDigest gets the normalized plan and plan digest.

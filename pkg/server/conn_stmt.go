@@ -44,6 +44,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -179,7 +180,16 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	)
 	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
-	args := make([]param.BinaryParam, numParams)
+	var args []param.BinaryParam
+	if config.ArchMemArenaGC {
+		if cap(cc.binaryArgsBuf) < numParams {
+			cc.binaryArgsBuf = make([]param.BinaryParam, numParams)
+		}
+		args = cc.binaryArgsBuf[:numParams]
+		clear(args)
+	} else {
+		args = make([]param.BinaryParam, numParams)
+	}
 	if numParams > 0 {
 		nullBitmapLen := (numParams + 7) >> 3
 		if len(data) < (pos + nullBitmapLen + 1) {
@@ -205,14 +215,23 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 			paramValues = data[pos+1:]
 		}
 
-		err = stmt.CheckLongDataSize()
-		if err == nil {
-			err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
+		needLongDataReset := true
+		if ts, isTS := stmt.(*TiDBStatement); isTS &&
+			ts.boundLongDataBytes == 0 && !ts.boundParamsTooLarge && !ts.boundParamsMemQuotaExceeded && !ts.hasActiveCursor {
+			needLongDataReset = false
+			err = parseBinaryParams(args, ts.boundParams, nullBitmaps, ts.paramsType, paramValues, cc.inputDecoder)
+		} else {
+			err = stmt.CheckLongDataSize()
+			if err == nil {
+				err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
+			}
 		}
-		// This `.Reset` resets the arguments, so it's fine to just ignore the error (and the it'll be reset again in the following routine)
-		errReset := stmt.Reset()
-		if errReset != nil {
-			logutil.Logger(ctx).Warn("fail to reset statement in EXECUTE command", zap.Error(errReset))
+		if needLongDataReset {
+			// This `.Reset` resets the arguments, so it's fine to just ignore the error (and the it'll be reset again in the following routine)
+			errReset := stmt.Reset()
+			if errReset != nil {
+				logutil.Logger(ctx).Warn("fail to reset statement in EXECUTE command", zap.Error(errReset))
+			}
 		}
 		if err != nil {
 			return errors.Annotate(err, cc.preparedStmt2String(stmtID))
@@ -248,6 +267,26 @@ func (cc *clientConn) executePlanCacheStmt(ctx context.Context, stmt any, args [
 // The first return value indicates whether execution can be repeated without
 // replaying client-visible output or cursor setup.
 func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stmt PreparedStatement, args []param.BinaryParam, useCursor bool) (stmtRetrySafety, error) {
+	if config.ArchExecEngine && !useCursor && !stmt.GetCursorActive() {
+		fastRS, _, handled, fastErr := (&cc.ctx).TryExecutePreparedBinaryFast(ctx, uint32(stmt.ID()), args)
+		if handled {
+			if fastErr != nil {
+				return stmtRetrySafe, errors.Annotate(fastErr, cc.preparedStmt2String(uint32(stmt.ID())))
+			}
+			if fastRS == nil {
+				return stmtRetryUnsafe, cc.writeOK(ctx)
+			}
+			cc.activePrepStmt, _ = stmt.(*TiDBStatement)
+			retryable, writeErr := cc.writeResultSet(ctx, fastRS, true, cc.ctx.Status(), 0)
+			cc.activePrepStmt = nil
+			fastRS.Close()
+			if writeErr != nil {
+				return stmtRetrySafety(retryable), errors.Annotate(writeErr, cc.preparedStmt2String(uint32(stmt.ID())))
+			}
+			return stmtRetryUnsafe, nil
+		}
+	}
+
 	vars := (&cc.ctx).GetSessionVars()
 	prepStmt, err := vars.GetPreparedStmtByID(uint32(stmt.ID()))
 	if err != nil {
@@ -319,7 +358,9 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		detached, err = cc.executeWithCursor(ctx, stmt, rs)
 		return stmtRetryUnsafe, err
 	}
+	cc.activePrepStmt, _ = stmt.(*TiDBStatement)
 	retryable, err := cc.writeResultSet(ctx, rs, true, cc.ctx.Status(), 0)
+	cc.activePrepStmt = nil
 	if err != nil {
 		return stmtRetrySafety(retryable), errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
 	}

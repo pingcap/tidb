@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -89,6 +90,13 @@ type TiDBStatement struct {
 	sql          string
 
 	hasActiveCursor bool
+
+	// Pre-framed MySQL column definition packet cache (column-count + N column-def packets, seq 1..N+1).
+	colHeaderWire      []byte
+	colHeaderPkts      uint8
+	colHeaderSchemaVer int64
+	colHeaderCharset   string
+	colHeaderColsPtr   *column.Info
 }
 
 // ID implements PreparedStatement ID method.
@@ -363,6 +371,49 @@ func (tc *TiDBContext) ExecuteStmt(ctx context.Context, stmt ast.StmtNode) (resu
 		return nil, nil
 	}
 	return resultset.New(rs, nil), nil
+}
+
+// TryExecutePreparedBinaryFast dispatches a prepared binary execution directly to the session's compiled OLTP lane.
+func (tc *TiDBContext) TryExecutePreparedBinaryFast(
+	ctx context.Context,
+	stmtID uint32,
+	args []param.BinaryParam,
+) (resultset.ResultSet, *core.PlanCacheStmt, bool, error) {
+	if !tc.Session.GetSessionVars().InRestrictedSQL && tc.InSandBoxMode() {
+		return nil, nil, false, nil
+	}
+	fastSe, ok := tc.Session.(session.FastOLTPSession)
+	if !ok {
+		return nil, nil, false, nil
+	}
+	rs, ps, handled, err := fastSe.TryExecutePreparedBinaryFast(ctx, stmtID, args)
+	if !handled {
+		return nil, ps, false, nil
+	}
+	if err != nil {
+		tc.Session.GetSessionVars().StmtCtx.AppendError(err)
+		return nil, ps, true, err
+	}
+	if rs == nil {
+		return nil, ps, true, nil
+	}
+	return resultset.New(rs, ps), ps, true, nil
+}
+
+// TryExecuteSimpleTxnControlFast dispatches exact BEGIN / START TRANSACTION / COMMIT queries without SQL parsing.
+func (tc *TiDBContext) TryExecuteSimpleTxnControlFast(ctx context.Context, sql string) (bool, error) {
+	if !tc.Session.GetSessionVars().InRestrictedSQL && tc.InSandBoxMode() {
+		return false, nil
+	}
+	fastSe, ok := tc.Session.(session.FastOLTPSession)
+	if !ok {
+		return false, nil
+	}
+	handled, err := fastSe.TryExecuteSimpleTxnControlFast(ctx, sql)
+	if handled && err != nil {
+		tc.Session.GetSessionVars().StmtCtx.AppendError(err)
+	}
+	return handled, err
 }
 
 // Close implements QueryCtx Close method.

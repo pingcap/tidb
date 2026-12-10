@@ -88,6 +88,27 @@ func CreateStatementStats() *StatementStats {
 }
 
 // OnExecutionBegin implements StatementObserver.OnExecutionBegin.
+// OnExecutionBatch merges a micro-batch of completed fast-path executions under a single lock acquisition.
+func (s *StatementStats) OnExecutionBatch(
+	sqlDigest, planDigest []byte,
+	count uint64,
+	sumDurationNs uint64,
+	inNetworkBytes uint64,
+	outNetworkBytes uint64,
+) {
+	if count == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.GetOrCreateStatementStatsItem(sqlDigest, planDigest)
+	item.ExecCount += count
+	item.DurationCount += count
+	item.SumDurationNs += sumDurationNs
+	item.NetworkInBytes += inNetworkBytes
+	item.NetworkOutBytes += outNetworkBytes
+}
+
 func (s *StatementStats) OnExecutionBegin(sqlDigest, planDigest []byte, info *ExecBeginInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -271,9 +292,17 @@ func (s *StatementStats) GetOrCreateStatementStatsItem(sqlDigest, planDigest []b
 // addKvExecCount is used to count the number of executions of a certain SQLPlanDigest for a certain target.
 // addKvExecCount is thread-safe.
 func (s *StatementStats) addKvExecCount(sqlDigest, planDigest []byte, target string, n uint64) {
+	s.addKvExecCountDigest(newSQLPlanDigest(sqlDigest, planDigest), target, n)
+}
+
+func (s *StatementStats) addKvExecCountDigest(key SQLPlanDigest, target string, n uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	item := s.GetOrCreateStatementStatsItem(sqlDigest, planDigest)
+	item, ok := s.data[key]
+	if !ok {
+		item = NewStatementStatsItem()
+		s.data[key] = item
+	}
 	item.KvStatsItem.KvExecCount[target] += n
 }
 

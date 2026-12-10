@@ -4,6 +4,8 @@ go_library(
     name = "util",
     srcs = [
         "buffered_read_conn.go",
+        "inline_socket_linux.go",
+        "inline_socket_other.go",
         "util.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/server/internal/util",
@@ -12,7 +14,15 @@ go_library(
         "//pkg/config",
         "//pkg/parser/charset",
         "//pkg/util",
-    ],
+    ] + select({
+        "@io_bazel_rules_go//go/platform:android": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@io_bazel_rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
@@ -24,7 +34,7 @@ go_test(
     ],
     embed = [":util"],
     flaky = True,
-    shard_count = 12,
+    shard_count = 13,
     deps = [
         "//pkg/server/internal/testutil",
         "@com_github_stretchr_testify//require",

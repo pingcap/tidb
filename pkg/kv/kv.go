@@ -186,6 +186,12 @@ type RetrieverMutator interface {
 	Mutator
 }
 
+// ExclusiveLockChecker reports whether a key already holds a verified exclusive pessimistic lock
+// in the transaction's local MemBuffer without requiring a LockKeys round-trip.
+type ExclusiveLockChecker interface {
+	IsExclusivelyLockedKey(key Key) (locked bool, valueExists bool)
+}
+
 // MemBuffer is an in-memory kv collection, can be used to buffer write operations.
 type MemBuffer interface {
 	RetrieverMutator

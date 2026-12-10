@@ -1647,6 +1647,9 @@ func (a *ExecStmt) openExecutor(ctx context.Context, e exec.Executor) (err error
 	}()
 	start := time.Now()
 	err = exec.Open(ctx, e)
+	if err == nil && config.ArchPointPrefetch {
+		prefetchIndependentPointGets(ctx, e)
+	}
 	a.phaseOpenDurations[0] += time.Since(start)
 	return err
 }

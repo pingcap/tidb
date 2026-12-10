@@ -490,6 +490,7 @@ func (c *Config) GetTiKVConfig() *tikvcfg.Config {
 		TxnScope:              c.Labels["zone"],
 		ZoneLabel:             c.Labels["zone"],
 		EnableAsyncBatchGet:   c.Performance.EnableAsyncBatchGet,
+		EnableLockHandover:    os.Getenv("CLIENT_GO_LOCK_HANDOVER") == "1" || (ArchLockHandover && os.Getenv("CLIENT_GO_LOCK_HANDOVER") != "0"),
 	}
 }
 

@@ -310,6 +310,13 @@ type StmtExecInfo struct {
 	Prepared          bool
 	KeyspaceName      string
 	KeyspaceID        uint32
+
+	// Optional batch fields when flushing session-local micro-batched executions (0 means single execution).
+	BatchCount        int64
+	BatchMaxLatency   time.Duration
+	BatchMinLatency   time.Duration
+	BatchAffectedRows uint64
+	HasBatchAffected  bool
 	ResourceGroupName string
 	RUDetail          *util.RUDetails
 	CPUUsages         ppcpuusage.CPUUsages
@@ -657,6 +664,9 @@ func (ssbd *stmtSummaryByDigest) add(sei *StmtExecInfo, beginTime int64, interva
 	// Enclose this block in a function to ensure the lock will always be released.
 	warningCount := int(sei.StmtCtx.WarningCount())
 	affectedRows := sei.StmtCtx.AffectedRows()
+	if sei.HasBatchAffected {
+		affectedRows = sei.BatchAffectedRows
+	}
 	ssElement, isElementNew := func() (*stmtSummaryByDigestElement, bool) {
 		ssbd.Lock()
 		defer ssbd.Unlock()
@@ -799,19 +809,29 @@ func (ssStats *stmtSummaryStats) add(sei *StmtExecInfo, warningCount int, affect
 		ssStats.authUsers[sei.User] = struct{}{}
 	}
 
-	ssStats.execCount++
+	batchCnt := sei.BatchCount
+	if batchCnt <= 0 {
+		batchCnt = 1
+	}
+	ssStats.execCount += batchCnt
 	if !sei.Succeed {
-		ssStats.sumErrors++
+		ssStats.sumErrors += int(batchCnt)
 	}
 	ssStats.sumWarnings += warningCount
 
 	// latency
 	ssStats.sumLatency += sei.TotalLatency
-	if sei.TotalLatency > ssStats.maxLatency {
-		ssStats.maxLatency = sei.TotalLatency
+	maxLat := sei.TotalLatency
+	minLat := sei.TotalLatency
+	if sei.BatchCount > 1 {
+		maxLat = sei.BatchMaxLatency
+		minLat = sei.BatchMinLatency
 	}
-	if sei.TotalLatency < ssStats.minLatency {
-		ssStats.minLatency = sei.TotalLatency
+	if maxLat > ssStats.maxLatency {
+		ssStats.maxLatency = maxLat
+	}
+	if minLat < ssStats.minLatency {
+		ssStats.minLatency = minLat
 	}
 	ssStats.sumParseLatency += sei.ParseLatency
 	if sei.ParseLatency > ssStats.maxParseLatency {
@@ -960,7 +980,7 @@ func (ssStats *stmtSummaryStats) add(sei *StmtExecInfo, warningCount int, affect
 	// plan cache
 	if sei.PlanInCache {
 		ssStats.planInCache = true
-		ssStats.planCacheHits++
+		ssStats.planCacheHits += batchCnt
 	} else {
 		ssStats.planInCache = false
 	}

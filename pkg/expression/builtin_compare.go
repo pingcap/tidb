@@ -3416,6 +3416,15 @@ func compareNull(lhsIsNull, rhsIsNull bool) int64 {
 type CompareFunc = func(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row) (int64, bool, error)
 
 // CompareInt compares two integers.
+func exprHasUnsignedFlag(sctx EvalContext, expr Expression) bool {
+	if con, ok := expr.(*Constant); ok && con.ParamMarker != nil {
+		if u, fast := con.IsParamUnsigned(sctx); fast {
+			return u
+		}
+	}
+	return mysql.HasUnsignedFlag(expr.GetType(sctx).GetFlag())
+}
+
 func CompareInt(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chunk.Row) (int64, bool, error) {
 	arg0, isNull0, err := lhsArg.EvalInt(sctx, lhsRow)
 	if err != nil {
@@ -3432,7 +3441,7 @@ func CompareInt(sctx EvalContext, lhsArg, rhsArg Expression, lhsRow, rhsRow chun
 		return compareNull(isNull0, isNull1), true, nil
 	}
 
-	isUnsigned0, isUnsigned1 := mysql.HasUnsignedFlag(lhsArg.GetType(sctx).GetFlag()), mysql.HasUnsignedFlag(rhsArg.GetType(sctx).GetFlag())
+	isUnsigned0, isUnsigned1 := exprHasUnsignedFlag(sctx, lhsArg), exprHasUnsignedFlag(sctx, rhsArg)
 	return int64(types.CompareInt(arg0, isUnsigned0, arg1, isUnsigned1)), false, nil
 }
 

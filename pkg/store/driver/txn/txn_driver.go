@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -84,6 +85,17 @@ func (txn *tikvTxn) CacheTableInfo(id int64, info *model.TableInfo) {
 	if info != nil && info.ID != id {
 		txn.idxNameCache[info.ID] = info
 	}
+}
+
+func (txn *tikvTxn) IsExclusivelyLockedKey(key kv.Key) (locked bool, valueExists bool) {
+	if !config.ArchConcLockFree || !txn.IsPessimistic() || txn.IsPipelined() || txn.KVTxn.IsInAggressiveLockingMode() {
+		return false, false
+	}
+	flags, err := txn.KVTxn.GetMemBuffer().GetFlags(key)
+	if err != nil || !flags.HasLocked() || flags.HasLockedInShareMode() || flags.HasNeedCheckExists() {
+		return false, false
+	}
+	return true, flags.HasLockedValueExists()
 }
 
 func (txn *tikvTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keysInput ...kv.Key) error {

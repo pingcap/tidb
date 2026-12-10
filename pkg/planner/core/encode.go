@@ -31,7 +31,7 @@ import (
 
 // EncodeFlatPlan encodes a FlatPhysicalPlan with compression.
 func EncodeFlatPlan(flat *FlatPhysicalPlan) string {
-	if len(flat.Main) == 0 {
+	if flat == nil || len(flat.Main) == 0 {
 		return ""
 	}
 	// We won't collect the plan when we're in "EXPLAIN FOR" statement and the plan is from EXECUTE statement (please

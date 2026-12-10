@@ -217,8 +217,21 @@ func EncodeUniqueIndexKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxI
 }
 
 // EncodeUniqueIndexValuesForKey encodes unique index values for a key.
-func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum) (_ []byte, err error) {
-	sc := ctx.GetSessionVars().StmtCtx
+func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum) ([]byte, error) {
+	return encodeUniqueIndexValuesForKey(ctx.GetExprCtx(), tblInfo, idxInfo, idxVals)
+}
+
+// EncodeCommonHandle constructs the clustered primary key using the supplied
+// evaluation context's collation, conversion rules and warning handler.
+func EncodeCommonHandle(ctx expression.BuildContext, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum) (kv.Handle, error) {
+	encoded, err := encodeUniqueIndexValuesForKey(ctx, tblInfo, idxInfo, idxVals)
+	if err != nil {
+		return nil, err
+	}
+	return kv.NewCommonHandle(encoded)
+}
+
+func encodeUniqueIndexValuesForKey(ctx expression.BuildContext, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum) (_ []byte, err error) {
 	for i := range idxVals {
 		colInfo := tblInfo.Columns[idxInfo.Columns[i].Offset]
 		// table.CastValue will append 0x0 if the string value's length is smaller than the BINARY column's length.
@@ -245,7 +258,7 @@ func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableI
 		} else {
 			// If a truncated error or an overflow error is thrown when converting the type of `idxVal[i]` to
 			// the type of `colInfo`, the `idxVal` does not exist in the `idxInfo` for sure.
-			idxVals[i], err = table.CastValue(ctx, idxVals[i], colInfo, true, false)
+			idxVals[i], err = table.CastColumnValue(ctx, idxVals[i], colInfo, true, false)
 			if types.ErrOverflow.Equal(err) || types.ErrDataTooLong.Equal(err) ||
 				types.ErrTruncated.Equal(err) || types.ErrTruncatedWrongVal.Equal(err) {
 				return nil, kv.ErrNotExist
@@ -256,8 +269,10 @@ func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableI
 		}
 	}
 
-	encodedIdxVals, err := codec.EncodeKey(sc.TimeZone(), nil, idxVals...)
-	err = sc.HandleError(err)
+	evalCtx := ctx.GetEvalCtx()
+	encodedIdxVals, err := codec.EncodeKey(evalCtx.Location(), nil, idxVals...)
+	errCtx := evalCtx.ErrCtx()
+	err = errCtx.HandleError(err)
 	if err != nil {
 		return nil, err
 	}

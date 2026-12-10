@@ -479,6 +479,17 @@ func (txn *LazyTxn) RollbackMemDBToCheckpoint(savepoint *tikv.MemDBCheckpoint) {
 	txn.cleanup()
 }
 
+// IsExclusivelyLockedKey checks whether key is already exclusively locked in the active transaction.
+func (txn *LazyTxn) IsExclusivelyLockedKey(key kv.Key) (locked bool, valueExists bool) {
+	if txn.Transaction == nil {
+		return false, false
+	}
+	if checker, ok := txn.Transaction.(kv.ExclusiveLockChecker); ok {
+		return checker.IsExclusivelyLockedKey(key)
+	}
+	return false, false
+}
+
 // LockKeys wraps the inner transaction's `LockKeys` to record the status
 func (txn *LazyTxn) LockKeys(ctx context.Context, lockCtx *kv.LockCtx, keys ...kv.Key) error {
 	return txn.LockKeysFunc(ctx, lockCtx, nil, keys...)

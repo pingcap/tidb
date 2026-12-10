@@ -45,25 +45,35 @@ func valueSizeOfDecimal(dec *types.MyDecimal, precision, frac int) (int, error) 
 	return binSize + 2, nil
 }
 
-// DecodeDecimal decodes bytes to decimal.
-func DecodeDecimal(b []byte) (_ []byte, dec *types.MyDecimal, precision, frac int, err error) {
+// DecodeDecimalInto decodes bytes into the caller-provided MyDecimal without allocating.
+func DecodeDecimalInto(b []byte, dec *types.MyDecimal) (_ []byte, precision, frac int, err error) {
 	failpoint.Inject("errorInDecodeDecimal", func(val failpoint.Value) {
 		if val.(bool) {
-			failpoint.Return(b, nil, 0, 0, errors.New("gofail error"))
+			failpoint.Return(b, 0, 0, errors.New("gofail error"))
 		}
 	})
 
 	if len(b) < 3 {
-		return b, nil, 0, 0, errors.New("insufficient bytes to decode value")
+		return b, 0, 0, errors.New("insufficient bytes to decode value")
 	}
 	precision = int(b[0])
 	frac = int(b[1])
 	b = b[2:]
-	dec = new(types.MyDecimal)
+	*dec = types.MyDecimal{}
 	binSize, err := dec.FromBin(b, precision, frac)
 	b = b[binSize:]
 	if err != nil {
-		return b, nil, precision, frac, errors.Trace(err)
+		return b, precision, frac, errors.Trace(err)
 	}
-	return b, dec, precision, frac, nil
+	return b, precision, frac, nil
+}
+
+// DecodeDecimal decodes bytes to decimal.
+func DecodeDecimal(b []byte) (_ []byte, dec *types.MyDecimal, precision, frac int, err error) {
+	dec = new(types.MyDecimal)
+	rest, precision, frac, err := DecodeDecimalInto(b, dec)
+	if err != nil {
+		return rest, nil, precision, frac, err
+	}
+	return rest, dec, precision, frac, nil
 }

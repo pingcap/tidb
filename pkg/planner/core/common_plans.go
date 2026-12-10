@@ -1345,8 +1345,12 @@ func getRuntimeInfo(ctx base.PlanContext, p base.Plan, runtimeStatsColl *execdet
 	if runtimeStatsColl != nil && runtimeStatsColl.ExistsCopStats(explainID) {
 		copStats = runtimeStatsColl.GetCopStats(explainID)
 	}
-	memTracker = ctx.GetSessionVars().StmtCtx.MemTracker.SearchTrackerWithoutLock(p.ID())
-	diskTracker = ctx.GetSessionVars().StmtCtx.DiskTracker.SearchTrackerWithoutLock(p.ID())
+	if mt := ctx.GetSessionVars().StmtCtx.MemTracker; mt != nil {
+		memTracker = mt.SearchTrackerWithoutLock(p.ID())
+	}
+	if dt := ctx.GetSessionVars().StmtCtx.DiskTracker; dt != nil {
+		diskTracker = dt.SearchTrackerWithoutLock(p.ID())
+	}
 	return
 }
 
@@ -1657,7 +1661,7 @@ func BinaryPlanStrFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPl
 }
 
 func binaryDataFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) *tipb.ExplainData {
-	if len(flat.Main) == 0 {
+	if flat == nil || len(flat.Main) == 0 {
 		return nil
 	}
 	// Please see comments in EncodeFlatPlan() for this case.

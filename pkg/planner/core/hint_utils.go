@@ -26,7 +26,7 @@ import (
 
 // GenHintsFromFlatPlan generates hints from a FlatPhysicalPlan.
 func GenHintsFromFlatPlan(flat *FlatPhysicalPlan) []*ast.TableOptimizerHint {
-	if len(flat.Main) == 0 {
+	if flat == nil || len(flat.Main) == 0 {
 		return nil
 	}
 	nodeTp := h.TypeSelect

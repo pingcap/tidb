@@ -73,6 +73,103 @@ func containUsePlanCacheHintInPreparedSQLOrBinding(stmt *PlanCacheStmt, matchedB
 		matchedBinding.Hint.ContainTableHint(hint.HintUsePlanCache)
 }
 
+// SetParameterDatumsIntoSCtx binds pre-decoded parameter datums directly into PlanCacheParams
+// and ParamMarkerExprs without allocating or evaluating Expression wrappers.
+func SetParameterDatumsIntoSCtx(sctx base.PlanContext, markers []ast.ParamMarkerExpr, datums []types.Datum) {
+	vars := sctx.GetSessionVars()
+	vars.PlanCacheParams.Reset()
+	for i := range datums {
+		val := datums[i]
+		if markers != nil {
+			param := markers[i].(*driver.ParamMarkerExpr)
+			param.Datum = val
+			param.InExecute = true
+		}
+		vars.PlanCacheParams.Append(val)
+	}
+	vars.PlanCacheParams.SetForNonPrepCache(false)
+}
+
+// FastCheckAndLockMDLForCompiled validates that SchemaMetaVersion has not changed in either the
+// transaction's InfoSchema or the domain's latest InfoSchema, and ensures MDL & ReadOnly tracking
+// are registered for every table in stmt.tbls. Returns false if a concurrent DDL or override requires
+// falling back to the full planCachePreprocess path.
+func FastCheckAndLockMDLForCompiled(sctx sessionctx.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt, isReadOnly bool) bool {
+	if stmt.SchemaVersion == 0 || stmt.SchemaVersion != is.SchemaMetaVersion() {
+		return false
+	}
+	if len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.dbName) {
+		return false
+	}
+	var se *infoschema.SessionExtendedInfoSchema
+	if ext, ok := is.(*infoschema.SessionExtendedInfoSchema); ok {
+		if ext.LocalTemporaryTables != nil {
+			return false
+		}
+		se = ext
+	}
+	planCtx := sctx.GetPlanCtx()
+	latestRaw := planCtx.GetLatestISWithoutSessExt()
+	if latestRaw == nil || latestRaw.SchemaMetaVersion() != stmt.SchemaVersion {
+		return false
+	}
+	vars := sctx.GetSessionVars()
+	if vars.SnapshotInfoschema != nil || vars.TxnCtx.IsStaleness {
+		return false
+	}
+	if stmt.readOnlySchemaCheckedVer != stmt.SchemaVersion {
+		hasRO := false
+		for i := range stmt.dbName {
+			if dbInfo, exists := is.SchemaByName(stmt.dbName[i]); exists && dbInfo.ReadOnly {
+				hasRO = true
+				break
+			}
+		}
+		stmt.hasReadOnlySchema = hasRO
+		stmt.readOnlySchemaCheckedVer = stmt.SchemaVersion
+	}
+	if stmt.hasReadOnlySchema {
+		return false
+	}
+	needMDL := vars.TxnCtx.EnableMDL && !(IsAutoCommitTxn(vars) && isReadOnly)
+	roMap := vars.GetRelatedTableForReadOnly()
+	mdlMap := vars.GetRelatedTableForMDL()
+	for i, tbl := range stmt.tbls {
+		meta := tbl.Meta()
+		if meta.State != model.StatePublic || meta.TempTableType != model.TempTableNone {
+			return false
+		}
+		if se != nil && se.MdlTables != nil {
+			if attachedTbl, attached := se.MdlTables.TableByID(meta.ID); attached {
+				if attachedTbl.Meta().ID != meta.ID || attachedTbl.Meta().Revision != meta.Revision {
+					return false
+				}
+			}
+		}
+		if needMDL {
+			if _, loaded := mdlMap.Load(meta.ID); !loaded {
+				roMap.Store(meta.ID, stmt.dbName[i])
+				mdlMap.Store(meta.ID, int64(0))
+				recheckRaw := planCtx.GetLatestISWithoutSessExt()
+				if recheckRaw == nil || recheckRaw.SchemaMetaVersion() != stmt.SchemaVersion {
+					mdlMap.Delete(meta.ID)
+					return false
+				}
+				mdlMap.Store(meta.ID, stmt.SchemaVersion)
+			}
+		} else if !vars.TxnCtx.EnableMDL {
+			if _, loaded := roMap.LoadOrStore(meta.ID, stmt.dbName[i]); !loaded {
+				recheckRaw := planCtx.GetLatestISWithoutSessExt()
+				if recheckRaw == nil || recheckRaw.SchemaMetaVersion() != stmt.SchemaVersion {
+					roMap.Delete(meta.ID)
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // SetParameterValuesIntoSCtx sets these parameters into session context.
 func SetParameterValuesIntoSCtx(sctx base.PlanContext, isNonPrep bool, markers []ast.ParamMarkerExpr, params []expression.Expression) error {
 	vars := sctx.GetSessionVars()
@@ -165,6 +262,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		// plan but shares this reprocessing path because its target is CurrentDB.
 		stmt.PointGet.Executor = nil
 		stmt.PointGet.ColumnInfos = nil
+		stmt.CompiledOLTP = nil
+		stmt.fastHit = nil
 		// Reprocessing after a schema change refreshes resolved table references.
 		// For example, a prepared UPDATE must not retain column information for a
 		// column that is no longer public. Reprocessing an unnamed ALTER DATABASE
@@ -200,19 +299,37 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		}
 	}
 	if stmt.schemaReadOnlyTarget == schemaReadOnlyTargetPresent {
-		readOnlyResolveCtx := resolve.NewContext()
-		for _, tableName := range stmt.ResolveCtx.GetTableNames() {
-			readOnlyResolveCtx.AddTableName(tableName)
+		if stmt.readOnlySchemaCheckedVer != is.SchemaMetaVersion() {
+			hasRO := false
+			for i := range stmt.dbName {
+				if dbInfo, exists := is.SchemaByName(stmt.dbName[i]); exists && dbInfo.ReadOnly {
+					hasRO = true
+					break
+				}
+			}
+			if !hasRO && stmt.StmtDB != "" {
+				if dbInfo, exists := is.SchemaByName(ast.NewCIStr(stmt.StmtDB)); exists && dbInfo.ReadOnly {
+					hasRO = true
+				}
+			}
+			stmt.hasReadOnlySchema = hasRO
+			stmt.readOnlySchemaCheckedVer = is.SchemaMetaVersion()
 		}
-		readOnlyChecker := &schemaReadOnlyChecker{preprocessor: &preprocessor{
-			sctx:               sctx,
-			resolveCtx:         readOnlyResolveCtx,
-			readOnlyDefaultDB:  stmt.StmtDB,
-			PreprocessorReturn: &PreprocessorReturn{InfoSchema: is},
-		}}
-		ast.Walk(stmtAst.Stmt, readOnlyChecker)
-		if readOnlyChecker.err != nil {
-			return readOnlyChecker.err
+		if stmt.hasReadOnlySchema {
+			readOnlyResolveCtx := resolve.NewContext()
+			for _, tableName := range stmt.ResolveCtx.GetTableNames() {
+				readOnlyResolveCtx.AddTableName(tableName)
+			}
+			readOnlyChecker := &schemaReadOnlyChecker{preprocessor: &preprocessor{
+				sctx:               sctx,
+				resolveCtx:         readOnlyResolveCtx,
+				readOnlyDefaultDB:  stmt.StmtDB,
+				PreprocessorReturn: &PreprocessorReturn{InfoSchema: is},
+			}}
+			ast.Walk(stmtAst.Stmt, readOnlyChecker)
+			if readOnlyChecker.err != nil {
+				return readOnlyChecker.err
+			}
 		}
 	}
 
@@ -233,6 +350,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	expiredTimeStamp4PC := domain.GetDomain(sctx).ExpiredTimeStamp4PC()
 	if stmt.StmtCacheable && expiredTimeStamp4PC.Compare(vars.LastUpdateTime4PC) > 0 {
 		sctx.GetSessionPlanCache().DeleteAll()
+		stmt.CompiledOLTP = nil
+		stmt.fastHit = nil
 		vars.LastUpdateTime4PC = expiredTimeStamp4PC
 	}
 

@@ -29,7 +29,18 @@ func (s *StatementStats) CreateKvExecCounter(sqlDigest, planDigest []byte) *KvEx
 	return &KvExecCounter{
 		stats:  s,
 		digest: newSQLPlanDigest(sqlDigest, planDigest),
-		marked: map[string]struct{}{},
+	}
+}
+
+// CreateKvExecCounterFromDigest creates a KvExecCounter using pre-converted digest strings
+// to avoid per-statement []byte-to-string allocations.
+func (s *StatementStats) CreateKvExecCounterFromDigest(sqlDigest, planDigest BinaryDigest) *KvExecCounter {
+	return &KvExecCounter{
+		stats: s,
+		digest: SQLPlanDigest{
+			SQLDigest:  sqlDigest,
+			PlanDigest: planDigest,
+		},
 	}
 }
 
@@ -37,10 +48,33 @@ func (s *StatementStats) CreateKvExecCounter(sqlDigest, planDigest []byte) *KvEx
 // It internally calls addKvExecCount of StatementStats at the right time, to
 // ensure the semantic of "SQL execution count of TiKV".
 type KvExecCounter struct {
-	stats  *StatementStats
-	marked map[string]struct{} // HashSet<Target>
-	digest SQLPlanDigest
-	mu     sync.Mutex
+	stats       *StatementStats
+	firstTarget string
+	marked      map[string]struct{} // Lazily allocated only when >1 distinct target is touched.
+	digest      SQLPlanDigest
+	mu          sync.Mutex
+}
+
+// Name implements interceptor.RPCInterceptor.
+func (c *KvExecCounter) Name() string {
+	return "kv-exec-counter"
+}
+
+// Wrap implements interceptor.RPCInterceptor.
+func (c *KvExecCounter) Wrap(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+	return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+		if topsqlstate.TopSQLEnabled() {
+			c.mark(target)
+		}
+		return next(target, req)
+	}
+}
+
+// BeforeRPC implements client-go's interceptor.RPCBeforeHook zero-closure fast path.
+func (c *KvExecCounter) BeforeRPC(target string, _ *tikvrpc.Request) {
+	if topsqlstate.TopSQLEnabled() {
+		c.mark(target)
+	}
 }
 
 // RPCInterceptor returns an interceptor.RPCInterceptor for client-go.
@@ -49,28 +83,35 @@ type KvExecCounter struct {
 // each RPC request is initiated, in order to count the number of SQL executions of
 // the TiKV dimension.
 func (c *KvExecCounter) RPCInterceptor() interceptor.RPCInterceptor {
-	return interceptor.NewRPCInterceptor("kv-exec-counter", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
-		return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
-			if topsqlstate.TopSQLEnabled() {
-				c.mark(target)
-			}
-			return next(target, req)
-		}
-	})
+	return c
 }
 
 // mark this target during the current execution of statement.
 // If this target is marked for the first time, then increase the number of execution.
 // mark is thread-safe.
 func (c *KvExecCounter) mark(target string) {
+	if target == "" {
+		return
+	}
 	firstMark := false
 	c.mu.Lock()
-	if _, ok := c.marked[target]; !ok {
-		c.marked[target] = struct{}{}
+	if c.firstTarget == "" {
+		c.firstTarget = target
 		firstMark = true
+	} else if c.firstTarget != target {
+		if c.marked == nil {
+			c.marked = map[string]struct{}{
+				c.firstTarget: {},
+				target:        {},
+			}
+			firstMark = true
+		} else if _, ok := c.marked[target]; !ok {
+			c.marked[target] = struct{}{}
+			firstMark = true
+		}
 	}
 	c.mu.Unlock()
 	if firstMark {
-		c.stats.addKvExecCount([]byte(c.digest.SQLDigest), []byte(c.digest.PlanDigest), target, 1)
+		c.stats.addKvExecCountDigest(c.digest, target, 1)
 	}
 }

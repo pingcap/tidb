@@ -200,8 +200,10 @@ func (h *StmtHistory) Count() int {
 
 type session struct {
 	// processInfo is used by ShowProcess(), and should be modified atomically.
-	processInfo atomic.Pointer[sessmgr.ProcessInfo]
-	txn         LazyTxn
+	processInfo     atomic.Pointer[sessmgr.ProcessInfo]
+	processInfoRing [16]sessmgr.ProcessInfo
+	processInfoIdx  uint32
+	txn             LazyTxn
 
 	mu struct {
 		sync.RWMutex
@@ -1039,6 +1041,7 @@ func (s *session) CommitTxn(ctx context.Context) error {
 }
 
 func (s *session) RollbackTxn(ctx context.Context) {
+	executor.FlushSessionCompiledOLTPStats(s)
 	r, ctx := tracing.StartRegionEx(ctx, "session.RollbackTxn")
 	defer r.End()
 
@@ -1813,13 +1816,30 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
-	pi := sessmgr.ProcessInfo{
+	oldPi := s.ShowProcess()
+	var briefBinaryPlan string
+	if p != nil {
+		if config.ArchObsZeroLoss && oldPi != nil && oldPi.Plan == p && len(oldPi.BriefBinaryPlan) > 0 {
+			briefBinaryPlan = oldPi.BriefBinaryPlan
+		} else {
+			briefBinaryPlan = plannercore.GetBriefBinaryPlan(p)
+		}
+	}
+
+	var pi *sessmgr.ProcessInfo
+	if config.ArchMemArenaGC {
+		pi = &s.processInfoRing[s.processInfoIdx&15]
+		s.processInfoIdx++
+	} else {
+		pi = &sessmgr.ProcessInfo{}
+	}
+	*pi = sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		BriefBinaryPlan:       briefBinaryPlan,
 		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
@@ -1846,7 +1866,6 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 	if pi.RedactPlanValues {
 		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
-	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
@@ -1867,8 +1886,12 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
 		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
 	}
-	_, digest := s.sessionVars.StmtCtx.SQLDigest()
-	pi.Digest = digest.String()
+	if config.ArchObsZeroLoss {
+		pi.Digest = s.sessionVars.StmtCtx.SQLDigestStr()
+	} else {
+		_, digest := s.sessionVars.StmtCtx.SQLDigest()
+		pi.Digest = digest.String()
+	}
 	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
 	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
 	if command == mysql.ComSleep {
@@ -1878,7 +1901,7 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		pi.User = s.sessionVars.User.Username
 		pi.Host = s.sessionVars.User.Hostname
 	}
-	s.processInfo.Store(&pi)
+	s.processInfo.Store(pi)
 }
 
 // UpdateProcessInfo updates the session's process info for the running statement.
@@ -1887,8 +1910,15 @@ func (s *session) UpdateProcessInfo() {
 	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
-	// do not modify this two fields in place, see issue: issues/50607
-	shallowCP := pi.Clone()
+	var shallowCP *sessmgr.ProcessInfo
+	if config.ArchMemArenaGC {
+		shallowCP = &s.processInfoRing[s.processInfoIdx&15]
+		s.processInfoIdx++
+		*shallowCP = *pi
+	} else {
+		// do not modify this two fields in place, see issue: issues/50607
+		shallowCP = pi.Clone()
+	}
 	// Update the current transaction start timestamp.
 	shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StartTS
 	if shallowCP.CurTxnStartTS == 0 {
@@ -3624,6 +3654,7 @@ func (s *session) Close() {
 		bindValue.(bindinfo.SessionBindingHandle).Close()
 	}
 	ctx := context.WithValue(context.TODO(), inCloseSession{}, struct{}{})
+	executor.FlushSessionCompiledOLTPStats(s)
 	s.RollbackTxn(ctx)
 	s.sessionVars.WithdrawAllPreparedStmt()
 	if s.stmtStats != nil {

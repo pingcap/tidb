@@ -164,6 +164,11 @@ type ParamMarker struct {
 	order int
 }
 
+// Order returns the positional index of this parameter marker.
+func (d *ParamMarker) Order() int {
+	return d.order
+}
+
 // SafeToShareAcrossSession returns if the function can be shared across different sessions.
 func (c *Constant) SafeToShareAcrossSession() bool {
 	if c.DeferredExpr != nil {
@@ -354,6 +359,34 @@ func (c *Constant) Eval(ctx EvalContext, row chunk.Row) (types.Datum, error) {
 	return c.Value, nil
 }
 
+func (c *Constant) isParamHybrid(dt *types.Datum) bool {
+	switch dt.Kind() {
+	case types.KindMysqlEnum, types.KindMysqlSet, types.KindMysqlBit:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsParamUnsigned reports whether a ParamMarker constant evaluates to an unsigned integer type without allocating a FieldType.
+func (c *Constant) IsParamUnsigned(ctx EvalContext) (unsigned bool, ok bool) {
+	if c.ParamMarker == nil {
+		return false, false
+	}
+	dt, err := c.ParamMarker.GetUserVar(ctx)
+	if err != nil {
+		return false, false
+	}
+	switch dt.Kind() {
+	case types.KindUint64, types.KindBinaryLiteral:
+		return true, true
+	case types.KindInt64, types.KindNull, types.KindFloat32, types.KindFloat64, types.KindString, types.KindBytes, types.KindMysqlDecimal, types.KindMysqlTime, types.KindMysqlDuration:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 // EvalInt returns int representation of Constant.
 func (c *Constant) EvalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
 	dt, lazy, err := c.getLazyDatum(ctx, row)
@@ -362,6 +395,20 @@ func (c *Constant) EvalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) 
 	}
 	if !lazy {
 		dt = c.Value
+	}
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		if dt.Kind() == types.KindBinaryLiteral {
+			val, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
+			return int64(val), err != nil, err
+		}
+		if c.isParamHybrid(&dt) || dt.Kind() == types.KindString {
+			res, err := dt.ToInt64(typeCtx(ctx))
+			return res, false, err
+		}
+		return dt.GetInt64(), false, nil
 	}
 	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
@@ -387,6 +434,16 @@ func (c *Constant) EvalReal(ctx EvalContext, row chunk.Row) (float64, bool, erro
 	if !lazy {
 		dt = c.Value
 	}
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		if c.isParamHybrid(&dt) || dt.Kind() == types.KindBinaryLiteral || dt.Kind() == types.KindString {
+			res, err := dt.ToFloat64(typeCtx(ctx))
+			return res, false, err
+		}
+		return dt.GetFloat64(), false, nil
+	}
 	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
 	}
@@ -406,6 +463,13 @@ func (c *Constant) EvalString(ctx EvalContext, row chunk.Row) (string, bool, err
 	if !lazy {
 		dt = c.Value
 	}
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return "", true, nil
+		}
+		res, err := dt.ToString()
+		return res, false, err
+	}
 	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return "", true, nil
 	}
@@ -422,7 +486,11 @@ func (c *Constant) EvalDecimal(ctx EvalContext, row chunk.Row) (*types.MyDecimal
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return nil, true, nil
+		}
+	} else if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return nil, true, nil
 	}
 	res, err := dt.ToDecimal(typeCtx(ctx))

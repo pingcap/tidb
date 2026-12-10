@@ -184,6 +184,83 @@ func (decoder *DatumMapDecoder) decodeColDatum(col *ColInfo, colData []byte) (ty
 	return d, nil
 }
 
+// DatumSliceDecoder decodes a rowcodec payload directly into a pre-allocated Datum slice.
+type DatumSliceDecoder struct {
+	DatumMapDecoder
+}
+
+// NewDatumSliceDecoder creates a DatumSliceDecoder for ordered table columns.
+func NewDatumSliceDecoder(columns []ColInfo, loc *time.Location) *DatumSliceDecoder {
+	return &DatumSliceDecoder{
+		DatumMapDecoder: DatumMapDecoder{
+			decoder: decoder{
+				columns: columns,
+				loc:     loc,
+			},
+		},
+	}
+}
+
+// SetLocation updates the decoder timezone location in place.
+func (decoder *DatumSliceDecoder) SetLocation(loc *time.Location) {
+	decoder.loc = loc
+}
+
+// DecodeToDatumSlice decodes present columns into dst and sets hasVal[i] = true for columns
+// present in rowData (including explicit NULLs). Caller fills any !hasVal[i] from handle or defaults.
+func (decoder *DatumSliceDecoder) DecodeToDatumSlice(
+	rowData []byte,
+	dst []types.Datum,
+	decBuf []types.MyDecimal,
+	hasVal []bool,
+	zeroCopyStr bool,
+) error {
+	if err := decoder.fromBytes(rowData); err != nil {
+		return err
+	}
+	for i := range decoder.columns {
+		col := &decoder.columns[i]
+		idx, isNil, notFound := decoder.row.findColID(col.ID)
+		if !notFound && !isNil {
+			colData := decoder.getData(idx)
+			var err error
+			if zeroCopyStr {
+				switch col.Ft.GetType() {
+				case mysql.TypeVarString, mysql.TypeVarchar, mysql.TypeString,
+					mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+					dst[i].SetBytesAsString(colData, col.Ft.GetCollate(), uint32(col.Ft.GetFlen()))
+					hasVal[i] = true
+					continue
+				}
+			}
+			if col.Ft.GetType() == mysql.TypeNewDecimal && i < len(decBuf) {
+				_, precision, frac, decErr := codec.DecodeDecimalInto(colData, &decBuf[i])
+				if decErr != nil {
+					return decErr
+				}
+				dst[i].SetMysqlDecimal(&decBuf[i])
+				dst[i].SetLength(precision)
+				dst[i].SetFrac(frac)
+				hasVal[i] = true
+				continue
+			}
+			dst[i], err = decoder.decodeColDatum(col, colData)
+			if err != nil {
+				return err
+			}
+			hasVal[i] = true
+			continue
+		}
+		if isNil {
+			dst[i].SetNull()
+			hasVal[i] = true
+			continue
+		}
+		hasVal[i] = false
+	}
+	return nil
+}
+
 // ChunkDecoder decodes the row to chunk.Chunk.
 type ChunkDecoder struct {
 	decoder

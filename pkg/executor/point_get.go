@@ -123,23 +123,27 @@ type PointGetExecutor struct {
 	exec.BaseExecutor
 	indexUsageReporter *exec.IndexUsageReporter
 
-	tblInfo          *model.TableInfo
-	handle           kv.Handle
-	idxInfo          *model.IndexInfo
-	partitionDefIdx  *int
-	partitionNames   []ast.CIStr
-	idxKey           kv.Key
-	handleVal        []byte
-	idxVals          []types.Datum
-	txnScope         string
-	readReplicaScope string
-	isStaleness      bool
-	txn              kv.Transaction
-	snapshot         kv.Snapshot
-	done             bool
-	lock             bool
-	lockWaitTime     int64
-	rowDecoder       *rowcodec.ChunkDecoder
+	tblInfo            *model.TableInfo
+	handle             kv.Handle
+	idxInfo            *model.IndexInfo
+	partitionDefIdx    *int
+	partitionNames     []ast.CIStr
+	idxKey             kv.Key
+	handleVal          []byte
+	idxVals            []types.Datum
+	txnScope           string
+	readReplicaScope   string
+	isStaleness        bool
+	txn                kv.Transaction
+	snapshot           kv.Snapshot
+	prefetched         bool
+	prefetchedNotFound bool
+	prefetchedKey      kv.Key
+	prefetchedVal      []byte
+	done               bool
+	lock               bool
+	lockWaitTime       int64
+	rowDecoder         *rowcodec.ChunkDecoder
 
 	columns []*model.ColumnInfo
 	// virtualColumnIndex records all the indices of virtual columns and sort them in definition
@@ -209,6 +213,7 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
 	e.idxVals = p.IndexValues
+	e.clearPrefetch()
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
@@ -293,10 +298,10 @@ func (e *PointGetExecutor) Close() error {
 	if e.RuntimeStats() != nil && e.snapshot != nil {
 		e.snapshot.SetOption(kv.CollectRuntimeStats, nil)
 	}
-	if e.indexUsageReporter != nil {
+	if e.indexUsageReporter != nil && e.stats != nil {
 		tableID := e.tblInfo.ID
 		physicalTableID := GetPhysID(e.tblInfo, e.partitionDefIdx)
-		kvReqTotal := e.stats.SnapshotRuntimeStats.GetCmdRPCCount(tikvrpc.CmdGet)
+		kvReqTotal := e.stats.SnapshotRuntimeStats.GetCmdRPCCount(tikvrpc.CmdGet) + e.stats.SnapshotRuntimeStats.GetCmdRPCCount(tikvrpc.CmdBatchGet)
 		rows := e.RuntimeStats().GetActRows()
 		if e.idxInfo != nil {
 			e.indexUsageReporter.ReportPointGetIndexUsage(tableID, physicalTableID, e.idxInfo.ID, kvReqTotal, rows)
@@ -304,6 +309,7 @@ func (e *PointGetExecutor) Close() error {
 			e.indexUsageReporter.ReportPointGetIndexUsageForHandle(e.tblInfo, physicalTableID, kvReqTotal, rows)
 		}
 	}
+	e.clearPrefetch()
 	e.done = false
 	return nil
 }
@@ -323,16 +329,14 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	}
 	if e.idxInfo != nil {
 		if isCommonHandleRead(e.tblInfo, e.idxInfo) {
-			handleBytes, err := physicalop.EncodeUniqueIndexValuesForKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals)
-			if err != nil {
+			if !e.prefetched {
+				e.handle, err = physicalop.EncodeCommonHandle(e.Ctx().GetExprCtx(), e.tblInfo, e.idxInfo, e.idxVals)
 				if kv.ErrNotExist.Equal(err) {
 					return nil
 				}
-				return err
-			}
-			e.handle, err = kv.NewCommonHandle(handleBytes)
-			if err != nil {
-				return err
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			e.idxKey, err = physicalop.EncodeUniqueIndexKey(e.Ctx(), e.tblInfo, e.idxInfo, e.idxVals, tblID)
@@ -684,6 +688,26 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 	}
 
 	if e.lock {
+		if e.txn != nil && e.txn.Valid() && len(e.handleVal) == 0 {
+			if checker, ok := e.txn.(kv.ExclusiveLockChecker); ok {
+				if locked, valExists := checker.IsExclusivelyLockedKey(key); locked {
+					if lockOnlyIfExists {
+						if !valExists {
+							return nil, nil
+						}
+						val, err := e.get(ctx, key)
+						if err != nil {
+							if kv.ErrNotExist.Equal(err) {
+								return nil, nil
+							}
+							return nil, err
+						}
+						return val, nil
+					}
+					return nil, nil
+				}
+			}
+		}
 		seVars := e.Ctx().GetSessionVars()
 		lockWaitTime := e.lockWaitTime
 
@@ -738,11 +762,7 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 
 // get will first try to get from txn buffer, then check the pessimistic lock cache,
 // then the store. Kv.ErrNotExist will be returned if key is not found
-func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) {
-	if len(key) == 0 {
-		return nil, kv.ErrNotExist
-	}
-
+func (e *PointGetExecutor) getLocal(ctx context.Context, key kv.Key) ([]byte, bool, error) {
 	var (
 		val []byte
 		err error
@@ -753,27 +773,46 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 		// different for pessimistic transaction.
 		val, err = kv.GetValue(ctx, e.txn.GetMemBuffer(), key)
 		if err == nil {
-			return val, err
+			return val, true, nil
 		}
 		if !kv.IsErrNotFound(err) {
-			return nil, err
+			return nil, false, err
 		}
 		// key does not exist in mem buffer, check the lock cache
 		if e.lock {
 			var ok bool
 			val, ok = e.Ctx().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(key)
 			if ok {
-				return val, nil
+				return val, true, nil
 			}
 		}
-		// fallthrough to snapshot get.
+	}
+
+	return nil, false, nil
+}
+
+func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) {
+	if len(key) == 0 {
+		return nil, kv.ErrNotExist
+	}
+
+	if e.prefetched && e.prefetchedKey.Cmp(key) == 0 {
+		val, missing := e.prefetchedVal, e.prefetchedNotFound
+		e.clearPrefetch()
+		if missing {
+			return nil, kv.ErrNotExist
+		}
+		return val, nil
+	}
+	if val, ok, err := e.getLocal(ctx, key); ok || err != nil {
+		return val, err
 	}
 
 	lock := e.tblInfo.Lock
 	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
 		if e.Ctx().GetSessionVars().EnablePointGetCache {
 			cacheDB := e.Ctx().GetStore().GetMemCache()
-			val, err = cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
+			val, err := cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
 			if err != nil {
 				return nil, err
 			}
