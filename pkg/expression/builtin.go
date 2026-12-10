@@ -1014,6 +1014,12 @@ var funcs = map[string]functionClass{
 var geometryFuncs = map[string]functionClass{
 	ast.StGeomFromEWKB: &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
 	ast.StAsEWKB:       &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+	ast.GeomPoint:      &pointFunctionClass{baseFunctionClass{ast.GeomPoint, 2, 2}},
+	ast.StSRID:         &stSRIDFunctionClass{baseFunctionClass{ast.StSRID, 1, 2}},
+	ast.StX:            &stPointCoordinateFunctionClass{baseFunctionClass{ast.StX, 1, 2}},
+	ast.StY:            &stPointCoordinateFunctionClass{baseFunctionClass{ast.StY, 1, 2}},
+	ast.StLatitude:     &stPointCoordinateFunctionClass{baseFunctionClass{ast.StLatitude, 1, 2}},
+	ast.StLongitude:    &stPointCoordinateFunctionClass{baseFunctionClass{ast.StLongitude, 1, 2}},
 }
 
 // TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly

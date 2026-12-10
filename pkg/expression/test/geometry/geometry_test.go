@@ -69,6 +69,12 @@ func requireSQLError(t *testing.T, tk *testkit.TestKit, sql string, want sqlErro
 var geometryFunctions = map[string]string{
 	"st_geomfromewkb": "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
 	"st_asewkb":       "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
+	"point":           "Point(1, 2)",
+	"st_srid":         "ST_SRID(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_x":            "ST_X(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_y":            "ST_Y(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_latitude":     "ST_Latitude(0xE61000000101000000000000000000F03F0000000000000040)",
+	"st_longitude":    "ST_Longitude(0xE61000000101000000000000000000F03F0000000000000040)",
 }
 
 // TestGeometryFunctionGate: without types.GeometryEnabled a geometry function is 1305, and

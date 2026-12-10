@@ -16,11 +16,13 @@ package expression
 
 import (
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
 	"github.com/pingcap/tidb/pkg/util/set"
 )
@@ -127,6 +129,19 @@ func errGeometryBytes(fn string, b []byte, stored bool) error {
 
 func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
+}
+
+// evalSRID: an SRID must fit in 32 bits unsigned, else ERROR 1690.
+func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32, bool, error) {
+	v, isNull, err := arg.EvalInt(ctx, row)
+	if isNull || err != nil {
+		return 0, isNull, err
+	}
+	unsigned := mysql.HasUnsignedFlag(arg.GetType(ctx).GetFlag())
+	if (!unsigned && v < 0) || uint64(v) > math.MaxUint32 {
+		return 0, false, types.ErrOverflow.GenWithStackByArgs("SRID", fn)
+	}
+	return uint32(v), false, nil
 }
 
 // errCoordinateRange turns a *geosrs.RangeError into 3616 or 3617; other errors pass through.
