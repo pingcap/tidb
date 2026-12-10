@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -46,6 +47,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/util"
 )
+
+func statementRUTestConditions(count int) expression.CNFExprs {
+	conditions := make(expression.CNFExprs, count)
+	for i := range conditions {
+		conditions[i] = expression.NewOne()
+	}
+	return conditions
+}
 
 func newStatementRUOwnerForTest() (*ExecStmt, *statementRUOwner) {
 	ctx := mock.NewContext()
@@ -188,6 +197,33 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			require.EqualValues(t, rows, result.outputRows)
 			require.Equal(t, ruv2.StmtUnits{CPUWork: float64(rows), OperatorNum: 3}, calculator.units)
 		}
+	})
+	t.Run("projection hash work after fractional sort", func(t *testing.T) {
+		ctx := mock.NewContext()
+		stats := &property.StatsInfo{}
+		mem := physicalop.PhysicalMemTable{}.Init(ctx, stats, 0)
+		sort := physicalop.PhysicalSort{}.Init(ctx, stats, 0)
+		sort.SetChildren(mem)
+		tp := types.NewFieldType(mysql.TypeVarString)
+		hash, err := expression.NewFunction(ctx.GetExprCtx(), ast.MD5, tp, &expression.Column{RetType: tp})
+		require.NoError(t, err)
+		projection := physicalop.PhysicalProjection{Exprs: []expression.Expression{hash}}.Init(ctx, stats, 0)
+		projection.SetChildren(sort)
+		tree := plannercore.FlattenPhysicalPlan(projection, false).Main
+		coll := execdetails.NewRuntimeStatsColl(nil)
+		for _, op := range tree {
+			coll.GetBasicRuntimeStats(op.Origin.ID(), true).Record(0, 5)
+		}
+		calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true})
+		operators := make([]plannercore.ExplainRUOperatorResult, len(tree))
+		result := calculateStatementRUPlanChildFirst(tree, 0, coll, &calculator, len(tree), true, ruv2.StmtUnits{}, operators)
+		require.Equal(t, statementRUOperatorComplete, result.state)
+		finalized, ok := calculator.finalize()
+		require.True(t, ok)
+		require.Equal(t, 5.0, finalized.units.ExprHash)
+		requireStatementRUReportConservation(t, finalized)
+		require.InDelta(t, 6, operators[0].SelfRU, 1e-9)
+		require.InDelta(t, finalized.result.TotalRU, operators[0].CumRU, 1e-9)
 	})
 	t.Run("DML requires typed processed work", func(t *testing.T) {
 		ctx := mock.NewContext()
@@ -800,9 +836,9 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			fixture := newStatementRUSimpleSelectFixture(t)
 			join, left, right := newJoin(fixture, tc.kind)
 			setCommonConditions := func(baseJoin *physicalop.BasePhysicalJoin) {
-				baseJoin.LeftConditions = make(expression.CNFExprs, 2)
-				baseJoin.RightConditions = make(expression.CNFExprs, 3)
-				baseJoin.OtherConditions = make(expression.CNFExprs, 4)
+				baseJoin.LeftConditions = statementRUTestConditions(2)
+				baseJoin.RightConditions = statementRUTestConditions(3)
+				baseJoin.OtherConditions = statementRUTestConditions(4)
 			}
 			switch typed := join.(type) {
 			case *physicalop.PhysicalHashJoin:
@@ -822,9 +858,9 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				setCommonConditions(&typed.BasePhysicalJoin)
 				typed.NeedOuterSort = true
 				typed.OuterCompareFuncs = make([]expression.CompareFunc, 2)
-				typed.LeftConditions = make(expression.CNFExprs, 3)
-				typed.RightConditions = make(expression.CNFExprs, 4)
-				typed.OtherConditions = make(expression.CNFExprs, 5)
+				typed.LeftConditions = statementRUTestConditions(3)
+				typed.RightConditions = statementRUTestConditions(4)
+				typed.OtherConditions = statementRUTestConditions(5)
 				typed.CompareFilters = &physicalop.ColWithCmpFuncManager{OpType: make([]string, 6)}
 			}
 			recordJoinRows(fixture, join, left, right)
@@ -869,7 +905,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				t.Run(fmt.Sprintf("Join residual work %s pairs %d expressions %d", kind, candidateRows, otherCount), func(t *testing.T) {
 					fixture := newStatementRUSimpleSelectFixture(t)
 					join, left, right := newJoin(fixture, kind)
-					conditions := make(expression.CNFExprs, otherCount)
+					conditions := statementRUTestConditions(otherCount)
 					switch typed := join.(type) {
 					case *physicalop.PhysicalHashJoin:
 						typed.OtherConditions = conditions
@@ -998,7 +1034,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		planCtx := fixture.stmt.Ctx.(*mock.Context)
 		baseAgg := &physicalop.BasePhysicalAgg{
 			GroupByItems: []expression.Expression{expression.NewOne(), expression.NewOne()},
-			AggFuncs:     make([]*aggregation.AggFuncDesc, 3),
+			AggFuncs:     []*aggregation.AggFuncDesc{{}, {}, {}},
 		}
 		var agg base.PhysicalPlan
 		if hash {
@@ -1362,24 +1398,29 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			fixture := newStatementRUSimpleSelectFixture(t)
 			planCtx := fixture.stmt.Ctx.(*mock.Context)
 			reader := fixture.stmt.Plan.(*physicalop.PhysicalTableReader)
+			orderCol := &expression.Column{RetType: types.NewFieldType(mysql.TypeLonglong)}
+			decimalBound := expression.BuildCastFunction(planCtx.GetExprCtx(), orderCol, types.NewFieldType(mysql.TypeNewDecimal))
 			window := physicalop.PhysicalWindow{
 				WindowFuncDescs: []*aggregation.WindowFuncDesc{{}, {}},
 				PartitionBy:     []property.SortItem{{}},
-				OrderBy:         []property.SortItem{{}},
+				OrderBy:         []property.SortItem{{Col: orderCol}},
 				Frame: &logicalop.WindowFrame{
-					Start: &logicalop.FrameBound{CalcFuncs: []expression.Expression{expression.NewOne()}},
-					End: &logicalop.FrameBound{CalcFuncs: []expression.Expression{
-						expression.NewOne(), expression.NewOne(),
-					}},
+					Type:  ast.Ranges,
+					Start: &logicalop.FrameBound{CalcFuncs: []expression.Expression{decimalBound}},
+					End:   &logicalop.FrameBound{CalcFuncs: []expression.Expression{orderCol}},
 				},
 			}.Init(planCtx, &property.StatsInfo{RowCount: 8}, 0)
+			for _, bound := range []*logicalop.FrameBound{window.Frame.Start, window.Frame.End} {
+				bound.CmpFuncs = make([]expression.CompareFunc, 1)
+				require.NoError(t, bound.UpdateCompareCols(planCtx, []*expression.Column{orderCol}))
+			}
 			window.SetChildren(reader)
 			recordRootRows(fixture, reader, 8)
 			setPlan(fixture, window)
 
 			requirePublication(t, fixture, ruv2.StmtUnits{
 				OperatorNum:          2,
-				CPUWork:              56,
+				CPUWork:              8 * (2 + 2 + 2 + 1),
 				ScanBytes:            10,
 				NetBytes:             20,
 				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -1773,7 +1814,10 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		planCtx := fixture.stmt.Ctx.(*mock.Context)
 		reader := fixture.stmt.Plan.(*physicalop.PhysicalTableReader)
 		scan := reader.TablePlan.(*physicalop.PhysicalTableScan)
-		topN := physicalop.PhysicalTopN{Count: 8}.
+		col := &expression.Column{RetType: types.NewFieldType(mysql.TypeVarString)}
+		hash, err := expression.NewFunctionBase(planCtx.GetExprCtx(), ast.MD5, col.RetType, col)
+		require.NoError(t, err)
+		topN := physicalop.PhysicalTopN{Count: 8, ByItems: []*plannerutil.ByItems{{Expr: hash}, {Expr: col}}}.
 			Init(planCtx, &property.StatsInfo{RowCount: 8}, 0)
 		topN.SetChildren(scan)
 		reader.TablePlan = topN
@@ -1784,7 +1828,8 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 
 		requirePublication(t, fixture, ruv2.StmtUnits{
 			OperatorNum:          2,
-			CPUWork:              300,
+			CPUWork:              300 + 100,
+			ExprUnits:            ruv2.ExprUnits{ExprHash: 100},
 			ScanBytes:            10,
 			NetBytes:             20,
 			FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),

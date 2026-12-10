@@ -43,6 +43,7 @@ const statementRUTiFlashMultiplier = 10
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
+	ruv2.ExprUnits
 	cpuWork         float64
 	hashStateRows   float64
 	operatorNum     float64
@@ -200,10 +201,10 @@ func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) s
 	tidb, tikv, tiflash := calculator.compute[statementRUTiDB], calculator.compute[statementRUTiKV], calculator.compute[statementRUTiFlash]
 	units := calculator.units
 	return statementRUEngineResult{
-		TiDB: weights.CPUWork*tidb.cpuWork + weights.HashStateRow*tidb.hashStateRows +
+		TiDB: weights.WeightedCPUWork(tidb.cpuWork, tidb.ExprUnits) + weights.HashStateRow*tidb.hashStateRows +
 			weights.OperatorNum*tidb.operatorNum + weights.JoinOutputRow*(units.JoinOutputRows-tiflash.joinOutputRows) +
 			weights.FrontendCompileByte*units.FrontendCompileBytes + weights.WriteStatement*units.WriteStatement,
-		TiKV: weights.CPUWork*tikv.cpuWork + weights.HashStateRow*tikv.hashStateRows +
+		TiKV: weights.WeightedCPUWork(tikv.cpuWork, tikv.ExprUnits) + weights.HashStateRow*tikv.hashStateRows +
 			weights.OperatorNum*tikv.operatorNum + weights.ScanByte*(units.ScanBytes-tiflash.scanBytes) +
 			weights.NetByte*(units.NetBytes-tiflash.netBytes) + weights.WriteKey*units.WriteKeys + weights.WriteByte*units.WriteBytes,
 		TiFlash: calculator.tiFlashRU(weights),
@@ -212,7 +213,7 @@ func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) s
 
 func (calculator statementRUCalculator) tiFlashRU(weights ruv2.StmtWeights) float64 {
 	tiflash := calculator.compute[statementRUTiFlash]
-	return weights.CPUWork*tiflash.cpuWork + weights.HashStateRow*tiflash.hashStateRows +
+	return weights.WeightedCPUWork(tiflash.cpuWork, tiflash.ExprUnits) + weights.HashStateRow*tiflash.hashStateRows +
 		weights.OperatorNum*tiflash.operatorNum + weights.JoinOutputRow*tiflash.joinOutputRows +
 		weights.ScanByte*tiflash.scanBytes + weights.NetByte*tiflash.netBytes + weights.CrossAZNetByte*tiflash.crossAZNetBytes
 }
@@ -264,7 +265,7 @@ type statementRUUnitCounters struct {
 
 var currentStatementRUUnitCounters atomic.Pointer[statementRUUnitCounters]
 
-const statementRUUnitCount = 11
+const statementRUUnitCount = 15
 
 type statementRUUnitValue struct {
 	name  string
@@ -274,6 +275,10 @@ type statementRUUnitValue struct {
 func statementRUUnitValues(units *ruv2.StmtUnits) [statementRUUnitCount]statementRUUnitValue {
 	return [...]statementRUUnitValue{
 		{metrics.LblRUV2UnitCPUWork, units.CPUWork},
+		{metrics.LblRUV2UnitExprHash, units.ExprHash},
+		{metrics.LblRUV2UnitExprRegexp, units.ExprRegexp},
+		{metrics.LblRUV2UnitExprJSON, units.ExprJSON},
+		{metrics.LblRUV2UnitExprLike, units.ExprLike},
 		{metrics.LblRUV2UnitScanBytes, units.ScanBytes},
 		{metrics.LblRUV2UnitNetBytes, units.NetBytes},
 		{metrics.LblRUV2UnitCrossAZNetBytes, units.CrossAZNetBytes},

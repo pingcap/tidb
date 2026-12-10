@@ -69,6 +69,20 @@ func TestDefaultDDLWeights(t *testing.T) {
 }
 
 func TestCalculate(t *testing.T) {
+	t.Run("relative expression premium", func(t *testing.T) {
+		units := StmtUnits{CPUWork: 10, ExprUnits: ExprUnits{ExprLike: 1, ExprJSON: 2, ExprRegexp: 3, ExprHash: 4}}
+		weights := StmtWeights{CPUWork: 2, ExprLikeExtraMultiplier: 1, ExprJSONExtraMultiplier: 3, ExprRegexpExtraMultiplier: 5, ExprHashExtraMultiplier: 7}
+		const want = 2 * (10 + 1*1 + 2*3 + 3*5 + 4*7)
+		if got, ok := Calculate(units, weights); !ok || got.TotalRU != want {
+			t.Fatalf("Calculate() = %+v, %v, want %d RU", got, ok, want)
+		}
+		// Operator-local CPUWork can round down when subtracting subtree totals.
+		units.CPUWork = math.Nextafter(10, 0)
+		if !units.Valid() {
+			t.Fatal("rounded operator CPU work must remain valid")
+		}
+	})
+
 	units := StmtUnits{
 		CPUWork: 1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
 		HashStateRows: 5, JoinOutputRows: 6, WriteStatement: 7,
@@ -95,6 +109,8 @@ func TestCalculateRejectsInvalidInput(t *testing.T) {
 		units   StmtUnits
 		weights StmtWeights
 	}{
+		{name: "negative expression count", units: StmtUnits{ExprUnits: ExprUnits{ExprJSON: -1}}, weights: DefaultWeights()},
+		{name: "infinite extra multiplier", weights: StmtWeights{ExprRegexpExtraMultiplier: math.Inf(1)}},
 		{name: "negative unit", units: StmtUnits{CPUWork: -1}, weights: DefaultWeights()},
 		{name: "NaN unit", units: StmtUnits{ScanBytes: math.NaN()}, weights: DefaultWeights()},
 		{name: "infinite unit", units: StmtUnits{WriteBytes: math.Inf(1)}, weights: DefaultWeights()},
@@ -136,12 +152,14 @@ func TestStmtUnitsValid(t *testing.T) {
 
 func TestStmtUnitsArithmetic(t *testing.T) {
 	left := StmtUnits{
-		CPUWork: 1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
+		ExprUnits: ExprUnits{ExprLike: 1, ExprJSON: 2, ExprRegexp: 3, ExprHash: 4},
+		CPUWork:   1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
 		HashStateRows: 5, JoinOutputRows: 6, WriteStatement: 7,
 		OperatorNum: 8, WriteKeys: 9, WriteBytes: 10,
 	}
 	right := StmtUnits{
-		CPUWork: 10, ScanBytes: 9, NetBytes: 8, FrontendCompileBytes: 7,
+		ExprUnits: ExprUnits{ExprLike: 5, ExprJSON: 6, ExprRegexp: 7, ExprHash: 8},
+		CPUWork:   10, ScanBytes: 9, NetBytes: 8, FrontendCompileBytes: 7,
 		HashStateRows: 6, JoinOutputRows: 5, WriteStatement: 4,
 		OperatorNum: 3, WriteKeys: 2, WriteBytes: 1,
 	}
@@ -153,7 +171,8 @@ func TestStmtUnitsArithmetic(t *testing.T) {
 	}
 
 	want := StmtUnits{
-		CPUWork: 11, ScanBytes: 11, NetBytes: 11, FrontendCompileBytes: 11,
+		ExprUnits: ExprUnits{ExprLike: 6, ExprJSON: 8, ExprRegexp: 10, ExprHash: 12},
+		CPUWork:   11, ScanBytes: 11, NetBytes: 11, FrontendCompileBytes: 11,
 		HashStateRows: 11, JoinOutputRows: 11, WriteStatement: 11,
 		OperatorNum: 11, WriteKeys: 11, WriteBytes: 11,
 	}

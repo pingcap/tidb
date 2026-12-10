@@ -37,6 +37,7 @@ import (
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
@@ -158,18 +159,13 @@ func TestStatementRUAnalyzeNoDelayLifecycle(t *testing.T) {
 	}
 	connectionID := tk.Session().GetSessionVars().ConnectionID
 	var calibration calibrationObservation
-	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64,
-		state string,
-		_, scanBytes, _, _, _, _ float64,
-		_, _, _, _, _ float64,
-	) {
+	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 		if observedConnectionID != connectionID {
 			return
 		}
 		calibration.count++
 		calibration.state = state
-		calibration.scanBytes = scanBytes
+		calibration.scanBytes = units.ScanBytes
 	})
 
 	tk.MustExec("analyze table t")
@@ -247,12 +243,10 @@ func TestStatementRUWrappedStatements(t *testing.T) {
 	var count int
 	var writeStatement, writeKeys, writeBytes, scanBytes, operatorNum float64
 	connectionID := tk.Session().GetSessionVars().ConnectionID
-	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedID uint64, _ string, _, scan, _, _, _, _, ws, operators, keys, bytes, _ float64,
-	) {
+	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedID uint64, _ string, units ruv2.StmtUnits) {
 		if observedID == connectionID {
 			count++
-			writeStatement, writeKeys, writeBytes, scanBytes, operatorNum = ws, keys, bytes, scan, operators
+			writeStatement, writeKeys, writeBytes, scanBytes, operatorNum = units.WriteStatement, units.WriteKeys, units.WriteBytes, units.ScanBytes, units.OperatorNum
 		}
 	})
 
@@ -412,14 +406,11 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 		var hashRows atomic.Int64
 		var scanBytes atomic.Int64
 		connectionID := tk.Session().GetSessionVars().ConnectionID
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			id uint64, state string, _, observedScanBytes, _, _, observedHashRows, _ float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(id uint64, state string, units ruv2.StmtUnits) {
 			if id == connectionID {
 				require.Equal(t, "incomplete", state)
-				hashRows.Store(int64(observedHashRows))
-				scanBytes.Store(int64(observedScanBytes))
+				hashRows.Store(int64(units.HashStateRows))
+				scanBytes.Store(int64(units.ScanBytes))
 				count.Add(1)
 			}
 		})
@@ -641,12 +632,7 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 		connectionID := tk.Session().GetSessionVars().ConnectionID
 		var calibrationMu sync.Mutex
 		var calibration calibrationObservation
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64,
-			state string,
-			cpuWork, scanBytes, netBytes, frontendCompileBytes, hashStateRows, joinOutputRows float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 			if observedConnectionID != connectionID {
 				return
 			}
@@ -654,12 +640,12 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 			defer calibrationMu.Unlock()
 			calibration.count++
 			calibration.state = state
-			calibration.cpuWork = cpuWork
-			calibration.scanBytes = scanBytes
-			calibration.netBytes = netBytes
-			calibration.frontendBytes = frontendCompileBytes
-			calibration.hashStateRows = hashStateRows
-			calibration.joinOutputRows = joinOutputRows
+			calibration.cpuWork = units.CPUWork
+			calibration.scanBytes = units.ScanBytes
+			calibration.netBytes = units.NetBytes
+			calibration.frontendBytes = units.FrontendCompileBytes
+			calibration.hashStateRows = units.HashStateRows
+			calibration.joinOutputRows = units.JoinOutputRows
 		})
 		type operatorExpectation func(base.Plan) bool
 		type operatorTestCase struct {
@@ -702,7 +688,7 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 			{name: "MergeJoin other condition", before: []string{"set tidb_hash_join_version = 'optimized'"}, after: []string{"set tidb_hash_join_version = 'optimized'"}, query: "select /*+ MERGE_JOIN(t1, t2) */ * from ru_join t1 join ru_join t2 on t1.a = t2.a and t1.b + t2.b < 0", rows: testkit.Rows(), expectOperator: isStatementRUPlanType[*physicalop.PhysicalMergeJoin], wantPublish: true, wantCPUWork: true, wantJoinedRows: 10},
 			{name: "IndexJoin other condition", before: []string{"set tidb_hash_join_version = 'optimized'"}, after: []string{"set tidb_hash_join_version = 'optimized'"}, query: "select /*+ INL_JOIN(t1, t2) */ * from ru_join t1 join ru_join t2 on t1.a = t2.a and t1.b + t2.b < 0", rows: testkit.Rows(), expectOperator: isStatementRUPlanType[*physicalop.PhysicalIndexJoin], wantPublish: true, wantCPUWork: true, wantJoinedRows: 10},
 			{name: "IndexHashJoin other condition", before: []string{"set tidb_hash_join_version = 'optimized'"}, after: []string{"set tidb_hash_join_version = 'optimized'"}, query: "select /*+ INL_HASH_JOIN(t1, t2) */ * from ru_join t1 join ru_join t2 on t1.a = t2.a and t1.b + t2.b < 0", rows: testkit.Rows(), expectOperator: isStatementRUPlanType[*physicalop.PhysicalIndexHashJoin], wantPublish: true, wantCPUWork: true, wantJoinedRows: 10},
-			{name: "HashJoin Cartesian other condition", query: "select /*+ HASH_JOIN(t1,t2) */ * from t t1 join t t2 on t1.b+t2.b<0", rows: testkit.Rows(), expectOperator: isStatementRUPlanType[*physicalop.PhysicalHashJoin], wantPublish: true, wantJoinedRows: 9, wantExactCPU: 9},
+			{name: "HashJoin Cartesian other condition", query: "select /*+ HASH_JOIN(t1,t2) */ * from t t1 join t t2 on t1.b+t2.b<0", rows: testkit.Rows(), expectOperator: isStatementRUPlanType[*physicalop.PhysicalHashJoin], wantPublish: true, wantJoinedRows: 9, wantExactCPU: 18},
 			{name: "HashAgg parallel", query: "select /*+ HASH_AGG() */ count(*) from t group by b", rows: testkit.Rows("1", "1", "1"), expectOperator: isStatementRUPlanType[*physicalop.PhysicalHashAgg], sortRows: true, wantPublish: true, wantCPUWork: true, wantHashState: true, wantHashRows: 6, wantRootAndCop: true},
 			{name: "HashAgg serial", before: []string{"set tidb_hashagg_partial_concurrency = 1", "set tidb_hashagg_final_concurrency = 1"}, after: []string{"set tidb_hashagg_partial_concurrency = default", "set tidb_hashagg_final_concurrency = default"}, query: "select /*+ HASH_AGG() */ count(*) from t group by b", rows: testkit.Rows("1", "1", "1"), expectOperator: isStatementRUPlanType[*physicalop.PhysicalHashAgg], sortRows: true, wantPublish: true, wantCPUWork: true, wantHashState: true, wantHashRows: 6, wantRootAndCop: true},
 			{name: "StreamAgg", query: "select /*+ STREAM_AGG() */ count(*) from t group by b", rows: testkit.Rows("1", "1", "1"), expectOperator: isStatementRUPlanType[*physicalop.PhysicalStreamAgg], sortRows: true, wantPublish: true, wantCPUWork: true, wantRootAndCop: true},
@@ -1392,19 +1378,14 @@ func TestStatementRUPointGetTerminalPlanHandoff(t *testing.T) {
 	}
 	connectionID := tk.Session().GetSessionVars().ConnectionID
 	calibrations := make([]calibrationObservation, 0, 2)
-	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64,
-		state string,
-		_, scanBytes, netBytes, _, _, _ float64,
-		_, _, _, _, _ float64,
-	) {
+	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 		if observedConnectionID != connectionID {
 			return
 		}
 		calibrations = append(calibrations, calibrationObservation{
 			state:     state,
-			scanBytes: scanBytes,
-			netBytes:  netBytes,
+			scanBytes: units.ScanBytes,
+			netBytes:  units.NetBytes,
 		})
 	})
 
@@ -1531,18 +1512,13 @@ func TestStatementRUScalarSubqueryTerminalLifecycle(t *testing.T) {
 		connectionID := tk.Session().GetSessionVars().ConnectionID
 		var calibrationCount atomic.Int64
 		var scanBytes float64
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64,
-			state string,
-			_, observedScanBytes, _, _, _, _ float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 			if observedConnectionID != connectionID {
 				return
 			}
 			require.Equal(t, "incomplete", state)
 			calibrationCount.Add(1)
-			scanBytes = observedScanBytes
+			scanBytes = units.ScanBytes
 		})
 
 		// The main tree is a TableDual, so every scan byte belongs to the
@@ -1577,18 +1553,13 @@ func TestStatementRUScalarSubqueryTerminalLifecycle(t *testing.T) {
 		connectionID := tk.Session().GetSessionVars().ConnectionID
 		var calibrationCount atomic.Int64
 		var scanBytes []float64
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64,
-			state string,
-			_, observedScanBytes, _, _, _, _ float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 			if observedConnectionID != connectionID {
 				return
 			}
 			require.Equal(t, "incomplete", state)
 			calibrationCount.Add(1)
-			scanBytes = append(scanBytes, observedScanBytes)
+			scanBytes = append(scanBytes, units.ScanBytes)
 		})
 
 		run := func(query string) *plannercore.FlatPhysicalPlan {
@@ -1628,18 +1599,13 @@ func TestStatementRUScalarSubqueryTerminalLifecycle(t *testing.T) {
 		connectionID := tk.Session().GetSessionVars().ConnectionID
 		var calibrationCount atomic.Int64
 		var scanBytes float64
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64,
-			state string,
-			_, observedScanBytes, _, _, _, _ float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 			if observedConnectionID != connectionID {
 				return
 			}
 			require.Equal(t, "incomplete", state)
 			calibrationCount.Add(1)
-			scanBytes = observedScanBytes
+			scanBytes = units.ScanBytes
 		})
 
 		query := "with c1 as (select a from t where a > 0), c2 as (select a from c1 where a > 1) select a from c2 union all select a from c2 union all select a from c1 where a = 1"
@@ -1662,17 +1628,12 @@ func TestStatementRUScalarSubqueryTerminalLifecycle(t *testing.T) {
 
 		connectionID := tk.Session().GetSessionVars().ConnectionID
 		var cpuWork []float64
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64,
-			state string,
-			observedCPUWork, _, _, _, _, _ float64,
-			_, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, state string, units ruv2.StmtUnits) {
 			if observedConnectionID != connectionID {
 				return
 			}
 			require.Equal(t, "incomplete", state)
-			cpuWork = append(cpuWork, observedCPUWork)
+			cpuWork = append(cpuWork, units.CPUWork)
 		})
 
 		tk.MustQuery("with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 3) select * from cte").Check(testkit.Rows("1", "2", "3"))
@@ -1915,9 +1876,7 @@ func TestStatementRURetryAndReplay(t *testing.T) {
 			"github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook", "return(true)")
 
 		var publications atomic.Int64
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			connectionID uint64, _ string, _, _, _, _, _, _, _, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(connectionID uint64, _ string, _ ruv2.StmtUnits) {
 			if fmt.Sprint(connectionID) == retryingConnectionID {
 				publications.Add(1)
 			}
@@ -1971,12 +1930,9 @@ func TestStatementRURetryAndReplay(t *testing.T) {
 
 		var chargedWrites atomic.Int64
 		connectionID := tk1.Session().GetSessionVars().ConnectionID
-		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-			observedConnectionID uint64, _ string, _, _, _, _, _, _ float64,
-			writeStatement, _, _, _, _ float64,
-		) {
+		testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, _ string, units ruv2.StmtUnits) {
 			if observedConnectionID == connectionID {
-				chargedWrites.Add(int64(writeStatement))
+				chargedWrites.Add(int64(units.WriteStatement))
 			}
 		})
 
@@ -2007,16 +1963,13 @@ func TestStatementRUWriteLifecycle(t *testing.T) {
 	var count int
 	var writeStatement, operatorNum, writeKeys, writeBytes, cpuWork float64
 	connectionID := tk.Session().GetSessionVars().ConnectionID
-	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64, _ string, cpu, _, _, _, _, _ float64,
-		ws, operators, keys, bytes, _ float64,
-	) {
+	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, _ string, units ruv2.StmtUnits) {
 		if observedConnectionID != connectionID {
 			return
 		}
 		count++
-		cpuWork = cpu
-		writeStatement, operatorNum, writeKeys, writeBytes = ws, operators, keys, bytes
+		cpuWork = units.CPUWork
+		writeStatement, operatorNum, writeKeys, writeBytes = units.WriteStatement, units.OperatorNum, units.WriteKeys, units.WriteBytes
 	})
 	check := func(sql string, wantStatement float64, committed bool) {
 		t.Helper()
@@ -2166,10 +2119,9 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 			config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = mode })
 			var observed atomic.Int64
 			var frontendBytes float64
-			testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(_ uint64, _ string,
-				_, _, _, frontendCompileBytes, _, _, _, _, _, _, _ float64) {
+			testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(_ uint64, _ string, units ruv2.StmtUnits) {
 				observed.Add(1)
-				frontendBytes = frontendCompileBytes
+				frontendBytes = units.FrontendCompileBytes
 			})
 			totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 			tidbBefore := testutil.ToFloat64(metrics.RUV2ByEngine.WithLabelValues("tidb"))
@@ -2267,6 +2219,24 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 			tk.MustExec("update ru_report_modes set v = 2 where id = 1")
 		})
 	}
+	t.Run("prepared deferred hash", func(t *testing.T) {
+		config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeFull })
+		tk.MustExec("create table ru_deferred(a varchar(10))")
+		tk.MustExec("insert into ru_deferred values ('a'), ('b')")
+		tk.MustExec("set @@tidb_enable_prepared_plan_cache = on")
+		tk.MustExec("prepare d from 'select concat(a, md5(?)) from ru_deferred'")
+		tk.MustExec("set @v = 'xyz'")
+		counter := metrics.RUV2Unit.WithLabelValues("tidb", "projection", metrics.LblRUV2UnitExprHash)
+		baseWork := metrics.RUV2Unit.WithLabelValues("tidb", "projection", metrics.LblRUV2UnitCPUWork)
+		for _, hit := range []bool{false, true} {
+			beforeWork := testutil.ToFloat64(baseWork)
+			before := testutil.ToFloat64(counter)
+			tk.MustQuery("execute d using @v")
+			require.Equal(t, hit, tk.Session().GetSessionVars().FoundInPlanCache)
+			require.Equal(t, 2.0, testutil.ToFloat64(counter)-before)
+			require.Equal(t, 4.0, testutil.ToFloat64(baseWork)-beforeWork)
+		}
+	})
 }
 
 func TestStatementRUBackendScanBytesSQL(t *testing.T) {
@@ -2290,13 +2260,11 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 	connectionID := tk.Session().GetSessionVars().ConnectionID
 	var observedBytes, observedOperators float64
 	var published int
-	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64, _ string, _, scanBytes, _, _, _, _, _, operators, _, _, _ float64,
-	) {
+	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(observedConnectionID uint64, _ string, units ruv2.StmtUnits) {
 		if observedConnectionID != connectionID {
 			return
 		}
-		observedBytes, observedOperators = scanBytes, operators
+		observedBytes, observedOperators = units.ScanBytes, units.OperatorNum
 		published++
 	})
 	var responseBytes atomic.Uint64

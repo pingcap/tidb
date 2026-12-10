@@ -25,11 +25,14 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
@@ -143,6 +146,7 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	config.UpdateGlobal(func(c *config.Config) {
 		c.RUV2.ReportMode = config.RUReportModeFull
 		c.RUV2.StmtWeights.NetByte = 2
+		c.RUV2.StmtWeights.ExprHashExtraMultiplier = 4
 	})
 	fixture := newStatementRUSimpleSelectFixture(t)
 	ctx := fixture.stmt.Ctx.(*mock.Context)
@@ -186,11 +190,27 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, float64(19), finalized.units.CPUWork)
 	// Residual work uses candidate pairs before filtering, not input or output rows.
-	join.OtherConditions = make(expression.CNFExprs, 2)
+	tp := types.NewFieldType(mysql.TypeVarString)
+	hash, err := expression.NewFunction(ctx.GetExprCtx(), ast.MD5, tp, &expression.Column{RetType: tp})
+	require.NoError(t, err)
+	literal := &expression.Constant{RetType: tp, Value: types.NewStringDatum("abc")}
+	deferredHash, err := expression.NewFunctionBase(ctx.GetExprCtx(), ast.MD5, tp, literal)
+	require.NoError(t, err)
+	deferred := &expression.Constant{RetType: tp, DeferredExpr: deferredHash}
+	converter := expression.NewPBConverter(&mock.Client{}, ctx.GetExprCtx().GetEvalCtx())
+	encoded := converter.ExprToPB(deferred)
+	require.NotNil(t, encoded)
+	require.Equal(t, tipb.ExprType_String, encoded.Tp)
+	require.Equal(t, "900150983cd24fb0d6963f7d28e17f72", string(encoded.Val))
+	// Only the explicit hash runs per candidate pair.
+	join.OtherConditions = expression.CNFExprs{deferred, hash}
 	withResidual, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 	require.True(t, ok)
 	require.Equal(t, float64(19+20*2), withResidual.units.CPUWork)
 	require.Equal(t, float64(20), withResidual.units.JoinOutputRows)
+	require.Equal(t, float64(20), withResidual.units.ExprHash)
+	require.Equal(t, float64((20*2+20*4)*statementRUTiFlashMultiplier), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
+	requireStatementRUReportConservation(t, withResidual)
 	join.OtherConditions = nil
 	require.Equal(t, float64(300), finalized.units.ScanBytes)
 	require.Equal(t, float64(50), finalized.units.NetBytes)
@@ -246,7 +266,7 @@ func TestStatementRUMPPJoinRows(t *testing.T) {
 			t.Run(fmt.Sprintf("cross=%v/%s", cross, tc.name), func(t *testing.T) {
 				ctx := mock.NewContext()
 				join := physicalop.PhysicalHashJoin{BasePhysicalJoin: physicalop.BasePhysicalJoin{
-					JoinType: base.InnerJoin, OtherConditions: make(expression.CNFExprs, 2),
+					JoinType: base.InnerJoin, OtherConditions: statementRUTestConditions(2),
 				}}.Init(ctx, &property.StatsInfo{}, 0)
 				var inputWork, hashWork float64
 				if !cross {

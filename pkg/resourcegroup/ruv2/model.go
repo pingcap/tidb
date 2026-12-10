@@ -20,8 +20,17 @@ import (
 	"math"
 )
 
+// ExprUnits counts heavy function occurrences multiplied by the modeled input rows.
+type ExprUnits struct {
+	ExprLike   float64
+	ExprJSON   float64
+	ExprRegexp float64
+	ExprHash   float64
+}
+
 // StmtUnits contains the raw work measured for one RU v3 calculation.
 type StmtUnits struct {
+	ExprUnits
 	// WriteStatement is one for a write DML, including one affecting no rows.
 	WriteStatement float64
 	// OperatorNum counts chargeable plan occurrences, including pushed operators.
@@ -58,6 +67,12 @@ type StmtUnits struct {
 
 // StmtWeights contains the coefficient for each RU v3 raw unit.
 type StmtWeights struct {
+	// Extra multipliers are relative to CPUWork. Zero charges only the base CPU work.
+	ExprLikeExtraMultiplier   float64 `toml:"expr-like-extra-multiplier" json:"expr-like-extra-multiplier"`
+	ExprJSONExtraMultiplier   float64 `toml:"expr-json-extra-multiplier" json:"expr-json-extra-multiplier"`
+	ExprRegexpExtraMultiplier float64 `toml:"expr-regexp-extra-multiplier" json:"expr-regexp-extra-multiplier"`
+	ExprHashExtraMultiplier   float64 `toml:"expr-hash-extra-multiplier" json:"expr-hash-extra-multiplier"`
+
 	// CrossAZNetByte is reserved for an additional cross-AZ charge. Cross-AZ
 	// traffic is already included in NetBytes at the ordinary NetByte weight;
 	// current accounting does not price it differently, so this defaults to zero.
@@ -74,6 +89,14 @@ type StmtWeights struct {
 	OperatorNum         float64 `toml:"operator-num" json:"operator-num"`
 	WriteKey            float64 `toml:"write-key" json:"write-key"`
 	WriteByte           float64 `toml:"write-byte" json:"write-byte"`
+}
+
+// WeightedCPUWork applies each extra multiplier to the corresponding function count.
+// The base already includes one unit per counted function occurrence.
+func (weights StmtWeights) WeightedCPUWork(base float64, expr ExprUnits) float64 {
+	return weights.CPUWork * (base + weights.ExprLikeExtraMultiplier*expr.ExprLike +
+		weights.ExprJSONExtraMultiplier*expr.ExprJSON + weights.ExprRegexpExtraMultiplier*expr.ExprRegexp +
+		weights.ExprHashExtraMultiplier*expr.ExprHash)
 }
 
 // DDLWeights contains the coefficient for each DDL RU v2 byte unit.
@@ -134,6 +157,10 @@ func (units StmtUnits) Valid() bool {
 	return units.CrossAZNetBytes <= units.NetBytes && validValues(
 		units.CrossAZNetBytes,
 		units.CPUWork,
+		units.ExprLike,
+		units.ExprJSON,
+		units.ExprRegexp,
+		units.ExprHash,
 		units.ScanBytes,
 		units.NetBytes,
 		units.FrontendCompileBytes,
@@ -150,6 +177,10 @@ func (weights StmtWeights) valid() bool {
 	return validValues(
 		weights.CrossAZNetByte,
 		weights.CPUWork,
+		weights.ExprLikeExtraMultiplier,
+		weights.ExprJSONExtraMultiplier,
+		weights.ExprRegexpExtraMultiplier,
+		weights.ExprHashExtraMultiplier,
 		weights.ScanByte,
 		weights.NetByte,
 		weights.FrontendCompileByte,
@@ -169,6 +200,10 @@ func (weights StmtWeights) Validate() error {
 		value float64
 	}{
 		{"cpu-work", weights.CPUWork},
+		{"expr-like-extra-multiplier", weights.ExprLikeExtraMultiplier},
+		{"expr-json-extra-multiplier", weights.ExprJSONExtraMultiplier},
+		{"expr-regexp-extra-multiplier", weights.ExprRegexpExtraMultiplier},
+		{"expr-hash-extra-multiplier", weights.ExprHashExtraMultiplier},
 		{"scan-byte", weights.ScanByte},
 		{"net-byte", weights.NetByte},
 		{"cross-az-net-byte", weights.CrossAZNetByte},
@@ -199,6 +234,10 @@ func validValues(values ...float64) bool {
 // Add returns the field-by-field sum of units and other. Validation is
 // intentionally left to Valid or Calculate.
 func (units StmtUnits) Add(other StmtUnits) StmtUnits {
+	units.ExprLike += other.ExprLike
+	units.ExprJSON += other.ExprJSON
+	units.ExprRegexp += other.ExprRegexp
+	units.ExprHash += other.ExprHash
 	units.CPUWork += other.CPUWork
 	units.ScanBytes += other.ScanBytes
 	units.NetBytes += other.NetBytes
@@ -216,6 +255,10 @@ func (units StmtUnits) Add(other StmtUnits) StmtUnits {
 // Sub subtracts other from units field by field. Validation is intentionally
 // left to Valid or Calculate.
 func (units StmtUnits) Sub(other StmtUnits) StmtUnits {
+	units.ExprLike -= other.ExprLike
+	units.ExprJSON -= other.ExprJSON
+	units.ExprRegexp -= other.ExprRegexp
+	units.ExprHash -= other.ExprHash
 	units.CPUWork -= other.CPUWork
 	units.ScanBytes -= other.ScanBytes
 	units.NetBytes -= other.NetBytes
@@ -236,7 +279,7 @@ func Calculate(units StmtUnits, weights StmtWeights) (StmtResult, bool) {
 	if !units.Valid() || !weights.valid() {
 		return StmtResult{}, false
 	}
-	totalRU := weights.CPUWork*units.CPUWork +
+	totalRU := weights.WeightedCPUWork(units.CPUWork, units.ExprUnits) +
 		weights.ScanByte*units.ScanBytes +
 		weights.NetByte*units.NetBytes +
 		weights.CrossAZNetByte*units.CrossAZNetBytes +

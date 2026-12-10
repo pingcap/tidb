@@ -487,6 +487,11 @@ engines = ["tikv", "tiflash", "tidb"]
 # uncalibrated placeholders, not billing values.
 [ru-v2.stmt-weights]
 cpu-work = 1.0
+# Multipliers add to the base CPU work per matching expression occurrence.
+expr-like-extra-multiplier = 0.0
+expr-json-extra-multiplier = 0.0
+expr-regexp-extra-multiplier = 0.0
+expr-hash-extra-multiplier = 0.0
 scan-byte = 1.0
 net-byte = 1.0
 frontend-compile-byte = 1.0

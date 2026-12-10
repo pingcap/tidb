@@ -212,9 +212,17 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 		require.Equal(t, 2.0, calculator.report.matrix()[statementRUTiDB][statementRUSort].CPUWork)
 		require.Equal(t, 1.0, frozen.report.matrix()[statementRUTiDB][statementRUSort].CPUWork)
 	})
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) {
+		w := &c.RUV2.StmtWeights
+		w.ExprLikeExtraMultiplier = 2
+		w.ExprJSONExtraMultiplier = 3
+		w.ExprRegexpExtraMultiplier = 5
+		w.ExprHashExtraMultiplier = 7
+	})
 	calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true, frontendCompileBytes: 11})
-	local := ruv2.StmtUnits{CPUWork: 2, HashStateRows: 3, JoinOutputRows: 5, OperatorNum: 7}
-	remote := ruv2.StmtUnits{CPUWork: 13, HashStateRows: 17, OperatorNum: 19, ScanBytes: 23, NetBytes: 29}
+	local := ruv2.StmtUnits{CPUWork: 2, HashStateRows: 3, JoinOutputRows: 5, OperatorNum: 7, ExprUnits: ruv2.ExprUnits{ExprLike: 1, ExprHash: 1}}
+	remote := ruv2.StmtUnits{CPUWork: 13, HashStateRows: 17, OperatorNum: 19, ScanBytes: 23, NetBytes: 29, ExprUnits: ruv2.ExprUnits{ExprJSON: 2, ExprRegexp: 3}}
 	for engine, units := range []ruv2.StmtUnits{local, remote} {
 		calculator.units = calculator.units.Add(units)
 		calculator.recordOperatorUnits(statementRUEngine(engine), units)
@@ -238,6 +246,10 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 		want, before           float64
 	}{
 		{"tidb", "hash_agg", metrics.LblRUV2UnitCPUWork, 2, 0},
+		{"tidb", "hash_agg", metrics.LblRUV2UnitExprLike, 1, 0},
+		{"tidb", "hash_agg", metrics.LblRUV2UnitExprHash, 1, 0},
+		{"tikv", "hash_agg", metrics.LblRUV2UnitExprJSON, 2, 0},
+		{"tikv", "hash_agg", metrics.LblRUV2UnitExprRegexp, 3, 0},
 		{"tikv", "hash_agg", metrics.LblRUV2UnitScanBytes, 23, 0},
 		{"tikv", "hash_agg", metrics.LblRUV2UnitNetBytes, 29, 0},
 		{"tidb", "sql_frontend", metrics.LblRUV2UnitFrontendCompileBytes, 11, 0},
@@ -344,6 +356,10 @@ func (c *statementRUReportingContextForTest) GetDistSQLCtx() *distsqlctx.DistSQL
 func (calculator *statementRUCalculator) recordOperatorUnits(engine statementRUEngine, units ruv2.StmtUnits) {
 	compute := &calculator.compute[engine]
 	compute.cpuWork += units.CPUWork
+	compute.ExprLike += units.ExprLike
+	compute.ExprJSON += units.ExprJSON
+	compute.ExprRegexp += units.ExprRegexp
+	compute.ExprHash += units.ExprHash
 	compute.hashStateRows += units.HashStateRows
 	compute.operatorNum += units.OperatorNum
 }

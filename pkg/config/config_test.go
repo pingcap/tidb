@@ -1071,6 +1071,7 @@ func TestConfig(t *testing.T) {
 		require.Equal(t, ruv2.DefaultWeights(), NewConfig().RUV2.StmtWeights)
 
 		want := ruv2.StmtWeights{
+			ExprLikeExtraMultiplier: 1, ExprJSONExtraMultiplier: 2, ExprRegexpExtraMultiplier: 3, ExprHashExtraMultiplier: 4,
 			CPUWork: 2, ScanByte: 3, NetByte: 5, FrontendCompileByte: 7,
 			HashStateRow: 11, JoinOutputRow: 13, WriteStatement: 17,
 			OperatorNum: 19, WriteKey: 23, WriteByte: 29,
@@ -1079,6 +1080,10 @@ func TestConfig(t *testing.T) {
 		meta, err := toml.Decode(`
 [ru-v2.stmt-weights]
 cpu-work = 2
+expr-like-extra-multiplier = 1
+expr-json-extra-multiplier = 2
+expr-regexp-extra-multiplier = 3
+expr-hash-extra-multiplier = 4
 scan-byte = 3
 net-byte = 5
 frontend-compile-byte = 7
@@ -1098,6 +1103,10 @@ write-byte = 29
 			"ru-v2": {
 				"stmt-weights": {
 					"cpu-work": 2,
+					"expr-like-extra-multiplier": 1,
+					"expr-json-extra-multiplier": 2,
+					"expr-regexp-extra-multiplier": 3,
+					"expr-hash-extra-multiplier": 4,
 					"scan-byte": 3,
 					"net-byte": 5,
 					"frontend-compile-byte": 7,
@@ -1112,6 +1121,9 @@ write-byte = 29
 		}`), conf))
 		require.Equal(t, want, conf.RUV2.StmtWeights)
 
+		conf.RUV2.StmtWeights.ExprHashExtraMultiplier = -1
+		require.EqualError(t, conf.Valid(), "ru-v2.stmt-weights.expr-hash-extra-multiplier must be finite and non-negative, got -1")
+		conf.RUV2.StmtWeights.ExprHashExtraMultiplier = 0
 		conf.RUV2.StmtWeights.CPUWork = -1
 		require.EqualError(t, conf.Valid(), "ru-v2.stmt-weights.cpu-work must be finite and non-negative, got -1")
 	})
