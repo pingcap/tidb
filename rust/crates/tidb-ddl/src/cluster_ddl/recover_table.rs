@@ -412,6 +412,9 @@ pub(super) fn on_recover_table(
             } else {
                 RECOVER_CHECK_FLAG_DISABLE_GC
             };
+            // Go `job.FillArgs(args)`: a V1 job's decoded args are not the
+            // object above, so the flag reaches `RawArgs` only through them.
+            active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_ONLY;
             table.write().state = SchemaState::WRITE_ONLY;
             Ok(PersistedDdlActionStep {
@@ -545,6 +548,8 @@ pub(super) fn on_recover_schema(
             } else {
                 RECOVER_CHECK_FLAG_DISABLE_GC
             };
+            // Go `job.FillArgs(args)` (see `on_recover_table`).
+            active.job.fill_args(Some(args.clone()));
             schema_info.write().state = SchemaState::WRITE_ONLY;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             Ok(PersistedDdlActionStep {
