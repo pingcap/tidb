@@ -445,6 +445,33 @@ func TestAnalyzeStuck(t *testing.T) {
 	}, time.Minute, 200*time.Millisecond)
 }
 
+// TestDDLAnalyzeScanConcurrency checks the scan concurrency of the ANALYZE that
+// each kind of DDL runs, when the DDL session has tidb_distsql_scan_concurrency 7.
+func TestDDLAnalyzeScanConcurrency(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, c int, key idx_b(b), key idx_c(c))")
+	tk.MustExec("insert into t values (1, 1, 1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+	tk.MustExec("set @@tidb_distsql_scan_concurrency = 7")
+
+	var concurrency atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt", func(req *kv.Request) {
+		concurrency.Store(int64(req.Concurrency))
+	})
+	for _, sql := range []string{
+		"alter table t add index idx_a(a)",
+		"alter table t modify column b varchar(16)",   // rebuilds idx_b
+		"alter table t change column c c varchar(16)", // rebuilds idx_c
+		"alter table t add index idx_ab(a, b), add column d int",
+	} {
+		concurrency.Store(0)
+		tk.MustExec(sql)
+		require.Equal(t, int64(vardef.DefTiDBSysProcScanConcurrency), concurrency.Load(), sql)
+	}
+}
+
 func TestAnalyzeTableWithQuotedIdentifiers(t *testing.T) {
 	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
 	tk := testkit.NewTestKit(t, store)
