@@ -298,7 +298,7 @@ def record(args):
 
 def crate_of(path):
     parts = path.split("/")
-    if parts[0] in ("crates", "third_party") and len(parts) > 1:
+    if parts[0] in ("crates", "third_party", "difftests") and len(parts) > 1:
         return parts[1]
     return None
 
@@ -312,7 +312,7 @@ def test_only_scope(path):
     A change there reaches no other crate, so it never falls back to the
     crate's dependents."""
     parts = path.split("/")
-    if len(parts) < 4 or parts[0] not in ("crates", "third_party"):
+    if len(parts) < 4 or parts[0] not in ("crates", "third_party", "difftests"):
         return None
     crate, rest = parts[1], parts[2:]
     if rest[0] == "tests":
