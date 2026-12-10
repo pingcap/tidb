@@ -371,6 +371,7 @@ pub(super) fn converge_union_index_merge_path<'a>(
         advisory,
         desc,
         total_rows,
+        partial_expected_cnt: partial_scan_expected_cnt(prop, &table_filters),
         table_filters,
         expected_cnt: prop.expected_cnt,
         by_items: sort_by_items(ds, &prop.sort_items),
@@ -458,6 +459,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
         total_rows: path.count_after_access().unwrap_or(0.0),
         table_filters: path.table_filters.clone(),
         expected_cnt: prop.expected_cnt,
+        partial_expected_cnt: partial_scan_expected_cnt(prop, &path.table_filters),
         by_items: sort_by_items(ds, &prop.sort_items),
         access_mv_index: path.index_merge_access_mv_index,
         mv_covered_conds: path.index_merge_mv_covered_conds.clone(),
@@ -482,6 +484,8 @@ pub(super) struct ConvergedUnionPath<'a> {
     total_rows: f64,
     table_filters: Vec<Expression>,
     expected_cnt: f64,
+    /// Go `partialScanProp.ExpectedCnt`: the partial scans' expected count.
+    partial_expected_cnt: f64,
     by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `IndexMergeAccessMVIndex`.
     access_mv_index: bool,
@@ -503,6 +507,22 @@ pub(super) fn merge_scan_stats(
         .unwrap_or_else(|| tidb_planner_property::stats_info::StatsInfo::new(rows, []))
 }
 
+/// Go `convertToIndexMergeScan`'s `partialScanProp` (Go master 507265f23b):
+/// an ordered union consumes all its partial scans before its first lookup,
+/// so under a limit they expect every row, unless the reader is a cop task
+/// without residual table filters, which embeds the parent's limit. The
+/// table lookups keep the limit's expected count: they can stop early.
+fn partial_scan_expected_cnt(prop: &tidb_planner_property::PhysicalProperty, table_filters: &[Expression]) -> f64 {
+    if !prop.is_sort_item_empty()
+        && prop.expected_cnt < f64::MAX
+        && (prop.task_tp == tidb_planner_property::TaskType::Root || !table_filters.is_empty())
+    {
+        f64::MAX
+    } else {
+        prop.expected_cnt
+    }
+}
+
 pub(super) fn build_converged_union_index_merge_task(
     ds: &DataSource,
     path: &ConvergedUnionPath<'_>,
@@ -517,6 +537,7 @@ pub(super) fn build_converged_union_index_merge_task(
         total_rows,
         table_filters,
         expected_cnt,
+        partial_expected_cnt,
         by_items,
         access_mv_index,
         mv_covered_conds,
@@ -546,7 +567,7 @@ pub(super) fn build_converged_union_index_merge_task(
         }
         let mut adjusted = super::dispatch::adjust_index_scan_count_by_expected(
             rows,
-            *expected_cnt,
+            *partial_expected_cnt,
             datasource_rows,
             has_filters && !table,
             ctx.ordering_index_selectivity_ratio,
