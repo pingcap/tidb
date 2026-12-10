@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -151,6 +152,7 @@ type backfillTaskContext struct {
 	done          bool
 	addedCount    int
 	scanCount     int
+	writtenBytes  int
 	warnings      map[errors.ErrorID]*terror.Error
 	warningsCount map[errors.ErrorID]int64
 	finishTS      uint64
@@ -252,6 +254,17 @@ func updateTxnEntrySizeLimitIfNeeded(txn kv.Transaction) {
 	}
 }
 
+// accountBackfillTxnRU converts the bytes written by one committed reorg
+// backfill transaction into RU and accumulates it with the other per-task
+// statistics on the job's reorg context.
+func accountBackfillTxnRU(rc *reorgCtx, jobID int64, writtenBytes int) {
+	failpoint.InjectCall("accountBackfillTxnRU", jobID, writtenBytes)
+	if !kerneltype.IsNextGen() {
+		return
+	}
+	rc.increaseRU(float64(writtenBytes) * currentDDLRUWeights().TxnKVBytes)
+}
+
 type backfiller interface {
 	BackfillData(ctx context.Context, handleRange reorgBackfillTask) (taskCtx backfillTaskContext, err error)
 	AddMetricInfo(float64)
@@ -302,18 +315,22 @@ type backfillWorker struct {
 	backfiller
 	taskCh   chan *reorgBackfillTask
 	resultCh chan *backfillResult
-	ctx      context.Context
-	cancel   func()
-	wg       *sync.WaitGroup
+	workCtx  context.Context
+	// resultCtx covers execution and delivery of in-flight tasks. Worker retirement
+	// stops taking new tasks without interrupting a partially completed range.
+	resultCtx context.Context
+	cancel    func()
+	wg        *sync.WaitGroup
 }
 
-func newBackfillWorker(ctx context.Context, bf backfiller) *backfillWorker {
-	bfCtx, cancel := context.WithCancel(ctx)
+func newBackfillWorker(workCtx, resultCtx context.Context, bf backfiller) *backfillWorker {
+	workCtx, cancel := context.WithCancel(workCtx)
 	return &backfillWorker{
 		backfiller: bf,
 		taskCh:     make(chan *reorgBackfillTask, 1),
 		resultCh:   make(chan *backfillResult, 1),
-		ctx:        bfCtx,
+		workCtx:    workCtx,
+		resultCtx:  resultCtx,
 		cancel:     cancel,
 	}
 }
@@ -322,6 +339,9 @@ func (w *backfillWorker) String() string {
 	return fmt.Sprintf("backfill-worker %d, tp %s", w.GetCtx().id, w.backfiller.String())
 }
 
+// Close retires this worker by canceling only workCtx. During downscaling, the
+// executor keeps resultCtx active so in-flight tasks finish and report their results.
+// Forced executor shutdown cancels resultCtx before Close to unblock result sends.
 func (w *backfillWorker) Close() {
 	if w.cancel != nil {
 		w.cancel()
@@ -364,7 +384,7 @@ func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, 
 			return result
 		}
 
-		taskCtx, err := bf.BackfillData(w.ctx, handleRange)
+		taskCtx, err := bf.BackfillData(w.resultCtx, handleRange)
 		if err != nil {
 			result.err = err
 			return result
@@ -379,10 +399,16 @@ func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, 
 		// small range reorganization.
 		// In the next round of reorganization, the target handle range may overlap with last committed
 		// small ranges. This will cause the `redo` action in reorganization.
-		// So for added count and warnings collection, it is recommended to collect the statistics in every
-		// successfully committed small ranges rather than fetching it in the total result.
-		rc.increaseRowCount(int64(taskCtx.addedCount))
+		// Collect progress and warnings after each committed batch rather than from the
+		// total task result.
+		rowCount := taskCtx.addedCount
+		if indexWorker, ok := bf.(*addIndexTxnWorker); ok && len(indexWorker.indexes) > 0 {
+			// scanCount includes one record per index, even when its predicate excludes the row.
+			rowCount = taskCtx.scanCount / len(indexWorker.indexes)
+		}
+		rc.increaseRowCount(int64(rowCount))
 		rc.mergeWarnings(taskCtx.warnings, taskCtx.warningsCount)
+		accountBackfillTxnRU(rc, jobID, taskCtx.writtenBytes)
 
 		if num := result.scanCount - lastLogCount; num >= 90000 {
 			lastLogCount = result.scanCount
@@ -414,7 +440,7 @@ func (w *backfillWorker) handleBackfillTask(d *ddlCtx, task *reorgBackfillTask, 
 
 func (w *backfillWorker) sendResult(result *backfillResult) {
 	select {
-	case <-w.ctx.Done():
+	case <-w.resultCtx.Done():
 	case w.resultCh <- result:
 	}
 }
@@ -432,8 +458,12 @@ func (w *backfillWorker) run(d *ddlCtx, bf backfiller, job *model.Job) {
 		w.sendResult(&backfillResult{taskID: curTaskID, err: dbterror.ErrReorgPanic})
 	}, false)
 	for {
+		// Prefer retirement over queued work after the current task finishes.
+		if w.workCtx.Err() != nil {
+			return
+		}
 		select {
-		case <-w.ctx.Done():
+		case <-w.workCtx.Done():
 			logger.Info("backfill worker exit on context done")
 			return
 		case task, ok = <-w.taskCh:
@@ -446,9 +476,13 @@ func (w *backfillWorker) run(d *ddlCtx, bf backfiller, job *model.Job) {
 		d.attachTopProfilingInfo(job.ID, job.Query)
 
 		logger.Debug("backfill worker got task", zap.Int("workerID", w.GetCtx().id), zap.Stringer("task", task))
-		failpoint.Inject("mockBackfillRunErr", func() {
+		failpoint.Inject("mockBackfillRunErr", func(val failpoint.Value) {
 			if w.GetCtx().id == 0 {
-				result := &backfillResult{taskID: task.id, addedCount: 0, nextKey: nil, err: errors.Errorf("mock backfill error")}
+				err := errors.Errorf("mock backfill error")
+				if s, ok := val.(string); ok && s == "txnRetryable" {
+					err = kv.ErrTxnRetryable
+				}
+				result := &backfillResult{taskID: task.id, addedCount: 0, nextKey: nil, err: err}
 				w.sendResult(result)
 				failpoint.Continue()
 			}
@@ -971,6 +1005,7 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 	if err := dc.isReorgRunnable(ctx, false); err != nil {
 		return errors.Trace(err)
 	}
+	failpoint.InjectCall("beforeWritePhysicalTableRecord", reorgInfo.Job, startKey)
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = context.Cause(ctx)
@@ -1134,24 +1169,29 @@ type recordIterFunc func(h kv.Handle, rowKey kv.Key, rawRecord []byte) (more boo
 
 func iterateSnapshotKeys(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
 	startKey kv.Key, endKey kv.Key, fn recordIterFunc) error {
-	isRecord := tablecodec.IsRecordKey(keyPrefix.Next())
-	var firstKey kv.Key
-	if startKey == nil {
-		firstKey = keyPrefix
-	} else {
-		firstKey = startKey
-	}
-
 	var upperBound kv.Key
 	if endKey == nil {
 		upperBound = keyPrefix.PrefixNext()
 	} else {
 		upperBound = endKey.PrefixNext()
 	}
+	return iterateSnapshotKeyInterval(ctx, store, priority, keyPrefix, version, startKey, upperBound, 0, fn)
+}
+
+func iterateSnapshotKeyInterval(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
+	startKey kv.Key, upperBound kv.Key, scanBatchSize int, fn recordIterFunc) error {
+	isRecord := tablecodec.IsRecordKey(keyPrefix.Next())
+	firstKey := startKey
+	if firstKey == nil {
+		firstKey = keyPrefix
+	}
 
 	ver := kv.Version{Ver: version}
 	snap := store.GetSnapshot(ver)
 	snap.SetOption(kv.Priority, priority)
+	if scanBatchSize > 0 {
+		snap.SetOption(kv.ScanBatchSize, max(scanBatchSize, 2))
+	}
 	snap.SetOption(kv.RequestSourceInternal, true)
 	snap.SetOption(kv.RequestSourceType, ctx.ddlJobSourceType())
 	snap.SetOption(kv.ExplicitRequestSourceType, kvutil.ExplicitTypeDDL)

@@ -347,6 +347,18 @@ func TestMultiStatements(t *testing.T) {
 	ts.RunTestMultiStatements(t)
 }
 
+func TestNonPreparedPlanCacheMultiStatements(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+
+	ts.RunTestNonPreparedPlanCacheMultiStatements(t)
+}
+
+func TestNonPreparedPlanCacheMultiStatementsPointGet(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+
+	ts.RunTestNonPreparedPlanCacheMultiStatementsPointGet(t)
+}
+
 func TestSocketForwarding(t *testing.T) {
 	tempDir := t.TempDir()
 	socketFile := tempDir + "/tidbtest.sock" // Unix Socket does not work on Windows, so '/' should be OK
@@ -464,8 +476,8 @@ func TestSocketAndIp(t *testing.T) {
 			cli.CheckRows(t, rows, "root@localhost")
 			rows = dbt.MustQuery("show grants")
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
-			dbt.MustQuery("CREATE USER user1@'%'")
-			dbt.MustQuery("GRANT SELECT ON test.* TO user1@'%'")
+			dbt.MustExec("CREATE USER user1@'%'")
+			dbt.MustExec("GRANT SELECT ON test.* TO user1@'%'")
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -507,8 +519,8 @@ func TestSocketAndIp(t *testing.T) {
 			cli.CheckRows(t, rows, "root@127.0.0.1")
 			rows = dbt.MustQuery("show grants")
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
-			dbt.MustQuery("CREATE USER user1@127.0.0.1")
-			dbt.MustQuery("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
+			dbt.MustExec("CREATE USER user1@127.0.0.1")
+			dbt.MustExec("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -2838,6 +2850,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "set @@autocommit=1")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t5 values (1)")
@@ -2860,7 +2875,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err := tx.Query("select sleep(1.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t6;")
 		ts.CheckRows(t, rows, "1")
@@ -2873,6 +2888,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "begin")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t7 values (1)")
@@ -2907,7 +2925,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err = tx.Query("select sleep(0.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t8;")
 		ts.CheckRows(t, rows, "1\n2\n3")
@@ -2954,6 +2972,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 			defer wg.Done()
 			conn2, err := db2.Conn(ctx)
 			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, conn2.Close())
+			}()
 			_, err = conn2.ExecContext(ctx, "set @@tidb_idle_transaction_timeout = 1")
 			require.NoError(t, err)
 			_, err = conn2.ExecContext(ctx, "begin")
@@ -3146,22 +3167,25 @@ func TestProxyProtocolWithIpFallbackable(t *testing.T) {
 			config.User = "root"
 		},
 		func(dbt *testkit.DBTestKit) {
-			rows := dbt.MustQuery("SHOW PROCESSLIST;")
+			rows := dbt.MustQuery("SELECT HOST FROM information_schema.processlist WHERE ID = CONNECTION_ID()")
 			records := cli.Rows(t, rows)
+			require.Len(t, records, 1)
 			require.Contains(t, records[0], "192.168.1.2:60055")
-		},
-	)
 
-	cli2 := testserverclient.NewTestServerClient()
-	cli2.Port = serverPort
-	cli2.RunTests(t,
-		func(config *mysql.Config) {
-			config.User = "root"
-		},
-		func(dbt *testkit.DBTestKit) {
-			rows := dbt.MustQuery("SHOW PROCESSLIST;")
-			records := cli.Rows(t, rows)
-			require.Contains(t, records[0], "127.0.0.1:")
+			// Keep the proxied session visible while checking the direct connection.
+			cli2 := testserverclient.NewTestServerClient()
+			cli2.Port = serverPort
+			cli2.RunTests(t,
+				func(config *mysql.Config) {
+					config.User = "root"
+				},
+				func(dbt *testkit.DBTestKit) {
+					rows := dbt.MustQuery("SELECT HOST FROM information_schema.processlist WHERE ID = CONNECTION_ID()")
+					records := cli.Rows(t, rows)
+					require.Len(t, records, 1)
+					require.Contains(t, records[0], "127.0.0.1:")
+				},
+			)
 		},
 	)
 }
@@ -3390,6 +3414,9 @@ func TestWarningForParseError(t *testing.T) {
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
 		conn, err := dbt.GetDB().Conn(context.Background())
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		assertWarningCount := func() {
 			rows, err := conn.QueryContext(context.Background(), "show warnings")
@@ -3878,6 +3905,9 @@ func TestAuditPluginInfoForStarting(t *testing.T) {
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
 		conn, err := dbt.GetDB().Conn(context.Background())
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		_, err = conn.ExecContext(context.Background(), "use test")
 		require.NoError(t, err)
@@ -4122,6 +4152,9 @@ func TestIssue62673(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "create table t (a int)")
 
@@ -4160,6 +4193,9 @@ func TestLoadDataLocalRetryDesync(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "create table t_retry_desync (a int)")
 
@@ -4210,6 +4246,9 @@ func TestLoadDataLocalRetryDesyncExplicitTxn(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "create table t_retry_txn (a int)")
 		testserverclient.MustExec(ctx, t, conn, "SET tidb_txn_mode = 'optimistic'")
@@ -4264,6 +4303,9 @@ func TestLoadDataLocalPessimisticRetryDesync(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "CREATE TABLE t_pessimistic_retry (id INT PRIMARY KEY, v VARCHAR(16))")
 		testserverclient.MustExec(ctx, t, conn, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -4291,4 +4333,45 @@ func TestLoadDataLocalPessimisticRetryDesync(t *testing.T) {
 		require.NoError(t, err, "connection should be usable after the deadlock")
 		require.Equal(t, 0, count)
 	})
+}
+
+func TestMaskingPolicyRoleCacheInvalidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create user masking_user")
+	admin.MustExec("create role masking_role")
+	admin.MustExec("grant masking_role to masking_user")
+	admin.MustExec("set default role masking_role to masking_user")
+	admin.MustExec("create table test.masking_role_cache(c varchar(20))")
+	admin.MustExec("insert into test.masking_role_cache values ('secret')")
+	admin.MustExec("grant select on test.masking_role_cache to masking_user")
+	admin.MustExec("create masking policy p_role on test.masking_role_cache(c) as case when current_role() != 'NONE' then c else mask_full(c) end")
+
+	user := testkit.NewTestKit(t, store)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "masking_user", Hostname: "%"}, nil, nil, nil))
+	for _, tc := range []struct {
+		sql    string
+		result string
+	}{
+		{"set role masking_role", "secret"},
+		{"set role none", "XXXXXX"},
+		{"set role default", "secret"},
+		{"set role all except masking_role", "XXXXXX"},
+		{"set role all", "secret"},
+	} {
+		user.MustQuery("select c from test.masking_role_cache")
+		cached, _ := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.NotNil(t, cached)
+		user.MustExec(tc.sql)
+		cached, _ = user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.Nil(t, cached, tc.sql)
+		user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows(tc.result))
+	}
+
+	cached, version := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	user.MustExecToErr("set role ungranted_masking_role")
+	after, afterVersion := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	require.Same(t, cached, after)
+	require.Equal(t, version, afterVersion)
+	user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows("secret"))
 }

@@ -312,8 +312,11 @@ func TestTrace(t *testing.T) {
 	require.True(t, ok)
 
 	// Evict the table cache and check the trace information can catch this calling.
-	raw.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("t_trace"))
-	tk.MustQuery("trace select * from information_schema.tables where table_schema='test' and table_name='t_trace'").CheckContain("infoschema.loadTableInfo")
+	for _, name := range []string{"tables", "columns", "statistics"} {
+		raw.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("t_trace"))
+		query := fmt.Sprintf("trace select * from information_schema.%s where table_schema='test' and table_name='t_trace'", name)
+		tk.MustQuery(query).CheckContain("infoschema.loadTableInfo")
+	}
 }
 
 func TestCachedTable(t *testing.T) {
@@ -489,7 +492,12 @@ func TestSchemaSimpleTableInfos(t *testing.T) {
 		res = append(res, tbl.Name.L)
 	}
 	sort.Strings(res)
+	// TABLE_SCHEMA has a binary collation; use the stored spelling for equality.
+	tk.MustQuery("select lower(table_name) from information_schema.tables where table_schema = 'INFORMATION_SCHEMA'").
+		Sort().Check(testkit.Rows(res...))
 	tk.MustQuery("select lower(table_name) from information_schema.tables where table_schema = 'information_schema'").
+		Check(testkit.Rows())
+	tk.MustQuery("select lower(table_name) from information_schema.tables where table_schema = 'information_schema' collate utf8mb4_general_ci").
 		Sort().Check(testkit.Rows(res...))
 
 	// Cover normal schema
