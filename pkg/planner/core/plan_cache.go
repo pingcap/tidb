@@ -315,6 +315,21 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 	if err := checkPreparedPriv(ctx, sctx, stmt, is); err != nil {
 		return nil, false, err
 	}
+<<<<<<< HEAD
+=======
+	if cached, ok := sessVars.PlanCacheValue.(*PlanCacheValue); ok {
+		if err := checkCachedMaskingPolicyAccess(ctx, sctx, is, cached.maskingPolicyChecks); err != nil {
+			return nil, false, err
+		}
+	}
+	reusable, err := physicalop.PinAndCheckCachedPlanFKTables(ctx, sctx.GetPlanCtx(), is, plan)
+	if err != nil {
+		return nil, false, err
+	}
+	if !reusable {
+		return nil, false, nil
+	}
+>>>>>>> 53dfbb9d6d9 (ddl, planner: reset TableMode on CREATE TABLE LIKE and enforce TableMode for views and child FK checks (#74035))
 	if !RebuildPlan4CachedPlan(plan) {
 		return nil, false, nil
 	}
