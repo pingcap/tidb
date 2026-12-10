@@ -60,6 +60,17 @@ insert into t values ('😀'), ('😃');
 select a from t order by a;
 select count(*) from t where a = '😀';
 
+# Known difference from MySQL: utf8mb4_unicode_520_ci is PAD SPACE but the
+# target utf8mb4_0900_ai_ci is NO PAD, so trailing spaces are significant.
+# MySQL rejects 'a ' as a duplicate of 'a' here (error 1062); TiDB accepts both.
+drop table if exists t;
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, unique key(a));
+insert into t values ('a'), ('a ');
+select concat('[', a, ']') from t order by a;
+select count(*) from t where a = 'a';
+select count(*) from t where a = 'a ';
+select 'a' collate utf8mb4_unicode_520_ci = 'a ', '' collate utf8mb4_unicode_520_ci = ' ';
+
 # Expressions
 select collation('a' collate utf8mb4_unicode_520_ci);
 show warnings;

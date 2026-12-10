@@ -102,6 +102,22 @@ a
 select count(*) from t where a = '😀';
 count(*)
 1
+drop table if exists t;
+create table t (a varchar(20) collate utf8mb4_unicode_520_ci, unique key(a));
+insert into t values ('a'), ('a ');
+select concat('[', a, ']') from t order by a;
+concat('[', a, ']')
+[a]
+[a ]
+select count(*) from t where a = 'a';
+count(*)
+1
+select count(*) from t where a = 'a ';
+count(*)
+1
+select 'a' collate utf8mb4_unicode_520_ci = 'a ', '' collate utf8mb4_unicode_520_ci = ' ';
+'a' collate utf8mb4_unicode_520_ci = 'a '	'' collate utf8mb4_unicode_520_ci = ' '
+0	0
 select collation('a' collate utf8mb4_unicode_520_ci);
 collation('a' collate utf8mb4_unicode_520_ci)
 utf8mb4_0900_ai_ci
