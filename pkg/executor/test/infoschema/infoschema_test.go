@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1370,4 +1371,90 @@ func TestStatisticShowPublicIndexes(t *testing.T) {
 		require.Equal(t, "0", rs[0][0].(string))
 	})
 	tk.MustExec("alter table t add index idx(b);")
+}
+
+func TestSTSpatialReferenceSystems(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	// MySQL 9.7.2's columns, types and nullability. TiDB prints an integer's display width.
+	tk.MustQuery("desc information_schema.st_spatial_reference_systems").Check(testkit.Rows(
+		"SRS_NAME varchar(80) NO  <nil> ",
+		"SRS_ID int(10) unsigned NO  <nil> ",
+		"ORGANIZATION varchar(256) YES  <nil> ",
+		"ORGANIZATION_COORDSYS_ID int(10) unsigned YES  <nil> ",
+		"DEFINITION varchar(4096) NO  <nil> ",
+		"DESCRIPTION varchar(2048) YES  <nil> "))
+	tk.MustQuery("select column_name, is_nullable, data_type, character_maximum_length, numeric_precision, numeric_scale " +
+		"from information_schema.columns where table_schema = 'INFORMATION_SCHEMA' and table_name = 'ST_SPATIAL_REFERENCE_SYSTEMS' " +
+		"order by ordinal_position").Check(testkit.Rows(
+		"SRS_NAME NO varchar 80 <nil> <nil>",
+		"SRS_ID NO int <nil> 10 0",
+		"ORGANIZATION YES varchar 256 <nil> <nil>",
+		"ORGANIZATION_COORDSYS_ID YES int <nil> 10 0",
+		"DEFINITION NO varchar 4096 <nil> <nil>",
+		"DESCRIPTION YES varchar 2048 <nil> <nil>"))
+
+	// The rows MySQL 9.7.2 returns for SRID 0 and 4326. SRID 0's name and definition are
+	// empty, not NULL.
+	definition4326 := `GEOGCS["WGS 84",DATUM["World Geodetic System 1984",SPHEROID["WGS 84",6378137,298.257223563,` +
+		`AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],` +
+		`UNIT["degree",0.017453292519943278,AUTHORITY["EPSG","9122"]],AXIS["Lat",NORTH],AXIS["Lon",EAST],` +
+		`AUTHORITY["EPSG","4326"]]`
+	tk.MustQuery("select * from information_schema.st_spatial_reference_systems").Check(testkit.Rows(
+		" 0 <nil> <nil>  <nil>",
+		"WGS 84 4326 EPSG 4326 "+definition4326+" <nil>"))
+	tk.MustQuery("select srs_id, srs_name is null, length(srs_name), definition is null, length(definition), sha2(definition, 256) " +
+		"from information_schema.st_spatial_reference_systems order by srs_id").Check(testkit.Rows(
+		"0 0 0 0 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"4326 0 6 0 311 ec5c1bc4b7bba0ab81041cafca5ed87b6b048f07c48b72938fc6e7c2d594315e"))
+
+	// WHERE on SRS_ID.
+	tk.MustQuery("select srs_name from information_schema.st_spatial_reference_systems where srs_id = 4326").Check(testkit.Rows("WGS 84"))
+	tk.MustQuery("select srs_id, organization, organization_coordsys_id from information_schema.st_spatial_reference_systems where srs_id = 0").Check(
+		testkit.Rows("0 <nil> <nil>"))
+	tk.MustQuery("select srs_id from information_schema.st_spatial_reference_systems where srs_id = 3857").Check(testkit.Rows())
+	tk.MustQuery("select srs_id from information_schema.st_spatial_reference_systems where srs_id in (0, 3857, 4326) order by srs_id desc").Check(
+		testkit.Rows("4326", "0"))
+	tk.MustQuery("select srs_id, srs_name from information_schema.st_spatial_reference_systems where srs_id between 1 and 4326").Check(
+		testkit.Rows("4326 WGS 84"))
+	tk.MustQuery("select count(*) from information_schema.st_spatial_reference_systems where srs_id > 4326 or srs_id < 0").Check(testkit.Rows("0"))
+
+	// DDL accepts SRID n exactly when the catalog has a row for n.
+	tk.MustExec("use test")
+	for _, row := range tk.MustQuery("select srs_id from information_schema.st_spatial_reference_systems").Rows() {
+		tk.MustExec(fmt.Sprintf("create table t (g geometry srid %s)", row[0]))
+		tk.MustExec("drop table t")
+	}
+	tk.MustGetErrCode("create table t (g geometry srid 3857)", mysql.ErrSRSNotFound)
+}
+
+func TestSTSpatialReferenceSystemsGate(t *testing.T) {
+	// Without types.GeometryEnabled, as in a production build, the table does not exist.
+	enabled := types.GeometryEnabled
+	t.Cleanup(func() { types.GeometryEnabled = enabled })
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", on), func(t *testing.T) {
+			types.GeometryEnabled = on
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			showTables := tk.MustQuery(`show tables from information_schema like 'st\_%'`)
+			tables := tk.MustQuery("select table_name, table_type from information_schema.tables " +
+				"where table_schema = 'INFORMATION_SCHEMA' and table_name = 'ST_SPATIAL_REFERENCE_SYSTEMS'")
+			columns := tk.MustQuery("select count(*) from information_schema.columns " +
+				"where table_schema = 'INFORMATION_SCHEMA' and table_name = 'ST_SPATIAL_REFERENCE_SYSTEMS'")
+			if on {
+				showTables.Check(testkit.Rows("ST_SPATIAL_REFERENCE_SYSTEMS"))
+				tables.Check(testkit.Rows("ST_SPATIAL_REFERENCE_SYSTEMS SYSTEM VIEW"))
+				columns.Check(testkit.Rows("6"))
+				tk.MustQuery("select count(*) from information_schema.st_spatial_reference_systems").Check(testkit.Rows("2"))
+			} else {
+				showTables.Check(testkit.Rows())
+				tables.Check(testkit.Rows())
+				columns.Check(testkit.Rows("0"))
+				tk.MustGetErrCode("select * from information_schema.st_spatial_reference_systems", mysql.ErrNoSuchTable)
+				tk.MustGetErrCode("desc information_schema.st_spatial_reference_systems", mysql.ErrNoSuchTable)
+			}
+		})
+	}
 }

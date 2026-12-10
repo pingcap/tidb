@@ -225,6 +225,8 @@ const (
 	TableTiDBMLogs = "TIDB_MLOGS"
 	// TableTiDBTableMViewDependencies is a table to show dependencies between base tables, mlog and materialized views.
 	TableTiDBTableMViewDependencies = "TIDB_TABLE_MVIEW_DEPENDENCIES"
+	// TableSTSpatialReferenceSystems is the catalog of spatial reference systems, as in MySQL.
+	TableSTSpatialReferenceSystems = "ST_SPATIAL_REFERENCE_SYSTEMS"
 	// TableTiDBIndexUsage is a table to show the usage stats of indexes in the current instance.
 	TableTiDBIndexUsage = "TIDB_INDEX_USAGE"
 	// TableTiDBPlanCache is the plan cache table.
@@ -367,6 +369,7 @@ var tableIDMap = map[string]int64{
 	TableTiDBMViews:                      autoid.InformationSchemaDBID + 103,
 	TableTiDBMLogs:                       autoid.InformationSchemaDBID + 104,
 	TableTiDBTableMViewDependencies:      autoid.InformationSchemaDBID + 105,
+	TableSTSpatialReferenceSystems:       autoid.InformationSchemaDBID + 106,
 }
 
 // columnInfo represents the basic column information of all kinds of INFORMATION_SCHEMA tables
@@ -1931,6 +1934,17 @@ var tableKeywords = []columnInfo{
 	{name: "RESERVED", tp: mysql.TypeLong, size: 11},
 }
 
+// tableSTSpatialReferenceSystemsCols are the columns of MySQL 9.7.2's table, with its types
+// and nullability.
+var tableSTSpatialReferenceSystemsCols = []columnInfo{
+	{name: "SRS_NAME", tp: mysql.TypeVarchar, size: 80, flag: mysql.NotNullFlag},
+	{name: "SRS_ID", tp: mysql.TypeLong, size: 10, flag: mysql.NotNullFlag | mysql.UnsignedFlag},
+	{name: "ORGANIZATION", tp: mysql.TypeVarchar, size: 256},
+	{name: "ORGANIZATION_COORDSYS_ID", tp: mysql.TypeLong, size: 10, flag: mysql.UnsignedFlag},
+	{name: "DEFINITION", tp: mysql.TypeVarchar, size: 4096, flag: mysql.NotNullFlag},
+	{name: "DESCRIPTION", tp: mysql.TypeVarchar, size: 2048},
+}
+
 var tableTiDBIndexUsage = []columnInfo{
 	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64},
 	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64},
@@ -2641,6 +2655,7 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableTiDBMLogs:                          tableTiDBMLogsCols,
 	TableTiDBTableMViewDependencies:         tableTiDBTableMViewDependenciesCols,
 	TableKeywords:                           tableKeywords,
+	TableSTSpatialReferenceSystems:          tableSTSpatialReferenceSystemsCols,
 	TableTiDBIndexUsage:                     tableTiDBIndexUsage,
 	TableTiDBPlanCache:                      tablePlanCache,
 	TableKeyspaceMeta:                       tableKeyspaceMetaCols,
