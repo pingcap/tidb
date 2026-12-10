@@ -18,18 +18,24 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -305,6 +311,251 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 	topo, err = checkGCAffinityTopology(ctx)
 	require.NoError(t, err)
 	require.Equal(t, gcAffinityTopologyAllSupported, topo)
+}
+
+func TestAffinityApplyInFlightJobRow(t *testing.T) {
+	t.Run("flashback cluster skips entire round", func(t *testing.T) {
+		prot := newInFlightAffinityProtection()
+		require.NoError(t, applyInFlightJobRow(model.ActionFlashbackCluster, "0", "0", prot))
+		require.True(t, prot.skipRound)
+	})
+
+	t.Run("comma-separated table_ids protect all objects and suppress repair", func(t *testing.T) {
+		prot := newInFlightAffinityProtection()
+		require.NoError(t, applyInFlightJobRow(model.ActionTruncateTable, "10", "300,301", prot))
+		require.False(t, prot.skipRound)
+		require.False(t, prot.skipDeletion)
+		require.Contains(t, prot.activeTableIDs, int64(300))
+		require.Contains(t, prot.activeTableIDs, int64(301))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 300}))
+		require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 301}))
+		require.False(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 302}))
+	})
+
+	t.Run("zero or empty table_ids skip deletion and mark schema mutating", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tp        model.ActionType
+			schemaIDs string
+			tableIDs  string
+		}{
+			{name: "drop_schema_zero", tp: model.ActionDropSchema, schemaIDs: "60", tableIDs: "0"},
+			{name: "create_tables_empty", tp: model.ActionCreateTables, schemaIDs: "60,61", tableIDs: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prot := newInFlightAffinityProtection()
+				require.NoError(t, applyInFlightJobRow(tc.tp, tc.schemaIDs, tc.tableIDs, prot))
+				require.True(t, prot.skipDeletion)
+				require.Contains(t, prot.mutatingSchemaIDs, int64(60))
+				require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 60, tableID: 999}))
+			})
+		}
+	})
+
+	t.Run("partitioning reorg actions skip deletion even with positive table_ids", func(t *testing.T) {
+		for _, tp := range []model.ActionType{model.ActionAlterTablePartitioning, model.ActionRemovePartitioning} {
+			prot := newInFlightAffinityProtection()
+			require.NoError(t, applyInFlightJobRow(tp, "70", "700", prot))
+			require.True(t, prot.skipDeletion)
+			require.Contains(t, prot.activeTableIDs, int64(700))
+			require.Contains(t, prot.mutatingSchemaIDs, int64(70))
+		}
+	})
+
+	t.Run("malformed schema_ids or table_ids fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			schemaIDs string
+			tableIDs  string
+		}{
+			{schemaIDs: "1", tableIDs: "abc"},
+			{schemaIDs: "1", tableIDs: "100,"},
+			{schemaIDs: "bad", tableIDs: "100"},
+		} {
+			prot := newInFlightAffinityProtection()
+			require.Error(t, applyInFlightJobRow(model.ActionCreateTable, tc.schemaIDs, tc.tableIDs, prot))
+		}
+	})
+}
+
+// AffinityReconcilerConfigForTest configures an affinityReconciler in tests.
+type AffinityReconcilerConfigForTest struct {
+	Codec    tikv.Codec
+	IsOwner  func() bool
+	MinJobID func() int64
+}
+
+// DisableAffinityReconcileBackgroundForTest stops background timer ticks on d's
+// affinityReconciler (waiting for any in-flight tick to finish) so manual tests
+// run deterministically without racing the owner timer.
+func DisableAffinityReconcileBackgroundForTest(d DDL) func() {
+	r := d.(*ddl).affinityReconciler
+	r.bgMu.Lock()
+	prev := r.bgDisabled
+	r.bgDisabled = true
+	r.bgMu.Unlock()
+	return func() {
+		r.bgMu.Lock()
+		r.bgDisabled = prev
+		r.bgMu.Unlock()
+	}
+}
+
+// ConfigureAffinityReconcilerForTest mutates test settings on d's affinityReconciler
+// while background ticks are paused and returns a restore callback.
+func ConfigureAffinityReconcilerForTest(d DDL, cfg AffinityReconcilerConfigForTest) func() {
+	dd := d.(*ddl)
+	r := dd.affinityReconciler
+	r.bgMu.Lock()
+	prevDisabled := r.bgDisabled
+	r.bgDisabled = true
+	origStore := r.store
+	origIsOwner := r.isOwner
+	origMinJobID := r.minJobID
+
+	if cfg.Codec != nil {
+		r.store = &mockStoreWithCodec{Storage: r.store, codec: cfg.Codec}
+	}
+	if cfg.IsOwner != nil {
+		r.isOwner = cfg.IsOwner
+	}
+	if cfg.MinJobID != nil {
+		r.minJobID = cfg.MinJobID
+	}
+	r.bgMu.Unlock()
+
+	return func() {
+		r.bgMu.Lock()
+		r.store = origStore
+		r.isOwner = origIsOwner
+		r.minJobID = origMinJobID
+		r.bgDisabled = prevDisabled
+		r.bgMu.Unlock()
+	}
+}
+
+// ReconcileAffinityOnceForTest triggers one reconciliation pass synchronously.
+func ReconcileAffinityOnceForTest(ctx context.Context, d DDL, sctx sessionctx.Context) error {
+	return d.(*ddl).affinityReconciler.reconcileOnce(ctx, sctx)
+}
+
+type panicOncePrefixPDClient struct {
+	pdhttp.Client
+	calls atomic.Int32
+}
+
+func (c *panicOncePrefixPDClient) GetAffinityGroupsByPrefix(context.Context, string) (map[string]*pdhttp.AffinityGroupState, error) {
+	if c.calls.Add(1) == 1 {
+		panic("injected affinity reconcile tick panic")
+	}
+	return nil, nil
+}
+
+func TestAffinityReconcileTickRecoversPanicAndClosedPool(t *testing.T) {
+	r := &affinityReconciler{
+		store:   &mockStoreWithCodec{},
+		isOwner: func() bool { return true },
+	}
+
+	// Nil and closed session pools must return cleanly without panicking.
+	require.NotPanics(t, func() {
+		r.runOneTick(context.Background(), nil)
+	})
+	closedPool := sess.NewSessionPool(pools.NewResourcePool(func() (pools.Resource, error) {
+		return nil, errors.New("unused")
+	}, 1, 1, 0))
+	closedPool.Close()
+	require.NotPanics(t, func() {
+		r.runOneTick(context.Background(), closedPool)
+	})
+
+	// A panic inside reconcileOnce must be recovered inside runOneTick, return the
+	// borrowed session to the pool, and let the next tick reuse it without blocking.
+	cli := &panicOncePrefixPDClient{}
+	affinity.InitManager(cli)
+	t.Cleanup(func() { affinity.InitManager(nil) })
+
+	var created atomic.Int32
+	resPool := pools.NewResourcePool(func() (pools.Resource, error) {
+		if created.Add(1) > 1 {
+			return nil, errors.New("session pool leaked")
+		}
+		return mock.NewContext(), nil
+	}, 1, 1, 0)
+	pool := sess.NewSessionPool(resPool)
+	t.Cleanup(func() {
+		if resPool.Available() == resPool.Capacity() {
+			pool.Close()
+		}
+	})
+
+	require.NotPanics(t, func() {
+		r.runOneTick(context.Background(), pool)
+	})
+	require.Equal(t, int32(1), cli.calls.Load())
+	require.Equal(t, resPool.Capacity(), resPool.Available(), "recovered panic must return borrowed session")
+
+	// Session was returned by defer sessPool.Put(sctx), so tick 2 borrows the same session and runs.
+	require.NotPanics(t, func() {
+		r.runOneTick(context.Background(), pool)
+	})
+	require.Equal(t, int32(2), cli.calls.Load())
+	require.Equal(t, int32(1), created.Load())
+	require.Equal(t, resPool.Capacity(), resPool.Available())
+
+	// Real timer loop (run) recovers tick 1 panic, continues ticking, and exits cleanly on ctx cancel.
+	cli.calls.Store(0)
+	r.interval = 5 * time.Millisecond
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancelRun()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("affinityReconciler.run did not exit on context cancellation")
+		}
+	})
+	go func() {
+		defer close(done)
+		r.run(runCtx, pool)
+	}()
+	require.Eventually(t, func() bool {
+		return cli.calls.Load() >= 2
+	}, 5*time.Second, 5*time.Millisecond, "run loop must keep ticking after recovering a tick panic")
+	cancelRun()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "affinityReconciler.run did not exit on context cancellation")
+	}
+	require.Equal(t, int32(1), created.Load(), "session pool must not leak across timer ticks")
+}
+
+type stubAttributeInfoSchema struct {
+	infoschema.InfoSchema
+	results []infoschemacontext.TableInfoResult
+}
+
+func (s stubAttributeInfoSchema) ListTablesWithSpecialAttribute(infoschemacontext.SpecialAttributeFilter) []infoschemacontext.TableInfoResult {
+	return s.results
+}
+
+func TestHasAffinityTables(t *testing.T) {
+	require.False(t, hasAffinityTables(nil))
+	require.False(t, hasAffinityTables(stubAttributeInfoSchema{}))
+	// InfoSchema V1 returns one TableInfoResult per database with empty TableInfos.
+	require.False(t, hasAffinityTables(stubAttributeInfoSchema{
+		results: []infoschemacontext.TableInfoResult{
+			{DBName: ast.NewCIStr("mysql")},
+			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{}},
+		},
+	}))
+	require.True(t, hasAffinityTables(stubAttributeInfoSchema{
+		results: []infoschemacontext.TableInfoResult{
+			{DBName: ast.NewCIStr("mysql")},
+			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{{ID: 1}}},
+		},
+	}))
 }
 
 type stubFlashbackMetaReader struct {
