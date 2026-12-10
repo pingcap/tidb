@@ -113,6 +113,7 @@ func (l *ownerListener) OnBecomeOwner() {
 		eventPublishStore:             l.ddl.eventPublishStore,
 		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
 		storageClassTransitionReadyCh: make(chan struct{}),
+		affinityReconciler:            l.ddl.affinityReconciler,
 		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
 			infoCache: l.ddl.infoCache,
 			executor:  l.ddlExecutor,
@@ -155,6 +156,7 @@ type jobScheduler struct {
 	storageClassTransitionManager *storageClassTransitionManager
 	storageClassTransitionReady   atomic.Bool
 	storageClassTransitionReadyCh chan struct{}
+	affinityReconciler            *affinityReconciler
 	// storageClassIntervalRecalculator runs separately from the transition
 	// poller so a slow round does not delay transition progress.
 	storageClassIntervalRecalculator *storageClassIntervalRecalculator
@@ -209,6 +211,11 @@ func (s *jobScheduler) start() {
 				s.storageClassTransitionManager.run(s.schCtx, s.sessPool)
 			case <-s.schCtx.Done():
 			}
+		})
+	}
+	if s.affinityReconciler != nil {
+		s.wg.RunWithLog(func() {
+			s.affinityReconciler.run(s.schCtx, s.sessPool)
 		})
 	}
 	// Unlike the transition poller, recalculation only submits DDL jobs, so it
