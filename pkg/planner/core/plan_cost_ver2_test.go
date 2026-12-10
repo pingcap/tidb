@@ -977,3 +977,49 @@ func TestHashAggMemCostGatedOnFreeOrdering(t *testing.T) {
 			"HashAgg over a join output must NOT include the memory penalty (gated on free ordering), got: %s", traceJoin)
 	})
 }
+
+func TestIndexLookUpDoubleReadTasksSkipConstantIndexColumns(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int primary key, a int, b int, c int, pad varchar(64), key ab(a, b), key ac(a, c))")
+		var buf strings.Builder
+		buf.WriteString("insert into t values ")
+		for i := range 1000 {
+			if i > 0 {
+				buf.WriteString(",")
+			}
+			// a is constant, b is a permutation unrelated to the handle order and
+			// c follows the handle order.
+			fmt.Fprintf(&buf, "(%d, 1, %d, %d, 'padding')", i, (i*7919)%1000, i)
+		}
+		tk.MustExec(buf.String())
+		tk.MustExec("analyze table t all columns")
+
+		tasksPattern := regexp.MustCompile(`doubleRead\(tasks\(([0-9.e+-]+)\)`)
+		doubleReadTasks := func(query string) float64 {
+			for _, r := range tk.MustQuery("explain format='cost_trace' " + query).Rows() {
+				if !strings.Contains(r[0].(string), "IndexLookUp") {
+					continue
+				}
+				m := tasksPattern.FindStringSubmatch(r[3].(string))
+				require.NotNil(t, m, "cost trace without double-read tasks: %s", r[3])
+				v, err := strconv.ParseFloat(m[1], 64)
+				require.NoError(t, err)
+				return v
+			}
+			t.Fatalf("IndexLookUp not found in plan for %q", query)
+			return 0
+		}
+		const noAdjust = "/*+ SET_VAR(tidb_opt_enable_correlation_adjustment=0) */"
+
+		// The constant leading column `a` reports a perfect correlation, but the
+		// index order is decided by `b`, which is not correlated with the handle.
+		q := "select %s * from t use index(ab) where a = 1 and b between 0 and 999"
+		require.Equal(t, doubleReadTasks(fmt.Sprintf(q, noAdjust)), doubleReadTasks(fmt.Sprintf(q, "")))
+
+		// `c` decides the index order after the constant `a` and follows the
+		// handle order, so the batches stay clustered.
+		q = "select %s * from t use index(ac) where a = 1 and c between 0 and 999"
+		require.Less(t, doubleReadTasks(fmt.Sprintf(q, "")), doubleReadTasks(fmt.Sprintf(q, noAdjust)))
+	})
+}

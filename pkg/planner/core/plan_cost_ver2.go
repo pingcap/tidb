@@ -441,16 +441,15 @@ func getPlanCostVer24PhysicalIndexLookUpReader(pp base.PhysicalPlan, taskType pr
 // indexLookUpDoubleReadTasks returns the number of table-side cop tasks sent by
 // an IndexLookUp that reads doubleReadRows handles in batches of batchSize.
 // By default the handles of each batch are assumed to be spread over many
-// regions (taskPerBatch). When the leading index column is highly correlated
-// with the handle order, consecutive index entries point to adjacent rows, so
-// each batch reads about one region, and the lookup still sends at least one
-// request. Use the same guards as the other correlation-based adjustments, and
-// keep the default when the statistics are unavailable.
+// regions (taskPerBatch). When the index order is highly correlated with the
+// handle order, consecutive index entries point to adjacent rows, so each batch
+// reads about one region, and the lookup still sends at least one request.
+// Use the same guards as the other correlation-based adjustments, and keep the
+// default when the statistics are unavailable.
 func indexLookUpDoubleReadTasks(p *physicalop.PhysicalIndexLookUpReader, doubleReadRows, batchSize float64) float64 {
 	taskPerBatch := 32.0 // TODO: remove this magic number
 	tasks := doubleReadRows / batchSize * taskPerBatch
 	sessVars := p.SCtx().GetSessionVars()
-	sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableCorrelationAdjustment)
 	if !sessVars.EnableCorrelationAdjustment {
 		return tasks
 	}
@@ -465,16 +464,25 @@ func indexLookUpDoubleReadTasks(p *physicalop.PhysicalIndexLookUpReader, doubleR
 		}
 		plan = plan.Children()[0]
 	}
-	if is == nil || len(is.IdxCols) == 0 || is.TblColHists == nil || is.TblColHists.Pseudo {
+	if is == nil || is.TblColHists == nil || is.TblColHists.Pseudo {
 		return tasks
 	}
-	colStats := is.TblColHists.GetCol(is.IdxCols[0].UniqueID)
-	if colStats == nil || !colStats.IsStatsInitialized() {
-		return tasks
+	// The index order is decided by the first index column that is not constant
+	// in the whole table. A constant column (NDV <= 1) always reports a perfect
+	// correlation because ANALYZE keeps the sample order of equal values, so it
+	// says nothing about where the handles of a batch are.
+	corr := -1.0
+	for _, idxCol := range is.IdxCols {
+		colStats := is.TblColHists.GetCol(idxCol.UniqueID)
+		if colStats == nil || !colStats.IsStatsInitialized() {
+			return tasks
+		}
+		if colStats.NDV > 1 {
+			corr = math.Abs(colStats.Correlation)
+			break
+		}
 	}
-	sessVars.RecordRelevantOptVar(vardef.TiDBOptCorrelationThreshold)
-	corr := math.Abs(colStats.Correlation)
-	if corr < sessVars.CorrelationThreshold {
+	if corr < 0 || corr < sessVars.CorrelationThreshold {
 		return tasks
 	}
 	clusteredTaskPerBatch := 1 + (taskPerBatch-1)*(1-corr)
