@@ -449,7 +449,7 @@ func TestDDLAnalyzeScanConcurrency(t *testing.T) {
 	} {
 		concurrency.Store(0)
 		tk.MustExec(sql)
-		require.Equal(t, int64(vardef.DefTiDBSysProcScanConcurrency), concurrency.Load(), sql)
+		require.Equal(t, int64(7), concurrency.Load(), sql)
 	}
 }
 

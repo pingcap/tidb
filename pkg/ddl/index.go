@@ -1836,6 +1836,11 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			return false, false
 		}
 
+		// Jobs from earlier versions do not record the scan concurrency.
+		scanConcurrency := vardef.DefDistSQLScanConcurrency
+		if val, ok := job.GetSystemVars(vardef.TiDBDistSQLScanConcurrency); ok {
+			scanConcurrency = variable.TidbOptInt(val, scanConcurrency)
+		}
 		// Use a buffered channel so that the analyze goroutine can always report an
 		// error, also after its job finished, for example after a cancel.
 		doneCh = make(chan error, 1)
@@ -1861,6 +1866,11 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 				return err
 			}
 			defer restoreStatsVars()
+			// The DDL waits for this ANALYZE, so it scans with the concurrency of the DDL
+			// session. Restore the old value before the session goes back to the pool.
+			sessVars := sessCtx.GetSessionVars() //nolint:forbidigo
+			defer sessVars.SetAnalyzeDistSQLScanConcurrency(sessVars.AnalyzeDistSQLScanConcurrency())
+			sessVars.SetAnalyzeDistSQLScanConcurrency(scanConcurrency)
 			failpoint.InjectCall("beforeAnalyzeTable")
 			_, _, err = exec.ExecRestrictedSQL(w.ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession, sqlexec.ExecOptionEnableDDLAnalyze}, "ANALYZE TABLE "+dbTable+";", "ddl analyze table")
 			failpoint.InjectCall("afterAnalyzeTable", &err)
