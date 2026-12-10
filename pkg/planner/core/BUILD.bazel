@@ -232,6 +232,7 @@ go_test(
         "hint_test.go",
         "indexmerge_intersection_test.go",
         "indexmerge_path_test.go",
+        "indexmerge_limit_test.go",
         "indexmerge_test.go",
         "integration_partition_test.go",
         "integration_test.go",
