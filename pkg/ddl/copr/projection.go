@@ -205,6 +205,9 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 			return nil
 		}
 		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) {
+			if returnsMultiPathExtract(sf) {
+				return nil
+			}
 			if slices.ContainsFunc(expression.ExtractColumns(sf), func(col *expression.Column) bool {
 				return scanColInfos[col.Index].IsVirtualGenerated()
 			}) {
@@ -222,6 +225,22 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 		return nil
 	}
 	return nil
+}
+
+// Multi-path extraction can return both a document and one of its descendants,
+// duplicating the descendant in the transferred value even after a cast or unquote.
+func returnsMultiPathExtract(expr expression.Expression) bool {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	switch sf.FuncName.L {
+	case ast.Cast, ast.JSONUnquote:
+		return returnsMultiPathExtract(sf.GetArgs()[0])
+	case ast.JSONExtract:
+		return len(sf.GetArgs()) > 2
+	}
+	return false
 }
 
 func replaceThroughCast(expr, target expression.Expression, evalCtx expression.EvalContext, replacement *expression.Column) expression.Expression {

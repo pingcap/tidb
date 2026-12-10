@@ -208,4 +208,21 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	tk.MustExec("alter table t drop index idx_mv, drop index idx_name, drop index idx_len, drop index idx_case_invalid")
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
 	tk.MustExec("admin check table t")
+
+	tk.MustExec(`create table t_proj (id int primary key, j json,
+		g_multi mediumtext as (json_extract(j, '$', '$.payload')),
+		g_unquote mediumtext as (json_unquote(json_extract(j, '$', '$.payload'))),
+		g_len int as (json_length(json_extract(j, '$', '$.payload'))))`)
+	tk.MustExec("insert into t_proj (id, j) values (1, json_object('payload', repeat('x', 65536)))")
+	tk.MustExec(`alter table t_proj add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
+	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_proj"))
+	require.NoError(t, err)
+	for _, name := range []string{"idx_multi", "idx_unquote", "idx_len"} {
+		idx := tbl.Meta().FindIndexByName(name)
+		require.NotNil(t, idx, name)
+		copCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{idx}, "")
+		require.NoError(t, err, name)
+		require.Equal(t, name == "idx_len", len(copCtx.GetBase().ProjectionPBExprs) > 0, name)
+	}
+	tk.MustExec("admin check table t_proj")
 }
