@@ -101,6 +101,32 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 - Precheck path: `pkg/ddl/modify_column.go:precheckForVarcharToChar`
 
+## Masking-policy column restrictions
+
+For a column bound to a masking policy, MODIFY/CHANGE rejects actual changes to
+type, length, precision, charset, or collation. Charset and collation comparisons
+use the resolved column definition after inheritance and default completion.
+Both enabled and disabled policies protect the column; dropping the policy
+releases the restriction. Submission and the owner's initial execution both
+check this rule, before changing column metadata or creating reorg objects.
+
+Table-level CONVERT TO applies the same charset/collation restriction only to
+character columns whose attributes would actually change. Its submission and
+owner checks use the current policy bindings without rebuilding expressions.
+Changing only table defaults, repeating existing attributes, or converting only
+unprotected columns remains allowed. Ordinary column renames retain their
+existing behavior.
+
+The comparison uses InfoSchema's effective charset/collation even when the owner
+reads an older table's original metadata. Columns already in DROP states and
+columns removed by actual preceding DROP sub-jobs are excluded from CONVERT's
+protected targets. Renaming a column retains protection; a later DROP does not
+permit an earlier effective conversion of the protected column.
+
+For combined ALTER, the existing reversible sub-job dispatcher supplies the
+preceding DROP column names directly; the charset handler keeps its early check
+without rereading the persisted parent job or introducing parent context fields.
+
 ## Partition-column compatibility gate
 
 `ALTER TABLE ... MODIFY/CHANGE COLUMN` on a partition column is still handled by

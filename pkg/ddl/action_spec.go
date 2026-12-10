@@ -244,7 +244,9 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     noGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
-			runStep:    statelessStep(onModifyTableCharsetAndCollate),
+			runStep: func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+				return w.onModifyTableCharsetAndCollate(jobCtx, job, nil)
+			},
 			cancelStep: cancelAtStateNone,
 			needGC:     noGC,
 		},
