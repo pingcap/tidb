@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Go's build tags (failpoint, intest, enableassert, race, jemalloc) as features reaching every package crate that reads them."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

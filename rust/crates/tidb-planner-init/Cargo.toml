@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Go's package init for planner/core in binaries that do not call tidb_planner::init themselves (test binaries)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints.rust]
 missing_docs = "warn"
 # The load-time initializer is a static in the platform's init-function

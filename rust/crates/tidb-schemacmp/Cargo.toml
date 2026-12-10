@@ -9,6 +9,10 @@ description = "Go pkg/util/schemacmp: schema comparison and joining over a latti
 
 autotests = false
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

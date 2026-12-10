@@ -1135,7 +1135,6 @@ fn cache_size_counts_dynamic_defaults_and_handles_cycles() {
 /// Go `infoschemaV2.loadTableInfo` and SIEVE `Get` failpoint sites: forced
 /// cache misses use the loader, TableByName returns its error, and TableByID
 /// returns false. Disabling the failpoints restores the cached table.
-#[cfg(feature = "failpoints")]
 #[test]
 fn load_table_info_failpoints_preserve_name_error_and_id_absence() {
     let (is, store) = fixture();

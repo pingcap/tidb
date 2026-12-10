@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB lightning/manual: Go pkg/lightning/manual (Rust rewrite)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

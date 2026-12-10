@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB text formatting: Go pkg/parser/format (Rust rewrite)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [dependencies]
 memchr = "2"
 tidb-mysql = { path = "../tidb-mysql" }

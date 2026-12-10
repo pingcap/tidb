@@ -6,6 +6,10 @@ license = "Apache-2.0"
 publish = false
 description = "TiDB pkg/util/regionsplit: the split keys a table or index region split policy produces (Rust)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

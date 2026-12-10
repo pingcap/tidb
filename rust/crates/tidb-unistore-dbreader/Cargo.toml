@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB pkg/store/mockstore/unistore/tikv/dbreader: the reader the unistore coprocessor scans through (Rust)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

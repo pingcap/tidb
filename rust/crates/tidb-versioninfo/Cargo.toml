@@ -8,6 +8,10 @@ repository.workspace = true
 description = "TiDB util/versioninfo: Go pkg/util/versioninfo (Rust rewrite)."
 build = "build.rs"
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

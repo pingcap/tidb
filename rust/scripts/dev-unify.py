@@ -93,6 +93,7 @@ def main():
     problems = []
     write_unify(packages, members, target_features, host_features, check, problems)
     write_members(metadata, packages, members, target_features, check, problems)
+    check_untested_libs(packages, members, problems)
     if problems:
         print("\n".join(problems))
         sys.exit(1)
@@ -275,6 +276,29 @@ def rewrite_manifest(text, wanted, manifest, problems):
     block = [BEGIN] + [f"{name} = {spec}" for name, (spec, _) in sorted(remaining.items())] + [END]
     lines[insert:insert] = block
     return "\n".join(lines)
+
+
+TEST_ATTRIBUTE = re.compile(r"#\[(?:[a-z_]+::)?test\b|#\[rstest\b")
+
+
+def check_untested_libs(packages, members, problems):
+    """A library marked `test = false` (it held no unit tests) must still hold
+    none: a unit test added to it would never compile or run."""
+    for pid in members:
+        for target in packages[pid]["targets"]:
+            if "lib" not in target["kind"] or target.get("test", True):
+                continue
+            src = os.path.dirname(target["src_path"])
+            for root, _, files in os.walk(src):
+                for name in files:
+                    if not name.endswith(".rs"):
+                        continue
+                    path = os.path.join(root, name)
+                    if TEST_ATTRIBUTE.search(open(path, errors="ignore").read()):
+                        problems.append(
+                            f"{os.path.relpath(path, ROOT)}: a test in `{packages[pid]['name']}`, whose [lib] says "
+                            "test = false; remove that line so the test runs"
+                        )
 
 
 def write_file(path, text, check, problems):

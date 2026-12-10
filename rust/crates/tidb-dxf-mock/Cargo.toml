@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Go pkg/dxf/framework/mock, mock/execute and scheduler/mock: gomock mocks of the DXF interfaces."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [lints]
 workspace = true
 

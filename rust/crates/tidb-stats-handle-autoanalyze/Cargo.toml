@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB auto-analyze job records: Go pkg/statistics/handle/autoanalyze (Rust rewrite)."
 
+[lib]
+# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+test = false
+
 [dependencies]
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-infoschema = { path = "../tidb-infoschema" }
