@@ -779,6 +779,8 @@ pub enum CatalogReloadPass {
 #[derive(Clone, Debug)]
 pub struct CatalogReloadWaker {
     signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    /// Completed reload passes, announced to the MDL check loop.
+    passes: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl CatalogReloadWaker {
@@ -794,6 +796,25 @@ impl CatalogReloadWaker {
         }
         condvar.notify_all();
     }
+
+    /// Go `MDLCheckLoop`'s `<-s.mdlCheckCh` arm beside its ticker: waits until
+    /// a reload pass completes or `timeout` passes. Go's `SyncLoop` sends on
+    /// the unbuffered channel without blocking after every pass, so only a
+    /// pass that ends while the checker waits wakes it.
+    /// Answers whether a pass ended (rather than the timeout).
+    pub fn wait_for_reload_pass(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.passes;
+        let count = match lock.lock() {
+            Ok(count) => count,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seen = *count;
+        let (count, _) = match condvar.wait_timeout_while(count, timeout, |count| *count == seen) {
+            Ok(woken) => woken,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *count != seen
+    }
 }
 
 /// The running reload thread. Dropping it stops and joins the thread, so a
@@ -801,6 +822,7 @@ impl CatalogReloadWaker {
 #[derive(Debug)]
 pub struct Syncer {
     signal: Arc<(Mutex<ReloadSignal>, Condvar)>,
+    passes: Arc<(Mutex<u64>, Condvar)>,
     stats: Arc<StatCounters>,
     worker: Option<JoinHandle<()>>,
 }
@@ -819,8 +841,10 @@ impl Syncer {
             return Err(CatalogReloadError::ZeroInterval);
         }
         let signal = Arc::new((Mutex::new(ReloadSignal::default()), Condvar::new()));
+        let passes = Arc::new((Mutex::new(0_u64), Condvar::new()));
         let stats = Arc::new(StatCounters::default());
         let worker_signal = Arc::clone(&signal);
+        let worker_passes = Arc::clone(&passes);
         let worker_stats = Arc::clone(&stats);
         let worker = std::thread::Builder::new()
             .name("catalog-reloader".to_owned())
@@ -861,11 +885,16 @@ impl Syncer {
                         continue;
                     }
                     run_one_pass(&catalog, &worker_stats, &mut pass, nudged);
+                    // Go `SyncLoop`: `select { case s.mdlCheckCh <- struct{}{}: default: }`.
+                    let (count, waiting) = &*worker_passes;
+                    *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                    waiting.notify_all();
                 }
             })
             .map_err(|error| CatalogReloadError::Spawn(error.to_string()))?;
         Ok(Self {
             signal,
+            passes,
             stats,
             worker: Some(worker),
         })
@@ -876,6 +905,7 @@ impl Syncer {
     pub fn waker(&self) -> CatalogReloadWaker {
         CatalogReloadWaker {
             signal: Arc::clone(&self.signal),
+            passes: Arc::clone(&self.passes),
         }
     }
 

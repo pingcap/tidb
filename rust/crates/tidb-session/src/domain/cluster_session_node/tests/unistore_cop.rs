@@ -224,6 +224,25 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Go `updateGlobalVersionAndWaitSynced`: the owner announces each new
+/// schema version (`OwnerUpdateGlobalVersion`) before it waits for the
+/// version to sync; on the in-memory syncer that wakes this node's reload
+/// loop (`SyncLoop`'s `GlobalVersionCh` arm), whose pass wakes the MDL check
+/// that acknowledges the version. The 45 s default lease ticks no reload
+/// within this test, so a woken pass can only be the announcement.
+#[test]
+fn a_ddl_step_announces_its_version_to_the_reload_loop() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(131)).unwrap();
+    let before = stack._reloader.stats().nudged;
+    rows(&mut session, "create table test.announce_t (a int)");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while stack._reloader.stats().nudged == before {
+        assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A node over a store bootstrapped in either kernel's layout serves the
 /// tables it finds there by name: advisory locks, `mysql.*` reads and DDL
 /// all work, and a user table takes the id Go master's kernel would give it

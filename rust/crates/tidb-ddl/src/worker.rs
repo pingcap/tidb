@@ -3779,6 +3779,25 @@ where
         };
         let (context, _cancel) =
             tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
+        // Go `updateGlobalVersionAndWaitSynced`: `OwnerUpdateGlobalVersion`
+        // before the wait. With etcd that write is the notifier's
+        // (`notify_schema_version`); the in-memory syncer announces to this
+        // node's own reload loop, whose pass wakes the MDL check that
+        // acknowledges the version.
+        if self.notifier.is_none() {
+            if let Err(error) = syncer.owner_update_global_version(&context, version) {
+                tidb_ddl_logutil::ddl_logger().info(
+                    "update latest schema version failed",
+                    &[
+                        tidb_log::Field::new("ver", tidb_log::Value::I64(version)),
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                    ],
+                );
+                if tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+                    return Err(error);
+                }
+            }
+        }
         syncer
             .wait_version_synced(&context, ddl_job_id, version, check_assumed_server)
             .map(|_summary| ())
