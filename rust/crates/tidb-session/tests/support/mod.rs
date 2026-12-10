@@ -561,11 +561,3 @@ pub fn try_string_rows_70(session: &mut Session, sql: &str) -> String {
         Err(e) => format!("ERR {}", &e.to_string()[..70.min(e.to_string().len())]),
     }
 }
-
-/// Go `pkg/ddl/tests/partition` `TestMain`: a failed DDL job step retries
-/// after a microsecond (`ddl.SetWaitTimeWhenErrorOccurred(time.Microsecond)`),
-/// not the one-second default. Each test runs in its own process under
-/// nextest, so each test of that package calls this first.
-pub fn partition_test_main() {
-    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-}

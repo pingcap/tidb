@@ -22,6 +22,7 @@ use crate::support::testkit::TestKit;
 /// Go `TestSwitchFastCreateTable`.
 #[test]
 fn test_switch_fast_create_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_query("show global variables like 'tidb_enable_fast_create_table'").check(["tidb_enable_fast_create_table ON"]);
 
@@ -46,6 +47,7 @@ fn test_switch_fast_create_table() {
 /// Go `TestDDL`.
 #[test]
 fn test_ddl() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_enable_fast_create_table=ON");
 
@@ -101,6 +103,7 @@ fn eventually(mut condition: impl FnMut() -> bool) {
 /// one CREATE TABLES job, which fails or succeeds as a whole.
 #[test]
 fn test_merged_job() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("set global tidb_enable_fast_create_table=ON");

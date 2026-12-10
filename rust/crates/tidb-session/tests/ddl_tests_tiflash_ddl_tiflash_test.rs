@@ -121,6 +121,7 @@ fn check_flashback(tk: &mut TestKit, tiflash: &MockTiFlash) {
 /// no redundant pd rules for TiFlash.
 #[test]
 fn test_tiflash_replica_available() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -148,6 +149,7 @@ fn test_tiflash_replica_available() {
 /// Go `TestSetPlacementRuleNormal`.
 #[test]
 fn test_set_placement_rule_normal() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -188,6 +190,7 @@ fn check_added_partition_available(tk: &TestKit, tiflash: &MockTiFlash, less_tha
 /// Go `TestTiFlashReplicaPartitionTableNormal`.
 #[test]
 fn test_tiflash_replica_partition_table_normal() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -209,6 +212,7 @@ fn test_tiflash_replica_partition_table_normal() {
 /// partition shall be available even we break `UpdateTableReplicaInfo`.
 #[test]
 fn test_tiflash_replica_partition_table_block() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -262,6 +266,7 @@ fn wait_tables_available_with_table_name(tk: &TestKit, count: u64, labels: &[&st
 /// Go `TestTiFlashTruncatePartition`.
 #[test]
 fn test_tiflash_truncate_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -277,6 +282,7 @@ fn test_tiflash_truncate_partition() {
 /// Go `TestTiFlashFailTruncatePartition`.
 #[test]
 fn test_tiflash_fail_truncate_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("set @@global.tidb_ddl_error_count_limit = 3");
     tk.must_exec("use test");
@@ -299,6 +305,7 @@ fn test_tiflash_fail_truncate_partition() {
 /// Go `TestTiFlashDropPartition`: drop partition shall not block.
 #[test]
 fn test_tiflash_drop_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -314,6 +321,7 @@ fn test_tiflash_drop_partition() {
 /// Go `TestTiFlashTruncateTable`.
 #[test]
 fn test_tiflash_truncate_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflashp");
@@ -345,6 +353,7 @@ fn test_tiflash_truncate_table() {
 /// the store is TiKV).
 #[test]
 fn test_tiflash_massive_replica_available() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     let table_names: Vec<String> = (0..100).map(|i| format!("ddltiflash{i}")).collect();
@@ -420,6 +429,7 @@ fn ts_time_fsp_format(ts: u64) -> String {
 /// Go `TestTiFlashFlashbackCluster`.
 #[test]
 fn test_tiflash_flashback_cluster() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
@@ -451,6 +461,7 @@ fn test_tiflash_flashback_cluster() {
 /// Go `TestSetPlacementRuleFail`.
 #[test]
 fn test_set_placement_rule_fail() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -467,6 +478,7 @@ fn test_set_placement_rule_fail() {
 /// Go `TestTiFlashBackoffer`: the standalone backoffer.
 #[test]
 fn test_tiflash_backoffer() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_ddl::tiflash_replica_manager::{PollTiFlashBackoffContext, TiFlashTick};
     let max_tick: TiFlashTick = 10.0;
     let rate: TiFlashTick = 1.5;
@@ -533,6 +545,7 @@ fn test_tiflash_backoffer() {
 /// Go `TestTiFlashBackoff`: the backoffer in TiFlash.
 #[test]
 fn test_tiflash_backoff() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -574,6 +587,7 @@ fn test_tiflash_backoff() {
 /// Go `TestAlterDatabaseBasic`.
 #[test]
 fn test_alter_database_basic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("drop database if exists tiflash_ddl");
     tk.must_exec("create database tiflash_ddl");
@@ -649,6 +663,7 @@ fn exec_with_timeout(tk: &mut TestKit, to: Duration, sql: &str) -> (bool, Option
 /// Go `TestTiFlashBatchRateLimiter`.
 #[test]
 fn test_tiflash_batch_rate_limiter() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     let threshold = 2;
     tk.must_exec("create database tiflash_ddl_limit");
@@ -713,6 +728,7 @@ fn test_tiflash_batch_rate_limiter() {
 /// Go `TestTiFlashBatchKill`.
 #[test]
 fn test_tiflash_batch_kill() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("create database tiflash_ddl_limit");
     tk.must_exec("set SESSION tidb_batch_pending_tiflash_count=0");
@@ -738,6 +754,7 @@ fn test_tiflash_batch_kill() {
 /// Go `TestTiFlashBatchUnsupported`.
 #[test]
 fn test_tiflash_batch_unsupported() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("create database tiflash_ddl_view");
     tk.must_exec("create table tiflash_ddl_view.t(z int)");
@@ -759,6 +776,7 @@ fn must_absent(tid: i64) {
 /// Go `TestTiFlashProgress`.
 #[test]
 fn test_tiflash_progress() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_domain_infosync::tiflash_manager::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tiflash.set_not_available(true);
@@ -792,6 +810,7 @@ fn test_tiflash_progress() {
 /// Go `TestTiFlashProgressForPartitionTable`.
 #[test]
 fn test_tiflash_progress_for_partition_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_domain_infosync::tiflash_manager::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tiflash.set_not_available(true);
@@ -829,6 +848,7 @@ fn test_tiflash_progress_for_partition_table() {
 /// Go `TestTiFlashGroupIndexWhenStartup`.
 #[test]
 fn test_tiflash_group_index_when_startup() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_tk, tiflash) = TestKit::new_with_tiflash_context();
     let timeout = std::time::Instant::now() + Duration::from_secs(10);
     let mut err_msg = "time out";
@@ -848,6 +868,7 @@ fn test_tiflash_group_index_when_startup() {
 /// an unreachable TiFlash ends.
 #[test]
 fn test_tiflash_failure_progress_after_available() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use tidb_ddl::tiflash_replica_manager::{poll_available_table_progress, AvailableTableID, TiFlashManagementContext};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
@@ -876,6 +897,7 @@ fn test_tiflash_failure_progress_after_available() {
 /// Go `TestTiFlashProgressAfterAvailable`.
 #[test]
 fn test_tiflash_progress_after_available() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -898,6 +920,7 @@ fn test_tiflash_progress_after_available() {
 /// Go `TestTiFlashProgressAfterAvailableForPartitionTable`.
 #[test]
 fn test_tiflash_progress_after_available_for_partition_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -921,6 +944,7 @@ fn test_tiflash_progress_after_available_for_partition_table() {
 /// Go `TestTiFlashProgressCache`.
 #[test]
 fn test_tiflash_progress_cache() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -940,6 +964,7 @@ fn test_tiflash_progress_cache() {
 /// Go `TestTiFlashProgressAvailableList`.
 #[test]
 fn test_tiflash_progress_available_list() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     let table_count = 8;
     let table_names: Vec<String> = (0..table_count).map(|i| format!("ddltiflash{i}")).collect();
@@ -988,6 +1013,7 @@ fn test_tiflash_progress_available_list() {
 /// Go `TestTiFlashAvailableAfterResetReplica`.
 #[test]
 fn test_tiflash_available_after_reset_replica() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -1008,6 +1034,7 @@ fn test_tiflash_available_after_reset_replica() {
 /// Go `TestTiFlashPartitionNotAvailable`.
 #[test]
 fn test_tiflash_partition_not_available() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     let transition_timeout = poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 6;
     tk.must_exec("use test");
@@ -1034,6 +1061,7 @@ fn test_tiflash_partition_not_available() {
 /// Go `TestTiFlashAvailableAfterAddPartition`.
 #[test]
 fn test_tiflash_available_after_add_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");
@@ -1060,6 +1088,7 @@ fn test_tiflash_available_after_add_partition() {
 /// Go `TestTiFlashAvailableAfterDownOneStore`.
 #[test]
 fn test_tiflash_available_after_down_one_store() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, _tiflash) = TestKit::new_with_tiflash_context();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddltiflash");

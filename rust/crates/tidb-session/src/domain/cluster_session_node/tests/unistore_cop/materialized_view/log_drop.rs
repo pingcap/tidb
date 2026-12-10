@@ -42,6 +42,7 @@ fn pause_retry(matches: impl Fn(&tidb_model::Job) -> bool + Send + Sync + 'stati
 
 #[test]
 fn test_drop_materialized_view_log_recheck_with_concurrent_create_materialized_view() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_drop_recheck (a int not null, b int not null)",
@@ -73,6 +74,7 @@ fn test_drop_materialized_view_log_recheck_with_concurrent_create_materialized_v
 
 #[test]
 fn test_drop_materialized_view_log_purge_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_drop_mlog_atomic (a int)", "create materialized view log on t_drop_mlog_atomic (a)"]);
     let mlog_id = latest_table(&stack, "$mlog$t_drop_mlog_atomic").id;
@@ -98,6 +100,7 @@ fn test_drop_materialized_view_log_purge_info_failure_rolls_back_metadata() {
 
 #[test]
 fn test_drop_materialized_view_log_notify_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_drop_mlog_notify_atomic (a int)", "create materialized view log on t_drop_mlog_notify_atomic (a)"]);
     let mlog_id = latest_table(&stack, "$mlog$t_drop_mlog_notify_atomic").id;
@@ -119,6 +122,7 @@ fn test_drop_materialized_view_log_notify_failure_rolls_back_metadata() {
 
 #[test]
 fn test_drop_materialized_view_log_privilege() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_drop_mlog_priv (a int)",

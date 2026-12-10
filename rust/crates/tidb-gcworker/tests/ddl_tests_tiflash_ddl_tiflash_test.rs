@@ -110,6 +110,7 @@ impl Drop for SetPdLoop {
 /// Go `TestTiFlashNoRedundantPDRules`.
 #[test]
 fn test_tiflash_no_redundant_pd_rules() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     let gc_worker = new_mock_gc_worker(&mut tk);
     // Disable emulator GC, otherwise delete range will be automatically called.
@@ -182,6 +183,7 @@ fn test_tiflash_no_redundant_pd_rules() {
 /// Go `TestSetPlacementRuleWithGCWorker`.
 #[test]
 fn test_set_placement_rule_with_gc_worker() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     let _ignore = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed",
@@ -225,6 +227,7 @@ fn check_table_available(tk: &TestKit, count: u64) {
 /// Go `TestTiFlashReorgPartition`.
 #[test]
 fn test_tiflash_reorg_partition() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, Ordering};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     let _gc = TempDisableEmulatorGc::new();

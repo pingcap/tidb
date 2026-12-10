@@ -23,6 +23,7 @@ const OUTPUT_LOG_ALTER_SQL: &str = "alter table t_output_batch modify column a b
 
 #[test]
 fn test_materialized_view_output_log_modify_column_runtime_dependency() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for cache_size in [0_i64, 1 << 30] {
         // t.Run(fmt.Sprintf("schema_cache_size=%d", cacheSize))
         let (stack, mut tk) = mview_output_log_session();
@@ -130,6 +131,7 @@ fn test_materialized_view_output_log_modify_column_runtime_dependency() {
 
 #[test]
 fn test_create_materialized_view_log_refresh_lock_lifetime() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for rollback in [false, true] {
         // t.Run(fmt.Sprintf("rollback=%t", rollback))
         let (stack, mut tk) = mview_output_log_session();
@@ -195,6 +197,7 @@ fn test_create_materialized_view_log_refresh_lock_lifetime() {
 
 #[test]
 fn test_materialized_view_log_on_ready_materialized_view() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_mv_mlog_ddl (a int not null, b int not null)",
@@ -242,6 +245,7 @@ fn test_materialized_view_log_on_ready_materialized_view() {
 
 #[test]
 fn test_drop_materialized_view_rechecks_owned_log() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_drop_mv_mlog (a int)",

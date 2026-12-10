@@ -58,6 +58,7 @@ fn check_global_and_pk(tk: &TestKit, name: &str, indexes: usize, pk_is_handle: b
 ///   real index entry, non-global.
 #[test]
 fn primary_global_index_create_refusals_and_table_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
 
     // :3736 — clustered PK not covering the KEY partition column.

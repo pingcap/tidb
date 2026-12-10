@@ -64,7 +64,7 @@ fn count_update_mutations(tk: &mut TestKit) -> String {
 /// schema version in delete only, from any state it is cancelled in.
 #[test]
 fn test_reorg_partition_cancel_non_unique_global_index() {
-    crate::support::partition_test_main();
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec(LEFTOVER_INDEX_TABLE_SQL);
     tk.must_exec("insert into t values (1, 0, 1, 5), (2, 0, 1, 15), (3, 0, 1, 25), (4, 0, 1, 35)");
@@ -133,7 +133,7 @@ fn test_reorg_partition_cancel_non_unique_global_index() {
 /// the column flag the other index on `a` gives.
 #[test]
 fn test_reorg_partition_global_index_copy_shared_columns() {
-    crate::support::partition_test_main();
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
     tk.must_exec(
         "create table t (id bigint not null, a int, ct int not null,

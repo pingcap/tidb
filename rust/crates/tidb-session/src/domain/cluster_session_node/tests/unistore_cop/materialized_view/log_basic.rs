@@ -42,6 +42,7 @@ fn show_create(tk: &mut Session, table: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_log_basic() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int, b int)",
@@ -69,6 +70,7 @@ fn test_create_materialized_view_log_basic() {
 
 #[test]
 fn test_create_materialized_view_log_preserves_text_column_types() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_text_types (id bigint not null primary key, c_tiny tinytext, c_text text, c_medium mediumtext, c_long longtext)",
@@ -87,6 +89,7 @@ fn test_create_materialized_view_log_preserves_text_column_types() {
 
 #[test]
 fn test_create_materialized_view_log_column_key_flag() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table base_test(id int, v1 int, v2 int, v3 int, v4 int, index k(v1,v2,v3,v4))",
@@ -105,6 +108,7 @@ fn test_create_materialized_view_log_column_key_flag() {
 
 #[test]
 fn test_create_materialized_view_log_rejects_duplicate_columns() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_dup (id bigint not null primary key, g1 int not null)"]);
     exec_err_contains(&mut tk, "create materialized view log on t_dup (id, id)", "Duplicate column name");
@@ -112,6 +116,7 @@ fn test_create_materialized_view_log_rejects_duplicate_columns() {
 
 #[test]
 fn test_create_materialized_view_log_name_length_by_rune() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     let prefix = tidb_model::table::MATERIALIZED_VIEW_LOG_TABLE_NAME_PREFIX;
     let max_len = tidb_mysql::consts::MaxTableNameLength;
@@ -157,6 +162,7 @@ fn test_create_materialized_view_log_name_length_by_rune() {
 
 #[test]
 fn test_create_materialized_view_log_purge_expr_type_validation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t (a int, b int)"]);
     // Go `dbterror.ErrGeneralUnsupportedDDL` (8200).
@@ -179,6 +185,7 @@ fn test_create_materialized_view_log_purge_expr_type_validation() {
 
 #[test]
 fn test_create_materialized_view_log_meta_column_name_conflict() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_conflict (`_MLOG$_DML_TYPE` int, a int)"]);
     let error = answer(&mut tk, "create materialized view log on t_conflict (`_MLOG$_DML_TYPE`, a)");
@@ -187,6 +194,7 @@ fn test_create_materialized_view_log_meta_column_name_conflict() {
 
 #[test]
 fn test_create_materialized_view_log_reject_unsupported_columns() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     for table in ["t_tinyblob", "t_blob", "t_mediumblob", "t_longblob"] {
         must_exec_all(&mut tk, &[&format!("create table {table} (id bigint not null primary key, b {} null)", &table[2..])]);
@@ -208,6 +216,7 @@ fn test_create_materialized_view_log_reject_unsupported_columns() {
 
 #[test]
 fn test_drop_materialized_view_log_before_base_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_drop_seq (a int)",
@@ -219,6 +228,7 @@ fn test_drop_materialized_view_log_before_base_table() {
 
 #[test]
 fn test_alter_materialized_view_log_purge_expr_type_validation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t (a int, b int)", "create materialized view log on t (a) purge next date_add(now(), interval 1 hour)"]);
     exec_err_contains(
@@ -241,6 +251,7 @@ fn purge_check(tk: &mut Session, mlog_id: i64, columns: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_log_purge_info_next_unix_seconds_derivation() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     let mlog_id = |stack: &UnistoreClusterStack, base: &str| latest_table(stack, &format!("$mlog${base}")).id;
     let between = |low: &str, high: &str| {
@@ -278,6 +289,7 @@ fn test_create_materialized_view_log_purge_info_next_unix_seconds_derivation() {
 
 #[test]
 fn test_create_materialized_view_log_reject_non_base_object() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int)",
@@ -316,6 +328,7 @@ fn test_create_materialized_view_log_reject_non_base_object() {
 
 #[test]
 fn test_create_materialized_view_log_updates_placement_bundle() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create placement policy mlog_p followers=1",
@@ -330,6 +343,7 @@ fn test_create_materialized_view_log_updates_placement_bundle() {
 
 #[test]
 fn test_create_materialized_view_log_allows_generated_columns() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "CREATE TABLE t_gen (id BIGINT NOT NULL PRIMARY KEY, base BIGINT NOT NULL, gv BIGINT AS (base + 1) VIRTUAL, gs BIGINT AS (base + 2) STORED)",
@@ -344,6 +358,7 @@ fn test_create_materialized_view_log_allows_generated_columns() {
 
 #[test]
 fn test_create_materialized_view_log_accumulation_alert() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_alert_default (a int)",
@@ -370,6 +385,7 @@ fn test_create_materialized_view_log_accumulation_alert() {
 
 #[test]
 fn test_drop_materialized_view_log_removes_purge_state() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_drop_mlog_purge_state (a int)", "create materialized view log on t_drop_mlog_purge_state (a)"]);
     let id = latest_table(&stack, "$mlog$t_drop_mlog_purge_state").id;
@@ -381,6 +397,7 @@ fn test_drop_materialized_view_log_removes_purge_state() {
 
 #[test]
 fn test_alter_materialized_view_log_ddl() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b varchar(10) not null, c int)",
@@ -406,6 +423,7 @@ fn test_alter_materialized_view_log_ddl() {
 
 #[test]
 fn test_alter_materialized_view_log_purge_schedule_utc() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "set time_zone = '+00:00'",
@@ -436,6 +454,7 @@ fn test_alter_materialized_view_log_purge_schedule_utc() {
 
 #[test]
 fn test_alter_materialized_view_log_add_column_rejects_invalid_columns() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["create table t_add_mlog_invalid (a int, b int, c int)", "create materialized view log on t_add_mlog_invalid (a)"]);
     for (sql, code) in [
@@ -470,6 +489,7 @@ fn test_alter_materialized_view_log_add_column_rejects_invalid_columns() {
 
 #[test]
 fn test_alter_materialized_view_log_add_column_copies_base_column_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_add_mlog_col (id int not null, n int not null, s varchar(10) not null, d date not null, note text not null)",

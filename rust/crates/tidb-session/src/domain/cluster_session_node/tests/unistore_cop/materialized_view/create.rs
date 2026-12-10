@@ -107,6 +107,7 @@ const CREATE_MV_FAST: &str = "refresh fast next date_add(now(), interval 1 hour)
 
 #[test]
 fn test_create_materialized_view_build_failure_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return");
     exec_err_contains(&mut tk, &format!("create materialized view mv_fail (a, s, cnt) {CREATE_MV_FAST}"), "");
@@ -121,6 +122,7 @@ fn test_create_materialized_view_build_failure_rollback() {
 
 #[test]
 fn test_create_materialized_view_build_context_canceled_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr",
@@ -134,6 +136,7 @@ fn test_create_materialized_view_build_context_canceled_rollback() {
 
 #[test]
 fn test_create_materialized_view_rollback_ignore_missing_refresh_info_table() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return");
     let _missing = tidb_failpoint::enable_for_test(
@@ -148,6 +151,7 @@ fn test_create_materialized_view_rollback_ignore_missing_refresh_info_table() {
 
 #[test]
 fn test_create_materialized_view_rollback_refresh_info_failure_rolls_back_metadata() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -199,6 +203,7 @@ fn test_create_materialized_view_rollback_refresh_info_failure_rolls_back_metada
 
 #[test]
 fn test_create_materialized_view_rollback_update_schema_version_failure_retries() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -243,6 +248,7 @@ fn test_create_materialized_view_rollback_update_schema_version_failure_retries(
 
 #[test]
 fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -322,6 +328,7 @@ fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
 
 #[test]
 fn test_create_materialized_view_refresh_info_upsert_failure_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _upsert = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists",
@@ -349,6 +356,7 @@ fn test_create_materialized_view_refresh_info_upsert_failure_rollback() {
 
 #[test]
 fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) =
         create_fixture("create table t (a int, b int not null)", "insert into t values (1, 10), (1, 5), (null, 7), (null, 3)");
     let _retry = tidb_failpoint::enable_for_test(
@@ -401,6 +409,7 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
 
 #[test]
 fn test_create_materialized_view_retry_after_upsert_failure() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let _upsert = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists",
@@ -421,6 +430,7 @@ fn test_create_materialized_view_retry_after_upsert_failure() {
 
 #[test]
 fn test_create_materialized_view_history_job_schema_version() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     must_exec_all(&mut tk, &[&format!("create materialized view mv_hist_schema_ver (a, s, cnt) {CREATE_MV_FAST}")]);
     let rows = ddl_job_rows(&mut tk, "admin show ddl jobs where JOB_TYPE='create materialized view'");
@@ -462,6 +472,7 @@ fn ddl_job_state(session: &mut Session, job_id: &str) -> String {
 
 #[test]
 fn test_create_materialized_view_cancel_rollback() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let mut tk_cancel = new_mview_test_kit(&stack, 2604);
     let pause = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", "pause");
@@ -480,6 +491,7 @@ fn test_create_materialized_view_cancel_rollback() {
 
 #[test]
 fn test_create_materialized_view_build_read_tsquery_type_alignment() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test", "create table t (a int)", "insert into t values (1)"]);
     assert_eq!(answer(&mut tk, "select * from t"), r#"RS:[["1"]]"#);
@@ -496,6 +508,7 @@ fn test_create_materialized_view_build_read_tsquery_type_alignment() {
 
 #[test]
 fn test_create_materialized_view_success_refresh_info_visibility_before_commit() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let (paused, resume) = (Latch::default(), Latch::default());
     let _after_upsert = tidb_failpoint::enable_call_for_test(
@@ -557,6 +570,7 @@ fn test_create_materialized_view_success_refresh_info_visibility_before_commit()
 
 #[test]
 fn test_create_materialized_view_pause_and_resume() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = create_fixture("create table t (a int not null, b int not null)", "insert into t values (1, 10), (1, 5), (2, 7)");
     let pause = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", "pause");
     let mut tk_ddl = new_mview_test_kit(&stack, 2607);
@@ -594,6 +608,7 @@ fn test_create_materialized_view_pause_and_resume() {
 
 #[test]
 fn test_create_materialized_view_if_not_exists() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // t.Run("existing")
     {
         let (stack, _users, mut tk) = go_master_mview_stack();
@@ -715,6 +730,7 @@ fn test_create_materialized_view_if_not_exists() {
 /// statement's start TS as an unsigned value on the session it runs on.
 #[test]
 fn test_create_materialized_view_build_read_ts_query_type_alignment() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test", "create table t (a int)", "insert into t values (1)"]);
     answer(&mut tk, "select * from t");
@@ -738,6 +754,7 @@ fn test_create_materialized_view_build_read_ts_query_type_alignment() {
 /// rows; it stays valid in the refresh schedule.
 #[test]
 fn test_create_materialized_view_rejects_time_dependent_where() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, _first) = go_master_mview_stack();
     let mut tk = new_mview_test_kit(&stack, 7810);
     must_exec_all(&mut tk, &[

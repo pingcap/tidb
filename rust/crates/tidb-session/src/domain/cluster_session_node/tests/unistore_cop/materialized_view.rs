@@ -2632,6 +2632,7 @@ fn exec_err_contains(session: &mut Session, sql: &str, expected: &str) {
 /// (`pkg/executor/test/mviewnested/nested_create_test.go`).
 #[test]
 fn test_create_materialized_view_on_materialized_view() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -2774,6 +2775,7 @@ fn query_rows(session: &mut Session, sql: &str) -> String {
 /// (`pkg/executor/test/mviewnested/nested_oop_test.go`).
 #[test]
 fn test_materialized_view_refresh_complete_out_of_place_replaces_m_log() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -2986,6 +2988,7 @@ fn test_materialized_view_refresh_complete_out_of_place_rebinds_dependent_materi
 /// the log tracks the new columns.
 #[test]
 fn test_alter_materialized_view_log_add_column_refresh_conflict() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for mode in ["fast", "complete delta apply", "complete out of place"] {
         for columns in ["s", "s, cnt"] {
             alter_mlog_add_column_refresh_conflict(mode, columns);
@@ -3868,6 +3871,7 @@ fn stack_session(stack: &UnistoreClusterStack) -> Session {
 /// output columns and that view's own log.
 #[test]
 fn test_materialized_view_output_log_modify_column() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = go_master_mview_stack();
     must_exec_all(&mut tk, &[
         "set tidb_mview_enable = on",
@@ -4001,6 +4005,7 @@ fn latest_history_job(session: &mut Session) -> tidb_model::Job {
 /// (`pkg/executor/test/mviewnested/nested_column_test.go`).
 #[test]
 fn test_nested_materialized_view_modify_column() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for multi_column in [false, true] {
         let (_stack, _users, mut tk) = go_master_mview_stack();
         must_exec_all(&mut tk, &[
@@ -4736,6 +4741,7 @@ fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() 
 /// the worker releases it before reuse.
 #[test]
 fn test_alter_materialized_view_log_add_column_refresh_lock_lifetime() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     use std::sync::atomic::{AtomicBool, Ordering};
     for columns in ["s", "s, cnt"] {
         for rollback in [false, true] {

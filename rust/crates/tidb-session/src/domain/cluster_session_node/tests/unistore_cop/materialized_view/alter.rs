@@ -77,6 +77,7 @@ fn refresh_next(stack: &UnistoreClusterStack, view: &str) -> String {
 
 #[test]
 fn test_alter_materialized_view_refresh_disable_schedule_ignores_alert_delete_failure() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mv_alert_fail (a int not null, b int not null)",
@@ -98,6 +99,7 @@ fn test_alter_materialized_view_refresh_disable_schedule_ignores_alert_delete_fa
 
 #[test]
 fn test_alter_materialized_view_refresh_best_effort_info_update_warning() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     let mut tk_lock = new_mview_test_kit(&stack, 2801);
     must_exec_all(&mut tk, &[
@@ -133,6 +135,7 @@ fn test_alter_materialized_view_refresh_best_effort_info_update_warning() {
 
 #[test]
 fn test_alter_materialized_view_refresh_updates_next_unix_seconds_with_alter_privilege_only() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -160,6 +163,7 @@ fn test_alter_materialized_view_refresh_updates_next_unix_seconds_with_alter_pri
 
 #[test]
 fn test_materialized_view_base_modify_column_multi_schema_involving_schema_info() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_multi_schema (a int not null, b int not null)",
@@ -187,6 +191,7 @@ fn assert_min_max_refusal(error: &str, view: &str) {
 
 #[test]
 fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     let create_min_max_mv = |tk: &mut Session, base: &str, mv: &str, index_ddl: &str| {
         must_exec_all(tk, &[
@@ -261,6 +266,7 @@ fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes() {
 
 #[test]
 fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes_against_concurrent_drop() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_concurrent_drop_idx (a int not null, b int not null, c int not null, index idx_ab(a, b), index idx_ba(b, a))",
@@ -318,6 +324,7 @@ fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes_aga
 
 #[test]
 fn test_alter_materialized_view_refresh_disable_schedule_updates_alert() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     for (refresh_failed, expect_alert_row) in [(false, false), (true, true)] {
         let (stack, _users, mut tk) = mview_test_kit();
         must_exec_all(&mut tk, &[
@@ -345,6 +352,7 @@ fn test_alter_materialized_view_refresh_disable_schedule_updates_alert() {
 
 #[test]
 fn test_alter_materialized_view_refresh_schedule_utc() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "set time_zone = '+00:00'",
@@ -386,6 +394,7 @@ fn test_alter_materialized_view_refresh_schedule_utc() {
 
 #[test]
 fn test_alter_table_with_materialized_view_dependencies() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t (a int not null, b int not null)",
@@ -452,6 +461,7 @@ fn table_json(stack: &UnistoreClusterStack, name: &str) -> String {
 
 #[test]
 fn test_materialized_view_ddl_protects_group_key_index() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // (name, not null, composite, clustered, index name, is primary)
     for (name, not_null, composite, clustered, index_name, is_primary) in [
         ("nullable", "", false, "off", "g1", false),
@@ -611,6 +621,7 @@ fn test_materialized_view_ddl_protects_group_key_index() {
 /// is fine, an expression index would add a hidden writable column (8200).
 #[test]
 fn an_expression_index_on_a_materialized_view_is_unsupported_like_go() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
         "create table t_mv_ddl_70457 (a int not null, b int not null)",
@@ -637,6 +648,7 @@ fn an_expression_index_on_a_materialized_view_is_unsupported_like_go() {
 /// of a materialized view is 1288, DELETE included.
 #[test]
 fn preparing_a_write_of_a_materialized_view_or_its_log_is_refused_like_go() {
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
     let refused = |tk: &mut Session, sql: &str| {
         let error = tk.node_conn().execute_write(sql).unwrap_err();
