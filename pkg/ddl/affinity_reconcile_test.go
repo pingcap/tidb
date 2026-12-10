@@ -636,16 +636,21 @@ func TestAffinityReconcileConcurrentCommitAndRecover(t *testing.T) {
 	}
 	cli.mu.Unlock()
 	t.Cleanup(func() {
+		cli.mu.Lock()
+		cli.onAfterCreate = nil
+		cli.mu.Unlock()
 		cancelCreate()
 		releaseCreate()
 		select {
 		case <-createFinished:
-		case <-time.After(15 * time.Second):
-			t.Error("timed out waiting for CREATE TABLE worker to exit")
+		case <-time.After(5 * time.Second):
+			_ = dom.DDL().Stop()
+			select {
+			case <-createFinished:
+			case <-time.After(10 * time.Second):
+				t.Error("timed out waiting for CREATE TABLE worker to exit")
+			}
 		}
-		cli.mu.Lock()
-		cli.onAfterCreate = nil
-		cli.mu.Unlock()
 	})
 
 	go func() {
@@ -662,7 +667,6 @@ func TestAffinityReconcileConcurrentCommitAndRecover(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		cancelCreate()
 		releaseCreate()
-		<-createFinished
 		require.FailNow(t, "timed out waiting for CREATE TABLE to reach PD hook")
 	}
 	require.True(t, cli.hasGroup(createGroupID), "PD group must exist before T1 snapshot")
@@ -726,9 +730,34 @@ func TestAffinityReconcileLaggingInfoCacheAndConsecutiveEmptyDiffs(t *testing.T)
 	orphanID := ddl.GetTableAffinityGroupID(store.GetCodec(), 925001)
 	cli.seedGroup(orphanID)
 
+	// Ensure InfoCache has caught up to CREATE TABLE's schema version and no pending
+	// SyncLoop global-version notification can race with the synthetic diff written below.
+	adminCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnAdmin)
+	var baseVer int64
+	require.NoError(t, kv.RunInNewTxn(adminCtx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		var verErr error
+		baseVer, verErr = meta.NewReader(txn).GetSchemaVersion()
+		return verErr
+	}))
+	require.Eventually(t, func() bool {
+		return dom.InfoSchema().SchemaMetaVersion() >= baseVer
+	}, 5*time.Second, 10*time.Millisecond)
+	globalVerCh := dom.DDL().SchemaSyncer().GlobalVersionCh()
+drainGlobalVerCh:
+	for {
+		select {
+		case _, ok := <-globalVerCh:
+			if !ok {
+				break drainGlobalVerCh
+			}
+		default:
+			break drainGlobalVerCh
+		}
+	}
+	require.NoError(t, dom.Reload())
+
 	// 1. Advance KV schema version + non-empty SchemaDiff without updating InfoCache.
 	var schVer int64
-	adminCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnAdmin)
 	require.NoError(t, kv.RunInNewTxn(adminCtx, store, true, func(_ context.Context, txn kv.Transaction) error {
 		mu := meta.NewMutator(txn)
 		var genErr error
@@ -1053,8 +1082,10 @@ func TestAffinityReconcilePropagatesContextToMetaReaderGets(t *testing.T) {
 	orphanGroup := ddl.GetTableAffinityGroupID(store.GetCodec(), 994001)
 	cli.seedGroup(orphanGroup)
 
-	blockedInMetaGet := make(chan struct{})
-	signalBlocked := sync.OnceFunc(func() { close(blockedInMetaGet) })
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelReconcile()
+
+	var sawMetaGet atomic.Bool
 	wrapped := &wrappedTxnSessionCtx{
 		Context: tk.Session(),
 		onGet: func(ctx context.Context, seq int, next func(context.Context) (kv.ValueEntry, error)) (kv.ValueEntry, error) {
@@ -1065,35 +1096,21 @@ func TestAffinityReconcilePropagatesContextToMetaReaderGets(t *testing.T) {
 				return kv.ValueEntry{}, fmt.Errorf("meta.NewReader KV Get must carry reconciler deadline")
 			}
 			if seq == 2 {
-				signalBlocked()
-				<-ctx.Done()
-				return kv.ValueEntry{}, ctx.Err()
+				sawMetaGet.Store(true)
+				cancelReconcile()
+				select {
+				case <-ctx.Done():
+					return kv.ValueEntry{}, ctx.Err()
+				case <-time.After(time.Second):
+					return kv.ValueEntry{}, fmt.Errorf("meta.NewReader KV Get context was not derived from reconciler context")
+				}
 			}
 			return next(ctx)
 		},
 	}
 
-	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancelReconcile()
-	reconcileDone := make(chan error, 1)
-	go func() {
-		reconcileDone <- ddl.ReconcileAffinityOnceForTest(reconcileCtx, dom.DDL(), wrapped)
-	}()
-
-	select {
-	case <-blockedInMetaGet:
-	case err := <-reconcileDone:
-		require.FailNowf(t, "reconcile finished without blocking in meta KV Get", "err=%v", err)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "timed out waiting for reconcile to enter meta KV Get")
-	}
-
-	cancelReconcile()
-	select {
-	case err := <-reconcileDone:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "reconcile did not unblock on context cancellation during meta KV Get")
-	}
+	err := ddl.ReconcileAffinityOnceForTest(reconcileCtx, dom.DDL(), wrapped)
+	require.True(t, sawMetaGet.Load(), "reconcile must enter meta KV Get")
+	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, cli.hasGroup(orphanGroup), "cancelled snapshot must not delete orphan")
 }
