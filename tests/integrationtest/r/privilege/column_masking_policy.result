@@ -231,9 +231,9 @@ Policy_name	Column_name	Expression	Status	Function_type	Restrict_on
 p_modify_guard_c	c	`c`	ENABLED	CUSTOM	NONE
 p_modify_guard_d	d	`d`	ENABLED	CUSTOM	NONE
 ALTER TABLE privilege__column_masking_policy.t_modify_guard MODIFY COLUMN c VARCHAR(64);
-Error 8200 (HY000): Unsupported modify column: masked column type/length/precision change is forbidden
+Error 8200 (HY000): Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden
 ALTER TABLE privilege__column_masking_policy.t_modify_guard MODIFY COLUMN d DATETIME(6);
-Error 8200 (HY000): Unsupported modify column: masked column type/length/precision change is forbidden
+Error 8200 (HY000): Unsupported modify column: masked column type/length/precision/charset/collation change is forbidden
 SHOW MASKING POLICIES FOR privilege__column_masking_policy.t_modify_guard;
 Policy_name	Column_name	Expression	Status	Function_type	Restrict_on
 p_modify_guard_c	c	`c`	ENABLED	CUSTOM	NONE
