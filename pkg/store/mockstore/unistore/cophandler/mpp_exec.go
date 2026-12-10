@@ -134,6 +134,10 @@ type tableScanExec struct {
 	counts        []int64
 	ndvs          []int64
 	rowCnt        int64
+<<<<<<< HEAD
+=======
+	scanStats     kvrpcpb.ScanDetailV2
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	// consumedRowCnt counts rows handed to the parent. rowCnt can be larger,
 	// since the scan goroutine reads ahead of the page.
 	consumedRowCnt int64
@@ -189,6 +193,15 @@ func (e *tableScanExec) Process(key, value []byte, commitTS uint64) error {
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+func (e *tableScanExec) scanDetail() *kvrpcpb.ScanDetailV2 {
+	detail := e.scanStats
+	detail.ProcessedVersions = uint64(e.processedRowCnt())
+	return &detail
+}
+
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 func (e *tableScanExec) open() error {
 	var err error
 	if e.lockStore != nil {
@@ -301,6 +314,10 @@ type indexScanExec struct {
 	prevVals      [][]byte
 	rowCnt        int64
 	ndvCnt        int64
+<<<<<<< HEAD
+=======
+	scanStats     kvrpcpb.ScanDetailV2
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	// consumedRowCnt counts rows handed to the parent. rowCnt can be larger,
 	// since open() scans the whole range.
 	consumedRowCnt int64
@@ -387,6 +404,15 @@ func (e *indexScanExec) Process(key, value []byte, _ uint64) error {
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+func (e *indexScanExec) scanDetail() *kvrpcpb.ScanDetailV2 {
+	detail := e.scanStats
+	detail.ProcessedVersions = uint64(e.processedRowCnt())
+	return &detail
+}
+
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 func (e *indexScanExec) open() error {
 	var err error
 	for _, ran := range e.kvRanges {

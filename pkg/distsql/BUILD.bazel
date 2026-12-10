@@ -15,6 +15,10 @@ go_library(
         "//pkg/distsql/context",
         "//pkg/errctx",
         "//pkg/errno",
+<<<<<<< HEAD
+=======
+        "//pkg/executor/join/joinversion",
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
         "//pkg/expression",
         "//pkg/infoschema/context",
         "//pkg/kv",

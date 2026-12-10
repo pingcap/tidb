@@ -26,9 +26,16 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
 	"github.com/pingcap/tidb/pkg/config"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/model"
+=======
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	copr_metrics "github.com/pingcap/tidb/pkg/store/copr/metrics"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
@@ -46,6 +53,12 @@ const mockCopCacheFP = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cop
 // newMaxKeysReadTestKit creates a unistore-backed session whose coprocessor
 // cache admits every response, so cache behavior is deterministic.
 func newMaxKeysReadTestKit(t *testing.T) (*testkit.TestKit, *domain.Domain, testutils.Cluster) {
+<<<<<<< HEAD
+=======
+	if kerneltype.IsNextGen() {
+		t.Skip("tidb_max_keys_read is not supported in NextGen")
+	}
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	// Clone the current global config, so the settings TestMain applied
 	// (e.g. the async-commit safe window) are kept.
 	originConfig := config.GetGlobalConfig()
@@ -277,7 +290,11 @@ func TestMaxKeysReadLimitWithConcurrency(t *testing.T) {
 	tk, dom, _ := newMaxKeysReadTestKit(t)
 	createSeqTable(tk, "t", 4096)
 	splitTableRegions(t, tk, "t", 4096, 16)
+<<<<<<< HEAD
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), model.NewCIStr("test"), model.NewCIStr("t"))
+=======
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	require.NoError(t, err)
 	matchKey := tablecodec.EncodeRowKeyWithHandle(tbl.Meta().ID, kv.IntHandle(10))
 	delayFirstRegion := func(req *tikvrpc.Request) {

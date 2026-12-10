@@ -13,6 +13,10 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler",
     visibility = ["//visibility:public"],
     deps = [
+<<<<<<< HEAD
+=======
+        "//pkg/config/kerneltype",
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
         "//pkg/errno",
         "//pkg/expression",
         "//pkg/expression/aggregation",

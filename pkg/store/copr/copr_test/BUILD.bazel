@@ -9,12 +9,22 @@ go_test(
         "max_keys_read_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 14,
     deps = [
         "//pkg/config",
         "//pkg/domain",
         "//pkg/kv",
         "//pkg/parser/model",
+=======
+    shard_count = 17,
+    deps = [
+        "//pkg/config",
+        "//pkg/config/kerneltype",
+        "//pkg/domain",
+        "//pkg/kv",
+        "//pkg/parser/ast",
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
         "//pkg/resourcegroup/runaway",
         "//pkg/store/copr",
         "//pkg/store/copr/metrics",

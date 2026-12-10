@@ -815,6 +815,18 @@ type copResponse struct {
 	// keysRead is the keys this response read, charged to tidb_max_keys_read
 	// when Next() delivers it. For a cache hit it comes from the cache entry.
 	keysRead uint64
+<<<<<<< HEAD
+=======
+}
+
+// requestLockHints keeps the lock hints carried by the RPC that produced a response.
+// The main response and its batched children share the ignored-hint backoff state.
+// Keep them as slices and build lookup maps only when the response contains a lock error.
+type requestLockHints struct {
+	resolved                    []uint64
+	committed                   []uint64
+	backedOffForIgnoredLockHint bool
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 }
 
 type copTaskResult struct {
@@ -2029,7 +2041,11 @@ func (worker *copIteratorWorker) handleCopCache(task *copTask, resp *copResponse
 		resp.pbResp.Data = data
 		// Charge the keys the cached response read.
 		resp.keysRead = cacheValue.KeysRead
+<<<<<<< HEAD
 		if worker.req.Paging.Enable {
+=======
+		if worker.req.Paging.Enable || worker.req.Paging.PagingSizeBytes > 0 {
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 			var start, end []byte
 			if cacheValue.PageStart != nil {
 				start = make([]byte, len(cacheValue.PageStart))

@@ -102,7 +102,14 @@ func TestMaxExecutionTime(t *testing.T) {
 }
 
 func TestTiDBMaxKeysRead(t *testing.T) {
+<<<<<<< HEAD
 	sv := GetSysVar(TiDBMaxKeysRead)
+=======
+	if kerneltype.IsNextGen() {
+		t.Skip("tidb_max_keys_read is not supported in NextGen, see TestTiDBMaxKeysReadInNextGen")
+	}
+	sv := GetSysVar(vardef.TiDBMaxKeysRead)
+>>>>>>> 11b49d327f3 (store/copr, distsql: never return a partial result on tidb_max_keys_read stop (#73515))
 	require.NotNil(t, sv)
 	vars := NewSessionVars(nil)
 
