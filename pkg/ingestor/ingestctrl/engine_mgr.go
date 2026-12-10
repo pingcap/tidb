@@ -42,16 +42,46 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const duplicateDBName = "duplicates"
+
 // StoreHelper have some api to help encode or store KV data
 type StoreHelper interface {
 	GetTS(ctx context.Context) (physical, logical int64, err error)
 	GetTiKVCodec() tikvclient.Codec
 }
 
+// localStorageConfig contains the settings owned by the local engine manager.
+// Ingestion settings, including live worker concurrency, stay with Ingestor.
+type localStorageConfig struct {
+	LocalStoreDir               string
+	CheckpointEnabled           bool
+	MemTableSize                int
+	LocalWriterMemCacheSize     int64
+	DupeDetectEnabled           bool
+	DuplicateDetectOpt          common.DupDetectOpt
+	MaxOpenFiles                int
+	DisableAutomaticCompactions bool
+	BlockSize                   int
+}
+
+func (c *BackendConfig) localStorageConfig() localStorageConfig {
+	return localStorageConfig{
+		LocalStoreDir:               c.LocalStoreDir,
+		CheckpointEnabled:           c.CheckpointEnabled,
+		MemTableSize:                c.MemTableSize,
+		LocalWriterMemCacheSize:     c.LocalWriterMemCacheSize,
+		DupeDetectEnabled:           c.DupeDetectEnabled,
+		DuplicateDetectOpt:          c.DuplicateDetectOpt,
+		MaxOpenFiles:                c.MaxOpenFiles,
+		DisableAutomaticCompactions: c.DisableAutomaticCompactions,
+		BlockSize:                   c.BlockSize,
+	}
+}
+
 // engineManager manages local engines. External engines are owned by their
 // callers, see Ingestor.IngestExternalEngine.
 type engineManager struct {
-	BackendConfig
+	localStorageConfig
 	StoreHelper
 	engines sync.Map // sync version of map[uuid.UUID]*Engine
 	// bufferPool is borrowed from Ingestor and outlives local engines.
@@ -61,7 +91,7 @@ type engineManager struct {
 	logger      log.Logger
 }
 
-func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.Logger, bufferPool *membuf.Pool) (_ *engineManager, err error) {
+func newEngineManager(config localStorageConfig, storeHelper StoreHelper, logger log.Logger, bufferPool *membuf.Pool) (_ *engineManager, err error) {
 	var duplicateDB *pebble.DB
 	defer func() {
 		if err != nil && duplicateDB != nil {
@@ -82,13 +112,13 @@ func newEngineManager(config BackendConfig, storeHelper StoreHelper, logger log.
 		keyAdapter = common.DupDetectKeyAdapter{}
 	}
 	return &engineManager{
-		BackendConfig: config,
-		StoreHelper:   storeHelper,
-		engines:       sync.Map{},
-		bufferPool:    bufferPool,
-		duplicateDB:   duplicateDB,
-		keyAdapter:    keyAdapter,
-		logger:        logger,
+		localStorageConfig: config,
+		StoreHelper:        storeHelper,
+		engines:            sync.Map{},
+		bufferPool:         bufferPool,
+		duplicateDB:        duplicateDB,
+		keyAdapter:         keyAdapter,
+		logger:             logger,
 	}, nil
 }
 
@@ -226,7 +256,7 @@ func openPebbleDB(dbPath string, opts *pebble.Options) (*pebble.DB, error) {
 	return db, err
 }
 
-// openEngine must be called with holding mutex of Engine.
+// openEngine acquires the engine mutex before initializing or updating its state.
 func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) (retErr error) {
 	db, err := em.openEngineDB(engineUUID, false)
 	if err != nil {
@@ -287,7 +317,9 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	}
 
 	engine.db.Store(db)
-	engine.sstIngester = dbSSTIngester{e: engine}
+	engine.sstIngester = dbSSTIngester{
+		db: &engine.db, logger: engine.logger, pendingFileSize: &engine.pendingFileSize,
+	}
 	if err = engine.loadEngineMeta(); err != nil {
 		return errors.Trace(err)
 	}
@@ -333,7 +365,9 @@ func (em *engineManager) closeEngine(
 			logger:             log.Wrap(logutil.Logger(ctx)),
 		}
 		engine.db.Store(db)
-		engine.sstIngester = dbSSTIngester{e: engine}
+		engine.sstIngester = dbSSTIngester{
+			db: &engine.db, logger: engine.logger, pendingFileSize: &engine.pendingFileSize,
+		}
 		if err = engine.loadEngineMeta(); err != nil {
 			return errors.Trace(err)
 		}
@@ -590,7 +624,7 @@ func openDuplicateDB(storeDir string) (*pebble.DB, error) {
 	return openPebbleDB(dbPath, opts)
 }
 
-func prepareSortDir(config BackendConfig) error {
+func prepareSortDir(config localStorageConfig) error {
 	shouldCreate := true
 	if config.CheckpointEnabled {
 		if info, err := os.Stat(config.LocalStoreDir); err != nil {
@@ -609,4 +643,8 @@ func prepareSortDir(config BackendConfig) error {
 		}
 	}
 	return nil
+}
+
+func engineSSTDir(storeDir string, engineUUID uuid.UUID) string {
+	return filepath.Join(storeDir, engineUUID.String()+".sst")
 }

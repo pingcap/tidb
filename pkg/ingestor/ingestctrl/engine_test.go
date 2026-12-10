@@ -31,13 +31,16 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/google/uuid"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
+	"go.uber.org/atomic"
 )
 
 func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
@@ -65,16 +68,79 @@ func TestAppendRowsSortedWithReusedKeyBuffer(t *testing.T) {
 		{Key: []byte("b"), Val: []byte("2"), RowID: common.EncodeIntRowID(1)},
 	}
 
+	w.Lock()
+	defer w.Unlock()
 	var expectedSize int64
 	for _, pair := range kvs {
 		require.NoError(t, w.appendRowsSorted([]common.KvPair{pair}))
 		expectedSize += int64(keyAdapter.EncodedLen(pair.Key, pair.RowID) + len(pair.Val))
 	}
 
-	meta, err := w.writer.Load().close()
+	meta, err := w.writer.close()
 	require.NoError(t, err)
 	require.Equal(t, int64(len(kvs)), meta.totalCount)
 	require.Equal(t, expectedSize, meta.totalSize)
+}
+
+func TestWriterConcurrentAppendFlush(t *testing.T) {
+	const rowCount = 128
+	ctx := context.Background()
+	w := &Writer{
+		engine: &Engine{
+			ctx:          ctx,
+			sstDir:       t.TempDir(),
+			sstMetasChan: make(chan metaOrFlush, rowCount),
+			keyAdapter:   common.NoopKeyAdapter{},
+			logger:       log.L(),
+		},
+		isKVSorted: true,
+		tikvCodec:  keyspace.CodecV1,
+	}
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range rowCount {
+			rows := kv.MakeRowsFromKvPairs([]common.KvPair{{
+				Key: []byte(fmt.Sprintf("%08d", i)), Val: []byte("value"),
+			}})
+			if err := w.AppendRows(ctx, nil, rows); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range rowCount {
+			// Size estimates are read without taking the writer mutex.
+			_ = w.EstimatedSize()
+			if err := w.flush(ctx); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.flush(ctx))
+
+	close(w.engine.sstMetasChan)
+	var totalCount, totalSize int64
+	for m := range w.engine.sstMetasChan {
+		totalCount += m.meta.totalCount
+		totalSize += m.meta.totalSize
+	}
+	require.EqualValues(t, rowCount, totalCount)
+	require.EqualValues(t, rowCount*(8+len("value")), totalSize)
 }
 
 func TestSSTWriterWriteKVsWithReusedKeyBuffer(t *testing.T) {
@@ -175,7 +241,7 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = dbSSTIngester{db: &f.db, logger: f.logger, pendingFileSize: &f.pendingFileSize}
 	sstPath := path.Join(tmpPath, uuid.New().String()+".sst")
 	file, err := vfs.Default.Create(sstPath)
 	require.NoError(t, err)
@@ -191,15 +257,71 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 
 	require.NoError(t, f.ingestSSTs([]*sstMeta{
 		{
-			path: sstPath,
+			path:       sstPath,
+			totalCount: 10,
+			totalSize:  40,
 		},
 	}))
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
+	require.Error(t, f.ingestSSTs([]*sstMeta{
+		{
+			path:       path.Join(tmpPath, "missing.sst"),
+			totalCount: 5,
+			totalSize:  20,
+		},
+	}))
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
 	require.NoError(t, f.Close())
 	require.ErrorIs(t, f.ingestSSTs([]*sstMeta{
 		{
-			path: sstPath,
+			path:       sstPath,
+			totalCount: 5,
+			totalSize:  20,
 		},
 	}), errorEngineClosed)
+	require.EqualValues(t, 10, f.Length.Load())
+	require.EqualValues(t, 40, f.TotalSize.Load())
+}
+
+func TestDBSSTIngesterUsesCurrentDB(t *testing.T) {
+	firstDB, sstDir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, firstDB.Close()) })
+	secondDB, _ := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, secondDB.Close()) })
+
+	var db atomic.Pointer[pebble.DB]
+	var pendingFileSize atomic.Int64
+	ingester := dbSSTIngester{db: &db, logger: log.L(), pendingFileSize: &pendingFileSize}
+	writeSST := func(key string) *sstMeta {
+		sstPath := filepath.Join(sstDir, key+".sst")
+		writer, err := newSSTWriter(sstPath, 0)
+		require.NoError(t, err)
+		sw := &sstWriter{sstMeta: &sstMeta{path: sstPath}, writer: writer, logger: log.L()}
+		require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+		meta, err := sw.close()
+		require.NoError(t, err)
+		return meta
+	}
+
+	db.Store(firstDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("first")}))
+	db.Store(secondDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("second")}))
+
+	_, closer, err := firstDB.Get([]byte("second"))
+	if closer != nil {
+		require.NoError(t, closer.Close())
+	}
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	value, closer, err := secondDB.Get([]byte("second"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	require.NoError(t, closer.Close())
+
+	db.Store(nil)
+	require.ErrorIs(t, ingester.ingest([]*sstMeta{writeSST("closed")}), errorEngineClosed)
 }
 
 func TestGetFirstAndLastKey(t *testing.T) {

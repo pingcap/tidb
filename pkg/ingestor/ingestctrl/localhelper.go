@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	sst "github.com/pingcap/kvproto/pkg/import_sstpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mathutil"
@@ -39,9 +40,14 @@ import (
 // cases, while 64 triggers early load spreading and still avoids this stage for smaller tasks.
 const coarseGrainedSplitKeysThreshold = 64
 
+// regionSplitter borrows the split client to prepare regions for ingestion.
+type regionSplitter struct {
+	splitCli split.SplitClient
+}
+
 // splitAndScatterRegionInBatches splits&scatter regions in batches.
 // Too many split&scatter requests may put a lot of pressure on TiKV and PD.
-func (local *Ingestor) splitAndScatterRegionInBatches(
+func (s *regionSplitter) splitAndScatterRegionInBatches(
 	ctx context.Context,
 	splitKeys [][]byte,
 	batchCnt int,
@@ -58,11 +64,11 @@ func (local *Ingestor) splitAndScatterRegionInBatches(
 		// Split and scatter a coarse-grained set of keys first to spread regions
 		// before the fine-grained split stage.
 		coarseGrainedSplitKeys := getCoarseGrainedSplitKeys(splitKeys)
-		if err := local.splitAndScatterRegionInBatchesWithLimiter(ctx, coarseGrainedSplitKeys, batchCnt, limiter); err != nil {
+		if err := s.splitAndScatterRegionInBatchesWithLimiter(ctx, coarseGrainedSplitKeys, batchCnt, limiter); err != nil {
 			return errors.Trace(err)
 		}
 	}
-	return local.splitAndScatterRegionInBatchesWithLimiter(ctx, splitKeys, batchCnt, limiter)
+	return s.splitAndScatterRegionInBatchesWithLimiter(ctx, splitKeys, batchCnt, limiter)
 }
 
 func getCoarseGrainedSplitKeys(splitKeys [][]byte) [][]byte {
@@ -78,7 +84,7 @@ func getCoarseGrainedSplitKeys(splitKeys [][]byte) [][]byte {
 	return coarseGrainedSplitKeys
 }
 
-func (local *Ingestor) splitAndScatterRegionInBatchesWithLimiter(
+func (s *regionSplitter) splitAndScatterRegionInBatchesWithLimiter(
 	ctx context.Context,
 	splitKeys [][]byte,
 	batchCnt int,
@@ -95,14 +101,14 @@ func (local *Ingestor) splitAndScatterRegionInBatchesWithLimiter(
 				return err
 			}
 		}
-		if err := local.splitAndScatterRegionByRanges(ctx, batch); err != nil {
+		if err := s.splitAndScatterRegionByRanges(ctx, batch); err != nil {
 			return errors.Trace(err)
 		}
 	}
 	return nil
 }
 
-func (local *Ingestor) splitAndScatterRegionByRanges(
+func (s *regionSplitter) splitAndScatterRegionByRanges(
 	ctx context.Context,
 	splitKeys [][]byte,
 ) (err error) {
@@ -119,13 +125,13 @@ func (local *Ingestor) splitAndScatterRegionByRanges(
 		}()
 	}
 
-	scatterRegions, err := local.splitCli.SplitKeysAndScatter(ctx, splitKeys)
+	scatterRegions, err := s.splitCli.SplitKeysAndScatter(ctx, splitKeys)
 	if err != nil {
 		return errors.Trace(err)
 	}
 
 	startTime := time.Now()
-	unScatteredCount, err := local.splitCli.WaitRegionsScattered(ctx, scatterRegions)
+	unScatteredCount, err := s.splitCli.WaitRegionsScattered(ctx, scatterRegions)
 	if unScatteredCount == 0 {
 		logutil.Logger(ctx).Info("waiting for scattering regions done",
 			zap.Int("regions", len(scatterRegions)), zap.Duration("take", time.Since(startTime)))
