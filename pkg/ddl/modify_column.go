@@ -2257,6 +2257,14 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
+	// In a multi-schema change another spec can change the other column of a self-referencing
+	// foreign key, so checkMultiSchemaInfo checks it after all specs are collected.
+	if is != nil && sctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+		newCols := map[string]*model.ColumnInfo{col.Name.L: newCol.ColumnInfo}
+		if err = checkSelfReferencingFKCollations(schema.Name.L, t.Meta(), newCols, sctx.GetSessionVars().ForeignKeyChecks); err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
 	return buildModifyColumnJob(ctx, sctx, is, ident, schema, t, col, newCol, spec)
 }
 

@@ -4383,6 +4383,7 @@ func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string,
 	if !fkCheck {
 		return nil
 	}
+	newCols := make(map[string]*model.ColumnInfo)
 	for _, col := range tblInfo.Columns {
 		if !parser_types.HasCharset(&col.FieldType) || col.GetCharset() == toCharset && col.GetCollate() == toCollate {
 			continue
@@ -4393,8 +4394,10 @@ func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string,
 		if err := checkModifyColumnWithForeignKeyConstraint(is, dbName, tblInfo, col, newCol, fkCheck); err != nil {
 			return errors.Trace(err)
 		}
+		newCols[col.Name.L] = newCol
 	}
-	return nil
+	// All string columns are converted together, so a self-referencing foreign key stays valid.
+	return checkSelfReferencingFKCollations(dbName, tblInfo, newCols, fkCheck)
 }
 
 // collectCollationColumnJobs uses the same online rebuild and rollback as explicit

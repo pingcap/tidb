@@ -1961,3 +1961,78 @@ func TestModifyForeignKeyColumnCollation(t *testing.T) {
 	tk.MustExec("admin check table parent")
 	tk.MustExec("admin check table child")
 }
+
+func TestModifySelfReferencingForeignKeyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	collations := func() []string {
+		rows := tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and table_name='t' and column_name in ('p', 'c') order by column_name desc").Rows()
+		require.Len(t, rows, 2)
+		return []string{rows[0][0].(string), rows[1][0].(string)}
+	}
+	reset := func() {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references t(p)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t values (1, 'a', null), (2, 'b', 'a')")
+	}
+
+	// The referencing and referenced columns are in the same table, so they are compared
+	// after the statement. CONVERT TO changes both, and so do several MODIFY specs.
+	for _, tc := range []struct {
+		alter     string
+		collation string
+	}{
+		// CONVERT TO that rebuilds the indexes.
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
+		// CONVERT TO that only changes the metadata.
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin", "utf8mb4_bin"},
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin, add column x int", "utf8mb4_bin"},
+		// Both columns in one statement.
+		{"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci, modify p varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
+		{"alter table t modify p varchar(20) collate utf8_general_ci, modify c varchar(20) collate utf8_general_ci", "utf8_general_ci"},
+	} {
+		reset()
+		tk.MustExec(tc.alter)
+		require.Equal(t, []string{tc.collation, tc.collation}, collations(), tc.alter)
+		tk.MustQuery("select count(*) from information_schema.referential_constraints where constraint_schema='test' and table_name='t' and constraint_name='fk'").Check(testkit.Rows("1"))
+		tk.MustGetErrCode("insert into t (id, p, c) values (3, 'c', 'z')", errno.ErrNoReferencedRow2)
+		tk.MustExec("insert into t (id, p, c) values (3, 'c', 'b')")
+		tk.MustGetErrCode("delete from t where id = 1", errno.ErrRowIsReferenced2)
+		tk.MustExec("admin check table t")
+	}
+	reset()
+	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	tk.MustExec("insert into t values (3, 'c', 'A')")
+
+	// Changing only one of the two columns, or both to different collations, leaves them
+	// incompatible, like in MySQL.
+	for _, alter := range []string{
+		"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table t modify p varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table t modify c varchar(20) collate utf8_general_ci",
+		"alter table t change c c varchar(30) character set utf8mb4 collate utf8mb4_bin",
+		"alter table t modify c varchar(20) collate utf8_general_ci, add column x int",
+		"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_bin, modify p varchar(20) character set utf8mb4 collate utf8mb4_general_ci",
+	} {
+		reset()
+		err := tk.ExecToErr(alter)
+		require.ErrorContains(t, err, "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk' are incompatible", alter)
+		require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations(), alter)
+	}
+
+	// With foreign_key_checks disabled one column can be changed alone. Changing the other
+	// column to match is then allowed with foreign_key_checks enabled.
+	reset()
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_bin")
+	require.Equal(t, []string{"utf8_bin", "utf8mb4_bin"}, collations())
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("alter table t modify p varchar(20) character set utf8mb4 collate utf8mb4_bin")
+	require.Equal(t, []string{"utf8mb4_bin", "utf8mb4_bin"}, collations())
+	tk.MustExec("admin check table t")
+}

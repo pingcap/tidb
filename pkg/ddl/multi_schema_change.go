@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -833,6 +834,44 @@ func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 	return nil
 }
 
+// checkSelfReferencingFKCollationsAfterSubJobs applies the column changes of all sub-jobs and
+// checks that every self-referencing foreign key still has matching charsets and collations.
+func checkSelfReferencingFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, tblInfo *model.TableInfo, dbName string, fkCheck bool) error {
+	if !fkCheck {
+		return nil
+	}
+	newCols := make(map[string]*model.ColumnInfo)
+	for _, sub := range info.SubJobs {
+		switch sub.Type {
+		case model.ActionModifyColumn:
+			args, ok := sub.JobArgs.(*model.ModifyColumnArgs)
+			if !ok || args.Column == nil {
+				continue
+			}
+			newCols[args.OldColumnName.L] = args.Column
+		case model.ActionModifyTableCharsetAndCollate:
+			args, ok := sub.JobArgs.(*model.ModifyTableCharsetAndCollateArgs)
+			if !ok || !args.NeedsOverwriteCols {
+				continue
+			}
+			for _, col := range tblInfo.Columns {
+				name := col.Name.L
+				if newCol, ok := newCols[name]; ok {
+					col = newCol
+				}
+				if !parser_types.HasCharset(&col.FieldType) {
+					continue
+				}
+				newCol := col.Clone()
+				newCol.SetCharset(args.ToCharset)
+				newCol.SetCollate(args.ToCollate)
+				newCols[name] = newCol
+			}
+		}
+	}
+	return checkSelfReferencingFKCollations(dbName, tblInfo, newCols, fkCheck)
+}
+
 func checkMultiSchemaInfo(
 	info *model.MultiSchemaInfo,
 	t table.Table,
@@ -851,6 +890,11 @@ func checkMultiSchemaInfo(
 	}
 
 	err = checkOperateDropIndexUseByForeignKey(info, t)
+	if err != nil {
+		return err
+	}
+
+	err = checkSelfReferencingFKCollationsAfterSubJobs(info, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
 	if err != nil {
 		return err
 	}

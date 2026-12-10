@@ -358,7 +358,9 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 // checkModifyColumnWithForeignKeyConstraint checks that changing originalCol to newCol keeps
 // every foreign key that uses the column valid, on both the referencing and the referenced side.
 // Like MySQL, a charset or collation change that makes the column differ from the related column
-// is rejected only when fkCheck (foreign_key_checks) is enabled.
+// is rejected only when fkCheck (foreign_key_checks) is enabled. For a self-referencing foreign key
+// the related column can change in the same statement, so checkSelfReferencingFKCollations checks
+// its charset and collation against the definitions after the statement instead.
 func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo, fkCheck bool) error {
 	typeChanged := newCol.GetType() != originalCol.GetType() || newCol.GetFlen() != originalCol.GetFlen() || newCol.GetDecimal() != originalCol.GetDecimal()
 	collationChanged := fkCheck && (newCol.GetCharset() != originalCol.GetCharset() || newCol.GetCollate() != originalCol.GetCollate())
@@ -380,7 +382,7 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 				if referCol == nil {
 					return infoschema.ErrColumnNotExists.GenWithStackByArgs(fkInfo.RefCols[i].L, referTable.Meta().Name.L)
 				}
-				if collationChanged && !sameCharsetAndCollation(newCol, referCol) {
+				if collationChanged && !isSelfReferencingFK(dbName, tbInfo, fkInfo) && !sameCharsetAndCollation(newCol, referCol) {
 					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(newCol.Name, fkInfo.RefCols[i], fkInfo.Name)
 				}
 				if !typeChanged {
@@ -411,7 +413,8 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 				if childCol == nil {
 					continue
 				}
-				if collationChanged && !sameCharsetAndCollation(newCol, childCol) {
+				selfReferencing := referredFK.ChildSchema.L == dbName && referredFK.ChildTable.L == tbInfo.Name.L
+				if collationChanged && !selfReferencing && !sameCharsetAndCollation(newCol, childCol) {
 					return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(childCol.Name, originalCol.Name, referredFK.ChildFKName)
 				}
 				if !typeChanged {
@@ -432,6 +435,48 @@ func checkModifyColumnWithForeignKeyConstraint(is infoschema.InfoSchema, dbName 
 
 func sameCharsetAndCollation(col, relatedCol *model.ColumnInfo) bool {
 	return col.GetCharset() == relatedCol.GetCharset() && col.GetCollate() == relatedCol.GetCollate()
+}
+
+func isSelfReferencingFK(dbName string, tbInfo *model.TableInfo, fkInfo *model.FKInfo) bool {
+	return fkInfo.RefSchema.L == dbName && fkInfo.RefTable.L == tbInfo.Name.L
+}
+
+// checkSelfReferencingFKCollations checks the foreign keys of tbInfo that reference tbInfo itself.
+// Both of their columns can change in one ALTER TABLE (CONVERT TO, or several MODIFY/CHANGE
+// COLUMN specs), so it compares the column definitions after the statement. newCols maps the
+// lower-case original name of each changed column to its new definition. Like MySQL, it returns
+// ErrFKIncompatibleColumns only when fkCheck is on and the statement changes the charset or
+// collation of one of the two columns.
+func checkSelfReferencingFKCollations(dbName string, tbInfo *model.TableInfo, newCols map[string]*model.ColumnInfo, fkCheck bool) error {
+	if !fkCheck || len(newCols) == 0 {
+		return nil
+	}
+	colAfterAlter := func(name ast.CIStr) (col *model.ColumnInfo, collationChanged bool) {
+		origCol := model.FindColumnInfo(tbInfo.Columns, name.L)
+		if origCol == nil {
+			return nil, false
+		}
+		if newCol, ok := newCols[name.L]; ok {
+			return newCol, !sameCharsetAndCollation(newCol, origCol)
+		}
+		return origCol, false
+	}
+	for _, fkInfo := range tbInfo.ForeignKeys {
+		if !isSelfReferencingFK(dbName, tbInfo, fkInfo) {
+			continue
+		}
+		for i := 0; i < len(fkInfo.Cols) && i < len(fkInfo.RefCols); i++ {
+			childCol, childChanged := colAfterAlter(fkInfo.Cols[i])
+			referCol, referChanged := colAfterAlter(fkInfo.RefCols[i])
+			if childCol == nil || referCol == nil || !childChanged && !referChanged {
+				continue
+			}
+			if !sameCharsetAndCollation(childCol, referCol) {
+				return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(fkInfo.Cols[i], fkInfo.RefCols[i], fkInfo.Name)
+			}
+		}
+	}
+	return nil
 }
 
 func isAcceptableForeignKeyColumnChange(newCol, originalCol, relatedCol *model.ColumnInfo) bool {
