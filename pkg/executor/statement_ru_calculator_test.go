@@ -58,17 +58,14 @@ func (statementRUWeightsCalculatorForTest) Calculate(units StatementUnits) (floa
 	return tidb.TotalRU, tikv.TotalRU, tiflashRU, tidb.TotalRU + tikv.TotalRU + tiflashRU, nil
 }
 
-func statementRUFormulaForTest(tidb, tikv, tiflash, total string) string {
-	return fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s", tidb, tikv, tiflash, total)
+func statementRUFormulaForTest(tidb, tikv, tiflash, total string) [4]string {
+	return [4]string{tidb, tikv, tiflash, total}
 }
 
 func TestFormulaCalculator(t *testing.T) {
 	t.Run("example", func(t *testing.T) {
-		formula := `tidbRU = cpuwork * 1.5
-tikvRU = scanbyte * 0.15
-tiflashRU = (cpuwork + scanbyte) * 10
-totalRU = tidbRU + tikvRU + tiflashRU`
-		calculator, err := CompileFormula(formula)
+		calculator, err := CompileFormula("cpuwork * 1.5", "scanbyte * 0.15",
+			"(cpuwork + scanbyte) * 10", "tidbRU + tikvRU + tiflashRU")
 		require.NoError(t, err)
 
 		units := StatementUnits{
@@ -85,13 +82,12 @@ totalRU = tidbRU + tikvRU + tiflashRU`
 	})
 
 	t.Run("precedence and nonlinear formulas", func(t *testing.T) {
-		formula := statementRUFormulaForTest(
+		calculator, err := CompileFormula(
 			"cpuwork * (scanbyte + 1) - 2",
 			"-(-scanbyte) + 2 * cpuwork",
 			"cpuwork * scanbyte",
 			"tidbRU + 2 * tikvRU + tiflashRU",
 		)
-		calculator, err := CompileFormula(formula)
 		require.NoError(t, err)
 		units := StatementUnits{
 			TiDB:    ruv2.StmtUnits{CPUWork: 3, ScanBytes: 4},
@@ -107,9 +103,8 @@ totalRU = tidbRU + tikvRU + tiflashRU`
 	})
 
 	t.Run("total formula uses summed raw units", func(t *testing.T) {
-		formula := statementRUFormulaForTest("cpuwork", "scanbyte", "(cpuwork + scanbyte) * 10",
+		calculator, err := CompileFormula("cpuwork", "scanbyte", "(cpuwork + scanbyte) * 10",
 			"cpuwork * 1.5 + scanbyte * 0.15 + tidbRU")
-		calculator, err := CompileFormula(formula)
 		require.NoError(t, err)
 		units := StatementUnits{
 			TiDB:    ruv2.StmtUnits{CPUWork: 8, ScanBytes: 100},
@@ -150,7 +145,7 @@ func TestFormulaCalculatorUnitNames(t *testing.T) {
 	} {
 		for _, name := range []string{tc.name, tc.alias} {
 			t.Run(name, func(t *testing.T) {
-				calculator, err := CompileFormula(statementRUFormulaForTest(name, "0", "0", "tidbRU"))
+				calculator, err := CompileFormula(name, "0", "0", "tidbRU")
 				require.NoError(t, err)
 				tidb, _, _, total, err := calculator.Calculate(units)
 				require.NoError(t, err)
@@ -162,14 +157,10 @@ func TestFormulaCalculatorUnitNames(t *testing.T) {
 }
 
 func TestFormulaCompilerRejectsInvalidFormulas(t *testing.T) {
-	good := statementRUFormulaForTest("cpuwork", "scanbyte", "cpuwork", "tidbRU + tikvRU + tiflashRU")
 	for _, tc := range []struct {
 		name    string
-		formula string
+		formula [4]string
 	}{
-		{"missing assignment", "tidbRU = 1\ntikvRU = 1\ntiflashRU = 1"},
-		{"duplicate assignment", good + "\ntidbRU = 1"},
-		{"unknown assignment", good + "\notherRU = 1"},
 		{"missing expression", statementRUFormulaForTest("", "1", "1", "1")},
 		{"invalid syntax", statementRUFormulaForTest("cpuwork *", "1", "1", "1")},
 		{"unknown variable", statementRUFormulaForTest("unknown", "1", "1", "1")},
@@ -182,10 +173,10 @@ func TestFormulaCompilerRejectsInvalidFormulas(t *testing.T) {
 		{"string literal", statementRUFormulaForTest(`"1"`, "1", "1", "1")},
 		{"overflowing literal", statementRUFormulaForTest("1e999", "1", "1", "1")},
 		{"too deep", statementRUFormulaForTest(strings.Repeat("(", maxRUFormulaDepth)+"1"+strings.Repeat(")", maxRUFormulaDepth), "1", "1", "1")},
-		{"too long", strings.Repeat(" ", maxRUFormulaBytes+1)},
+		{"too long", statementRUFormulaForTest(strings.Repeat(" ", maxRUFormulaBytes+1), "1", "1", "1")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calculator, err := CompileFormula(tc.formula)
+			calculator, err := CompileFormula(tc.formula[0], tc.formula[1], tc.formula[2], tc.formula[3])
 			require.Error(t, err)
 			require.Nil(t, calculator)
 		})
@@ -211,7 +202,7 @@ func TestFormulaCalculatorRejectsInvalidResults(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calculator, err := CompileFormula(statementRUFormulaForTest(tc.tidb, "0", "0", tc.total))
+			calculator, err := CompileFormula(tc.tidb, "0", "0", tc.total)
 			require.NoError(t, err)
 			_, _, _, _, err = calculator.Calculate(tc.units)
 			require.Error(t, err)
@@ -220,7 +211,7 @@ func TestFormulaCalculatorRejectsInvalidResults(t *testing.T) {
 }
 
 func TestFormulaCalculatorConcurrentUse(t *testing.T) {
-	calculator, err := CompileFormula(statementRUFormulaForTest("cpuwork * 2", "scanbyte", "cpuwork * 10", "tidbRU + tikvRU + tiflashRU"))
+	calculator, err := CompileFormula("cpuwork * 2", "scanbyte", "cpuwork * 10", "tidbRU + tikvRU + tiflashRU")
 	require.NoError(t, err)
 	const workers = 16
 	var wg sync.WaitGroup
@@ -255,10 +246,9 @@ func TestFormulaCalculatorConcurrentUse(t *testing.T) {
 }
 
 func TestStatementRUUsesInitializedFormula(t *testing.T) {
-	formula := statementRUFormulaForTest(
+	compiled, err := CompileFormula(
 		"cpuwork * 2", "scanbyte * 3", "(cpuwork + scanbyte) * 10", "tidbRU + tikvRU + tiflashRU",
 	)
-	compiled, err := CompileFormula(formula)
 	require.NoError(t, err)
 	previous := StatementRUFormulaCalculator
 	StatementRUFormulaCalculator = compiled
@@ -276,9 +266,9 @@ func TestStatementRUUsesInitializedFormula(t *testing.T) {
 	require.Equal(t, statementRUEngineResult{TiDB: 4, TiKV: 12, TiFlash: 80}, finalized.engineRU)
 	require.Equal(t, float64(96), finalized.result.TotalRU)
 
-	compiled, err = CompileFormula(statementRUFormulaForTest(
+	compiled, err = CompileFormula(
 		"frontendcompilebyte", "operatornum * 3", "operatornum * 7", "tidbRU + tikvRU + tiflashRU",
-	))
+	)
 	require.NoError(t, err)
 	StatementRUFormulaCalculator = compiled
 	fixture := newStatementRUSimpleSelectFixture(t)

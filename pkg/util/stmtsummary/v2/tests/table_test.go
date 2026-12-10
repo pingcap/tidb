@@ -283,8 +283,8 @@ func TestStmtSummaryTable(t *testing.T) {
 func TestStmtSummaryRUVersion(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		const engineFormula = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
-		calculator, err := executor.CompileFormula("tidbRU = " + engineFormula + "\ntikvRU = " + engineFormula +
-			"\ntiflashRU = (" + engineFormula + ") * 10\ntotalRU = tidbRU + tikvRU + tiflashRU")
+		calculator, err := executor.CompileFormula(engineFormula, engineFormula,
+			"("+engineFormula+") * 10", "tidbRU + tikvRU + tiflashRU")
 		require.NoError(t, err)
 		previous := executor.StatementRUFormulaCalculator
 		executor.StatementRUFormulaCalculator = calculator

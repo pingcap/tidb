@@ -406,11 +406,7 @@ func initializeExternalWorkloadGCV2(ctx context.Context, storage kv.Storage, mgr
 }
 
 func compileStatementRUFormula(cfg config.RUFormula) (executor.FormulaCalculator, error) {
-	formula, err := cfg.DSL()
-	if err != nil {
-		return nil, err
-	}
-	calculator, err := executor.CompileFormula(formula)
+	calculator, err := executor.CompileFormula(cfg.TiDBRU, cfg.TiKVRU, cfg.TiFlashRU, cfg.TotalRU)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
 	}

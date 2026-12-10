@@ -439,17 +439,6 @@ type RUFormula struct {
 	TiFlashRU string `toml:"tiflash_ru" json:"-"`
 }
 
-// DSL returns the four configured expressions as formula assignments.
-func (f RUFormula) DSL() (string, error) {
-	for _, expression := range []string{f.TiDBRU, f.TiKVRU, f.TiFlashRU, f.TotalRU} {
-		if strings.ContainsAny(expression, "\r\n") {
-			return "", fmt.Errorf("ru-v2.ru_formula expressions must be single-line")
-		}
-	}
-	return fmt.Sprintf("tidbRU = %s\ntikvRU = %s\ntiflashRU = %s\ntotalRU = %s",
-		f.TiDBRU, f.TiKVRU, f.TiFlashRU, f.TotalRU), nil
-}
-
 // DefaultRUFormula returns formulas that charge zero RU.
 func DefaultRUFormula() RUFormula {
 	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
@@ -1761,11 +1750,8 @@ func (c *Config) Valid() error {
 	default:
 		return fmt.Errorf("invalid ru-v2.report-mode %q, expected result or full", c.RUV2.ReportMode)
 	}
-	formula, err := c.RUV2.RUFormula.DSL()
-	if err != nil {
-		return err
-	}
-	if _, err := ruv2.CompileFormula(formula); err != nil {
+	formula := c.RUV2.RUFormula
+	if _, err := ruv2.CompileFormula(formula.TiDBRU, formula.TiKVRU, formula.TiFlashRU, formula.TotalRU); err != nil {
 		return fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
 	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {

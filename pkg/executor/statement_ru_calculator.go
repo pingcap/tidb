@@ -39,8 +39,8 @@ const (
 var _ FormulaCalculator = (*ruv2.CompiledFormula)(nil)
 
 // CompileFormula compiles the statement RU formulas into an immutable calculator.
-func CompileFormula(formula string) (FormulaCalculator, error) {
-	calculator, err := ruv2.CompileFormula(formula)
+func CompileFormula(tidb, tikv, tiflash, total string) (FormulaCalculator, error) {
+	calculator, err := ruv2.CompileFormula(tidb, tikv, tiflash, total)
 	if err != nil {
 		return nil, err
 	}

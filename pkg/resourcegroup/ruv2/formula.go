@@ -56,52 +56,28 @@ type CompiledFormula struct {
 	total   *ruFormulaExpr
 }
 
-// CompileFormula compiles four newline-separated assignments named tidbRU,
-// tikvRU, tiflashRU and totalRU into an immutable calculator. Engine formulas
-// use raw unit names; totalRU can use the summed raw units and the three engine
-// result names. Expressions support +, -, * and parentheses, including
-// nonlinear combinations of variables.
-func CompileFormula(formula string) (*CompiledFormula, error) {
-	if len(formula) > MaxRUFormulaBytes {
+// CompileFormula compiles the TiDB, TiKV, TiFlash and total expressions into an
+// immutable calculator. Engine formulas use raw unit names; total can use the
+// summed raw units and the three engine result names. Expressions support +,
+// -, * and parentheses.
+func CompileFormula(tidb, tikv, tiflash, total string) (*CompiledFormula, error) {
+	if len(tidb)+len(tikv)+len(tiflash)+len(total) > MaxRUFormulaBytes {
 		return nil, fmt.Errorf("RU formula exceeds %d bytes", MaxRUFormulaBytes)
-	}
-	assignments := make(map[string]string, 4)
-	for _, line := range strings.Split(formula, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		name, expression, ok := strings.Cut(line, "=")
-		name, expression = strings.TrimSpace(name), strings.TrimSpace(expression)
-		if !ok || expression == "" {
-			return nil, fmt.Errorf("invalid RU formula assignment")
-		}
-		switch name {
-		case "tidbRU", "tikvRU", "tiflashRU", "totalRU":
-		default:
-			return nil, fmt.Errorf("unknown RU formula assignment")
-		}
-		if _, exists := assignments[name]; exists {
-			return nil, fmt.Errorf("duplicate %s formula", name)
-		}
-		assignments[name] = expression
 	}
 
 	calculator := &CompiledFormula{}
 	for _, item := range []struct {
-		name   string
-		target **ruFormulaExpr
-		total  bool
+		name       string
+		expression string
+		target     **ruFormulaExpr
+		total      bool
 	}{
-		{"tidbRU", &calculator.tidb, false},
-		{"tikvRU", &calculator.tikv, false},
-		{"tiflashRU", &calculator.tiflash, false},
-		{"totalRU", &calculator.total, true},
+		{"tidbRU", tidb, &calculator.tidb, false},
+		{"tikvRU", tikv, &calculator.tikv, false},
+		{"tiflashRU", tiflash, &calculator.tiflash, false},
+		{"totalRU", total, &calculator.total, true},
 	} {
-		expression, ok := assignments[item.name]
-		if !ok {
-			return nil, fmt.Errorf("missing %s formula", item.name)
-		}
+		expression := item.expression
 		if strings.Contains(expression, "//") || strings.Contains(expression, "/*") {
 			return nil, fmt.Errorf("invalid %s expression: comments are not supported", item.name)
 		}

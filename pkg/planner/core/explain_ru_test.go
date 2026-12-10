@@ -29,8 +29,8 @@ import (
 func setupExplainAnalyzeRUCalculator(t *testing.T) {
 	t.Helper()
 	const engineFormula = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
-	calculator, err := executor.CompileFormula("tidbRU = " + engineFormula + "\ntikvRU = " + engineFormula +
-		"\ntiflashRU = (" + engineFormula + ") * 10\ntotalRU = tidbRU + tikvRU + tiflashRU")
+	calculator, err := executor.CompileFormula(engineFormula, engineFormula,
+		"("+engineFormula+") * 10", "tidbRU + tikvRU + tiflashRU")
 	require.NoError(t, err)
 	previous := executor.StatementRUFormulaCalculator
 	executor.StatementRUFormulaCalculator = calculator
