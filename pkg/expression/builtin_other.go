@@ -164,6 +164,9 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 }
 
 func (c *inFunctionClass) verifyArgs(ctx BuildContext, args []Expression) ([]Expression, error) {
+	if len(args) == 0 {
+		return nil, ErrIncorrectParameterCount.GenWithStackByArgs(c.funcName)
+	}
 	columnType := args[0].GetType(ctx.GetEvalCtx())
 	validatedArgs := make([]Expression, 0, len(args))
 	for _, arg := range args {
