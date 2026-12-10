@@ -37,6 +37,7 @@ type Manager interface {
 	CreateReplacementAffinityGroupsIfNotExists(ctx context.Context, groups map[string][]pdhttp.AffinityGroupKeyRange, inheritPolicyFrom map[string]string) error
 	DeleteAffinityGroups(ctx context.Context, ids []string) error
 	GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error)
+	GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error)
 	// UpdateAffinityGroupPolicies sets the balance policy of the affinity groups.
 	// It returns ErrGroupNotFound if a group does not exist, and
 	// ErrPolicyNotSupported if PD has no API to set balance policies.
@@ -115,23 +116,32 @@ func isPDRouteNotFound(err error) bool {
 		isPDHTTPStatusError(err, http.StatusMethodNotAllowed)
 }
 
-// DeleteAffinityGroups force-deletes affinity groups in PD. It succeeds if the
-// groups are already absent or the PD version lacks the affinity endpoint.
+// DeleteAffinityGroups force-deletes affinity groups in PD in bounded batches.
+// It succeeds if the groups are already absent or the PD version lacks the affinity endpoint.
 func (m *pdManager) DeleteAffinityGroups(ctx context.Context, ids []string) error {
-	if len(ids) == 0 {
-		return nil
+	for i := 0; i < len(ids); i += maxAffinityGroupIDsCount {
+		end := min(i+maxAffinityGroupIDsCount, len(ids))
+		err := m.Client.BatchDeleteAffinityGroups(ctx, ids[i:end], true)
+		// PD ignores missing group IDs for a forced batch delete. Older PD
+		// versions without the affinity endpoint return unsupported status codes.
+		if isUnsupportedError(err) {
+			return nil
+		}
+		if err != nil && !isPDGroupNotFound(err) {
+			return err
+		}
 	}
-	err := m.Client.BatchDeleteAffinityGroups(ctx, ids, true)
-	// PD ignores missing group IDs for a forced batch delete. Older PD
-	// versions without the affinity endpoint return 404.
-	if isPDHTTPStatusError(err, http.StatusNotFound) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 // GetAffinityGroups gets affinity groups from PD.
 func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.getAffinityGroups(ctx, ids, false)
+}
+
+// getAffinityGroups is GetAffinityGroups. If strict, it returns
+// ErrAPINotSupported instead of an empty result when PD has no such API.
+func (m *pdManager) getAffinityGroups(ctx context.Context, ids []string, strict bool) (map[string]*pdhttp.AffinityGroupState, error) {
 	if len(ids) == 0 {
 		return make(map[string]*pdhttp.AffinityGroupState), nil
 	}
@@ -166,7 +176,10 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 
 		batch := uniqueIDs[start:end]
 		groups, err := m.Client.GetAffinityGroups(ctx, batch)
-		if isPDHTTPStatusError(err, http.StatusNotFound) {
+		if isUnsupportedError(err) {
+			if strict {
+				return nil, errors.Annotate(ErrAPINotSupported, err.Error())
+			}
 			// A PD without the affinity endpoint has no more states to return.
 			return result, nil
 		}
@@ -174,13 +187,39 @@ func (m *pdManager) GetAffinityGroups(ctx context.Context, ids []string) (map[st
 			return nil, err
 		}
 		for _, id := range batch {
-			if group, ok := groups[id]; ok {
+			if group := groups[id]; group != nil {
 				result[id] = group
 			}
 		}
 		start = end
 	}
 	return result, nil
+}
+
+// GetAffinityGroupsByPrefix gets the affinity groups whose IDs start with prefix from PD.
+func (m *pdManager) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return m.getAffinityGroupsByPrefix(ctx, prefix, false)
+}
+
+// getAffinityGroupsByPrefix is GetAffinityGroupsByPrefix. If strict, it returns
+// ErrAPINotSupported instead of an empty result when PD has no such API.
+func (m *pdManager) getAffinityGroupsByPrefix(ctx context.Context, prefix string, strict bool) (map[string]*pdhttp.AffinityGroupState, error) {
+	groups, err := m.Client.GetAffinityGroupsByPrefix(ctx, prefix)
+	if isUnsupportedError(err) {
+		if strict {
+			return nil, errors.Annotate(ErrAPINotSupported, err.Error())
+		}
+		return make(map[string]*pdhttp.AffinityGroupState), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for id, group := range groups {
+		if group == nil {
+			delete(groups, id)
+		}
+	}
+	return groups, nil
 }
 
 func isValidAffinityGroupState(id string, state *pdhttp.AffinityGroupState) bool {
@@ -336,6 +375,21 @@ func (m *mockManager) GetAffinityGroups(_ context.Context, ids []string) (map[st
 		if state, ok := m.groups[id]; ok {
 			result[id] = state
 		}
+	}
+	return result, nil
+}
+
+func (m *mockManager) GetAffinityGroupsByPrefix(_ context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	result := make(map[string]*pdhttp.AffinityGroupState)
+	for id, state := range m.groups {
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		copied := *state
+		result[id] = &copied
 	}
 	return result, nil
 }

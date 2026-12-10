@@ -236,6 +236,44 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 	tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p_rename_col'").
 		Check(testkit.Rows("c_new MASK_FULL(`c_new`)"))
 	tk.MustQuery("select c_new from t_rename_col").Check(testkit.Rows("XXXXX"))
+
+	for _, alter := range []string{
+		"rename column c to c_new",
+		"change column c c_new varchar(20) not null default 'redacted'",
+	} {
+		for _, tc := range []struct {
+			name, expr, rewritten, result string
+		}{
+			{"default", "default(c)", "DEFAULT(`c_new`)", "redacted"},
+			{"nested_default", "concat(default(c), '-', c)", "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)", "redacted-secret"},
+		} {
+			for _, status := range []string{"enable", "disable"} {
+				t.Run(alter+"/"+tc.name+"/"+status, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t(c varchar(20) not null default 'redacted')")
+					tk.MustExec("insert into t values ('secret')")
+					tk.MustExec("create masking policy p on t(c) as " + tc.expr + " " + status)
+					result, savedStatus := tc.result, "ENABLED"
+					if status == "disable" {
+						result, savedStatus = "secret", "DISABLED"
+					}
+					tk.MustQuery("select c from t").Check(testkit.Rows(result))
+
+					tk.MustExec("alter table t " + alter)
+					tk.MustQuery("select column_name, expression, status from mysql.tidb_masking_policy where policy_name = 'p'").
+						Check(testkit.Rows("c_new " + tc.rewritten + " " + savedStatus))
+					tk.MustQuery("select c_new from t").Check(testkit.Rows(result))
+					tk.MustQuery("select * from t").Check(testkit.Rows(result))
+					if status == "disable" {
+						tk.MustExec("alter table t enable masking policy p")
+						tk.MustQuery("select c_new from t").Check(testkit.Rows(tc.result))
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
@@ -944,20 +982,116 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 	}
 	tk.MustExec("create masking policy p on t_dependencies(a) as mask_full(a)")
 	tk.MustGetErrCode("alter table t_dependencies modify masking policy p set expression=if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn)
+
+	for _, tc := range []struct {
+		name, columns, values, validExpr, original, masked string
+		invalid                                            []string
+	}{
+		{
+			name: "not_null",
+			columns: "a varchar(20) not null default '', " +
+				"b varchar(20) not null default ''",
+			values:    "'secret', 'backup'",
+			validExpr: "mask_full(a)", original: "secret", masked: "XXXXXX",
+			invalid: []string{
+				"mask_full(ifnull(a,b))",
+				"mask_full(ifnull(t_dependencies.a,t_dependencies.b))",
+				"mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))",
+				"if(1,a,b)",
+				"case when 1 then a else b end",
+				"default(b)",
+				"concat(a, default(t_dependencies.b))",
+				"if(1,a,default(b))",
+			},
+		},
+		{
+			name: "unsigned",
+			columns: "a bigint unsigned not null default 0, " +
+				"b bigint unsigned not null default 0",
+			values:    "7, 9",
+			validExpr: "a", original: "7", masked: "7",
+			invalid: []string{"b >= 0", "b >= default(a)", "test.t_dependencies.b >= 0"},
+		},
+	} {
+		for _, expr := range tc.invalid {
+			for _, operation := range []string{"create", "replace", "modify"} {
+				t.Run(tc.name+"/"+expr+"/"+operation, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t_dependencies(" + tc.columns + ")")
+					tk.MustExec("insert into t_dependencies values (" + tc.values + ")")
+					result := tc.original
+					if operation != "create" {
+						tk.MustExec("create masking policy p on t_dependencies(a) as " + tc.validExpr)
+						result = tc.masked
+					}
+					query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p'"
+					before := tk.MustQuery(query).Rows()
+					stmt := "create masking policy p on t_dependencies(a) as " + expr
+					switch operation {
+					case "replace":
+						stmt = "create or replace masking policy p on t_dependencies(a) as " + expr
+					case "modify":
+						stmt = "alter table t_dependencies modify masking policy p set expression=" + expr
+					}
+					tk.MustGetErrCode(stmt, errno.ErrMaskingPolicyExprInvalidColumn)
+					tk.MustQuery(query).Check(before)
+					// A schema change must not expose a saved dependency on b.
+					tk.MustExec("alter table t_dependencies drop column b")
+					tk.MustQuery("select a from t_dependencies").Check(testkit.Rows(result))
+				})
+			}
+		}
+	}
+
+	t.Run("valid_target_references", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')")
+		tk.MustExec("insert into t_valid values ('secret', 'hidden')")
+		for _, tc := range []struct{ expr, result string }{
+			{"default(a)", "redacted"},
+			{"mask_full(a)", "XXXXXX"},
+			{"mask_full(ifnull(a,a))", "XXXXXX"},
+			{"mask_full(test.t_valid.a)", "XXXXXX"},
+			{"if(1,a,a)", "secret"},
+			{"concat(default(t_valid.A), '-', a)", "redacted-secret"},
+		} {
+			tk.MustExec("create or replace masking policy p_valid on t_valid(a) as " + tc.expr)
+			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
+			tk.MustExec("alter table t_valid modify masking policy p_valid set expression=" + tc.expr)
+			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
+		}
+		for _, expr := range []string{"missing", "default(t_valid.missing)"} {
+			tk.MustGetErrCode("create masking policy p_unknown on t_valid(a) as "+expr, errno.ErrBadField)
+		}
+	})
 }
 
 func TestMaskingPolicyMultiRenameRollbackIsAtomic(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t_multi_atomic(a varchar(20), b varchar(20))")
-	tk.MustExec("insert into t_multi_atomic values ('secret', 'hidden')")
-	tk.MustExec("create masking policy p1 on t_multi_atomic(a) as mask_full(a)")
-	tk.MustExec("create masking policy p2 on t_multi_atomic(b) as mask_full(b)")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*off->1*return(true)->off")
-	require.Error(t, tk.ExecToErr("alter table t_multi_atomic change a aa varchar(20), change b bb varchar(20)"))
-	tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name").Check(testkit.Rows("a MASK_FULL(`a`)", "b MASK_FULL(`b`)"))
-	tk.MustQuery("select a,b from t_multi_atomic").Check(testkit.Rows("XXXXXX XXXXXX"))
+	for _, tc := range []struct {
+		name, expr, rewrittenA, rewrittenB, result string
+	}{
+		{"column", "mask_full(%[1]s)", "MASK_FULL(`a`)", "MASK_FULL(`b`)", "XXXXXX XXXXXX"},
+		{"default", "concat(default(%[1]s), '-', %[1]s)", "CONCAT(DEFAULT(`a`), _UTF8MB4'-', `a`)", "CONCAT(DEFAULT(`b`), _UTF8MB4'-', `b`)", "redacted-secret redacted-hidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_multi_atomic(a varchar(20) default 'redacted', b varchar(20) default 'redacted')")
+			tk.MustExec("insert into t_multi_atomic values ('secret', 'hidden')")
+			tk.MustExec("create masking policy p1 on t_multi_atomic(a) as " + fmt.Sprintf(tc.expr, "a"))
+			tk.MustExec("create masking policy p2 on t_multi_atomic(b) as " + fmt.Sprintf(tc.expr, "b"))
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*off->1*return(true)->off")
+			require.Error(t, tk.ExecToErr("alter table t_multi_atomic change a aa varchar(20) default 'redacted', change b bb varchar(20) default 'redacted'"))
+			tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name").
+				Check(testkit.Rows("a "+tc.rewrittenA, "b "+tc.rewrittenB))
+			tk.MustQuery("select a,b from t_multi_atomic").Check(testkit.Rows(tc.result))
+		})
+	}
 }
 
 func TestMaskingPolicyConcurrentAlterAttributes(t *testing.T) {
@@ -1443,6 +1577,40 @@ func TestMaskingPolicyMultiSchemaSubJobFailureIsAtomic(t *testing.T) {
 	tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_sub_atomic'").
 		Check(testkit.Rows("aa MASK_FULL(`aa`)"))
 	tk.MustQuery("select aa from t_sub_atomic").Check(testkit.Rows("XXXXXX"))
+}
+
+func TestMaskingPolicySingleTableModifyColumnFailureIsAtomic(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_mod_atomic(a varchar(20))")
+	tk.MustExec("insert into t_mod_atomic values ('secret')")
+	tk.MustExec("create masking policy p_mod on t_mod_atomic(a) as mask_full(a)")
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(10 * time.Millisecond)
+	defer ddl.SetWaitTimeWhenErrorOccurred(originalWait)
+
+	var injected, rolledBack atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+		if job.Type == model.ActionModifyColumn && job.IsRunning() && injected.CompareAndSwap(false, true) {
+			*err = fmt.Errorf("mock modify column update version failure")
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+		if job.Type == model.ActionModifyColumn && job.IsRollingback() {
+			rolledBack.Store(true)
+		}
+	})
+
+	err := tk.ExecToErr("alter table t_mod_atomic change column a aa varchar(20)")
+	require.ErrorContains(t, err, "mock modify column update version failure")
+	require.True(t, injected.Load())
+	require.True(t, rolledBack.Load())
+	// The statement-committed masking policy rename must be discarded along with
+	// the failed MODIFY COLUMN step so policy and table column stay consistent.
+	tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_mod_atomic'").
+		Check(testkit.Rows("a MASK_FULL(`a`)"))
+	tk.MustQuery("select a from t_mod_atomic").Check(testkit.Rows("XXXXXX"))
 }
 
 // lastDDLJobQuery returns the history SQL of the most recent DDL job.

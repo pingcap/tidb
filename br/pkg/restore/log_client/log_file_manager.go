@@ -474,9 +474,8 @@ func getKeyTS(key []byte) (uint64, error) {
 // ReadFilteredEntriesFromFiles loads content of a log file from external storage, and filter out entries based on TS.
 //
 // To prevent decompressed buffers from being pinned in memory by carry-forward entries,
-// all surviving entries have their key/value bytes copied before returning. For entries
-// with many MVCC versions of the same logical key (e.g. auto-increment counters), only
-// the highest-timestamp version is kept, reducing downstream entry counts dramatically.
+// all surviving entries have their key/value bytes copied before returning. For counter
+// Puts in write CF, only the version with the highest commit TS per key is kept.
 func (lm *LogFileManager) ReadFilteredEntriesFromFiles(
 	ctx context.Context,
 	file Log,
@@ -493,9 +492,6 @@ func (lm *LogFileManager) ReadFilteredEntriesFromFiles(
 			"checksum mismatch expect %x, got %x", file.GetSha256(), checksum[:]))
 	}
 
-	// kvEntries and filteredOutKvEntries are pre-populated with DDL job history entries
-	// (copied immediately, no dedup benefit). Non-DDL entries are deduplicated in
-	// dedupMap and appended after iteration ends.
 	kvEntries := make([]*KvEntryWithTS, 0)
 	filteredOutKvEntries := make([]*KvEntryWithTS, 0)
 
@@ -562,6 +558,7 @@ func (lm *LogFileManager) ReadFilteredEntriesFromFiles(
 		// committed writes and must not participate in dedup — a higher-TS
 		// Rollback/Lock would otherwise evict a lower-TS committed Put/Delete,
 		// causing data loss for the restored MVCC state.
+		var isWritePut bool
 		if file.Cf == consts.WriteCF {
 			var rawWrite stream.RawWriteCFValue
 			if err := rawWrite.ParseFrom(txnEntry.Value); err != nil {
@@ -572,6 +569,7 @@ func (lm *LogFileManager) ReadFilteredEntriesFromFiles(
 			if wt == stream.WriteTypeLock || wt == stream.WriteTypeRollback {
 				continue
 			}
+			isWritePut = wt == stream.WriteTypePut
 		}
 
 		if utils.IsMetaDDLJobHistoryKey(txnEntry.Key) {
@@ -585,15 +583,10 @@ func (lm *LogFileManager) ReadFilteredEntriesFromFiles(
 			continue
 		}
 
-		// Deduplicate auto-ID meta keys (IID/TID/TARID/SID) by logical key, keeping
-		// only the highest-TS version. These keys hold a single int64 counter that
-		// fits entirely in the WriteCF shortValue payload and have no DefaultCF
-		// cross-reference, so per-CF TS-based dedup is safe.
-		//
-		// All other mDB:* keys (DBInfo, TableInfo, etc.) are copied verbatim:
-		// their volume is negligible (DDL-rate writes only) and they may carry
-		// DefaultCF cross-references that cross-CF dedup could break.
-		if utils.IsMetaAutoIDKey(txnEntry.Key) {
+		// Preserve every default CF version: an eligible write can refer to any
+		// start TS. Only compact counter Puts in write CF. A later Delete can
+		// be filtered by routing and must not evict the preceding Put here.
+		if isWritePut && utils.IsMetaAutoIDKey(txnEntry.Key) {
 			logicalKey := string(restoreutils.TruncateTS(txnEntry.Key))
 			if existing, ok := dedupMap[logicalKey]; ok {
 				if ts > existing.Ts {

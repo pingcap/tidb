@@ -102,6 +102,10 @@ type TaskExecutor interface {
 	// before return, but we only want its context cancelled and check whether it's
 	// closed later.
 	Cancel()
+	// Drain asks the task executor to exit and release its slots once the current
+	// running subtask finishes, without canceling the running subtask. It returns
+	// immediately without waiting for the executor to exit.
+	Drain()
 	// Close closes the TaskExecutor.
 	Close()
 	IsRetryableError(err error) bool

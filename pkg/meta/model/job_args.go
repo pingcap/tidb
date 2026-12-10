@@ -145,6 +145,9 @@ type DropSchemaArgs struct {
 	FKCheck bool `json:"fk_check,omitempty"`
 	// this is the args for finished job. this list include all partition IDs too.
 	AllDroppedTableIDs []int64 `json:"all_dropped_table_ids,omitempty"`
+	// HasAffinityTables records whether the dropped schema had any affinity tables.
+	// Nil means unknown, such as a job finalized or re-encoded by an older TiDB node.
+	HasAffinityTables *bool `json:"has_affinity_tables,omitempty"`
 }
 
 func (a *DropSchemaArgs) getArgsV1(*Job) []any {
@@ -152,6 +155,9 @@ func (a *DropSchemaArgs) getArgsV1(*Job) []any {
 }
 
 func (a *DropSchemaArgs) getFinishedArgsV1(*Job) []any {
+	if a.HasAffinityTables != nil {
+		return []any{a.AllDroppedTableIDs, *a.HasAffinityTables}
+	}
 	return []any{a.AllDroppedTableIDs}
 }
 
@@ -167,11 +173,17 @@ func GetDropSchemaArgs(job *Job) (*DropSchemaArgs, error) {
 // GetFinishedDropSchemaArgs gets the args for drop schema job after the job is finished.
 func GetFinishedDropSchemaArgs(job *Job) (*DropSchemaArgs, error) {
 	if job.Version == JobVersion1 {
-		var physicalTableIDs []int64
-		if err := job.decodeArgs(&physicalTableIDs); err != nil {
+		var (
+			physicalTableIDs  []int64
+			hasAffinityTables *bool
+		)
+		if err := job.decodeArgs(&physicalTableIDs, &hasAffinityTables); err != nil {
 			return nil, err
 		}
-		return &DropSchemaArgs{AllDroppedTableIDs: physicalTableIDs}, nil
+		return &DropSchemaArgs{
+			AllDroppedTableIDs: physicalTableIDs,
+			HasAffinityTables:  hasAffinityTables,
+		}, nil
 	}
 	return getOrDecodeArgsV2[*DropSchemaArgs](job)
 }
@@ -650,6 +662,9 @@ func GetRenameTableArgs(job *Job) (*RenameTableArgs, error) {
 	args, err := getOrDecodeArgs[*RenameTableArgs](&RenameTableArgs{}, job)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	if args == nil {
+		return nil, errors.New("rename table args is nil")
 	}
 	// NewSchemaID is used for checkAndRenameTables, which is not set for rename table.
 	args.NewSchemaID = job.SchemaID
@@ -1544,12 +1559,13 @@ const (
 //	Rename index: IndexName
 type IndexArg struct {
 	// Global is never used, we only use Global in IndexOption. Can be deprecated later.
-	Global                  bool                          `json:"-"`
-	Unique                  bool                          `json:"unique,omitempty"`
-	IndexName               ast.CIStr                     `json:"index_name,omitempty"`
-	IndexPartSpecifications []*ast.IndexPartSpecification `json:"index_part_specifications"`
-	IndexOption             *ast.IndexOption              `json:"index_option,omitempty"`
-	HiddenCols              []*ColumnInfo                 `json:"hidden_cols,omitempty"`
+	Global                          bool                                  `json:"-"`
+	Unique                          bool                                  `json:"unique,omitempty"`
+	IndexName                       ast.CIStr                             `json:"index_name,omitempty"`
+	IndexPartSpecifications         []*ast.IndexPartSpecification         `json:"index_part_specifications"`
+	IndexOption                     *ast.IndexOption                      `json:"index_option,omitempty"`
+	HiddenCols                      []*ColumnInfo                         `json:"hidden_cols,omitempty"`
+	FullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification `json:"fulltext_index_part_specifications,omitempty"`
 
 	// For vector index
 	FuncExpr string `json:"func_expr,omitempty"`
@@ -1609,7 +1625,7 @@ type IndexArgSplitOpt struct {
 }
 
 // ModifyIndexArgs is the argument for add/drop/rename index jobs,
-// which includes PK and vector index.
+// which includes PK and columnar indexes.
 type ModifyIndexArgs struct {
 	IndexArgs []*IndexArg `json:"index_args,omitempty"`
 
@@ -1641,7 +1657,11 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		return []any{indexNames, ifExists}
 	}
 
-	// Add columnar index
+	// Add columnar index. JobVersion1 args carry only the first index part and drop
+	// FullTextIndexPartSpecifications, so a multi-column or column-level-parser
+	// FULLTEXT job would be silently truncated. FULLTEXT requires Starter/NextGen,
+	// where the job version is always JobVersion2, so this is not reachable today;
+	// reject such statements if FULLTEXT is ever enabled in classic mode.
 	if job.Type == ActionAddColumnarIndex {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr, arg.ColumnarIndexType}
@@ -2042,7 +2062,8 @@ func (a *ModifyTableEngineAttributeArgs) decodeV1(job *Job) error {
 	return errors.Trace(job.decodeArgs(&a.EngineAttribute))
 }
 
-// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute.
+// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute
+// and ActionRecalculateStorageClassInterval.
 func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArgs, error) {
 	return getOrDecodeArgs[*ModifyTableEngineAttributeArgs](&ModifyTableEngineAttributeArgs{}, job)
 }

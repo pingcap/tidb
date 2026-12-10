@@ -2870,12 +2870,8 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 			}
 		}
 
-		// Delete old affinity groups (best-effort cleanup - ignore errors)
-		if tblInfo.Affinity != nil && len(oldDefinitions) > 0 {
-			if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, oldDefinitions); err != nil {
-				logutil.DDLLogger().Error("failed to delete old partition affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-			}
-		}
+		// Keep old partition affinity groups until delete-range GC removes them
+		// after the GC safe point, so flashback/recover can retain them.
 
 		failpoint.Inject("truncatePartFail3", func(val failpoint.Value) {
 			if val.(bool) {
@@ -3392,6 +3388,15 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 
 	switch job.SchemaState {
 	case model.StateNone:
+		// The rules can change after the SQL node checked them for the new key.
+		if job.Type == model.ActionAlterTablePartitioning {
+			newTblInfo := tblInfo.Clone()
+			newTblInfo.Partition = partInfo
+			if err = checkStorageClassRulesForNewPartitionKey(jobCtx.ctx, tblInfo, newTblInfo); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, err
+			}
+		}
 		ver, err = w.prepareReorganizePartition(jobCtx, job, tblInfo, partNames, partInfo)
 		if err != nil {
 			return ver, err
