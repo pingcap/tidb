@@ -166,7 +166,10 @@ def write_unify(packages, members, target_features, host_features, check, proble
                "//! Feature unification for test builds; see `scripts/dev-unify.py`.\n\n"
                "#[cfg(test)]\nuse tidb_jemalloc as _;\n", check, problems)
     write_file(os.path.join(UNIFY_DIR, "build.rs"),
-               "//! Present so the build-host feature pins apply.\nfn main() {}\n", check, problems)
+               "//! Present so the build-host feature pins apply. It reruns only when it\n"
+               "//! changes: a build script that names no input makes cargo list the\n"
+               "//! package's files through git on every invocation (~5 s here).\n"
+               "fn main() {\n    println!(\"cargo::rerun-if-changed=build.rs\");\n}\n", check, problems)
 
 
 def test_closure(metadata, members, pid):
