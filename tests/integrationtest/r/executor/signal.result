@@ -1,0 +1,117 @@
+SIGNAL SQLSTATE '45000';
+Error 1644 (45000): Unhandled user-defined exception condition
+show errors;
+Level	Code	Message
+Error	1644	Unhandled user-defined exception condition
+SIGNAL SQLSTATE VALUE '45000' SET MESSAGE_TEXT = 'Snapshot conflict';
+Error 1644 (45000): Snapshot conflict
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1020, MESSAGE_TEXT = 'Snapshot conflict';
+Error 1020 (45000): Snapshot conflict
+show warnings;
+Level	Code	Message
+Error	1020	Snapshot conflict
+SIGNAL SQLSTATE 'HY000';
+Error 1644 (HY000): Unhandled user-defined exception condition
+SIGNAL SQLSTATE '40001';
+Error 1644 (40001): Unhandled user-defined exception condition
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'max errno', MYSQL_ERRNO = 65535;
+Error 65535 (45000): max errno
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 12.7;
+Error 13 (45000): Unhandled user-defined exception condition
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 123;
+Error 1644 (45000): 123
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 0x414243;
+Error 1644 (45000): ABC
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'x' 'y';
+Error 1644 (45000): xy
+SIGNAL SQLSTATE '01000';
+show warnings;
+Level	Code	Message
+Warning	1642	Unhandled user-defined warning condition
+SIGNAL SQLSTATE '01234' SET MESSAGE_TEXT = 'my warning', MYSQL_ERRNO = 1000;
+show warnings;
+Level	Code	Message
+Warning	1000	my warning
+SIGNAL SQLSTATE '02000';
+Error 1643 (02000): Unhandled user-defined not found condition
+SIGNAL SQLSTATE '02001' SET MESSAGE_TEXT = 'no rows';
+Error 1643 (02001): no rows
+SET @msg = 'from variable', @errno = 1234;
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg, MYSQL_ERRNO = @errno;
+Error 1234 (45000): from variable
+SET @@session.time_zone = '+08:00';
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @@time_zone;
+Error 1644 (45000): +08:00
+SET @@session.time_zone = DEFAULT;
+SIGNAL SQLSTATE '00000';
+Error 1407 (42000): Bad SQLSTATE: '00000'
+SIGNAL SQLSTATE '00001';
+Error 1407 (42000): Bad SQLSTATE: '00001'
+SIGNAL SQLSTATE 'abcde';
+Error 1407 (42000): Bad SQLSTATE: 'abcde'
+SIGNAL SQLSTATE '4500';
+Error 1407 (42000): Bad SQLSTATE: '4500'
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'a', MESSAGE_TEXT = 'b';
+Error 1641 (42000): Duplicate condition information item 'MESSAGE_TEXT'
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 0;
+Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of '0'
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 65536;
+Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of '65536'
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 'abc';
+Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of 'abc'
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NULL;
+Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of 'NULL'
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL;
+Error 1231 (42000): Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @undefined_variable;
+Error 1231 (42000): Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = CONCAT('a', 'b');
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near "CONCAT('a', 'b')" 
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = -1;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 43 near "-1" 
+SET @msg = REPEAT('x', 128);
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+Error 1644 (45000): xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SET @msg = REPEAT('x', 129);
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+Error 1648 (HY000): Data too long for condition item 'MESSAGE_TEXT'
+SET sql_mode = '';
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+Error 1644 (45000): xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+show warnings;
+Level	Code	Message
+Warning	1647	Data truncated for condition item 'MESSAGE_TEXT'
+Error	1644	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = @msg;
+show warnings;
+Level	Code	Message
+Warning	1647	Data truncated for condition item 'MESSAGE_TEXT'
+Warning	1642	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SET sql_mode = DEFAULT;
+SIGNAL my_condition;
+Error 1319 (42000): Undefined CONDITION: my_condition
+PREPARE stmt FROM 'SIGNAL SQLSTATE ''45000''';
+Error 1295 (HY000): This command is not supported in the prepared statement protocol yet
+drop table if exists t;
+create table t (id int primary key);
+begin;
+insert into t values (1);
+SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Deadlock found';
+Error 1213 (40001): Deadlock found
+select * from t;
+id
+1
+rollback;
+select * from t;
+id
+begin;
+insert into t values (2);
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Snapshot conflict';
+Error 1644 (45000): Snapshot conflict
+commit;
+select * from t;
+id
+2
+drop table t;
+SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN = 'abc';
+Error 1235 (42000): This version of TiDB doesn't yet support 'SIGNAL with condition information item CLASS_ORIGIN'

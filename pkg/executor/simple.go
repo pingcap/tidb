@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
@@ -51,6 +52,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/plugin"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
@@ -159,6 +161,8 @@ func (e *SimpleExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	switch x := e.Statement.(type) {
 	case *ast.GrantRoleStmt:
 		err = e.executeGrantRole(ctx, x)
+	case *ast.SignalStmt:
+		err = e.executeSignal(x)
 	case *ast.UseStmt:
 		err = e.executeUse(x)
 	case *ast.FlushStmt:
@@ -3589,6 +3593,99 @@ func (e *SimpleExec) autoNewTxn() bool {
 		return true
 	}
 	return false
+}
+
+// signalMessageTextMaxChars is the maximum length in characters of MESSAGE_TEXT
+// in SIGNAL, which is VARCHAR(128) in MySQL.
+const signalMessageTextMaxChars = 128
+
+// executeSignal executes a standalone SIGNAL statement. There are no handlers
+// outside stored programs, so the condition is returned to the client: a
+// condition in the '01' (warning) class is added as a warning, and any other
+// class is returned as an error.
+func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
+	if stmt.ConditionName != "" {
+		// Conditions can only be declared in stored programs.
+		return exeerrors.ErrSpCondMismatch.GenWithStackByArgs(stmt.ConditionName)
+	}
+	var messageText, mysqlErrno ast.ExprNode
+	for _, item := range stmt.Items {
+		switch item.Name {
+		case ast.SignalItemMessageText:
+			messageText = item.Value
+		case ast.SignalItemMySQLErrno:
+			mysqlErrno = item.Value
+		default:
+			// The other items are only visible through GET DIAGNOSTICS, which is not supported.
+			return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SIGNAL with condition information item " + item.Name)
+		}
+	}
+
+	code := uint16(mysql.ErrSignalException)
+	class := stmt.SQLState[:2]
+	switch class {
+	case "01":
+		code = mysql.ErrSignalWarn
+	case "02":
+		code = mysql.ErrSignalNotFound
+	}
+	cond := &mysql.SignalError{SQLError: *mysql.NewErr(code)}
+	cond.State = stmt.SQLState
+
+	vars := e.Ctx().GetSessionVars()
+	// Like MySQL, MESSAGE_TEXT is checked before MYSQL_ERRNO.
+	if messageText != nil {
+		value, err := plannerutil.EvalAstExprWithPlanCtx(e.Ctx().GetPlanCtx(), messageText)
+		if err != nil {
+			return err
+		}
+		if value.IsNull() {
+			return variable.ErrWrongValueForVar.GenWithStackByArgs(ast.SignalItemMessageText, "NULL")
+		}
+		msg, err := value.ToString()
+		if err != nil {
+			return err
+		}
+		if utf8.RuneCountInString(msg) > signalMessageTextMaxChars {
+			if vars.SQLMode.HasStrictMode() {
+				return exeerrors.ErrCondItemTooLong.GenWithStackByArgs(ast.SignalItemMessageText)
+			}
+			vars.StmtCtx.AppendWarning(exeerrors.WarnCondItemTruncated.FastGenByArgs(ast.SignalItemMessageText))
+			chars := 0
+			for offset := range msg {
+				if chars == signalMessageTextMaxChars {
+					msg = msg[:offset]
+					break
+				}
+				chars++
+			}
+		}
+		cond.Message = msg
+	}
+	if mysqlErrno != nil {
+		value, err := plannerutil.EvalAstExprWithPlanCtx(e.Ctx().GetPlanCtx(), mysqlErrno)
+		if err != nil {
+			return err
+		}
+		if value.IsNull() {
+			return variable.ErrWrongValueForVar.GenWithStackByArgs(ast.SignalItemMySQLErrno, "NULL")
+		}
+		// Like MySQL, a value such as '12abc' is truncated with a warning.
+		tc := vars.StmtCtx.TypeCtx()
+		tc = tc.WithFlags(tc.Flags().WithIgnoreTruncateErr(false).WithTruncateAsWarning(true))
+		number, err := value.ToInt64(tc)
+		if err != nil || number < 1 || number > math.MaxUint16 {
+			str, _ := value.ToString()
+			return variable.ErrWrongValueForVar.GenWithStackByArgs(ast.SignalItemMySQLErrno, str)
+		}
+		cond.Code = uint16(number)
+	}
+
+	if class == "01" {
+		vars.StmtCtx.AppendWarning(cond)
+		return nil
+	}
+	return cond
 }
 
 func (e *SimpleExec) executeShutdown() error {

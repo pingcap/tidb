@@ -9208,3 +9208,43 @@ func TestSplitPartition(t *testing.T) {
 	}
 	RunTest(t, cases, false, false)
 }
+
+func TestSignal(t *testing.T) {
+	cases := []testCase{
+		{"signal sqlstate '45000'", true, "SIGNAL SQLSTATE '45000'"},
+		{"signal sqlstate value '01000'", true, "SIGNAL SQLSTATE '01000'"},
+		{"signal sqlstate 'HY000' set message_text = 'Snapshot conflict'", true, "SIGNAL SQLSTATE 'HY000' SET MESSAGE_TEXT = _UTF8MB4'Snapshot conflict'"},
+		{"signal sqlstate '45000' set mysql_errno = 1020, message_text = 'Snapshot conflict'", true, "SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1020, MESSAGE_TEXT = _UTF8MB4'Snapshot conflict'"},
+		{"signal sqlstate '45000' set message_text = @msg, mysql_errno = @@max_connections", true, "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @`msg`, MYSQL_ERRNO = @@`max_connections`"},
+		{"signal sqlstate '45000' set message_text = null", true, "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL"},
+		{"signal sqlstate '45000' set message_text = 0x41", true, "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = x'41'"},
+		{"signal sqlstate '45000' set class_origin = 'a', table_name = 't'", true, "SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN = _UTF8MB4'a', TABLE_NAME = _UTF8MB4't'"},
+		{"signal my_condition", true, "SIGNAL `my_condition`"},
+		{"signal my_condition set message_text = 'a'", true, "SIGNAL `my_condition` SET MESSAGE_TEXT = _UTF8MB4'a'"},
+		// MySQL only accepts literals and variables as values.
+		{"signal sqlstate '45000' set message_text = concat('a', 'b')", false, ""},
+		{"signal sqlstate '45000' set mysql_errno = -1", false, ""},
+		{"signal sqlstate '45000' set unknown_item = 'a'", false, ""},
+		{"signal sqlstate '45000' set message_text = ?", false, ""},
+		{"signal", false, ""},
+		// SIGNAL is an unreserved keyword in TiDB.
+		{"create table signal (signal int)", true, "CREATE TABLE `signal` (`signal` INT)"},
+		{"select signal from signal", true, "SELECT `signal` FROM `signal`"},
+	}
+	RunTest(t, cases, false, false)
+
+	RunErrMsgTest(t, []testErrMsgCase{
+		{"signal sqlstate '00000'", parser.ErrBadSQLState},
+		{"signal sqlstate '00123'", parser.ErrBadSQLState},
+		{"signal sqlstate 'abcde'", parser.ErrBadSQLState},
+		{"signal sqlstate '4500'", parser.ErrBadSQLState},
+		{"signal sqlstate '450000'", parser.ErrBadSQLState},
+		{"signal sqlstate '45000' set message_text = 'a', MESSAGE_TEXT = 'b'", parser.ErrDupSignalSet},
+		{"signal sqlstate '45000' set mysql_errno = 1, message_text = 'a', mysql_errno = 2", parser.ErrDupSignalSet},
+	})
+	p := parser.New()
+	_, _, err := p.Parse("signal sqlstate '00000'", "", "")
+	require.EqualError(t, err, "[parser:1407]Bad SQLSTATE: '00000'")
+	_, _, err = p.Parse("signal sqlstate '45000' set message_text = 'a', MESSAGE_TEXT = 'b'", "", "")
+	require.EqualError(t, err, "[parser:1641]Duplicate condition information item 'MESSAGE_TEXT'")
+}

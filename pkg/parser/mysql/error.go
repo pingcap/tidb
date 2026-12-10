@@ -37,6 +37,13 @@ func (e *SQLError) Error() string {
 	return fmt.Sprintf("ERROR %d (%s): %s", e.Code, e.State, e.Message)
 }
 
+// SignalError is a condition raised by the SIGNAL statement. Unlike the errors
+// created by NewErr, its SQLSTATE is given by the statement and does not depend
+// on the error code, so it is sent to the client as it is.
+type SignalError struct {
+	SQLError
+}
+
 // NewErr generates a SQL error, with an error code and default format specifier defined in MySQLErrName.
 func NewErr(errCode uint16, args ...any) *SQLError {
 	e := &SQLError{Code: errCode}

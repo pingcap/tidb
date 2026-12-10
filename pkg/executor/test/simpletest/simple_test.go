@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -935,4 +936,86 @@ func TestSelectWhereInvalidDSTTime(t *testing.T) {
 	tk.MustQuery(`show warnings`).Check(testkit.Rows("Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'"))
+}
+
+func TestSignal(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	checkSignalError := func(sql string, code uint16, state, msg string) {
+		err := tk.ExecToErr(sql)
+		require.Error(t, err, sql)
+		sigErr, ok := errors.Cause(err).(*mysql.SignalError)
+		require.True(t, ok, "%s: %v", sql, err)
+		require.Equal(t, code, sigErr.Code, sql)
+		require.Equal(t, state, sigErr.State, sql)
+		require.Equal(t, msg, sigErr.Message, sql)
+	}
+
+	// The error code depends on the SQLSTATE class, and the SQLSTATE is kept as it is.
+	checkSignalError("signal sqlstate '45000'", mysql.ErrSignalException, "45000", "Unhandled user-defined exception condition")
+	tk.MustQuery("show errors").Check(testkit.Rows("Error 1644 Unhandled user-defined exception condition"))
+	checkSignalError("signal sqlstate value 'HY000'", mysql.ErrSignalException, "HY000", "Unhandled user-defined exception condition")
+	checkSignalError("signal sqlstate '02000'", mysql.ErrSignalNotFound, "02000", "Unhandled user-defined not found condition")
+	checkSignalError("signal sqlstate '45000' set mysql_errno = 1020, message_text = 'Snapshot conflict'", 1020, "45000", "Snapshot conflict")
+	checkSignalError("signal sqlstate '45000' set message_text = 'a', mysql_errno = 65535", 65535, "45000", "a")
+	checkSignalError("signal sqlstate '45000' set mysql_errno = '12.7'", 13, "45000", "Unhandled user-defined exception condition")
+	tk.MustExec("set @msg = 'from variable', @errno = 1234")
+	checkSignalError("signal sqlstate '45000' set message_text = @msg, mysql_errno = @errno", 1234, "45000", "from variable")
+	tk.MustExec("set @@session.time_zone = '+08:00'")
+	checkSignalError("signal sqlstate '45000' set message_text = @@time_zone", mysql.ErrSignalException, "45000", "+08:00")
+
+	// A truncated MYSQL_ERRNO value is a warning.
+	checkSignalError("signal sqlstate '45000' set mysql_errno = '12abc'", 12, "45000", "Unhandled user-defined exception condition")
+	tk.MustQuery("show warnings").CheckAt([]int{0, 1}, testkit.Rows("Warning 1292", "Error 12"))
+
+	// The '01' class is a warning.
+	tk.MustExec("signal sqlstate '01000'")
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1642 Unhandled user-defined warning condition"))
+	tk.MustExec("signal sqlstate '01234' set message_text = 'my warning', mysql_errno = 1000")
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1000 my warning"))
+
+	// Invalid values.
+	tk.MustGetErrCode("signal sqlstate '00000'", mysql.ErrSpBadSQLstate)
+	tk.MustGetErrCode("signal sqlstate '4500'", mysql.ErrSpBadSQLstate)
+	tk.MustGetErrCode("signal sqlstate '45000' set message_text = 'a', message_text = 'b'", mysql.ErrDupSignalSet)
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = 0", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of '0'")
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = 65536", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of '65536'")
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = 'abc'", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of 'abc'")
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = null", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of 'NULL'")
+	tk.MustGetErrMsg("signal sqlstate '45000' set message_text = @undefined", "[variable:1231]Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'")
+	// MESSAGE_TEXT is checked before MYSQL_ERRNO.
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = 0, message_text = null", "[variable:1231]Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'")
+
+	// MESSAGE_TEXT is limited to 128 characters.
+	tk.MustExec("set @msg = repeat('é', 128)")
+	checkSignalError("signal sqlstate '45000' set message_text = @msg", mysql.ErrSignalException, "45000", strings.Repeat("é", 128))
+	tk.MustExec("set @msg = repeat('é', 129)")
+	tk.MustGetErrMsg("signal sqlstate '45000' set message_text = @msg", "[executor:1648]Data too long for condition item 'MESSAGE_TEXT'")
+	tk.MustExec("set sql_mode = ''")
+	checkSignalError("signal sqlstate '45000' set message_text = @msg", mysql.ErrSignalException, "45000", strings.Repeat("é", 128))
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1647 Data truncated for condition item 'MESSAGE_TEXT'",
+		"Error 1644 "+strings.Repeat("é", 128)))
+	tk.MustExec("signal sqlstate '01000' set message_text = @msg")
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1647 Data truncated for condition item 'MESSAGE_TEXT'",
+		"Warning 1642 "+strings.Repeat("é", 128)))
+	tk.MustExec("set sql_mode = default")
+
+	// Unsupported forms return an error.
+	tk.MustGetErrMsg("signal my_condition", "[executor:1319]Undefined CONDITION: my_condition")
+	tk.MustGetErrMsg("signal sqlstate '45000' set class_origin = 'a'", "[planner:1235]This version of TiDB doesn't yet support 'SIGNAL with condition information item CLASS_ORIGIN'")
+	tk.MustGetErrCode("prepare stmt from 'signal sqlstate ''45000'''", mysql.ErrUnsupportedPs)
+
+	// The error does not end the transaction.
+	tk.MustExec("create table t (id int primary key)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into t values (1)")
+	checkSignalError("signal sqlstate '40001' set mysql_errno = 1213, message_text = 'Deadlock found'", 1213, "40001", "Deadlock found")
+	require.True(t, tk.Session().GetSessionVars().InTxn())
+	tk.MustQuery("select * from t").Check(testkit.Rows("1"))
+	tk.MustExec("rollback")
+	tk.MustQuery("select * from t").Check(testkit.Rows())
 }

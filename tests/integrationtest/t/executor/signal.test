@@ -1,0 +1,115 @@
+# SIGNAL with a user-defined SQLSTATE returns ER_SIGNAL_EXCEPTION.
+-- error 1644
+SIGNAL SQLSTATE '45000';
+show errors;
+-- error 1644
+SIGNAL SQLSTATE VALUE '45000' SET MESSAGE_TEXT = 'Snapshot conflict';
+-- error 1020
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1020, MESSAGE_TEXT = 'Snapshot conflict';
+show warnings;
+-- error 1644
+SIGNAL SQLSTATE 'HY000';
+-- error 1644
+SIGNAL SQLSTATE '40001';
+-- error 65535
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'max errno', MYSQL_ERRNO = 65535;
+-- error 13
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 12.7;
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 123;
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 0x414243;
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'x' 'y';
+
+# The '01' class is a warning and the '02' class is a not found condition.
+SIGNAL SQLSTATE '01000';
+show warnings;
+SIGNAL SQLSTATE '01234' SET MESSAGE_TEXT = 'my warning', MYSQL_ERRNO = 1000;
+show warnings;
+-- error 1643
+SIGNAL SQLSTATE '02000';
+-- error 1643
+SIGNAL SQLSTATE '02001' SET MESSAGE_TEXT = 'no rows';
+
+# Values from variables.
+SET @msg = 'from variable', @errno = 1234;
+-- error 1234
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg, MYSQL_ERRNO = @errno;
+SET @@session.time_zone = '+08:00';
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @@time_zone;
+SET @@session.time_zone = DEFAULT;
+
+# Invalid SQLSTATE values and condition information items.
+-- error 1407
+SIGNAL SQLSTATE '00000';
+-- error 1407
+SIGNAL SQLSTATE '00001';
+-- error 1407
+SIGNAL SQLSTATE 'abcde';
+-- error 1407
+SIGNAL SQLSTATE '4500';
+-- error 1641
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'a', MESSAGE_TEXT = 'b';
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 0;
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 65536;
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 'abc';
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NULL;
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL;
+-- error 1231
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @undefined_variable;
+-- error 1064
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = CONCAT('a', 'b');
+-- error 1064
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = -1;
+
+# MESSAGE_TEXT is limited to 128 characters.
+SET @msg = REPEAT('x', 128);
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+SET @msg = REPEAT('x', 129);
+-- error 1648
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+SET sql_mode = '';
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+show warnings;
+SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = @msg;
+show warnings;
+SET sql_mode = DEFAULT;
+
+# Conditions can only be declared in stored programs.
+-- error 1319
+SIGNAL my_condition;
+
+# SIGNAL is not supported in prepared statements.
+-- error 1295
+PREPARE stmt FROM 'SIGNAL SQLSTATE ''45000''';
+
+# The error does not end the transaction.
+drop table if exists t;
+create table t (id int primary key);
+begin;
+insert into t values (1);
+-- error 1213
+SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Deadlock found';
+select * from t;
+rollback;
+select * from t;
+begin;
+insert into t values (2);
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Snapshot conflict';
+commit;
+select * from t;
+drop table t;
+
+# TiDB does not support the other condition information items.
+-- error 1235
+SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN = 'abc';

@@ -289,6 +289,8 @@ func GetStmtLabel(stmtNode StmtNode) string {
 		return "Trace"
 	case *ShutdownStmt:
 		return "Shutdown"
+	case *SignalStmt:
+		return "Signal"
 	case *SavepointStmt:
 		return "Savepoint"
 	case *OptimizeTableStmt:

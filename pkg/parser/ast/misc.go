@@ -1645,6 +1645,96 @@ func (n *SetStmt) SecureText() string {
 	return sb.String()
 }
 
+// Condition information item names that can be set by SIGNAL.
+const (
+	SignalItemClassOrigin       = "CLASS_ORIGIN"
+	SignalItemSubclassOrigin    = "SUBCLASS_ORIGIN"
+	SignalItemMessageText       = "MESSAGE_TEXT"
+	SignalItemMySQLErrno        = "MYSQL_ERRNO"
+	SignalItemConstraintCatalog = "CONSTRAINT_CATALOG"
+	SignalItemConstraintSchema  = "CONSTRAINT_SCHEMA"
+	SignalItemConstraintName    = "CONSTRAINT_NAME"
+	SignalItemCatalogName       = "CATALOG_NAME"
+	SignalItemSchemaName        = "SCHEMA_NAME"
+	SignalItemTableName         = "TABLE_NAME"
+	SignalItemColumnName        = "COLUMN_NAME"
+	SignalItemCursorName        = "CURSOR_NAME"
+)
+
+// IsSignalConditionItem reports whether name (in upper case) is a condition
+// information item name that SIGNAL can set.
+func IsSignalConditionItem(name string) bool {
+	switch name {
+	case SignalItemClassOrigin, SignalItemSubclassOrigin, SignalItemMessageText, SignalItemMySQLErrno,
+		SignalItemConstraintCatalog, SignalItemConstraintSchema, SignalItemConstraintName,
+		SignalItemCatalogName, SignalItemSchemaName, SignalItemTableName, SignalItemColumnName, SignalItemCursorName:
+		return true
+	}
+	return false
+}
+
+// SignalItem is a condition information item assignment in the SET clause of SIGNAL.
+type SignalItem struct {
+	// Name is the upper-case condition information item name, such as MESSAGE_TEXT.
+	Name string
+	// Value is a literal or a variable.
+	Value ExprNode
+}
+
+// SignalStmt is the SIGNAL statement, which raises a condition.
+// See https://dev.mysql.com/doc/refman/8.0/en/signal.html
+type SignalStmt struct {
+	stmtNode
+
+	// SQLState is the SQLSTATE value of the condition. It is empty if ConditionName is set.
+	SQLState string
+	// ConditionName is the name of a condition declared by DECLARE ... CONDITION.
+	ConditionName string
+	// Items are the condition information items in the SET clause.
+	Items []*SignalItem
+}
+
+// Restore implements Node interface.
+func (n *SignalStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("SIGNAL ")
+	if n.ConditionName != "" {
+		ctx.WriteName(n.ConditionName)
+	} else {
+		ctx.WriteKeyWord("SQLSTATE ")
+		ctx.WriteString(n.SQLState)
+	}
+	for i, item := range n.Items {
+		if i == 0 {
+			ctx.WriteKeyWord(" SET ")
+		} else {
+			ctx.WritePlain(", ")
+		}
+		ctx.WriteKeyWord(item.Name)
+		ctx.WritePlain(" = ")
+		if err := item.Value.Restore(ctx); err != nil {
+			return errors.Annotatef(err, "An error occurred while restore SignalStmt.Items[%d].Value", i)
+		}
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *SignalStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*SignalStmt)
+	for _, item := range n.Items {
+		node, ok := item.Value.Accept(v)
+		if !ok {
+			return n, false
+		}
+		item.Value = node.(ExprNode)
+	}
+	return v.Leave(n)
+}
+
 // SetConfigStmt is the statement to set cluster configs.
 type SetConfigStmt struct {
 	stmtNode

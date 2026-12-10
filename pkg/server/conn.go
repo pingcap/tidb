@@ -1755,6 +1755,10 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 		switch y := e.(type) {
 		case *terror.Error:
 			m = terror.ToSQLError(y)
+		case *mysql.SignalError:
+			// Copy it because errmsg.Extend modifies the message in place.
+			sqlErr := y.SQLError
+			m = &sqlErr
 		default:
 			m = mysql.NewErrf(mysql.ErrUnknown, "%s", nil, e.Error())
 		}
