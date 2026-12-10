@@ -80,6 +80,7 @@ fn walk(plan: &PhysicalPlan, coll: Option<&RuntimeStatsColl>) -> (StatementRuOpe
         coll,
         &mut calculator,
         10,
+        true,
         StmtUnits::default(),
         &mut operator_rus,
     );
@@ -210,8 +211,9 @@ fn test_join_formula_counts_every_expression_family() {
         assert_eq!(calculator.units.cpu_work, 5.0 * (expression_count - other_count) + 4.0 * other_count, "{kind}");
         assert_eq!(calculator.units.join_output_rows, 4.0, "{kind}");
         assert_eq!(calculator.units.hash_state_rows, if kind == "hash" { 2.0 } else { 0.0 }, "{kind}");
-        // The join and its two readers, each with one pushed scan.
-        assert_eq!(calculator.units.operator_num, 5.0, "{kind}");
+        // The join and the two pushed scans; the readers count their
+        // pushed operators, not themselves (Go master 7c8e52827d).
+        assert_eq!(calculator.units.operator_num, 3.0, "{kind}");
     }
 }
 
@@ -384,4 +386,108 @@ fn test_statement_ru_sort_work() {
     assert_eq!(statement_ru_sort_work(1, 1), 1.0);
     assert!((statement_ru_sort_work(8, 8) - 24.0).abs() < 1e-12);
     assert!((statement_ru_sort_work(8, 2) - 8.0).abs() < 1e-12);
+}
+
+/// Go `recordCopRows`: one complete cop response summary with `rows`.
+fn record_cop_rows(coll: &RuntimeStatsColl, plan_id: i64, rows: u64) {
+    coll.record_expected_cop_response_summaries(&[plan_id]);
+    coll.record_one_cop_task(
+        plan_id,
+        StoreType::TiKv,
+        &tidb_proto::ExecutorExecutionSummary {
+            time_processed_ns: Some(0),
+            num_produced_rows: Some(rows),
+            num_iterations: Some(0),
+            concurrency: Some(0),
+            ..Default::default()
+        },
+    );
+}
+
+// Go master 7c8e52827d "<kind> requires observed empty outer to skip probe":
+// an index join whose outer side was observed empty never started its probe.
+#[test]
+fn test_index_join_requires_observed_empty_outer_to_skip_probe() {
+    for kind in ["index", "index_hash"] {
+        let plan = join(kind, 0);
+        let coll = RuntimeStatsColl::new(None);
+        record_root_rows(&coll, 1, 0);
+        coll.register_stats(1, Box::new(JoinedRowsRuntimeStats { rows: 0 }));
+        let (result, calculator) = walk(&plan, Some(&coll));
+        assert_eq!(result.state, StatementRuOperatorState::Complete, "{kind}");
+        assert_eq!(calculator.units.operator_num, 3.0, "{kind}");
+        record_root_rows(&coll, 2, 0);
+        let (result, calculator) = walk(&plan, Some(&coll));
+        assert_eq!(result.state, StatementRuOperatorState::Complete, "{kind}");
+        assert_eq!(calculator.units.operator_num, 2.0, "{kind}");
+    }
+}
+
+// Go master 7c8e52827d "IndexLookup counts only executed request branches".
+#[test]
+fn test_index_lookup_counts_only_executed_request_branches() {
+    for (name, build_rows, probe_observed, partial, want) in [
+        ("empty build", 0, false, false, 1.0),
+        ("nonempty build", 1, true, false, 2.0),
+        ("incomplete empty build", 0, false, true, 2.0),
+        ("observed empty probe", 0, true, false, 2.0),
+        // A recorded probe response is evidence of execution, even without
+        // an expected summary.
+        ("probe scan detail only", 0, false, false, 2.0),
+    ] {
+        let plan = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+            base: node(1, "IndexLookUp", Vec::new()),
+            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                base: node(2, "IndexFullScan", Vec::new()),
+                ..Default::default()
+            }))),
+            table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
+                base: node(3, "TableRowIDScan", Vec::new()),
+                store_type: StoreType::TiKv,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        });
+        let coll = RuntimeStatsColl::new(None);
+        record_root_rows(&coll, 1, 0);
+        record_cop_rows(&coll, 2, build_rows);
+        if partial {
+            coll.record_expected_cop_response_summaries(&[2]);
+        }
+        if probe_observed {
+            record_cop_rows(&coll, 3, 0);
+        }
+        if name == "probe scan detail only" {
+            coll.record_cop_stats(
+                3,
+                StoreType::TiKv,
+                Some(&tikv_client::util::ScanDetail::default()),
+                Default::default(),
+                None,
+                None,
+            );
+        }
+        let (result, calculator) = walk(&plan, Some(&coll));
+        assert_eq!(result.state, StatementRuOperatorState::Complete, "{name}");
+        assert_eq!(calculator.units.operator_num, want, "{name}");
+    }
+}
+
+// Go master 7c8e52827d: an IndexReader counts its pushed scan, not itself.
+#[test]
+fn test_index_reader_counts_its_pushed_scan() {
+    let plan = PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
+        base: node(1, "IndexReader", Vec::new()),
+        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+            base: node(2, "IndexFullScan", Vec::new()),
+            ..Default::default()
+        }))),
+        ..Default::default()
+    });
+    let coll = RuntimeStatsColl::new(None);
+    record_root_rows(&coll, 1, 1);
+    record_cop_rows(&coll, 2, 1);
+    let (result, calculator) = walk(&plan, Some(&coll));
+    assert_eq!(result.state, StatementRuOperatorState::Complete);
+    assert_eq!(calculator.units.operator_num, 1.0);
 }
