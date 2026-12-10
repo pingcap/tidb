@@ -173,7 +173,7 @@ func InitServerMetrics() {
 			Subsystem: "server",
 			Name:      "query_total",
 			Help:      "Counter of queries.",
-		}, []string{LblType, LblResult, LblResourceGroup})
+		}, []string{LblType, LblResult, LblResourceGroup, LblSQLType})
 
 	ConnGauge = metricscommon.NewGaugeVec(
 		prometheus.GaugeOpts{
