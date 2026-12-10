@@ -228,7 +228,13 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 						enclosure = ""
 					}
 				}
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure)...)
+				field := s.fieldBuf
+				if isBit && !s.enclosed && encloseOpt && s.FieldsEscapedBy == s.FieldsEnclosedBy && len(field) > 0 && field[0] == 0 {
+					// LOAD DATA would read the escape byte at the start of the field as an opening enclosure.
+					s.lineBuf = append(s.lineBuf, field[0])
+					field = field[1:]
+				}
+				s.lineBuf = append(s.lineBuf, s.escapeField(field, enclosure, escapeLineTerminator, doubleEnclosure)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}

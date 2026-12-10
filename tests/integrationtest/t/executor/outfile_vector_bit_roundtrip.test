@@ -87,4 +87,12 @@ LOAD DATA LOCAL INFILE 'outfile_bit_escape_field.txt' INTO TABLE bit_enclosure
 
 SELECT id, HEX(required_flags) FROM bit_enclosure WHERE id IN (10, 11) ORDER BY id;
 
+INSERT INTO bit_enclosure (id, opt_flags) VALUES (12, x'0041');
+SELECT opt_flags FROM bit_enclosure WHERE id = 12 INTO OUTFILE 'outfile_bit_escape_enclosure.txt'
+  FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_enclosure.txt' INTO TABLE bit_enclosure
+  FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!' (opt_flags) SET id = 13;
+SELECT LPAD(HEX(opt_flags), 4, '0') AS flags_hex FROM bit_enclosure WHERE id = 13;
+--remove_file outfile_bit_escape_enclosure.txt
+
 DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst, bit_enclosure;
