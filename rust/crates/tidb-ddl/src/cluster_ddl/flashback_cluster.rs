@@ -657,6 +657,7 @@ pub(super) fn on_flashback_cluster(
             // keeps its raw arguments until `FillArgs`.
             checked.map_err(|error| cancel_ddl_job(active, error))?;
             *args.write() = saved;
+            active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::DELETE_ONLY;
             Ok(args_step(job_only_write(active.job.id, Vec::new())))
         }
@@ -688,6 +689,7 @@ pub(super) fn on_flashback_cluster(
                         .collect(),
                 );
             }
+            active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_ONLY;
             flashback_schema_version_step(txn, active, Vec::new())
         }
@@ -718,6 +720,7 @@ pub(super) fn on_flashback_cluster(
                 args.locked_region_cnt = total_regions;
                 args.commit_ts = commit_ts;
             }
+            active.job.fill_args(Some(args.clone()));
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(args_step(job_only_write(active.job.id, Vec::new())))
         }
