@@ -439,14 +439,17 @@ func TestAlterMaterializedViewLogAddColumnPausedRejectsOutOfPlaceRefresh(t *test
 			if tc.stale {
 				dom.InfoCache().Upsert(oldIS, 0)
 			}
+			const reloadFailure = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed"
+			testfailpoint.Enable(t, reloadFailure, "return(true)")
 			err = tkCtl.ExecToErr("refresh materialized view mv_paused_mlog complete out of place")
+			testfailpoint.Disable(t, reloadFailure)
 			require.True(t, exeerrors.ErrMVAdvisoryLockConflict.Equal(err), "%v", err)
 			require.ErrorContains(t, err, "materialized view log schema change is in progress")
 			require.False(t, shadowCreated.Load())
 			testfailpoint.Disable(t, shadowFailpoint)
 			testfailpoint.Disable(t, beforeHistFailpoint)
 			if tc.stale {
-				require.Greater(t, dom.InfoSchema().SchemaMetaVersion(), oldIS.SchemaMetaVersion())
+				require.Equal(t, oldIS.SchemaMetaVersion(), dom.InfoSchema().SchemaMetaVersion(), "precheck must not reload the Domain schema")
 			}
 			require.NoError(t, tkCtl.Session().GetAdvisoryLock(lockName, 1), "rejected refresh must release its lock")
 			require.True(t, tkCtl.Session().ReleaseAdvisoryLock(lockName))
