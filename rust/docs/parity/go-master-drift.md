@@ -67,6 +67,8 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - 1750c20993e wiring (`notifyExternalWorkloadGCLifeTime`, the Starter `AbortGCV2ForUpgrade` call in `upgrade`): Go master pushes an effective `SET GLOBAL tidb_gc_life_time` to the external workload manager (`Manager.UpdateGCLifeTime`, keyspace-level GC only) and, before a Starter bootstrap upgrade, aborts the dedicated GCV2 worker and terminates when told to; `tidb-extworkload` has `abort_gcv2_for_upgrade` but nothing calls it, and its `Manager` has no `update_gc_life_time`.
 - 22a4bedc15a (`br/pkg/repo`, `br/pkg/task/repo`, the `br repo` command): the snapshot backup repository layout (repository metadata, snapshot scan/ops/admin, repository-aware backup and restore in `br/pkg/task`) is unported; Rust's BR covers SQL BACKUP/RESTORE over a plain storage URL only.
 
+- 8288e4cd50 remainder (the model half -- `actionTraits`, `MayNeedReorg` / `IsRollbackable` over it with nil-safe multi-schema info, `ActionType.IsActive` and both completeness tests -- is ported in `tidb-model` `action_trait.rs`): `pkg/ddl/action_spec.go`'s `actionSpecs` registry (per action `runStep`, `cancelStep`, `needGC`) replacing `runOneJobStep`'s dispatch switch, `convertJob2RollbackJob`'s switch and `JobNeedGC`'s switch, with its completeness guard against `IsActive`. Rust's worker dispatch (`cluster_ddl`) keeps its switches; the behavior is unchanged by the Go refactor.
+
 ## Candidates (unverified)
 
 ## Held

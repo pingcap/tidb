@@ -1257,23 +1257,20 @@ impl Job {
             .and_then(|variables| variables.read().get(name).cloned())
     }
 
-    /// Reports whether this action may require data reorganization.
+    /// Go `Job.MayNeedReorg`: whether this action may require data
+    /// reorganization, per its `actionTraits` entry (Go master 8288e4cd50).
     pub fn may_need_reorg(&self) -> bool {
-        match self.type_ {
-            ActionType::ACTION_ADD_INDEX
-            | ActionType::ACTION_ADD_PRIMARY_KEY
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW
-            | ActionType::ACTION_REORGANIZE_PARTITION
-            | ActionType::ACTION_REMOVE_PARTITIONING
-            | ActionType::ACTION_ALTER_TABLE_PARTITIONING => true,
-            ActionType::ACTION_MODIFY_COLUMN => self.need_reorg,
-            ActionType::ACTION_MULTI_SCHEMA_CHANGE => {
-                let info = self
-                    .multi_schema_info
-                    .as_ref()
-                    .expect("multi-schema job requires MultiSchemaInfo")
-                    .read();
-                info.sub_jobs.iter_deref().any(|sub_job| {
+        use crate::action_trait::{ReorgNeed, ACTION_TRAITS};
+        match ACTION_TRAITS[usize::from(self.type_.0)].reorg {
+            ReorgNeed::Always => true,
+            ReorgNeed::ByJobFlag => self.need_reorg,
+            ReorgNeed::SubJobs => {
+                let Some(info) = self.multi_schema_info.as_ref() else {
+                    return false;
+                };
+                let info = info.read();
+                // A nil sub-job is skipped.
+                info.sub_jobs.iter_handles().flatten().any(|sub_job| {
                     let sub_job = sub_job.read();
                     Job {
                         type_: sub_job.type_,
@@ -1283,71 +1280,16 @@ impl Job {
                     .may_need_reorg()
                 })
             }
-            _ => false,
+            ReorgNeed::Unset | ReorgNeed::Never => false,
         }
     }
 
-    /// Reports whether the current action and schema state can be rolled back.
+    /// Go `Job.IsRollbackable`: whether the current action and schema state
+    /// can be rolled back, per its `actionTraits` entry.
     pub fn is_rollbackable(&self) -> bool {
-        match self.type_ {
-            ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY => !matches!(
-                self.schema_state,
-                SchemaState::DELETE_ONLY
-                    | SchemaState::DELETE_REORGANIZATION
-                    | SchemaState::WRITE_ONLY
-            ),
-            ActionType::ACTION_MODIFY_COLUMN => self.schema_state != SchemaState::PUBLIC,
-            ActionType::ACTION_CREATE_MATERIALIZED_VIEW => matches!(
-                self.schema_state,
-                SchemaState::NONE | SchemaState::WRITE_REORGANIZATION
-            ),
-            ActionType::ACTION_ADD_TABLE_PARTITION => matches!(
-                self.schema_state,
-                SchemaState::NONE | SchemaState::REPLICA_ONLY
-            ),
-            ActionType::ACTION_DROP_COLUMN
-            | ActionType::ACTION_DROP_SCHEMA
-            | ActionType::ACTION_DROP_TABLE
-            | ActionType::ACTION_DROP_SEQUENCE
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
-            | ActionType::ACTION_DROP_FOREIGN_KEY
-            | ActionType::ACTION_DROP_TABLE_PARTITION => self.schema_state == SchemaState::PUBLIC,
-            ActionType::ACTION_TRUNCATE_TABLE_PARTITION => matches!(
-                self.schema_state,
-                SchemaState::PUBLIC | SchemaState::WRITE_ONLY
-            ),
-            ActionType::ACTION_REBASE_AUTO_ID
-            | ActionType::ACTION_SHARD_ROW_ID
-            | ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
-            | ActionType::ACTION_TRUNCATE_TABLE
-            | ActionType::ACTION_ADD_FOREIGN_KEY
-            | ActionType::ACTION_RENAME_TABLE
-            | ActionType::ACTION_RENAME_TABLES
-            | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
-            | ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
-            | ActionType::ACTION_REPAIR_TABLE
-            | ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
-            | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
-            | ActionType::ACTION_DROP_CHECK_CONSTRAINT => self.schema_state == SchemaState::NONE,
-            ActionType::ACTION_MULTI_SCHEMA_CHANGE => {
-                self.multi_schema_info
-                    .as_ref()
-                    .expect("multi-schema job requires MultiSchemaInfo")
-                    .read()
-                    .revertible
-            }
-            ActionType::ACTION_FLASHBACK_CLUSTER => !matches!(
-                self.schema_state,
-                SchemaState::WRITE_REORGANIZATION | SchemaState::WRITE_ONLY
-            ),
-            ActionType::ACTION_REORGANIZE_PARTITION
-            | ActionType::ACTION_REMOVE_PARTITIONING
-            | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-                self.schema_state != SchemaState::PUBLIC
-            }
-            _ => true,
+        match crate::action_trait::ACTION_TRAITS[usize::from(self.type_.0)].is_rollbackable {
+            Some(is_rollbackable) => is_rollbackable(self),
+            None => true,
         }
     }
 
