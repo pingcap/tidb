@@ -482,9 +482,8 @@ allow-enable-foreign-key-check-in-shared-lock = false
 # engines means allow the tidb server read data from which types of engines. options: "tikv", "tiflash", "tidb".
 engines = ["tikv", "tiflash", "tidb"]
 
-# RU v2 statement weights convert raw work units to RU. Values must be finite and
-# non-negative; zero disables the corresponding charge. These defaults are
-# uncalibrated placeholders, not billing values.
+# Legacy statement weights are retained and validated for compatibility; they
+# are not used to calculate statement RU.
 [ru-v2.stmt-weights]
 cpu-work = 1.0
 scan-byte = 1.0
@@ -496,6 +495,14 @@ write-statement = 1.0
 operator-num = 1.0
 write-key = 1.0
 write-byte = 1.0
+
+# Statement RU formulas are loaded at startup and default to zero. In Cloud,
+# the control plane can supply the formulas used for RU calculation.
+[ru-v2.ru_formula]
+total_ru = "0"
+tidb_ru = "0"
+tikv_ru = "0"
+tiflash_ru = "0"
 
 # DDL RU v2 weights. Values must be finite and non-negative; zero disables the
 # corresponding charge. These defaults are uncalibrated placeholders, not billing values.
