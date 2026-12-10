@@ -876,14 +876,17 @@ func normalizeMaskingPolicyExprColumnNames(expr string) (string, error) {
 }
 
 func (v *renameMaskingExprVisitor) Enter(in ast.Node) bool {
-	colExpr, ok := in.(*ast.ColumnNameExpr)
-	if !ok {
-		return false
+	var name *ast.ColumnName
+	switch expr := in.(type) {
+	case *ast.ColumnNameExpr:
+		name = expr.Name
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its column name.
+		name = expr.Name
 	}
-	if colExpr.Name.Name.L != v.oldCol.L {
-		return false
+	if name != nil && name.Name.L == v.oldCol.L {
+		name.Name = v.newCol
 	}
-	colExpr.Name.Name = v.newCol
 	return false
 }
 
