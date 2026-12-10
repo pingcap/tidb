@@ -595,10 +595,17 @@ opt-level = 2
 # The test gate's profile: the workspace's own crates optimized at level 1
 # (the dev profile leaves them at 0), dependencies as in dev. Test runs are
 # CPU-bound on the executor/planner code paths; see scripts/gate-scoped.sh.
+#
+# No crate-local ThinLTO (rustc's default at opt-level > 0 with several
+# codegen units): it was 4.2 s of the 9.3 s an incremental rebuild of
+# tidb-session's test crate takes after a one-line edit (edit to test
+# binary 18 s -> 10.5 s), and the same tests ran in the same time without
+# it (35.0 s vs 35.1 s, 445 tests, 2026-12-11).
 [profile.gate]
 inherits = "dev"
 opt-level = 1
 debug = false
+lto = "off"
 
 [profile.gate.package."*"]
 debug = false
