@@ -318,13 +318,29 @@ def hunk_lines(diff, side):
 
 
 def changed_map_lines(map_commit, base, path):
-    """Lines of `path`, numbered as at the map's commit, that differ between
-    `base` and the working tree: the map commit's lines changed since it, and
-    its lines that differ from `base`."""
-    lines = hunk_lines(git("diff", "-U0", map_commit, "--", path), "old")
-    if base and base != map_commit:
-        lines |= hunk_lines(git("diff", "-U0", base, map_commit, "--", path), "new")
-    return lines
+    """The lines of `path` changed since `base` (the last verified commit),
+    numbered as at the map's commit; None where a changed line has no
+    counterpart there (code written after the map was recorded)."""
+    since = base or map_commit
+    lines = hunk_lines(git("diff", "-U0", since, "--", path), "old")
+    if since == map_commit:
+        return lines
+    # Carry `since`'s line numbers back to the map commit's.
+    hunks = []
+    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", git("diff", "-U0", map_commit, since, "--", path), re.M):
+        old, old_n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        new, new_n = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
+        hunks.append((old, old_n, new, new_n))
+    mapped = set()
+    for line in lines:
+        delta = 0
+        for old, old_n, new, new_n in hunks:
+            if new_n and new <= line < new + new_n:
+                return None
+            if (new_n and new + new_n <= line) or (not new_n and new < line):
+                delta += old_n - new_n
+        mapped.add(line + delta)
+    return mapped
 
 
 def select(args):
@@ -346,9 +362,9 @@ def select(args):
     for i, (path, lo, hi) in enumerate(spans):
         by_file.setdefault(path, []).append((lo, hi, i))
     try:
-        changed = set(git("diff", "--name-only", tia["commit"], "--", ".").splitlines())
-        if args.base:
-            changed |= set(git("diff", "--name-only", args.base, tia["commit"], "--", ".").splitlines())
+        # What changed since the last verified commit; the map's own commit
+        # only renumbers lines (changed_map_lines).
+        changed = set(git("diff", "--name-only", args.base or tia["commit"], "--", ".").splitlines())
     except subprocess.CalledProcessError:
         return answer("all", note="tia select: map commit unknown")
     changed = [p[len("rust/"):] if p.startswith("rust/") else p for p in changed]
@@ -356,13 +372,20 @@ def select(args):
     for path in changed:
         crate = crate_of(path)
         if crate is None:
-            if path.startswith(("docs/", "scripts/")) or path.endswith(".md"):
+            # Docs, scripts and the test runner's scheduling (priorities,
+            # timeouts) change no test's outcome; a full gate every tenth
+            # run still covers them.
+            if path.startswith(("docs/", "scripts/")) or path.endswith(".md") or path == ".config/nextest.toml":
                 continue
             return answer("all", note=f"tia select: {path} is outside the crates")
         if not path.endswith(".rs") or path not in by_file or not os.path.exists(os.path.join(ROOT, path)):
             crates.add(crate)
             continue
-        for line in changed_map_lines(tia["commit"], args.base, path):
+        lines = changed_map_lines(tia["commit"], args.base, path)
+        if lines is None:
+            crates.add(crate)
+            continue
+        for line in lines:
             inside = [i for lo, hi, i in by_file[path] if lo <= line <= hi]
             if inside:
                 hit.update(inside)

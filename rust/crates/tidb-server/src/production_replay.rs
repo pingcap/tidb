@@ -676,6 +676,9 @@ fn integration_corpus_matches_recordings() {
                 "--exact",
             ])
             .env("INTEGRATION_TOPIC", topic)
+            // The diff itself, so a divergence the gate reports names what
+            // differed, not only the statement.
+            .env("INTEGRATION_SHOW_DIVERGENCES", "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -703,8 +706,16 @@ fn integration_corpus_matches_recordings() {
     let mut divergences = Vec::new();
     let mut refused = Vec::new();
     let mut failures = Vec::new();
+    let mut diffs = Vec::new();
     for (topic, (output, _)) in topics.iter().zip(outputs) {
         let text = String::from_utf8_lossy(&output.stderr);
+        if text.contains("REPLAY-DIVERGENCE\t") {
+            let body: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("REPLAY-") && !line.starts_with("UNALIGNED "))
+                .collect();
+            diffs.push((*topic, body.join("\n")));
+        }
         if !output.status.success() {
             let tail: Vec<&str> = text.lines().rev().take(5).collect();
             failures.push(format!("{topic} exited {}: {tail:?}", output.status));
@@ -788,6 +799,13 @@ fn integration_corpus_matches_recordings() {
     // reports both lists.
     if !refused.is_empty() && !real.is_empty() {
         eprintln!("{} statements TiDB answered were refused:\n  {}", refused.len(), refused.join("\n  "));
+    }
+    if !real.is_empty() {
+        for (topic, body) in &diffs {
+            if real.iter().any(|headline| headline.starts_with(&format!("--- [{topic}]"))) {
+                eprintln!("divergences of {topic}:\n{body}");
+            }
+        }
     }
     assert!(
         real.is_empty(),
