@@ -238,7 +238,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
 
     fn prepared_miss_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
         use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
-        match statement {
+        let ctx = match statement {
             tidb_ast::Stmt::Query(_) => self.statement_context_for_stmt(statement, false),
             tidb_ast::Stmt::Dml(dml)
                 if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)) =>
@@ -246,7 +246,12 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
                 self.statement_context_for_update_read(false)
             }
             _ => self.statement_context(true),
-        }
+        };
+        // Go `generateNewPlan` -> `Optimize`'s `CheckPrivilege` over the
+        // miss's own build.
+        ctx.with_plan_privilege_check_any(Some(tidb_executor::table_privilege::plan_privilege_check_any(
+            self.plan_privilege_check(),
+        )))
     }
 
     fn planning_hooks<'a>(

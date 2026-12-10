@@ -204,7 +204,59 @@ pub fn preprocess_in_prepare(
     let result = preprocess_with(stmt, ctx, true)?;
     handle_table_name(stmt, ctx.current_db())
         .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+    pin_prepared_multi_delete_targets(stmt, ctx.current_db());
     Ok(result)
+}
+
+/// Go `generateNewPlan`'s `preparedMultiDeleteDBKey` and
+/// `planCachePreprocess`'s `readOnlyDefaultDB` (Go master 4239629bdd): a
+/// prepared multi-table DELETE (or an EXPLAIN of one) resolves a target the
+/// FROM does not name by itself against `PlanCacheStmt.StmtDB`, the database
+/// current at PREPARE, not the one an EXECUTE after `USE` runs under. The
+/// retained statement already carries PREPARE's resolution of its table
+/// names ([`handle_table_name`]); such a target is pinned with them.
+fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
+    let stmt = match stmt {
+        tidb_ast::Stmt::Admin(admin) => match &mut **admin {
+            tidb_ast::AdminStmt::Explain(explain) => match explain.statement_mut() {
+                Some(stmt) => stmt,
+                None => return,
+            },
+            _ => return,
+        },
+        stmt => stmt,
+    };
+    let tidb_ast::Stmt::Dml(dml) = stmt else {
+        return;
+    };
+    let tidb_ast::DmlStmt::Delete(delete) = &mut **dml else {
+        return;
+    };
+    let ctes: Vec<String> = delete
+        .with
+        .as_ref()
+        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+        .unwrap_or_default();
+    let tidb_ast::DeleteKind::Multi { targets, from, .. } = &mut delete.kind else {
+        return;
+    };
+    if stmt_db.is_empty() {
+        return;
+    }
+    let mut updatable = std::collections::BTreeMap::new();
+    let mut by_key = std::collections::BTreeMap::new();
+    let from = tidb_ast::JoinNode::Join(Box::new((**from).clone()));
+    collect_delete_table_names(&from, &go_to_lower(stmt_db.to_owned()), &ctes, &mut updatable, &mut by_key);
+    for target in targets.iter_mut() {
+        // Go `resolveMultiDeleteTarget`: a bare name the FROM provides (an
+        // alias, a CTE) matches first; any other falls back to the default
+        // database.
+        if let [name] = target.as_slice() {
+            if !updatable.contains_key(&go_to_lower(name.clone())) {
+                target.insert(0, stmt_db.to_owned());
+            }
+        }
+    }
 }
 
 fn preprocess_with(

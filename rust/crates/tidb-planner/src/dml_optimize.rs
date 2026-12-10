@@ -298,6 +298,8 @@ pub fn physical_multi_dml_plan(
     ),
     DriverError,
 > {
+    // A cached plan's build (Go `generateNewPlan`) plans with the cache on.
+    let use_plan_cache = matches!(visits, BuildVisits::Cached);
     physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         hooks,
         operator,
@@ -306,7 +308,7 @@ pub fn physical_multi_dml_plan(
         catalog,
         current_db,
         ctx,
-        false,
+        use_plan_cache,
         fk_specs,
         keep,
         visits,
@@ -408,7 +410,9 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         Some(MultiDmlRef::Update(update)) => Some(update),
         _ => None,
     };
-    let checking = matches!(visits, BuildVisits::Check);
+    // Go `Optimize` checks the build's privileges for the statement's own
+    // plan and a plan-cache miss's (`generateNewPlan`) alike.
+    let checking = matches!(visits, BuildVisits::Check | BuildVisits::Cached);
     let collecting = !matches!(visits, BuildVisits::Discard);
     let mut statement_visits = Vec::new();
     let mut statement_table_modes = Vec::new();
@@ -652,16 +656,15 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     fk_triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
     // Go `planner.optimize`'s `CheckPrivilege` / `CheckTableLock` once
     // `buildUpdate` / `buildDelete` returned.
-    // Then `CheckTableMode` with the tables the read's views expanded to,
-    // which a cached plan's build checks too; PREPARE's does not.
+    // Then `CheckTableMode` with the tables the read's views expanded to.
+    // A plan-cache miss's build checks both too; PREPARE's checks neither.
     match visits {
-        BuildVisits::Check if !fast_plan_checked => {
+        BuildVisits::Check | BuildVisits::Cached if !fast_plan_checked => {
             crate::privilege_check::check_plan_privilege(ctx, catalog, &statement_visits)?;
             crate::privilege_check::check_table_mode_check_tables(&statement_table_modes)?;
         }
-        BuildVisits::Cached => crate::privilege_check::check_table_mode_check_tables(&statement_table_modes)?,
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
-        BuildVisits::Check | BuildVisits::Discard => {}
+        BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
     }
     let mut plan = PhysicalPlan::Dml(PhysicalDmlRoot {
         base,

@@ -2477,10 +2477,14 @@ impl Session {
         if matches!(&stmt, Stmt::Dml(dml) if matches!(dml.as_ref(),
             DmlStmt::Update(update) if matches!(&update.kind, tidb_ast::UpdateKind::Multi { .. })))
         {
-            // Joined DML is rebuilt on every execution, including PREPARE,
-            // and that build checks its visits against the current schema:
-            // DDL can move an unqualified column to another table after
-            // PREPARE.
+            // Joined DML is rebuilt on every plan-cache miss, including
+            // PREPARE, and that build checks its visits against the current
+            // schema: DDL can move an unqualified column to another table
+            // after PREPARE. A cache hit (Go `adjustCachedPlan`) builds
+            // nothing and checks PREPARE's visit infos (`checkPreparedPriv`).
+            if let (Some(requests), true) = (prepared, dml_plan.is_some()) {
+                self.check_table_privilege_requests(requests)?;
+            }
             self.require_statement_table_privileges(&stmt)?;
         } else if compiled.is_some() {
             // `compile_stmt` already ran Go's `CheckPrivilege` for it.

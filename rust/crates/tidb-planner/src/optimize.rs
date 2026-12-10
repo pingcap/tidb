@@ -796,10 +796,8 @@ pub enum BuildVisits<'a> {
     /// A build that is no statement's: PREPARE's (Go builds it with the
     /// plan builder alone) or an inspection's.
     Discard,
-    /// A cached plan's build (Go `generateNewPlan` -> `Optimize`): its
-    /// statement checks the visit infos PREPARE kept (Go
-    /// `checkPreparedPriv`), and `CheckTableMode` checks the tables its
-    /// views expanded to.
+    /// A plan-cache miss's build (Go `generateNewPlan` -> `Optimize`),
+    /// checked as the statement's own build is; it plans with the cache on.
     Cached,
 }
 
@@ -833,12 +831,12 @@ pub fn build_and_optimize_logical_plan_round(
     // first) and before `DoOptimize` (whose errors come after).
     if !*checked {
         match visits {
-            BuildVisits::Check => {
+            BuildVisits::Check | BuildVisits::Cached => {
                 crate::privilege_check::check_plan_privilege(ctx, parts.catalog, &built_visits)
                     .map_err(driver_error_to_plan)?
             }
             BuildVisits::Collect(collected) => collected.extend(built_visits),
-            BuildVisits::Discard | BuildVisits::Cached => {}
+            BuildVisits::Discard => {}
         }
         // Go `CheckTableMode(node, builder.GetTableModeCheckTables()...)`'s
         // extra tables, in each build `buildAndOptimizeLogicalPlanRound`

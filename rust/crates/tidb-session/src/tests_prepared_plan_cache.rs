@@ -3097,3 +3097,67 @@ fn test_null_safe_duration_plan_cache() {
         assert_eq!(cell(&mut tk, "select @@last_plan_from_cache"), enabled);
     }
 }
+
+/// Go caches a multi-table DELETE's plan as a single table's (Go master
+/// 4239629bdd's `TestPreparedMultiDeleteDatabaseBinding` hits it), and its
+/// miss plans with the cache on: an uncorrelated subquery evaluated during
+/// the build skips the cache rather than freezing its value (oracle:
+/// gorun-master, 2026-12-11).
+#[test]
+fn a_multi_table_delete_is_cached_unless_a_subquery_is_evaluated() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table t(id int primary key)",
+        "create table u(id int primary key)",
+        "create table w(id int primary key)",
+        "insert into t values (1), (2), (3)",
+        "insert into u values (1), (2), (3)",
+        "insert into w values (1)",
+        "prepare plain from 'delete t from t join u on t.id = u.id where t.id = ?'",
+        "prepare sub from 'delete t from t join u on t.id = u.id where t.id = (select max(id) from w) and t.id > ?'",
+        "set @id = 3",
+        "set @a = 0",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    session.run("execute plain using @id").unwrap();
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("insert into t values (3)").unwrap();
+    session.run("execute plain using @id").unwrap();
+    assert_eq!(cache_flag(&mut session), "1");
+
+    let skipped = [["Warning", "1105", "skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable"]];
+    session.run("execute sub using @a").unwrap();
+    assert_eq!(row_text(session.run("show warnings")), skipped);
+    session.run("insert into w values (2)").unwrap();
+    session.run("execute sub using @a").unwrap();
+    assert_eq!(row_text(session.run("show warnings")), skipped);
+    assert_eq!(cache_flag(&mut session), "0");
+    assert!(row_text(session.run("select * from t")).is_empty());
+}
+
+/// Go caches a multi-table UPDATE's plan too, and a hit binds the new
+/// parameter (oracle: gorun-master, 2026-12-11).
+#[test]
+fn a_multi_table_update_is_cached_and_rebinds_its_parameters() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table t(id int primary key, v int)",
+        "create table u(id int primary key, v int)",
+        "insert into t values (1, 1), (2, 2)",
+        "insert into u values (1, 1), (2, 2)",
+        "prepare s from 'update t join u on t.id = u.id set t.v = u.v + ? where t.id = 1'",
+        "set @a = 10",
+        "execute s using @a",
+        "execute s using @a",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    assert_eq!(cache_flag(&mut session), "1");
+    session.run("set @a = 20").unwrap();
+    session.run("execute s using @a").unwrap();
+    assert_eq!(cache_flag(&mut session), "1");
+    assert_eq!(row_text(session.run("select * from t")), [["1", "21"], ["2", "2"]]);
+}
