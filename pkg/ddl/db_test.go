@@ -184,7 +184,12 @@ func TestAddExpressionIndexRollback(t *testing.T) {
 	ctx := mock.NewContext()
 	ctx.Store = store
 	times := 0
+	rollbackDeleteReorgSynced := false
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.IsRollingback() {
+			rollbackDeleteReorgSynced = rollbackDeleteReorgSynced || job.SchemaState == model.StateDeleteReorganization
+			return
+		}
 		if checkErr != nil {
 			return
 		}
@@ -220,7 +225,8 @@ func TestAddExpressionIndexRollback(t *testing.T) {
 
 	tk.MustGetErrMsg("alter table t1 add index expr_idx ((pow(c1, c2)));", "[types:1690]DOUBLE value is out of range in 'pow(160, 160)'")
 	require.NoError(t, checkErr)
-	tk.MustQuery("select * from t1 order by c1;").Check(testkit.Rows("2 2 2", "4 4 4", "5 80 80", "10 3 3", "20 20 20", "160 160 160"))
+	require.True(t, rollbackDeleteReorgSynced)
+	tk.MustQuery("select * from t1 order by c1;").Check(testkit.Rows("2 2 2", "4 4 4", "5 80 80", "6 3 3", "20 20 20", "160 160 160"))
 
 	// Check whether the reorg information is cleaned up.
 	err := sessiontxn.NewTxn(context.Background(), ctx)
