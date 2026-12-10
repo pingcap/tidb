@@ -358,6 +358,9 @@ pub struct InfoSchema {
     /// Shared by every version of this image: a memory table never changes,
     /// and a planner image rebuilt per schema version re-derived all of them.
     memory_columns: Arc<std::sync::Mutex<crate::planner_view::MemoryColumns>>,
+    /// The planner's memory-table map, reused by every version whose memory
+    /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
+    memory_planner_part: Arc<std::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
 }
 
 /// Go `infoschema.SessionExtendedInfoSchema`: the shared [`InfoSchema`] with
@@ -877,6 +880,7 @@ impl SessionExtendedInfoSchema {
                 latest_index_schema: std::sync::OnceLock::new(),
                 temporary_sweep: None,
                 memory_columns: Arc::default(),
+                memory_planner_part: Arc::default(),
                 foreign_keys_present: false,
                 table_locks_present: false,
                 table_modes_present: false,

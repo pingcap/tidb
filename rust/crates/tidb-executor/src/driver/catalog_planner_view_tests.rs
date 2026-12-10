@@ -125,8 +125,7 @@
         assert!(!Arc::ptr_eq(&first, &after_index), "the view is rebuilt");
         assert!(
             after_index
-                .tables
-                .get(&CatalogTableKey::new(DEFAULT_DATABASE, "pv"))
+                .table(&CatalogTableKey::new(DEFAULT_DATABASE, "pv"))
                 .is_some_and(|table| table.table_indices().iter().any(|index| index.read().name.original() == "ib")),
             "the new index reaches the planner"
         );
@@ -144,7 +143,10 @@
         let planner = catalog.planner_catalog(DEFAULT_DATABASE, None);
         assert!(planner.find_table(DEFAULT_DATABASE, "pv").is_some());
         assert!(planner.find_table(DEFAULT_DATABASE, "pv2").is_some());
-        assert_eq!(after_index.tables.len() + 1, after_ddl.tables.len());
+        assert_eq!(after_index.table_count() + 1, after_ddl.table_count());
+        // The DDL changed a user database; the memory schemas' tables are
+        // converted once and shared by both versions.
+        assert!(after_index.shares_memory_tables_with(&after_ddl), "the memory tables were converted again");
 
         let TableEntry::Kv(partitioned) = catalog.get_in(DEFAULT_DATABASE, "pv2").unwrap() else {
             panic!("partitioned table")
