@@ -69,6 +69,7 @@ var (
 	_ StmtNode = &SetResourceGroupStmt{}
 	_ StmtNode = &TrafficStmt{}
 	_ StmtNode = &RecommendIndexStmt{}
+	_ StmtNode = &RepairAffinityTableGroupStmt{}
 
 	_ Node = &PrivElem{}
 	_ Node = &VariableAssignment{}
@@ -4416,6 +4417,35 @@ func (n *CancelDistributionJobStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("CANCEL DISTRIBUTION JOB ")
 	ctx.WritePlainf("%d", n.JobID)
 	return nil
+}
+
+// RepairAffinityTableGroupStmt is a synchronous admin statement to repair the PD affinity groups
+// of an affinity table group without running a persisted DDL job.
+type RepairAffinityTableGroupStmt struct {
+	stmtNode
+
+	GroupName CIStr
+	Force     bool
+}
+
+// Restore implements Node interface.
+func (n *RepairAffinityTableGroupStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("ADMIN REPAIR AFFINITY TABLE GROUP ")
+	ctx.WriteName(n.GroupName.O)
+	if n.Force {
+		ctx.WriteKeyWord(" FORCE")
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *RepairAffinityTableGroupStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*RepairAffinityTableGroupStmt)
+	return v.Leave(n)
 }
 
 // Ident is the table identifier composed of schema name and table name.
