@@ -4344,7 +4344,10 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 		return nil
 	}
 	if needsOverwriteCols {
-		if err := checkConvertCharsetWithForeignKeys(is, schema.Name.L, tb.Meta(), toCharset, toCollate, ctx.GetSessionVars().ForeignKeyChecks); err != nil {
+		// In a multi-schema change checkMultiSchemaInfo checks the foreign keys of this table after
+		// all specs are collected, because another spec can drop them.
+		deferOwnFKs := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil
+		if err := checkConvertCharsetWithForeignKeys(is, schema.Name.L, tb.Meta(), toCharset, toCollate, ctx.GetSessionVars().ForeignKeyChecks, deferOwnFKs); err != nil {
 			return err
 		}
 	}
@@ -4379,7 +4382,7 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 
 // checkConvertCharsetWithForeignKeys checks that CONVERT TO does not leave a foreign key whose
 // referencing and referenced columns have different charsets or collations.
-func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string, tblInfo *model.TableInfo, toCharset, toCollate string, fkCheck bool) error {
+func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string, tblInfo *model.TableInfo, toCharset, toCollate string, fkCheck, deferOwnFKs bool) error {
 	if !fkCheck {
 		return nil
 	}
@@ -4396,8 +4399,11 @@ func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string,
 		}
 		newCols[col.Name.L] = newCol
 	}
+	if deferOwnFKs {
+		return nil
+	}
 	// All string columns are converted together, so a self-referencing foreign key stays valid.
-	return checkSelfReferencingFKCollations(dbName, tblInfo, newCols, fkCheck)
+	return checkFKCollationsAfterAlter(is, dbName, tblInfo, newCols, nil, nil, fkCheck)
 }
 
 // collectCollationColumnJobs uses the same online rebuild and rollback as explicit

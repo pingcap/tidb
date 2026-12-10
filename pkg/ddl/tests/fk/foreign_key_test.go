@@ -2036,3 +2036,153 @@ func TestModifySelfReferencingForeignKeyColumnCollation(t *testing.T) {
 	require.Equal(t, []string{"utf8mb4_bin", "utf8mb4_bin"}, collations())
 	tk.MustExec("admin check table t")
 }
+
+func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	const cs = "charset utf8mb4 collate utf8mb4_bin"
+	setups := map[string][]string{
+		"self": {
+			"create table t (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references t(p)) " + cs,
+			"insert into t values (1, 'a', null), (2, 'b', 'a')",
+		},
+		// c references both p and q.
+		"self2": {
+			"create table t (id int primary key, p varchar(20), q varchar(20), c varchar(20), unique key(p), unique key(q), constraint fk foreign key (c) references t(p), constraint fk2 foreign key (c) references t(q)) " + cs,
+			"insert into t values (1, 'a', 'a', null), (2, 'b', 'b', 'a')",
+		},
+		// p is referenced by both c and c2.
+		"selfp": {
+			"create table t (id int primary key, p varchar(20), c varchar(20), c2 varchar(20), unique key(p), constraint fk foreign key (c) references t(p), constraint fk2 foreign key (c2) references t(p)) " + cs,
+			"insert into t values (1, 'a', null, null), (2, 'b', 'a', 'a')",
+		},
+		"cross": {
+			"create table parent (k varchar(20) primary key) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) " + cs,
+			"insert into parent values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		"crossutf8": {
+			"create table parent (k varchar(20) primary key) charset utf8 collate utf8_bin",
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) charset utf8 collate utf8_bin",
+			"insert into parent values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		// child.k references both parent.k and parent2.k.
+		"cross2": {
+			"create table parent (k varchar(20) primary key) " + cs,
+			"create table parent2 (k varchar(20) primary key) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k), constraint fk2 foreign key (k) references parent2(k)) " + cs,
+			"insert into parent values ('a')",
+			"insert into parent2 values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		// parent.k references gp.k and is referenced by child.k. It is not the primary key,
+		// because TiDB cannot change the collation of a primary key column.
+		"crossp": {
+			"create table gp (k varchar(20) primary key) " + cs,
+			"create table parent (id int primary key, k varchar(20), unique key(k), constraint fkp foreign key (k) references gp(k)) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) " + cs,
+			"insert into gp values ('a')",
+			"insert into parent values (1, 'a')",
+			"insert into child values (1, 'a')",
+		},
+	}
+	reset := func(setup string) {
+		tk.MustExec("set @@foreign_key_checks=0")
+		tk.MustExec("drop table if exists t, child, parent, parent2, gp")
+		tk.MustExec("set @@foreign_key_checks=1")
+		for _, sql := range setups[setup] {
+			tk.MustExec(sql)
+		}
+	}
+	collations := func() []string {
+		var res []string
+		for _, row := range tk.MustQuery("select table_name, column_name, collation_name from information_schema.columns where table_schema='test' and collation_name is not null order by table_name, ordinal_position").Rows() {
+			res = append(res, fmt.Sprintf("%v.%v=%v", row[0], row[1], row[2]))
+		}
+		return res
+	}
+	foreignKeys := func() []string {
+		var res []string
+		for _, row := range tk.MustQuery("select table_name, constraint_name from information_schema.referential_constraints where constraint_schema='test' order by table_name, constraint_name").Rows() {
+			res = append(res, fmt.Sprintf("%v.%v", row[0], row[1]))
+		}
+		return res
+	}
+	const modifyC = "varchar(20) collate utf8mb4_unicode_ci"
+
+	// The foreign key that the same ALTER TABLE drops is not checked, in either clause order.
+	for _, tc := range []struct {
+		setup string
+		alter string
+		cols  []string
+		fks   []string
+	}{
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"self", "alter table t modify c " + modifyC + ", drop foreign key fk", []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"self", "alter table t drop foreign key fk, modify p " + modifyC, []string{"t.p=utf8mb4_unicode_ci", "t.c=utf8mb4_bin"}, nil},
+		{"self2", "alter table t drop foreign key fk, drop foreign key fk2, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.q=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"cross", "alter table child drop foreign key fk, modify k " + modifyC, []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		{"cross", "alter table child modify k " + modifyC + ", drop foreign key fk", []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		{"cross", "alter table child modify k " + modifyC + ", drop foreign key fk, add column x int", []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		// CONVERT TO that only changes the metadata.
+		{"crossutf8", "alter table child drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin", []string{"child.k=utf8mb4_bin", "parent.k=utf8_bin"}, nil},
+		// fk2 does not use the changed column.
+		{"selfp", "alter table t drop foreign key fk, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci", "t.c2=utf8mb4_bin"}, []string{"t.fk2"}},
+		// A foreign key added by the same statement is checked against the new definitions.
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", modify p " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", []string{"t.p=utf8mb4_unicode_ci", "t.c=utf8mb4_unicode_ci"}, []string{"t.fk3"}},
+	} {
+		reset(tc.setup)
+		tk.MustExec(tc.alter)
+		require.Equal(t, tc.cols, collations(), tc.alter)
+		require.Equal(t, tc.fks, foreignKeys(), tc.alter)
+	}
+	// The dropped foreign key is no longer enforced.
+	reset("cross")
+	tk.MustExec("alter table child drop foreign key fk, modify k " + modifyC)
+	tk.MustExec("insert into child values (2, 'z')")
+	tk.MustExec("admin check table child")
+
+	// A foreign key that survives the statement is still checked, on either side.
+	for _, tc := range []struct {
+		setup string
+		alter string
+		err   string
+	}{
+		{"self2", "alter table t drop foreign key fk, modify c " + modifyC, "Referencing column 'c' and referenced column 'q' in foreign key constraint 'fk2' are incompatible"},
+		{"self2", "alter table t modify c " + modifyC + ", drop foreign key fk2", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk' are incompatible"},
+		{"selfp", "alter table t drop foreign key fk, modify p " + modifyC, "Referencing column 'c2' and referenced column 'p' in foreign key constraint 'fk2' are incompatible"},
+		{"cross2", "alter table child drop foreign key fk, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk2' are incompatible"},
+		{"cross2", "alter table child modify k " + modifyC + ", drop foreign key fk", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk2' are incompatible"},
+		// The child's foreign key references the modified parent column.
+		{"crossp", "alter table parent drop foreign key fkp, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk' are incompatible"},
+		// A foreign key added by the same statement must match the new definitions.
+		{"cross", "alter table child drop foreign key fk, modify k " + modifyC + ", add constraint fk3 foreign key (k) references parent(k)", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"cross", "alter table child add constraint fk3 foreign key (k) references parent(k), drop foreign key fk, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk3' are incompatible"},
+	} {
+		reset(tc.setup)
+		cols, fks := collations(), foreignKeys()
+		err := tk.ExecToErr(tc.alter)
+		require.ErrorContains(t, err, tc.err, tc.alter)
+		require.Equal(t, cols, collations(), tc.alter)
+		require.Equal(t, fks, foreignKeys(), tc.alter)
+	}
+	// Like ADD FOREIGN KEY, an added foreign key is checked even with foreign_key_checks off.
+	reset("cross")
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustGetErrCode("alter table child drop foreign key fk, modify k "+modifyC+", add constraint fk3 foreign key (k) references parent(k)", errno.ErrFKIncompatibleColumns)
+	require.Equal(t, []string{"child.k=utf8mb4_bin", "parent.k=utf8mb4_bin"}, collations())
+	require.Equal(t, []string{"child.fk"}, foreignKeys())
+	tk.MustExec("set @@foreign_key_checks=1")
+	// Once the child's foreign key is dropped, the parent column can change.
+	reset("crossp")
+	tk.MustExec("alter table child drop foreign key fk, modify k " + modifyC)
+	tk.MustExec("alter table parent drop foreign key fkp, modify k " + modifyC)
+	require.Equal(t, []string{"child.k=utf8mb4_unicode_ci", "gp.k=utf8mb4_bin", "parent.k=utf8mb4_unicode_ci"}, collations())
+	require.Empty(t, foreignKeys())
+}

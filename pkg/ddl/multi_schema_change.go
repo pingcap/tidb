@@ -834,15 +834,23 @@ func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 	return nil
 }
 
-// checkSelfReferencingFKCollationsAfterSubJobs applies the column changes of all sub-jobs and
-// checks that every self-referencing foreign key still has matching charsets and collations.
-func checkSelfReferencingFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, tblInfo *model.TableInfo, dbName string, fkCheck bool) error {
-	if !fkCheck {
-		return nil
-	}
+// checkFKCollationsAfterSubJobs applies the column changes and foreign key drops of all sub-jobs
+// and checks that the remaining and the added foreign keys of the table still have matching
+// charsets and collations.
+func checkFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, is infoschema.InfoSchema, tblInfo *model.TableInfo, dbName string, fkCheck bool) error {
 	newCols := make(map[string]*model.ColumnInfo)
+	droppedFKs := make(map[string]struct{})
+	var addedFKs []*model.FKInfo
 	for _, sub := range info.SubJobs {
 		switch sub.Type {
+		case model.ActionDropForeignKey:
+			if args, ok := sub.JobArgs.(*model.DropForeignKeyArgs); ok {
+				droppedFKs[args.FkName.L] = struct{}{}
+			}
+		case model.ActionAddForeignKey:
+			if args, ok := sub.JobArgs.(*model.AddForeignKeyArgs); ok && args.FkInfo != nil {
+				addedFKs = append(addedFKs, args.FkInfo)
+			}
 		case model.ActionModifyColumn:
 			args, ok := sub.JobArgs.(*model.ModifyColumnArgs)
 			if !ok || args.Column == nil {
@@ -869,7 +877,7 @@ func checkSelfReferencingFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, t
 			}
 		}
 	}
-	return checkSelfReferencingFKCollations(dbName, tblInfo, newCols, fkCheck)
+	return checkFKCollationsAfterAlter(is, dbName, tblInfo, newCols, droppedFKs, addedFKs, fkCheck)
 }
 
 func checkMultiSchemaInfo(
@@ -894,7 +902,7 @@ func checkMultiSchemaInfo(
 		return err
 	}
 
-	err = checkSelfReferencingFKCollationsAfterSubJobs(info, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
+	err = checkFKCollationsAfterSubJobs(info, is, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
 	if err != nil {
 		return err
 	}
