@@ -740,11 +740,16 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 		}
 		if len(n.Args) == weightStringArgCnt3 {
 			// The `AS CHAR(n)` / `AS BINARY(n)` form is only built by the parser with
-			// literal arguments. A plain three-argument call such as
-			// `weight_string(a, b, c)` keeps the comma form.
-			if val, isASForm := n.Args[1].(ValueExpr); isASForm {
+			// a string literal in the second argument. A plain three-argument call
+			// such as `weight_string(a, b, c)` or `weight_string(a, 1, 2)` keeps the
+			// comma form.
+			padding, isASForm := "", false
+			if val, isValue := n.Args[1].(ValueExpr); isValue {
+				padding, isASForm = val.GetValue().(string)
+			}
+			if isASForm {
 				ctx.WriteKeyWord(" AS ")
-				ctx.WriteKeyWord(val.GetValue().(string))
+				ctx.WriteKeyWord(padding)
 				ctx.WritePlain("(")
 				if err := n.Args[2].Restore(ctx); err != nil {
 					return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.(WEIGHT_STRING).Args[2]")

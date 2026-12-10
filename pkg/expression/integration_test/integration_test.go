@@ -4989,14 +4989,23 @@ func TestIssue73833(t *testing.T) {
 	err := tk.QueryToErr("select `getparam`(-1)")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Param index exceed param counts")
-	// The three-argument comma form is not the `AS CHAR(n)` form; it used to hit a
-	// failed type assertion while the statement was restored.
-	tk.MustGetErrCode("select `weight_string`('ab', concat('C'), 2)", errno.ErrIncorrectType)
+	// The three-argument comma form is not the `AS CHAR(n)` form; restoring it used
+	// to hit a failed type assertion. The second argument may also be a non-string
+	// or NULL literal, which used to panic in the same place.
+	for _, sql := range []string{
+		"select `weight_string`('ab', concat('C'), 2)",
+		"select `weight_string`('ab', 1, 2)",
+		"select `weight_string`('ab', NULL, 2)",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrIncorrectType)
+	}
 	// Prepared statements go through the same path at prepare time.
 	tk.MustGetErrCode("prepare s from 'select `date_add`()'", errno.ErrWrongParamcountToNativeFct)
 	// Calls with the right argument count are still restored and evaluated as before.
 	tk.MustQuery("select date_add('2000-01-01', INTERVAL 1 DAY)").Check(testkit.Rows("2000-01-02"))
 	tk.MustQuery("select weight_string('ab')").Check(testkit.Rows("ab"))
+	tk.MustQuery("select weight_string('ab' AS CHAR(2))").Check(testkit.Rows("ab"))
+	tk.MustQuery("select weight_string('ab' AS BINARY(2))").Check(testkit.Rows("ab"))
 	tk.MustQuery("select extract(DAY FROM '2000-01-01')").Check(testkit.Rows("1"))
 	tk.MustQuery("select position('a' IN 'abc')").Check(testkit.Rows("1"))
 	tk.MustQuery("select convert('abc' USING utf8mb4)").Check(testkit.Rows("abc"))
