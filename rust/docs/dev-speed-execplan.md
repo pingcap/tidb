@@ -51,6 +51,19 @@ first-run scan of each new binary.
 4. Split `tidb-session`'s in-crate tests (~200k lines) into several test
    crates so the post-edit test build parallelizes.
 
+## Findings
+
+- Coverage tooling: rustc's LLVM 22 profiles read fine with Homebrew LLVM 23
+  (`llvm-profdata`, `llvm-cov`). A raw profile is ~14 MB (every counter of the
+  binary), so each is reduced at once (`merge -sparse` ~0.33 s, ~15 KB) to the
+  functions it executed and deleted; `llvm-cov export -format=lcov` maps
+  functions to files once per binary.
+- Prototype (`scripts/tia.py`, `-p tidb-planner`, 997 tests): record 55 s;
+  panic-mutation checks in three files selected 218, 183 and 997 tests, and
+  every test the full suite failed was selected (0 missed). File granularity is
+  coarse for files every test runs (column_resolver.rs: all 997); function
+  granularity (the map already holds executed functions) is the next step.
+
 ## Decision Log
 
 - 2026-12-10: no extra machines; the user left the long-term call to the
