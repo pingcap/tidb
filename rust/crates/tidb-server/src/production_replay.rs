@@ -653,7 +653,17 @@ fn stale_recording_matches(headline: &str, entry: &str) -> bool {
 #[test]
 #[ignore = "several minutes; replays the whole integration corpus"]
 fn integration_corpus_matches_recordings() {
-    let topics = difftest_result_tests::enrolled_topics::TOPICS;
+    // `INTEGRATION_TOPICS=a,b` replays only those enrolled topics (the
+    // gate's test-impact selection, rust/scripts/tia.py); the stale list's
+    // own check needs every topic, so a subset leaves it to a full run.
+    let only = std::env::var("INTEGRATION_TOPICS").ok();
+    let topics: Vec<&str> = difftest_result_tests::enrolled_topics::TOPICS
+        .iter()
+        .copied()
+        .filter(|topic| only.as_deref().is_none_or(|only| only.split(',').any(|name| name.trim() == *topic)))
+        .collect();
+    let subset = only.is_some();
+    let topics = topics.as_slice();
     let executable = std::env::current_exe().expect("test binary");
     let started = std::time::Instant::now();
     let outputs = run_topics_in_parallel(topics, |_, topic| {
@@ -765,7 +775,7 @@ fn integration_corpus_matches_recordings() {
     // One verdict line a reader can grep for, whatever else the run printed.
     eprintln!(
         "REPLAY-VERDICT {} real_divergences={} stale_no_longer_diverging={} refused={}",
-        if real.is_empty() && still_stale == STALE_RECORDINGS.len() && refused.is_empty() {
+        if real.is_empty() && (subset || still_stale == STALE_RECORDINGS.len()) && refused.is_empty() {
             "PASS"
         } else {
             "FAIL"
@@ -785,11 +795,13 @@ fn integration_corpus_matches_recordings() {
         real.len(),
         real.iter().map(|headline| headline.as_str()).collect::<Vec<_>>().join("\n  ")
     );
-    assert_eq!(
-        still_stale,
-        STALE_RECORDINGS.len(),
-        "a statement on STALE_RECORDINGS no longer diverges: remove it from the list"
-    );
+    if !subset {
+        assert_eq!(
+            still_stale,
+            STALE_RECORDINGS.len(),
+            "a statement on STALE_RECORDINGS no longer diverges: remove it from the list"
+        );
+    }
     assert!(
         refused.is_empty(),
         "{} statements TiDB answered were refused:\n  {}",

@@ -28,6 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # rust/
 LLVM = os.environ.get("TIA_LLVM_BIN", "/opt/homebrew/opt/llvm/bin")
 DEFAULT_MAP = os.path.join(os.path.expanduser("~"), ".cargo", "tidb-tia-map.json")
 PROFILE = "gate"
+REPLAY = "replay "  # map keys of corpus replay topics
 TEST_TIMEOUT = 600
 
 
@@ -112,6 +113,41 @@ def executed_functions(executable, test, cwd, scratch):
     return names, None
 
 
+def enrolled_topics():
+    src = open(os.path.join(ROOT, "difftests/result-tests/src/enrolled_topics.rs")).read()
+    body = src[src.index("pub const TOPICS"):]
+    body = body[: body.index("];")]
+    return re.findall(r'^\s*"([^"]+)",', body, re.M)
+
+
+def topic_functions(executable, topic, cwd, scratch):
+    """The functions one replay topic executes (the corpus replay's child
+    process, `production_replay::replay_topics`)."""
+    raw = os.path.join(scratch, f"topic-{abs(hash(topic))}.profraw")
+    sparse = raw[:-3] + "data"
+    env = dict(os.environ, LLVM_PROFILE_FILE=raw, RUST_MIN_STACK="33554432", INTEGRATION_TOPIC=topic)
+    try:
+        subprocess.run([executable, "production_replay::replay_topics", "--ignored", "--exact"],
+                       cwd=cwd, env=env, capture_output=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        pass
+    names = set()
+    if os.path.exists(raw):
+        subprocess.run([os.path.join(LLVM, "llvm-profdata"), "merge", "-sparse", raw, "-o", sparse], capture_output=True)
+        os.remove(raw)
+        if os.path.exists(sparse):
+            shown = subprocess.run([os.path.join(LLVM, "llvm-profdata"), "show", "--all-functions", sparse],
+                                   capture_output=True, text=True).stdout
+            current = None
+            for line in shown.splitlines():
+                if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
+                    current = line.strip()[:-1]
+                elif line.startswith("    Function count: ") and current and int(line.split(": ")[1]) > 0:
+                    names.add(current)
+            os.remove(sparse)
+    return names
+
+
 def function_spans(executable, profdata, scratch):
     """Function name -> [(workspace file, first line, last line)], streamed
     from `llvm-cov export` JSON so a large binary's mapping is never held
@@ -192,6 +228,12 @@ def record(args):
                             keep = sparse
                         else:
                             os.remove(sparse)
+                if binary_id == "tidb-server":
+                    # The corpus replay's topics, each as the gate runs it.
+                    topics = {pool.submit(topic_functions, executable, t, cwd, scratch): t
+                              for t in enrolled_topics()}
+                    for future in concurrent.futures.as_completed(topics):
+                        per_test[REPLAY + topics[future]] = future.result()
             if keep is None:
                 continue
             spans = function_spans(executable, keep, scratch)
@@ -204,7 +246,8 @@ def record(args):
                             index[span] = len(files)
                             files.append(span)
                         ids.add(index[span])
-                tests[f"{binary_id} {name}"] = sorted(ids)
+                key = name if name.startswith(REPLAY) else f"{binary_id} {name}"
+                tests[key] = sorted(ids)
             print(f"tia record: {binary_id}: {len(names)} tests", flush=True)
         # This batch's instrumented test executables are no other build's.
         for _, executable, _ in binaries:
@@ -262,8 +305,8 @@ def select(args):
     executed it; any other change (a type, a const, a signature, a macro, a
     manifest, a fixture, a new or deleted file) falls back to the crate: the
     caller runs every test of the crates that link it."""
-    def answer(filter_, crates=(), note=""):
-        print(json.dumps({"filter": filter_, "fallback_crates": sorted(crates)}))
+    def answer(filter_, crates=(), note="", replay="all"):
+        print(json.dumps({"filter": filter_, "fallback_crates": sorted(crates), "replay": replay}))
         if note:
             sys.stderr.write(note + "\n")
 
@@ -307,14 +350,27 @@ def select(args):
                 selected.setdefault(binary_id, []).append(name)
     terms = []
     for binary_id, names in sorted(selected.items()):
-        if len(names) == len(listing["rust-suites"][binary_id]["testcases"]):
+        # Most of a binary selected: run it whole (a shorter filterset).
+        if 2 * len(names) > len(listing["rust-suites"][binary_id]["testcases"]):
             terms.append(f"binary_id({binary_id})")
         else:
             terms.append(f"(binary_id({binary_id}) & ({' | '.join(f'test(={n})' for n in sorted(names))}))")
     count = sum(len(v) for v in selected.values())
-    answer(" | ".join(terms) if terms else "none", crates,
+    filter_ = " | ".join(terms) if terms else "none"
+    if len(filter_) > 500_000:  # beyond a comfortable argument length
+        filter_ = "all"
+    # Replay topics: the ones that ran a changed function, and every topic
+    # when any change falls back to a crate (the replay drives them all).
+    replay = "all"
+    if not crates:
+        recorded = {key[len(REPLAY):]: ids for key, ids in tia["tests"].items() if key.startswith(REPLAY)}
+        if recorded:
+            topics = [t for t, ids in recorded.items() if hit.intersection(ids)]
+            replay = topics if topics else "none"
+    answer(filter_, crates, replay=replay, note=
            f"tia select: {count} of {total} tests by {len(hit)} changed functions; "
-           f"{len(crates)} crates fall back since {tia['commit'][:12]}")
+           f"{len(crates)} crates fall back; replay {replay if isinstance(replay, str) else len(replay)} "
+           f"since {tia['commit'][:12]}")
 
 
 def main():
