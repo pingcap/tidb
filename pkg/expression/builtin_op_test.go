@@ -478,6 +478,26 @@ func TestBitNeg(t *testing.T) {
 
 	_, err = funcs[ast.BitNeg].getFunction(ctx, []Expression{NewZero()})
 	require.NoError(t, err)
+
+	t.Run("decimal overflow warning", func(t *testing.T) {
+		ctx := createContext(t)
+		const value = "12345678901234567890.12"
+		tp := types.NewFieldTypeBuilder().SetType(mysql.TypeNewDecimal).SetFlen(22).SetDecimal(2).BuildP()
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{tp}, 1)
+		input.AppendMyDecimal(0, types.NewDecFromStringForTest(value))
+
+		f, err := newFunctionForTest(ctx, ast.BitNeg, &Column{RetType: tp})
+		require.NoError(t, err)
+		require.True(t, f.Vectorized())
+		result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 1)
+		require.NoError(t, f.VecEvalInt(ctx, input, result))
+		require.False(t, result.IsNull(0))
+		require.Equal(t, uint64(9223372036854775808), uint64(result.Int64s()[0]))
+
+		warnings := ctx.GetSessionVars().StmtCtx.GetWarnings()
+		require.Len(t, warnings, 1)
+		require.EqualError(t, warnings[0].Err, types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", value).Error())
+	})
 }
 
 func TestUnaryNot(t *testing.T) {
