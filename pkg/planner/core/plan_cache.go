@@ -222,8 +222,39 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
 	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
-		reuseTables := !schemaChanged && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly
-		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt, reuseTables)
+		// In read-only autocommit without session table overrides, unchanged
+		// schema and table versions allow reuse of the previous snapshot map.
+		canReuse := !schemaChanged && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly &&
+			len(stmt.tbls) > 0 && len(stmt.tbls) == len(stmt.RelateVersion)
+		snapshotIS := is
+		for canReuse {
+			extended, ok := snapshotIS.(*infoschema.SessionExtendedInfoSchema)
+			if !ok {
+				break
+			}
+			if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+				canReuse = false
+				break
+			}
+			snapshotIS = extended.InfoSchema
+		}
+		canReuse = canReuse && snapshotIS != nil
+		if canReuse && stmt.cachedSnapshotVersion != nil && stmt.cachedSnapshotSchemaVersion == snapshotIS.SchemaMetaVersion() && infoschema.MaskingPoliciesLoaded(snapshotIS) {
+			if hasPolicies, err := snapshotIS.HasMaskingPolicies(ctx); err == nil && !hasPolicies {
+				stmt.snapshotVersion = stmt.cachedSnapshotVersion
+			}
+		}
+		if stmt.snapshotVersion == nil {
+			stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		}
+		if canReuse && stmt.snapshotVersion != nil {
+			stmt.cachedSnapshotVersion = stmt.snapshotVersion
+			stmt.cachedSnapshotSchemaVersion = snapshotIS.SchemaMetaVersion()
+		} else {
+			stmt.cachedSnapshotVersion = nil
+		}
+	} else {
+		stmt.cachedSnapshotVersion = nil
 	}
 
 	// step 5: handle expiration
@@ -253,19 +284,13 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
-func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt, reuseTables bool) map[int64]uint64 {
+func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
 		}
-		if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
-			reuseTables = false
-		}
 		is = extended.InfoSchema
-	}
-	if !reuseTables {
-		stmt.cachedSnapshotVersion = nil
 	}
 	if is == nil || len(stmt.tbls) == 0 || len(stmt.tbls) != len(stmt.RelateVersion) {
 		return nil
@@ -280,34 +305,20 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
 		return nil
 	}
-	if reuseTables && stmt.cachedSnapshotVersion != nil && stmt.cachedSnapshotSchemaVersion == is.SchemaMetaVersion() {
-		return stmt.cachedSnapshotVersion
-	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
 	for i, tbl := range stmt.tbls {
 		if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
 			return nil
 		}
-		snapshotTable := tbl
-		// Without session overrides, a read-only autocommit execution uses the
-		// original schema table from the first lookup; MDL does not replace it.
-		if !reuseTables || stmt.tblName[i].L != tbl.Meta().Name.L {
-			reuseTables = false
-			var err error
-			snapshotTable, err = is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
-			if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
-				return nil
-			}
+		snapshotTable, err := is.TableByName(ctx, stmt.dbName[i], tbl.Meta().Name)
+		if err != nil || snapshotTable.Meta().ID != tbl.Meta().ID {
+			return nil
 		}
 		if _, ok := stmt.RelateVersion[tbl.Meta().ID]; !ok {
 			return nil
 		}
 		versions[snapshotTable.Meta().ID] = snapshotTable.Meta().Revision
-	}
-	if reuseTables {
-		stmt.cachedSnapshotVersion = versions
-		stmt.cachedSnapshotSchemaVersion = is.SchemaMetaVersion()
 	}
 	return versions
 }
