@@ -109,9 +109,19 @@ fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 /// The last history job as `type|state|row count`.
+/// Go `getJobsBySQL(se, "tidb_ddl_history", "order by job_id desc limit 1")`:
+/// the newest FINISHED job, as `type|state|row count`. A queued job (the
+/// TiFlash poll's `update tiflash replica status`) is not in the history.
 fn last_job(session: &mut Session) -> String {
-    let row = rows(session, "admin show ddl jobs 1").remove(0);
-    [3, 11, 7].map(|column| row[column].clone()).join("|")
+    let meta = rows(
+        session,
+        "select convert(job_meta using utf8mb4) from mysql.tidb_ddl_history order by job_id desc limit 1",
+    )
+    .remove(0)
+    .remove(0);
+    let mut job = tidb_model::Job::default();
+    job.decode(meta.as_bytes()).unwrap();
+    format!("{}|{}|{}", job.type_, job.state, job.row_count)
 }
 
 fn index_names(session: &mut Session, table: &str) -> Vec<String> {
