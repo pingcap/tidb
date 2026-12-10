@@ -327,7 +327,6 @@ var (
 )
 
 func (w *worker) queryMaskingPoliciesFromSysTable(ctx context.Context, query string, args ...any) ([]*model.MaskingPolicyInfo, error) {
-	w.maskingPolicyTxn = true
 	failpoint.Inject("mockMissingMaskingPolicySysTable", func() {
 		failpoint.Return(nil, infoschema.ErrTableNotExists.GenWithStackByArgs("mysql", "tidb_masking_policy"))
 	})
@@ -558,7 +557,6 @@ func maskingPolicyTypeFromExpr(expr ast.ExprNode) model.MaskingPolicyType {
 }
 
 func (w *worker) insertMaskingPolicyIntoSysTable(jobCtx *jobContext, policy *model.MaskingPolicyInfo) error {
-	jobCtx.mustRollbackTxnOnError = true
 	const insertSQL = `INSERT INTO mysql.tidb_masking_policy
 		(policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by)
 		VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)`
@@ -592,7 +590,6 @@ func (w *worker) insertMaskingPolicyIntoSysTable(jobCtx *jobContext, policy *mod
 }
 
 func (w *worker) updateMaskingPolicyInSysTable(jobCtx *jobContext, policy *model.MaskingPolicyInfo) error {
-	jobCtx.mustRollbackTxnOnError = true
 	failpoint.Inject("mockMaskingPolicyUpdateError", func(val failpoint.Value) {
 		if enabled, ok := val.(bool); ok && enabled {
 			failpoint.Return(errors.New("mock masking policy update error"))
@@ -620,7 +617,6 @@ func (w *worker) updateMaskingPolicyInSysTable(jobCtx *jobContext, policy *model
 }
 
 func (w *worker) deleteMaskingPolicyFromSysTable(jobCtx *jobContext, policyID int64) error {
-	jobCtx.mustRollbackTxnOnError = true
 	const deleteSQL = "DELETE FROM mysql.tidb_masking_policy WHERE policy_id = %?"
 	_, err := w.sess.Execute(jobCtx.stepCtx, deleteSQL, "drop-masking-policy", policyID)
 	return errors.Trace(err)
@@ -674,7 +670,6 @@ func (w *worker) restoreMaskingPoliciesForRecoveredTable(jobCtx *jobContext, inf
 		if err != nil {
 			return err
 		}
-		w.maskingPolicyTxn = true
 		if err := w.insertMaskingPolicyIntoSysTable(jobCtx, policy); err != nil {
 			return err
 		}
@@ -688,8 +683,6 @@ func (w *worker) restoreMaskingPoliciesForRecoveredTable(jobCtx *jobContext, inf
 // dropMaskingPoliciesByDBName deletes all masking policies for a given database
 // in a single SQL statement using the db_name column.
 func (w *worker) dropMaskingPoliciesByDBName(jobCtx *jobContext, dbName string) error {
-	jobCtx.mustRollbackTxnOnError = true
-	w.maskingPolicyTxn = true
 	const deleteSQL = "DELETE FROM mysql.tidb_masking_policy WHERE LOWER(db_name) = %?"
 	_, err := w.sess.Execute(jobCtx.stepCtx, deleteSQL, "drop-masking-policies-by-db", strings.ToLower(dbName))
 	if err != nil {
@@ -716,7 +709,6 @@ func (w *worker) updateMaskingPolicyTableID(jobCtx *jobContext, oldTableID, newT
 		WHERE policy_id = %?`
 	now := time.Now().UTC()
 	for _, policy := range policies {
-		jobCtx.mustRollbackTxnOnError = true
 		failpoint.Inject("mockMaskingPolicyUpdateError", func(val failpoint.Value) {
 			if enabled, ok := val.(bool); ok && enabled {
 				failpoint.Return(errors.New("mock masking policy update error"))
@@ -780,7 +772,6 @@ func (w *worker) updateMaskingPolicyNamesAfterRename(
 
 // updateMaskingPolicyNamesInSysTable updates names and the normalized expression.
 func (w *worker) updateMaskingPolicyNamesInSysTable(jobCtx *jobContext, policy *model.MaskingPolicyInfo) error {
-	jobCtx.mustRollbackTxnOnError = true
 	failpoint.Inject("mockMaskingPolicyUpdateError", func(val failpoint.Value) {
 		if enabled, ok := val.(bool); ok && enabled {
 			failpoint.Return(errors.New("mock masking policy update error"))
@@ -885,14 +876,17 @@ func normalizeMaskingPolicyExprColumnNames(expr string) (string, error) {
 }
 
 func (v *renameMaskingExprVisitor) Enter(in ast.Node) bool {
-	colExpr, ok := in.(*ast.ColumnNameExpr)
-	if !ok {
-		return false
+	var name *ast.ColumnName
+	switch expr := in.(type) {
+	case *ast.ColumnNameExpr:
+		name = expr.Name
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its column name.
+		name = expr.Name
 	}
-	if colExpr.Name.Name.L != v.oldCol.L {
-		return false
+	if name != nil && name.Name.L == v.oldCol.L {
+		name.Name = v.newCol
 	}
-	colExpr.Name.Name = v.newCol
 	return false
 }
 

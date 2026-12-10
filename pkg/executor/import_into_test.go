@@ -64,6 +64,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
 	"go.uber.org/atomic"
@@ -646,6 +647,13 @@ func TestImportQueryRouting(t *testing.T) {
 	vardef.CloudStorageURI.Store("s3://query-sort")
 	tk.MustExec("insert into query_route_dst values (1)")
 	require.ErrorContains(t, tk.ExecToErr(sql), "target table is not empty")
+	// Only the owner daemon creates the query snapshot's GC barrier.
+	gcStates := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
+	state, err := gcStates.GetGCState(context.Background(), pdgc.ExcludeGCBarriers(false))
+	require.NoError(t, err)
+	barriers, err := state.GetGCBarriers()
+	require.NoError(t, err)
+	require.Empty(t, barriers)
 }
 
 type importPlanKeyspaceStore struct {

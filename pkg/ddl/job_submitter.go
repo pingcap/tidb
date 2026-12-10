@@ -87,6 +87,14 @@ func (s *JobSubmitter) submitLoop() {
 
 // addBatchDDLJobs gets global job IDs and puts the DDL jobs in the DDL queue.
 func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
+	// BDR denies storage class interval recalculation, and a denied job fails
+	// its whole batch, so these background jobs are submitted apart from user
+	// DDL.
+	if recalcJobWs, otherJobWs := splitStorageClassIntervalRecalcJobs(jobWs); len(recalcJobWs) > 0 && len(otherJobWs) > 0 {
+		s.addBatchDDLJobs(otherJobWs)
+		s.addBatchDDLJobs(recalcJobWs)
+		return
+	}
 	startTime := time.Now()
 	var (
 		err   error
@@ -121,6 +129,17 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 		zap.Bool("fast_create", fastCreate))
 }
 
+func splitStorageClassIntervalRecalcJobs(jobWs []*JobWrapper) (recalcJobWs, otherJobWs []*JobWrapper) {
+	for _, jobW := range jobWs {
+		if jobW.Type == model.ActionRecalculateStorageClassInterval {
+			recalcJobWs = append(recalcJobWs, jobW)
+		} else {
+			otherJobWs = append(otherJobWs, jobW)
+		}
+	}
+	return recalcJobWs, otherJobWs
+}
+
 // mergeCreateTableJobs merges CreateTable jobs to CreateTables.
 func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 	if len(jobWs) <= 1 {
@@ -130,6 +149,7 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 	type mergeKey struct {
 		schema              string
 		checkSchemaReadOnly bool
+		defaultWeekFormat   string
 	}
 	mergeableJobWs := make(map[mergeKey][]*JobWrapper, len(jobWs))
 	for _, jobW := range jobWs {
@@ -144,8 +164,13 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 			resJobWs = append(resJobWs, jobW)
 			continue
 		}
-		// CreateTables only support tables of same schema now.
-		key := mergeKey{schema: jobW.SchemaName, checkSchemaReadOnly: jobW.CheckSchemaReadOnly}
+		// The merged job keeps the first job's SessionVars, so its captured week
+		// mode must describe every CREATE in the batch.
+		key := mergeKey{
+			schema:              jobW.SchemaName,
+			checkSchemaReadOnly: jobW.CheckSchemaReadOnly,
+			defaultWeekFormat:   jobW.SessionVars[vardef.DefaultWeekFormat],
+		}
 		mergeableJobWs[key] = append(mergeableJobWs[key], jobW)
 	}
 

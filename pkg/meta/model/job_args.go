@@ -663,6 +663,9 @@ func GetRenameTableArgs(job *Job) (*RenameTableArgs, error) {
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	if args == nil {
+		return nil, errors.New("rename table args is nil")
+	}
 	// NewSchemaID is used for checkAndRenameTables, which is not set for rename table.
 	args.NewSchemaID = job.SchemaID
 	return args, nil
@@ -1556,12 +1559,13 @@ const (
 //	Rename index: IndexName
 type IndexArg struct {
 	// Global is never used, we only use Global in IndexOption. Can be deprecated later.
-	Global                  bool                          `json:"-"`
-	Unique                  bool                          `json:"unique,omitempty"`
-	IndexName               ast.CIStr                     `json:"index_name,omitempty"`
-	IndexPartSpecifications []*ast.IndexPartSpecification `json:"index_part_specifications"`
-	IndexOption             *ast.IndexOption              `json:"index_option,omitempty"`
-	HiddenCols              []*ColumnInfo                 `json:"hidden_cols,omitempty"`
+	Global                          bool                                  `json:"-"`
+	Unique                          bool                                  `json:"unique,omitempty"`
+	IndexName                       ast.CIStr                             `json:"index_name,omitempty"`
+	IndexPartSpecifications         []*ast.IndexPartSpecification         `json:"index_part_specifications"`
+	IndexOption                     *ast.IndexOption                      `json:"index_option,omitempty"`
+	HiddenCols                      []*ColumnInfo                         `json:"hidden_cols,omitempty"`
+	FullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification `json:"fulltext_index_part_specifications,omitempty"`
 
 	// For vector index
 	FuncExpr string `json:"func_expr,omitempty"`
@@ -1621,7 +1625,7 @@ type IndexArgSplitOpt struct {
 }
 
 // ModifyIndexArgs is the argument for add/drop/rename index jobs,
-// which includes PK and vector index.
+// which includes PK and columnar indexes.
 type ModifyIndexArgs struct {
 	IndexArgs []*IndexArg `json:"index_args,omitempty"`
 
@@ -1653,7 +1657,11 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		return []any{indexNames, ifExists}
 	}
 
-	// Add columnar index
+	// Add columnar index. JobVersion1 args carry only the first index part and drop
+	// FullTextIndexPartSpecifications, so a multi-column or column-level-parser
+	// FULLTEXT job would be silently truncated. FULLTEXT requires Starter/NextGen,
+	// where the job version is always JobVersion2, so this is not reachable today;
+	// reject such statements if FULLTEXT is ever enabled in classic mode.
 	if job.Type == ActionAddColumnarIndex {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr, arg.ColumnarIndexType}
@@ -2054,7 +2062,8 @@ func (a *ModifyTableEngineAttributeArgs) decodeV1(job *Job) error {
 	return errors.Trace(job.decodeArgs(&a.EngineAttribute))
 }
 
-// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute.
+// GetModifyTableEngineAttributeArgs gets the args for ActionModifyTableEngineAttribute
+// and ActionRecalculateStorageClassInterval.
 func GetModifyTableEngineAttributeArgs(job *Job) (*ModifyTableEngineAttributeArgs, error) {
 	return getOrDecodeArgs[*ModifyTableEngineAttributeArgs](&ModifyTableEngineAttributeArgs{}, job)
 }
