@@ -139,7 +139,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 	}
 	// A matching line prefix can swallow the opening enclosure or look like
 	// a doubled closing enclosure to LOAD DATA.
-	vectorEnclosureStartsLineTerminator := encloseOpt && len(s.LinesTerminatedBy) > 0 &&
+	optionalEnclosureStartsLineTerminator := encloseOpt && len(s.LinesTerminatedBy) > 0 &&
 		s.LinesTerminatedBy[0] == encloseByte
 	// LOAD DATA decodes these bytes as control characters after an escape.
 	bitEnclosureNeedsLiteral := false
@@ -178,8 +178,13 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			}
 			typeInfo := col.GetType(s.Ctx().GetExprCtx().GetEvalCtx())
 			et := typeInfo.EvalType()
-			keepVectorLiteral := et == types.ETVectorFloat32 && vectorEnclosureStartsLineTerminator
-			s.enclosed = encloseFlag && (!encloseOpt || (!keepVectorLiteral && s.considerEncloseOpt(et)))
+			isBit := typeInfo.GetType() == mysql.TypeBit
+			keepVectorLiteral := et == types.ETVectorFloat32 && optionalEnclosureStartsLineTerminator
+			// A bare N starts an enclosure, while an escaped N alone means NULL.
+			encloseBitNullMarker := isBit && encloseOpt && encloseByte == 'N' &&
+				len(s.FieldsEscapedBy) > 0 && !keepBitLiteral && escapeUnquoted &&
+				!optionalEnclosureStartsLineTerminator && bytes.Equal(row.GetBytes(j), []byte("N"))
+			s.enclosed = encloseFlag && (!encloseOpt || encloseBitNullMarker || (!keepVectorLiteral && s.considerEncloseOpt(et)))
 			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
 			}
@@ -218,14 +223,14 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 				s.fieldBuf = append(s.fieldBuf, row.GetVectorFloat32(j).String()...)
 			}
 
-			isBit := typeInfo.GetType() == mysql.TypeBit
 			isVectorOrBit := et == types.ETVectorFloat32 || isBit
 			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted) &&
 				!(isBit && keepBitLiteral) && !keepVectorLiteral
 			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
-				doubleEnclosure := et == types.ETVectorFloat32 && s.enclosed
+				// Doubling an enclosed BIT 'N' avoids the LOAD DATA NULL marker.
+				doubleEnclosure := s.enclosed && (et == types.ETVectorFloat32 || (isBit && encloseByte == 'N'))
 				enclosure := s.FieldsEnclosedBy
 				if isBit && bitEnclosureNeedsLiteral {
 					doubleEnclosure = s.enclosed
