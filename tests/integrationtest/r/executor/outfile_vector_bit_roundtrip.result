@@ -62,6 +62,18 @@ FIELDS OPTIONALLY ENCLOSED BY '0' (emb) SET id = 5;
 SELECT emb FROM vector_dst WHERE id = 5;
 emb
 [10,2,3]
+CREATE TABLE vector_line_dst (emb VECTOR(3));
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_enclosure_line.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_enclosure_line.txt' INTO TABLE vector_line_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+row_count
+1
+SELECT emb FROM vector_line_dst;
+emb
+[1,2,3]
+DROP TABLE vector_line_dst;
 INSERT INTO bit_src VALUES (5, x'30');
 TRUNCATE TABLE bit_dst;
 SELECT id, flags FROM bit_src WHERE id IN (4, 5) ORDER BY id INTO OUTFILE 'outfile_bit_quoted.txt'

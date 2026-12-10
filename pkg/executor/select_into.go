@@ -137,6 +137,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 		encloseFlag = true
 		encloseOpt = s.FieldsOptEnclosed
 	}
+	// LOAD DATA checks for a line terminator before recognizing an opening enclosure.
+	vectorEnclosureIsLineTerminator := encloseOpt && s.FieldsEnclosedBy == s.LinesTerminatedBy
 	// LOAD DATA decodes these bytes as control characters after an escape.
 	bitEnclosureNeedsLiteral := false
 	if len(s.FieldsEscapedBy) > 0 && encloseByte != s.FieldsEscapedBy[0] {
@@ -174,12 +176,10 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			}
 			typeInfo := col.GetType(s.Ctx().GetExprCtx().GetEvalCtx())
 			et := typeInfo.EvalType()
-			if (encloseFlag && !encloseOpt) ||
-				(encloseFlag && encloseOpt && s.considerEncloseOpt(et)) {
+			keepVectorLiteral := et == types.ETVectorFloat32 && vectorEnclosureIsLineTerminator
+			s.enclosed = encloseFlag && (!encloseOpt || (!keepVectorLiteral && s.considerEncloseOpt(et)))
+			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
-				s.enclosed = true
-			} else {
-				s.enclosed = false
 			}
 			s.fieldBuf = s.fieldBuf[:0]
 			switch col.GetType(s.Ctx().GetExprCtx().GetEvalCtx()).GetType() {
@@ -218,7 +218,8 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 
 			isBit := typeInfo.GetType() == mysql.TypeBit
 			isVectorOrBit := et == types.ETVectorFloat32 || isBit
-			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted) && !(isBit && keepBitLiteral)
+			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted) &&
+				!(isBit && keepBitLiteral) && !keepVectorLiteral
 			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
@@ -234,8 +235,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
-			if (encloseFlag && !encloseOpt) ||
-				(encloseFlag && encloseOpt && s.considerEncloseOpt(et)) {
+			if s.enclosed {
 				s.lineBuf = append(s.lineBuf, encloseByte)
 			}
 		}
