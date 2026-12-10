@@ -506,6 +506,29 @@ func restoreMaskingExpression(expr ast.ExprNode) (string, error) {
 	return sb.String(), nil
 }
 
+type maskingPolicyColumnVisitor struct {
+	names []*ast.ColumnName
+}
+
+func (v *maskingPolicyColumnVisitor) Enter(in ast.Node) bool {
+	switch node := in.(type) {
+	case *ast.ColumnNameExpr:
+		// Simple-expression binding falls back to the source table without
+		// checking the database qualifier. Match that lookup without changing the AST.
+		name := *node.Name
+		name.Schema = ast.CIStr{}
+		v.names = append(v.names, &name)
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its name and uses strict field-name lookup.
+		if node.Name != nil {
+			v.names = append(v.names, node.Name)
+		}
+	}
+	return false
+}
+
+func (*maskingPolicyColumnVisitor) Leave(ast.Node) bool { return true }
+
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {
 	// Worker sessions do not load common global variables. Supply the default
 	// when validating an AES signature, without changing a submitter's setting.
@@ -515,14 +538,39 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
-	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), exprStr, expression.WithTableInfo("", tblInfo), expression.WithDisableConstantFolding())
+	// #nosec G202: the restored policy expression is parsed for validation, not executed against storage.
+	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
+	if err != nil {
+		return errors.Trace(err)
+	}
+	node := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+	exprCtx := ctx.GetExprCtx()
+	cols, names, err := expression.ColumnInfos2ColumnsAndNames(exprCtx, ast.CIStr{}, tblInfo.Name, tblInfo.Cols(), tblInfo)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// Function construction can remove dependencies even with folding disabled.
+	// Check the stored syntax before those rewrites hide a reference to another column.
+	var visitor maskingPolicyColumnVisitor
+	ast.Walk(node, &visitor)
+	for _, name := range visitor.names {
+		idx, err := expression.FindFieldName(names, name)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if idx >= 0 && cols[idx].ID != targetCol.ID {
+			return meta.ErrMaskingPolicyExprInvalidColumn.FastGenByArgs(targetCol.Name.O)
+		}
+	}
+	expr, err := expression.BuildSimpleExpr(exprCtx, node,
+		expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, tblInfo),
+		expression.WithDisableConstantFolding())
 	if err != nil {
 		return errors.Trace(err)
 	}
 	// Ensure the expression only references the target column.
 	// This prevents policies like ON t(a) AS b which would break if column b is dropped.
-	cols := expression.ExtractColumns(expr)
-	for _, col := range cols {
+	for _, col := range expression.ExtractColumns(expr) {
 		if col.ID != targetCol.ID {
 			return meta.ErrMaskingPolicyExprInvalidColumn.FastGenByArgs(targetCol.Name.O)
 		}
@@ -876,14 +924,17 @@ func normalizeMaskingPolicyExprColumnNames(expr string) (string, error) {
 }
 
 func (v *renameMaskingExprVisitor) Enter(in ast.Node) bool {
-	colExpr, ok := in.(*ast.ColumnNameExpr)
-	if !ok {
-		return false
+	var name *ast.ColumnName
+	switch expr := in.(type) {
+	case *ast.ColumnNameExpr:
+		name = expr.Name
+	case *ast.DefaultExpr:
+		// DefaultExpr does not visit its column name.
+		name = expr.Name
 	}
-	if colExpr.Name.Name.L != v.oldCol.L {
-		return false
+	if name != nil && name.Name.L == v.oldCol.L {
+		name.Name = v.newCol
 	}
-	colExpr.Name.Name = v.newCol
 	return false
 }
 
