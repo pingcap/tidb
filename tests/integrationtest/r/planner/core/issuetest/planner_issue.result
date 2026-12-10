@@ -1345,4 +1345,29 @@ term_id	c
 42	2
 43	2
 43	2
+select terms.term_id from i74397_tt tt join i74397_t as terms using (term_id) where tt.term_taxonomy_id not in (select 27) group by terms.term_id order by terms.term_id;
+term_id
+16
+41
+42
+43
+select terms.term_id, count(*) from i74397_tt tt join i74397_t as terms using (term_id) where tt.term_taxonomy_id not in (select term_taxonomy_id from i74397_tr where object_id = 19) group by terms.term_id having terms.term_id > 16 order by terms.term_id;
+term_id	count(*)
+27	1
+42	1
+select terms.term_id from i74397_tt tt left join i74397_t as terms using (term_id) where tt.term_taxonomy_id not in (select 27) group by terms.term_id order by terms.term_id;
+term_id
+16
+41
+42
+43
+select terms.term_id from i74397_tt tt natural join i74397_t as terms where tt.term_taxonomy_id not in (select 27) group by terms.term_id order by terms.term_id;
+term_id
+16
+41
+42
+43
+select terms.term_id from i74397_tt tt join i74397_t as terms using (term_id) where not exists (select 1 from i74397_tr x where x.term_taxonomy_id = tt.term_taxonomy_id) group by terms.term_id order by terms.term_id;
+term_id
+27
 drop table i74397_p, i74397_tr, i74397_tt, i74397_t;
