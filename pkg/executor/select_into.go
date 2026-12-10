@@ -145,13 +145,13 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 			bitEnclosureNeedsLiteral = true
 		}
 	}
-	// LOAD DATA recognizes unquoted terminators and enclosures before
-	// escapes. Preserve the legacy output when escaping is ambiguous.
+	// LOAD DATA recognizes unquoted terminators before escapes.
 	escapeIsTerminator := len(s.FieldsEscapedBy) > 0 &&
 		(s.FieldsEscapedBy == s.FieldsTerminatedBy || s.FieldsEscapedBy == s.LinesTerminatedBy)
-	escapeIsEnclosure := encloseOpt && s.FieldsEscapedBy == s.FieldsEnclosedBy
-	escapeUnquoted := !escapeIsTerminator && !escapeIsEnclosure &&
-		len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
+	escapeUnquoted := !escapeIsTerminator && len(s.FieldsTerminatedBy) <= 1 && len(s.LinesTerminatedBy) <= 1
+	// LOAD DATA recognizes enclosure before escaping, including inside quoted
+	// fields. Preserve legacy BIT bytes when both use the same character.
+	keepBitLiteral := encloseFlag && s.FieldsEscapedBy == s.FieldsEnclosedBy
 	nullTerm := []byte("\\N")
 	if len(s.FieldsEscapedBy) > 0 {
 		nullTerm[0] = s.FieldsEscapedBy[0]
@@ -218,7 +218,7 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 
 			isBit := typeInfo.GetType() == mysql.TypeBit
 			isVectorOrBit := et == types.ETVectorFloat32 || isBit
-			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted)
+			useVectorOrBitEscaping := isVectorOrBit && (s.enclosed || escapeUnquoted) && !(isBit && keepBitLiteral)
 			if et == types.ETString || et == types.ETJson || useVectorOrBitEscaping {
 				// LOAD DATA treats line terminators inside enclosed fields as data.
 				escapeLineTerminator := !isVectorOrBit || !s.enclosed
