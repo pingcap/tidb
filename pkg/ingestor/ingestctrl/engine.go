@@ -16,25 +16,18 @@ package ingestctrl
 
 import (
 	"bytes"
-	"container/heap"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
-	"github.com/cockroachdb/pebble/sstable"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/common"
@@ -45,10 +38,10 @@ import (
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 )
 
 var (
+	errorEngineClosed  = errors.New("engine is closed")
 	engineMetaKey      = []byte{0, 'm', 'e', 't', 'a'}
 	normalIterStartKey = []byte{1}
 )
@@ -58,9 +51,9 @@ type importMutexState uint32
 const (
 	importMutexStateImport importMutexState = 1 << iota
 	importMutexStateClose
-	// importMutexStateReadLock is a special state because in this state we lock engine with read lock
-	// and add isImportingAtomic with this value. In other state, we directly store with the state value.
-	// so this must always the last value of this enum.
+	// importMutexStateReadLock counts shared lock holders in units of this value.
+	// Readers add it to isImportingAtomic on lock and subtract it on unlock;
+	// exclusive lock holders store their state directly.
 	importMutexStateReadLock
 	// we need to lock the engine when it's open as we do when it's close, otherwise GetEngienSize may race with OpenEngine
 	importMutexStateOpen
@@ -308,7 +301,7 @@ func (e *Engine) ImportedStatistics() (importedSize int64, importedKVCount int64
 	return e.importedKVSize.Load(), e.importedKVCount.Load()
 }
 
-// ConflictInfo implements common.Engine.
+// ConflictInfo implements engineapi.Engine.
 func (*Engine) ConflictInfo() engineapi.ConflictInfo {
 	return engineapi.ConflictInfo{}
 }
@@ -318,7 +311,7 @@ func (e *Engine) ID() string {
 	return e.UUID.String()
 }
 
-// GetKeyRange implements common.Engine.
+// GetKeyRange implements engineapi.Engine.
 func (e *Engine) GetKeyRange() (startKey []byte, endKey []byte, err error) {
 	firstLey, lastKey, err := e.GetFirstAndLastKey(nil, nil)
 	if err != nil {
@@ -327,7 +320,7 @@ func (e *Engine) GetKeyRange() (startKey []byte, endKey []byte, err error) {
 	return firstLey, nextKey(lastKey), nil
 }
 
-// GetRegionSplitKeys implements common.Engine.
+// GetRegionSplitKeys implements engineapi.Engine.
 func (e *Engine) GetRegionSplitKeys() ([][]byte, error) {
 	return e.getRegionSplitKeys(e.regionSplitSize, e.regionSplitKeyCnt)
 }
@@ -379,297 +372,6 @@ func (e *Engine) getEngineFileSize() backend.EngineFileSize {
 		DiskSize:    total.Size + pendingSize,
 		MemSize:     memSize,
 		IsImporting: e.isLocked(),
-	}
-}
-
-// either a sstMeta or a flush message
-type metaOrFlush struct {
-	meta    *sstMeta
-	flushCh chan struct{}
-}
-
-func (e *Engine) ingestSSTLoop() {
-	defer e.wg.Done()
-	progress := newSSTIngestProgress(&e.finishedMetaSeq)
-
-	type sstIngestBatch struct {
-		metas    []*sstMeta
-		batchSeq int32
-	}
-
-	concurrency := e.config.CompactConcurrency
-	// when compaction is disabled, ingest is an serial action, so 1 routine is enough
-	if !e.config.Compact {
-		concurrency = 1
-	}
-	metaChan := make(chan sstIngestBatch, concurrency)
-	for range concurrency {
-		e.wg.Add(1)
-		go func() {
-			defer func() {
-				if e.ingestErr.Get() != nil {
-					progress.abort()
-				}
-				e.wg.Done()
-			}()
-			for {
-				select {
-				case <-e.ctx.Done():
-					return
-				case batch, ok := <-metaChan:
-					if !ok {
-						return
-					}
-					ingestMetas := batch.metas
-					if e.config.Compact {
-						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
-						if err != nil {
-							e.setError(err)
-							return
-						}
-						ingestMetas = []*sstMeta{newMeta}
-					}
-					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
-					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
-
-					if err := e.batchIngestSSTs(ingestMetas); err != nil {
-						e.setError(err)
-						return
-					}
-					progress.completeBatch(batch.batchSeq, maxMetaSeq)
-				}
-			}
-		}()
-	}
-
-	compactAndIngestSSTs := func(metas []*sstMeta) {
-		if len(metas) > 0 {
-			batchSeq := progress.allocateBatch()
-			select {
-			case <-e.ctx.Done():
-			case metaChan <- sstIngestBatch{metas: metas, batchSeq: batchSeq}:
-			}
-		}
-	}
-
-	pendingMetas := make([]*sstMeta, 0, 16)
-	totalSize := int64(0)
-	metasTmp := make([]*sstMeta, 0)
-	addMetas := func() {
-		if len(metasTmp) == 0 {
-			return
-		}
-		metas := metasTmp
-		metasTmp = make([]*sstMeta, 0, len(metas))
-		if !e.config.Compact {
-			compactAndIngestSSTs(metas)
-			return
-		}
-		for _, m := range metas {
-			if m.totalCount > 0 {
-				pendingMetas = append(pendingMetas, m)
-				totalSize += m.totalSize
-				if totalSize >= e.config.CompactThreshold {
-					compactMetas := pendingMetas
-					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
-					totalSize = 0
-					compactAndIngestSSTs(compactMetas)
-				}
-			}
-		}
-	}
-readMetaLoop:
-	for {
-		closed := false
-		select {
-		case <-e.ctx.Done():
-			close(metaChan)
-			return
-		case m, ok := <-e.sstMetasChan:
-			if !ok {
-				closed = true
-				break
-			}
-			if m.flushCh != nil {
-				// meet a flush event, we should trigger a ingest task if there are pending metas,
-				// and then waiting for all the running flush tasks to be done.
-				if len(metasTmp) > 0 {
-					addMetas()
-				}
-				if len(pendingMetas) > 0 {
-					batchSeq := progress.allocateBatch()
-					progress.registerFlush(m.flushCh)
-					select {
-					case metaChan <- sstIngestBatch{metas: pendingMetas, batchSeq: batchSeq}:
-					case <-e.ctx.Done():
-						close(metaChan)
-						return
-					}
-
-					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
-					totalSize = 0
-				} else {
-					progress.registerFlush(m.flushCh)
-				}
-				continue readMetaLoop
-			}
-			metasTmp = append(metasTmp, m.meta)
-			// try to drain all the sst meta from the chan to make sure all the SSTs are processed before handle a flush msg.
-			if len(e.sstMetasChan) > 0 {
-				continue readMetaLoop
-			}
-
-			addMetas()
-		}
-		if closed {
-			compactAndIngestSSTs(pendingMetas)
-			close(metaChan)
-			return
-		}
-	}
-}
-
-func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
-	// set pending size after SST file is generated
-	e.pendingFileSize.Add(m.fileSize)
-	// make sure sstMeta is sent into the chan in order
-	e.seqLock.Lock()
-	defer e.seqLock.Unlock()
-	e.nextSeq++
-	seq := e.nextSeq
-	m.seq = seq
-	select {
-	case e.sstMetasChan <- metaOrFlush{meta: m}:
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case <-e.ctx.Done():
-	}
-	return seq, e.ingestErr.Get()
-}
-
-func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
-	if len(metas) == 0 {
-		return nil
-	}
-	slices.SortFunc(metas, func(i, j *sstMeta) int {
-		return bytes.Compare(i.minKey, j.minKey)
-	})
-
-	// non overlapping sst is grouped, and ingested in that order
-	metaLevels := make([][]*sstMeta, 0)
-	for _, meta := range metas {
-		inserted := false
-		for i, l := range metaLevels {
-			if bytes.Compare(l[len(l)-1].maxKey, meta.minKey) >= 0 {
-				continue
-			}
-			metaLevels[i] = append(l, meta)
-			inserted = true
-			break
-		}
-		if !inserted {
-			metaLevels = append(metaLevels, []*sstMeta{meta})
-		}
-	}
-
-	for _, l := range metaLevels {
-		if err := e.ingestSSTs(l); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (e *Engine) ingestSSTs(metas []*sstMeta) error {
-	// use raw RLock to avoid change the lock state during flushing.
-	e.mutex.RLock()
-	defer e.mutex.RUnlock()
-	if e.closed.Load() {
-		return errorEngineClosed
-	}
-	totalSize := int64(0)
-	totalCount := int64(0)
-	fileSize := int64(0)
-	for _, m := range metas {
-		totalSize += m.totalSize
-		totalCount += m.totalCount
-		fileSize += m.fileSize
-	}
-	e.logger.Info("write data to local DB",
-		zap.Int64("size", totalSize),
-		zap.Int64("kvs", totalCount),
-		zap.Int("files", len(metas)),
-		zap.Int64("sstFileSize", fileSize),
-		zap.String("file", metas[0].path),
-		logutil.Key("firstKey", metas[0].minKey),
-		logutil.Key("lastKey", metas[len(metas)-1].maxKey))
-	if err := e.sstIngester.ingest(metas); err != nil {
-		return errors.Trace(err)
-	}
-	count := int64(0)
-	size := int64(0)
-	for _, m := range metas {
-		count += m.totalCount
-		size += m.totalSize
-	}
-	e.Length.Add(count)
-	e.TotalSize.Add(size)
-	return nil
-}
-
-func (e *Engine) flushLocalWriters(parentCtx context.Context) error {
-	eg, ctx := errgroup.WithContext(parentCtx)
-	e.localWriters.Range(func(k, _ any) bool {
-		eg.Go(func() error {
-			w := k.(*Writer)
-			return w.flush(ctx)
-		})
-		return true
-	})
-	return eg.Wait()
-}
-
-func (e *Engine) flushEngineWithoutLock(ctx context.Context) error {
-	if e.getDB() == nil {
-		return errorEngineClosed
-	}
-	if err := e.flushLocalWriters(ctx); err != nil {
-		return err
-	}
-	flushChan := make(chan struct{}, 1)
-	select {
-	case e.sstMetasChan <- metaOrFlush{flushCh: flushChan}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-e.ctx.Done():
-		return e.ctx.Err()
-	}
-
-	select {
-	case <-flushChan:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-e.ctx.Done():
-		return e.ctx.Err()
-	}
-	if err := e.ingestErr.Get(); err != nil {
-		return errors.Trace(err)
-	}
-	if err := e.saveEngineMeta(); err != nil {
-		return err
-	}
-
-	flushFinishedCh, err := e.getDB().AsyncFlush()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	select {
-	case <-flushFinishedCh:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-e.ctx.Done():
-		return e.ctx.Err()
 	}
 }
 
@@ -841,346 +543,4 @@ func (e *Engine) LoadIngestData(
 		prev = cur
 	}
 	return nil
-}
-
-type sstMeta struct {
-	path       string
-	minKey     []byte
-	maxKey     []byte
-	totalSize  int64
-	totalCount int64
-	// used for calculate disk-quota
-	fileSize int64
-	seq      int32
-}
-
-var errorUnorderedSSTInsertion = errors.New("inserting KVs into SST without order")
-
-type sstWriter struct {
-	*sstMeta
-	writer *sstable.Writer
-
-	// To dedup keys before write them into the SST file.
-	// NOTE: keys should be sorted and deduped when construct one SST file.
-	lastKey []byte
-
-	logger log.Logger
-}
-
-func newSSTWriter(path string, blockSize int) (*sstable.Writer, error) {
-	f, err := vfs.Default.Create(path)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	// Logic to ensure the default block size is set to 16KB.
-	// If a smaller block size is used (e.g., 4KB, the default for Pebble),
-	// a single large SST file may generate a disproportionately large index block,
-	// potentially causing a memory spike and leading to an Out of Memory (OOM) scenario.
-	// If the user specifies a smaller block size, respect their choice.
-	if blockSize <= 0 {
-		blockSize = config.DefaultBlockSize
-	}
-
-	writable := objstorageprovider.NewFileWritable(f)
-	writer := sstable.NewWriter(writable, sstable.WriterOptions{
-		TablePropertyCollectors: []func() pebble.TablePropertyCollector{
-			newRangePropertiesCollector,
-		},
-		BlockSize: blockSize,
-	})
-	return writer, nil
-}
-
-func (sw *sstWriter) writeKVs(kvs []common.KvPair) error {
-	if len(kvs) == 0 {
-		return nil
-	}
-	if len(sw.minKey) == 0 {
-		sw.minKey = slices.Clone(kvs[0].Key)
-	}
-	if bytes.Compare(kvs[0].Key, sw.maxKey) <= 0 {
-		return errorUnorderedSSTInsertion
-	}
-
-	internalKey := sstable.InternalKey{
-		Trailer: uint64(sstable.InternalKeyKindSet),
-	}
-	for _, p := range kvs {
-		if sw.lastKey != nil && bytes.Equal(p.Key, sw.lastKey) {
-			sw.logger.Warn("duplicated key found, skip write", logutil.Key("key", p.Key))
-			continue
-		}
-		internalKey.UserKey = p.Key
-		if err := sw.writer.Add(internalKey, p.Val); err != nil {
-			return errors.Trace(err)
-		}
-		sw.totalSize += int64(len(p.Key)) + int64(len(p.Val))
-		sw.lastKey = p.Key
-	}
-	sw.totalCount += int64(len(kvs))
-	sw.maxKey = append(sw.maxKey[:0], sw.lastKey...)
-	// Keys may reference Writer.sortedKeyBuf, which is reused across batches.
-	// Keep lastKey in the stable maxKey buffer for the next call.
-	sw.lastKey = sw.maxKey
-	return nil
-}
-
-func (sw *sstWriter) close() (*sstMeta, error) {
-	if err := sw.writer.Close(); err != nil {
-		return nil, errors.Trace(err)
-	}
-	meta, err := sw.writer.Metadata()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	sw.fileSize = int64(meta.Size)
-	return sw.sstMeta, nil
-}
-
-type sstIter struct {
-	name   string
-	key    []byte
-	val    []byte
-	iter   sstable.Iterator
-	reader *sstable.Reader
-	valid  bool
-}
-
-// Close implements common.Iterator.
-func (i *sstIter) Close() error {
-	if err := i.iter.Close(); err != nil {
-		return errors.Trace(err)
-	}
-	err := i.reader.Close()
-	return errors.Trace(err)
-}
-
-type sstIterHeap struct {
-	iters []*sstIter
-}
-
-// Len implements heap.Interface.
-func (h *sstIterHeap) Len() int {
-	return len(h.iters)
-}
-
-// Less implements heap.Interface.
-func (h *sstIterHeap) Less(i, j int) bool {
-	return bytes.Compare(h.iters[i].key, h.iters[j].key) < 0
-}
-
-// Swap implements heap.Interface.
-func (h *sstIterHeap) Swap(i, j int) {
-	h.iters[i], h.iters[j] = h.iters[j], h.iters[i]
-}
-
-// Push implements heap.Interface.
-func (h *sstIterHeap) Push(x any) {
-	h.iters = append(h.iters, x.(*sstIter))
-}
-
-// Pop implements heap.Interface.
-func (h *sstIterHeap) Pop() any {
-	item := h.iters[len(h.iters)-1]
-	h.iters = h.iters[:len(h.iters)-1]
-	return item
-}
-
-// Next implements common.Iterator.
-func (h *sstIterHeap) Next() (key, val []byte, err error) {
-	for {
-		if len(h.iters) == 0 {
-			return nil, nil, nil
-		}
-
-		iter := h.iters[0]
-		if iter.valid {
-			iter.valid = false
-			return iter.key, iter.val, iter.iter.Error()
-		}
-
-		var k *pebble.InternalKey
-		var v pebble.LazyValue
-		k, v = iter.iter.Next()
-
-		if k != nil {
-			vBytes, _, err := v.Value(nil)
-			if err != nil {
-				return nil, nil, errors.Trace(err)
-			}
-			iter.key = k.UserKey
-			iter.val = vBytes
-			iter.valid = true
-			heap.Fix(h, 0)
-		} else {
-			err := iter.Close()
-			heap.Remove(h, 0)
-			if err != nil {
-				return nil, nil, errors.Trace(err)
-			}
-		}
-	}
-}
-
-// sstIngester is a interface used to merge and ingest SST files.
-// it's a interface mainly used for test convenience
-type sstIngester interface {
-	mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error)
-	ingest([]*sstMeta) error
-}
-
-type dbSSTIngester struct {
-	e *Engine
-}
-
-func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
-	failpoint.InjectCall("beforeMergeSSTs")
-	failpoint.Inject("mockErrInMergeSSTs", func(val failpoint.Value) {
-		if val.(bool) {
-			failpoint.Return(nil, errors.New("mocked error in mergeSSTs"))
-		}
-	})
-
-	if len(metas) == 0 {
-		return nil, errors.New("sst metas is empty")
-	} else if len(metas) == 1 {
-		return metas[0], nil
-	}
-
-	start := time.Now()
-	newMeta := &sstMeta{
-		seq: metas[len(metas)-1].seq,
-	}
-	mergeIter := &sstIterHeap{
-		iters: make([]*sstIter, 0, len(metas)),
-	}
-
-	for _, p := range metas {
-		f, err := vfs.Default.Open(p.path)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		readable, err := sstable.NewSimpleReadable(f)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		reader, err := sstable.NewReader(readable, sstable.ReaderOptions{})
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		iter, err := reader.NewIter(nil, nil)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		key, val := iter.Next()
-		if key == nil {
-			continue
-		}
-		valBytes, _, err := val.Value(nil)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if iter.Error() != nil {
-			return nil, errors.Trace(iter.Error())
-		}
-		mergeIter.iters = append(mergeIter.iters, &sstIter{
-			name:   p.path,
-			iter:   iter,
-			key:    key.UserKey,
-			val:    valBytes,
-			reader: reader,
-			valid:  true,
-		})
-		newMeta.totalSize += p.totalSize
-		newMeta.totalCount += p.totalCount
-	}
-	heap.Init(mergeIter)
-
-	name := filepath.Join(dir, fmt.Sprintf("%s.sst", uuid.New()))
-	writer, err := newSSTWriter(name, blockSize)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	newMeta.path = name
-
-	internalKey := sstable.InternalKey{
-		Trailer: uint64(sstable.InternalKeyKindSet),
-	}
-	key, val, err := mergeIter.Next()
-	if err != nil {
-		return nil, err
-	}
-	if key == nil {
-		return nil, errors.New("all ssts are empty")
-	}
-	newMeta.minKey = append(newMeta.minKey[:0], key...)
-	lastKey := make([]byte, 0)
-	for {
-		if bytes.Equal(lastKey, key) {
-			i.e.logger.Warn("duplicated key found, skipped", zap.Binary("key", lastKey))
-			newMeta.totalCount--
-			newMeta.totalSize -= int64(len(key) + len(val))
-
-			goto nextKey
-		}
-		internalKey.UserKey = key
-		err = writer.Add(internalKey, val)
-		if err != nil {
-			return nil, err
-		}
-		lastKey = append(lastKey[:0], key...)
-	nextKey:
-		key, val, err = mergeIter.Next()
-		if err != nil {
-			return nil, err
-		}
-		if key == nil {
-			break
-		}
-	}
-	err = writer.Close()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	meta, err := writer.Metadata()
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	newMeta.maxKey = lastKey
-	newMeta.fileSize = int64(meta.Size)
-
-	dur := time.Since(start)
-	i.e.logger.Info("compact sst", zap.Int("fileCount", len(metas)), zap.Int64("size", newMeta.totalSize),
-		zap.Int64("count", newMeta.totalCount), zap.Duration("cost", dur), zap.String("file", name))
-
-	// async clean raw SSTs.
-	go func() {
-		totalSize := int64(0)
-		for _, m := range metas {
-			totalSize += m.fileSize
-			if err := os.Remove(m.path); err != nil {
-				i.e.logger.Warn("async cleanup sst file failed", zap.Error(err))
-			}
-		}
-		// decrease the pending size after clean up
-		i.e.pendingFileSize.Sub(totalSize)
-	}()
-
-	return newMeta, err
-}
-
-func (i dbSSTIngester) ingest(metas []*sstMeta) error {
-	if len(metas) == 0 {
-		return nil
-	}
-	paths := make([]string, 0, len(metas))
-	for _, m := range metas {
-		paths = append(paths, m.path)
-	}
-	db := i.e.getDB()
-	if db == nil {
-		return errorEngineClosed
-	}
-	return db.Ingest(paths)
 }
