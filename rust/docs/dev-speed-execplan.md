@@ -39,12 +39,12 @@ first-run scan of each new binary.
 1. Measure the overlapped replay (`GATE_REPLAY=1` in gate-scoped.sh: test
    binaries built first, the replay binary runs beside nextest).
 2. Test-impact selection:
-   a. finish the workspace record (`python3 -I scripts/tia.py record`, ~1 h,
+   a. (done 2026-12-11: 18,881 tests, 107k spans; probes below) finish the workspace record (`python3 -I scripts/tia.py record`, ~1 h,
       map at `~/.cargo/tidb-tia-map.json`) and validate it with panic
       mutations in several crates (every failing test must be selected);
    b. first selected gates: gate-scoped.sh runs the selection whenever a map
-      exists, a full run every tenth gate (`~/.cargo/tidb-tia-gates`) or with
-      `GATE_FULL=1`; measure gate wall time;
+      exists, a full run every fifth gate (`~/.cargo/tidb-tia-gates`) or with
+      `GATE_FULL=1`; measure gate wall time on a typical body-only commit;
    c. refresh policy: re-record when the map's commit falls far behind
       (selection widens as the diff from the map grows), off the critical
       path.
@@ -70,6 +70,19 @@ first-run scan of each new binary.
   ran) and any non-Rust, new or deleted file fall back to the crate, whose
   dependents run whole; a change outside the crates runs everything. Replay
   topics are selected the same way, all of them when any crate falls back.
+
+- Map validation (2026-12-11, three panic probes, full workspace runs): a
+  tidb-expr constant-propagation function (190 failing tests, 252 selected,
+  0 missed), the executor's FK-cascade DML (40 failing, 42 selected, 0
+  missed), tidb-stats `append_bucket` (229 failing, 259 selected, 8
+  missed). The 8 misses are data-dependent coverage: ANALYZE's random
+  sample put every value in TopN during the record, so `build_hist` (and
+  `append_bucket` under it) never ran for those tests; in the probe run it
+  did. Selecting callers too (a textual call graph) closes it but selects
+  3,934-5,439 tests at depth 1 (callers are hot); file granularity selects
+  ~6,000. Kept function-level selection; full gates run every fifth gate.
+  Next: union each test's coverage across records (paths that vary by data
+  accumulate).
 
 ## Decision Log
 
