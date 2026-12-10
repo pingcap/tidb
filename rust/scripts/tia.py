@@ -303,6 +303,35 @@ def crate_of(path):
     return None
 
 
+def test_only_scope(path):
+    """For a file only tests compile, the tests it can affect, as
+    ("lib", crate, module prefix) for an in-crate test module,
+    ("file", crate, stem) for an integration test file, or ("tests", crate)
+    for a shared integration-test helper; None for any other file.
+
+    A change there reaches no other crate, so it never falls back to the
+    crate's dependents."""
+    parts = path.split("/")
+    if len(parts) < 4 or parts[0] not in ("crates", "third_party"):
+        return None
+    crate, rest = parts[1], parts[2:]
+    if rest[0] == "tests":
+        if len(rest) == 2:
+            return ("file", crate, rest[1][:-3])
+        return ("tests", crate)
+    if rest[0] != "src":
+        return None
+    mods = rest[1:]
+    mods[-1] = mods[-1][:-3]
+    if mods[-1] == "mod":
+        mods.pop()
+    if not mods or mods == ["lib"]:
+        return None
+    if not any(m == "tests" or m.startswith("tests_") or m.endswith("_tests") for m in mods):
+        return None
+    return ("lib", crate, "::".join(mods))
+
+
 def hunk_lines(diff, side):
     """Lines a `git diff -U0` touches on `side` ("old" or "new"); a pure
     insertion or deletion touches the lines around it."""
@@ -368,7 +397,7 @@ def select(args):
     except subprocess.CalledProcessError:
         return answer("all", note="tia select: map commit unknown")
     changed = [p[len("rust/"):] if p.startswith("rust/") else p for p in changed]
-    hit, crates = set(), set()
+    hit, crates, scopes = set(), set(), set()
     for path in changed:
         crate = crate_of(path)
         if crate is None:
@@ -378,26 +407,49 @@ def select(args):
             if path.startswith(("docs/", "scripts/")) or path.endswith(".md") or path == ".config/nextest.toml":
                 continue
             return answer("all", note=f"tia select: {path} is outside the crates")
+        scope = test_only_scope(path) if path.endswith(".rs") else None
+        # Where a change cannot be pinned to recorded functions: a test-only
+        # file's tests, else the crate and its dependents.
+        unpinned = (lambda: scopes.add(scope)) if scope else (lambda: crates.add(crate))
         if not path.endswith(".rs") or path not in by_file or not os.path.exists(os.path.join(ROOT, path)):
-            crates.add(crate)
+            unpinned()
             continue
         lines = changed_map_lines(tia["commit"], args.base, path)
         if lines is None:
-            crates.add(crate)
+            unpinned()
             continue
         for line in lines:
             inside = [i for lo, hi, i in by_file[path] if lo <= line <= hi]
             if inside:
                 hit.update(inside)
             else:
-                crates.add(crate)
+                unpinned()
                 break
     listing = json.load(open(args.list))
     selected = {}
     total = 0
+    def in_scope(binary_id, suite, name):
+        package = suite.get("package-name") or binary_id.split("::")[0]
+        for scope in scopes:
+            if scope[1] != package and scope[1] != package.replace("_", "-"):
+                continue
+            kind = suite.get("kind")
+            if scope[0] == "lib" and kind == "lib" and name.startswith(scope[2] + "::"):
+                return True
+            if scope[0] == "tests" and kind == "test":
+                return True
+            if scope[0] == "file" and kind == "test" and (
+                binary_id == f"{package}::{scope[2]}" or name.startswith(scope[2] + "::")
+            ):
+                return True
+        return False
+
     for binary_id, suite in listing["rust-suites"].items():
         for name in suite["testcases"]:
             total += 1
+            if scopes and in_scope(binary_id, suite, name):
+                selected.setdefault(binary_id, []).append(name)
+                continue
             ids = tia["tests"].get(f"{binary_id} {name}")
             if ids is None or hit.intersection(ids):
                 selected.setdefault(binary_id, []).append(name)
