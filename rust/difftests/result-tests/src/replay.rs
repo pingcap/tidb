@@ -838,6 +838,11 @@ fn run_topic_on_this_stack<B: ReplayBackend>(topic: &str) -> Result<TopicReport,
                 continue;
             }
             Item::Echo(_) => continue,
+            // mysqltest fails the script when the file is missing.
+            Item::RemoveFile(path) => {
+                std::fs::remove_file(path).map_err(|error| format!("remove_file {path}: {error}"))?;
+                continue;
+            }
         };
         let occurrence = occurrences.entry(stmt.sql.as_str()).or_default();
         let master_block = master

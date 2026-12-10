@@ -501,6 +501,11 @@ fn replay_topics() {
     // `intest` tag; this test binary has it (one test feature set), so the
     // process takes the untagged behavior before it boots a store.
     tidb_intest::set_in_test(false);
+    // Go's run-tests.sh starts tidb-server inside `tests/integrationtest`, so
+    // the server's relative paths (`INTO OUTFILE`) and mysql-tester's
+    // (`LOAD DATA LOCAL INFILE`, `--remove_file`) name the same files.
+    std::env::set_current_dir(difftest_result_tests::replay::integrationtest_dir())
+        .expect("enter the integration test directory");
     for topic in topics
         .split(',')
         .map(str::trim)

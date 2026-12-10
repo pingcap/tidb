@@ -70,6 +70,10 @@ pub enum Item {
     /// A connection command, which records NOTHING: it drives the harness,
     /// not the server. See [`ConnectionCmd`].
     Connection(ConnectionCmd),
+    /// mysqltest `--remove_file <path>`: deletes a file the script made (an
+    /// `INTO OUTFILE`), relative to the working directory the server writes
+    /// in. Records nothing.
+    RemoveFile(String),
 }
 
 pub type AlignedBytes<'a> = Vec<(&'a Item, Vec<Vec<u8>>)>;
@@ -187,7 +191,7 @@ impl Item {
         match self {
             Item::Echo(text) => vec![text.as_str()],
             Item::Stmt(stmt) => stmt.sql.lines().map(str::trim).collect(),
-            Item::Connection(_) => Vec::new(),
+            Item::Connection(_) | Item::RemoveFile(_) => Vec::new(),
         }
     }
 }
@@ -291,6 +295,7 @@ pub fn parse_test(text: &str) -> Result<Vec<Item>, String> {
                 "enable_warnings" => warnings = true,
                 "disable_warnings" => warnings = false,
                 "echo" => items.push(Item::Echo(rest.to_owned())),
+                "remove_file" => items.push(Item::RemoveFile(rest.trim().to_owned())),
                 _ => {
                     if let Some((_, reason)) = ONE_SHOT_BLOCKERS.iter().find(|(d, _)| *d == name) {
                         pending = Some(reason);
@@ -587,7 +592,7 @@ mod tests {
             .iter()
             .map(|i| match i {
                 Item::Stmt(s) => s.blocker,
-                Item::Echo(_) | Item::Connection(_) => None,
+                Item::Echo(_) | Item::Connection(_) | Item::RemoveFile(_) => None,
             })
             .collect();
         assert_eq!(
