@@ -7672,6 +7672,11 @@ func (e *executor) AlterTableMaskingPolicyState(ctx sessionctx.Context, ident as
 	if !ok {
 		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
+	if enabled {
+		if _, _, err := parseMaskingPolicyExpression(policy.Expression); err != nil {
+			return err
+		}
+	}
 
 	alterAction := model.MaskingPolicyAlterEnable
 	status := model.MaskingPolicyStatusEnable
