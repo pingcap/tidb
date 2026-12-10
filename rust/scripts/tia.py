@@ -219,7 +219,11 @@ def record(args):
     tia = {"commit": head, "spans": [], "tests": {}, "binaries": []}
     if os.path.exists(args.map):
         previous = json.load(open(args.map))
-        if previous.get("commit") == head or args.packages:
+        # Same sources as the map's commit (only scripts or docs moved).
+        same = previous.get("commit") == head or subprocess.run(
+            ["git", "diff", "--quiet", previous.get("commit", "HEAD"), head, "--",
+             "crates", "third_party", "Cargo.toml", "Cargo.lock"], cwd=ROOT).returncode == 0
+        if same or args.packages:
             tia = previous
             tia.setdefault("binaries", [])
     spans_list = [tuple(span) for span in tia["spans"]]
