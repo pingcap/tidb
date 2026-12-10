@@ -108,10 +108,6 @@ const (
 
 var telemetryAddIndexIngestUsage = metrics.TelemetryAddIndexIngestCnt
 
-// DefaultCumulativeTimeout is the default cumulative timeout for analyze operation.
-// exported for testing.
-var DefaultCumulativeTimeout = 1 * time.Minute
-
 // DefaultAnalyzeCheckInterval is the interval for checking analyze status.
 // exported for testing.
 var DefaultAnalyzeCheckInterval = 10 * time.Second
@@ -1756,45 +1752,30 @@ func (w *worker) queryAnalyzeStatusSince(startTS uint64, dbName, tblName string)
 // the analyze status for a table. It returns three booleans:
 //
 //	done: whether the caller should consider analyze finished (true) and continue DDL;
-//	timedOut: whether the analyze has exceeded cumulative timeout and caller should proceed with timeout handling;
 //	failed: whether the analyze has failed;
 //	proceed: whether the caller should proceed to start ANALYZE locally (true for unknown status).
-func (w *worker) analyzeStatusDecision(job *model.Job, dbName, tblName string, status analyzeStatus, cumulativeTimeout time.Duration) (done, timedOut, failed, proceed bool) {
+func (w *worker) analyzeStatusDecision(job *model.Job, dbName, tblName string, status analyzeStatus) (done, failed, proceed bool) {
 	switch status {
 	case analyzeFinished:
 		logutil.DDLLogger().Info("analyze already finished by other owner", zap.Int64("jobID", job.ID), zap.String("db", dbName), zap.String("table", tblName))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, false, false
+		return true, false, false
 	case analyzeFailed:
 		logutil.DDLLogger().Warn("analyze previously failed on another owner, continue finishing DDL", zap.Int64("jobID", job.ID), zap.String("db", dbName), zap.String("table", tblName))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, true, false
+		return true, true, false
 	case analyzeRunning:
-		// If analyze is running, respect cumulative timeout. If expired, return timeout to let caller proceed.
-		if start, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); ok {
-			if time.Since(start) > cumulativeTimeout {
-				logutil.DDLLogger().Warn("analyze table is running but exceeded cumulative timeout, proceeding to finish DDL", zap.Int64("jobID", job.ID), zap.Duration("elapsed", time.Since(start)))
-				w.ddlCtx.clearAnalyzeStartTime(job.ID)
-				w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-				return false, true, false, false
-			}
-		} else {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
-		}
+		// Wait with no time limit, as analyzeTableInner does. If the TiDB instance
+		// that runs this ANALYZE is gone, the stats owner marks its row failed after
+		// 10 minutes (CleanupCorruptedAnalyzeJobsOnDeadInstances), which ends the wait.
 		select {
 		case <-w.ctx.Done():
 			logutil.DDLLogger().Info("analyze table after create index context done", zap.Int64("jobID", job.ID), zap.Error(w.ctx.Err()))
-			w.ddlCtx.clearAnalyzeStartTime(job.ID)
-			w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-			return true, false, false, false
+			return true, false, false
 		case <-time.After(DefaultAnalyzeCheckInterval):
-			return false, false, false, false
+			return false, false, false
 		}
 	default:
 		// analyzeUnknown: caller should proceed to start ANALYZE locally.
-		return false, false, false, true
+		return false, false, true
 	}
 }
 
@@ -1821,37 +1802,22 @@ func (w *worker) doAnalyzeWithoutReorg(job *model.Job, tblInfo *model.TableInfo)
 }
 
 func (w *worker) startAnalyzeAndWait(job *model.Job, tblInfo *model.TableInfo) {
-	done, timedOut, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName)
-	failpoint.InjectCall("analyzeTableDone", job)
-	if done || timedOut || failed {
-		if done {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateDone
-		}
-		if timedOut {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateTimeout
-		}
-		if failed {
-			job.ReorgMeta.AnalyzeState = model.AnalyzeStateFailed
-		}
+	done, failed := w.analyzeTableInner(job, tblInfo, job.SchemaName)
+	if done {
+		job.ReorgMeta.AnalyzeState = model.AnalyzeStateDone
 	}
+	if failed {
+		job.ReorgMeta.AnalyzeState = model.AnalyzeStateFailed
+	}
+	failpoint.InjectCall("analyzeTableDone", job)
 }
 
 // analyzeTableInner analyzes the table after creating index/modify column.
-func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName string) (done, timedOut, failed bool) {
+// The wait has no time limit, so that the new index has statistics when it
+// becomes public.
+func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbName string) (done, failed bool) {
 	doneCh := w.ddlCtx.getAnalyzeDoneCh(job.ID)
 	tblName := tblInfo.Name.L
-	cumulativeTimeout, found := w.ddlCtx.getAnalyzeCumulativeTimeout(job.ID)
-	if !found {
-		cumulativeTimeout = DefaultCumulativeTimeout
-		if job.RealStartTS != 0 {
-			addStart := model.TSConvert2Time(job.RealStartTS)
-			elapsed := time.Since(addStart)
-			if elapsed*2 > cumulativeTimeout {
-				cumulativeTimeout = elapsed * 2
-			}
-		}
-		w.ddlCtx.setAnalyzeCumulativeTimeout(job.ID, cumulativeTimeout)
-	}
 
 	if doneCh == nil {
 		status, err := w.queryAnalyzeStatusSince(job.StartTS, dbName, tblName)
@@ -1860,22 +1826,18 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 			status = analyzeUnknown
 		}
 
-		done, timedOut, failed, proceed := w.analyzeStatusDecision(job, dbName, tblName, status, cumulativeTimeout)
-		if done || timedOut || failed {
-			return done, timedOut, failed
+		done, failed, proceed := w.analyzeStatusDecision(job, dbName, tblName, status)
+		if done || failed {
+			return done, failed
 		}
 		if !proceed {
 			// We decided not to proceed to start ANALYZE locally (i.e. it's running and we waited),
 			// so simply return and retry later.
-			return false, false, false
+			return false, false
 		}
 
-		if _, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); !ok {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
-		}
-
-		// Use a buffered channel so analyze goroutine can always report an error
-		// even after caller has timed out and moved on.
+		// Use a buffered channel so that the analyze goroutine can always report an
+		// error, also after its job finished, for example after a cancel.
 		doneCh = make(chan error, 1)
 		eg := util.NewErrorGroupWithRecover()
 		eg.Go(func() error {
@@ -1919,34 +1881,13 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 	select {
 	case err := <-doneCh:
 		logutil.DDLLogger().Info("analyze table after create index done", zap.Int64("jobID", job.ID))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, err != nil
+		return true, err != nil
 	case <-w.ctx.Done():
 		logutil.DDLLogger().Info("analyze table after create index context done",
 			zap.Int64("jobID", job.ID), zap.Error(w.ctx.Err()))
-		w.ddlCtx.clearAnalyzeStartTime(job.ID)
-		w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-		return true, false, false
+		return true, false
 	case <-time.After(DefaultAnalyzeCheckInterval):
-		failpoint.Inject("mockAnalyzeTimeout", func(val failpoint.Value) {
-			if v, ok := val.(int); ok {
-				cumulativeTimeout = time.Duration(v) * time.Millisecond
-			}
-		})
-		if start, ok := w.ddlCtx.getAnalyzeStartTime(job.ID); ok {
-			if time.Since(start) > cumulativeTimeout {
-				logutil.DDLLogger().Warn("analyze table after create index exceed cumulative timeout, proceeding to finish DDL",
-					zap.Int64("jobID", job.ID), zap.Duration("elapsed", time.Since(start)))
-				// Do not persist job here. Let the caller mark AnalyzeStateTimeout and persist.
-				w.ddlCtx.clearAnalyzeStartTime(job.ID)
-				w.ddlCtx.clearAnalyzeCumulativeTimeout(job.ID)
-				return false, true, false
-			}
-		} else {
-			w.ddlCtx.setAnalyzeStartTime(job.ID, time.Now())
-		}
-		return false, false, false
+		return false, false
 	}
 }
 
