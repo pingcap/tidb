@@ -239,7 +239,8 @@ func (s *stmtCache) reset() *stmtCache {
 }
 
 // StatementContext contains variables for a statement.
-// It should be reset before executing a statement.
+// It should be reset before executing a statement. Fields tagged reset:"preserve"
+// identify references that Reset can reuse across statements.
 type StatementContext struct {
 	// DisableSkipScan prevents StreamAgg from producing strict Skip Scan requests.
 	DisableSkipScan bool
@@ -318,17 +319,17 @@ type StatementContext struct {
 	InRestrictedSQL bool
 	ViewDepth       int32
 	// mu struct holds variables that change during execution.
-	mu *stmtCtxMu
+	mu *stmtCtxMu `reset:"preserve"`
 	// affectedRows is lifted from mu for performance reason.
 	affectedRows atomic.Uint64
 
-	WarnHandler contextutil.WarnHandlerExt
+	WarnHandler contextutil.WarnHandlerExt `reset:"preserve"`
 	// ExtraWarnHandler record the extra warnings and are only used by the slow log only now.
 	// If a warning is expected to be output only under some conditions (like in EXPLAIN or EXPLAIN VERBOSE) but it's
 	// not under such conditions now, it is considered as an extra warning.
 	// extraWarnings would not be printed through SHOW WARNINGS, but we want to always output them through the slow
 	// log to help diagnostics, so we store them here separately.
-	ExtraWarnHandler contextutil.WarnHandlerExt
+	ExtraWarnHandler contextutil.WarnHandlerExt `reset:"preserve"`
 
 	execdetails.SyncExecDetails
 
@@ -359,7 +360,7 @@ type StatementContext struct {
 	IsTiKV              atomic2.Bool
 	IsTiFlash           atomic2.Bool
 	RuntimeStatsColl    *execdetails.RuntimeStatsColl
-	IndexUsageCollector *indexusage.StmtIndexUsageCollector
+	IndexUsageCollector *indexusage.StmtIndexUsageCollector `reset:"preserve"`
 	TableIDs            []int64
 	IndexNames          []string
 	StmtType            string
@@ -408,20 +409,20 @@ type StatementContext struct {
 	plan any
 
 	Tables            []TableEntry
-	lockWaitStartTime int64              // LockWaitStartTime stores the pessimistic lock wait start time
-	LockTableIDs      map[int64]struct{} // table IDs need to be locked, empty for lock all tables
-	TblInfo2UnionScan map[*model.TableInfo]bool
-	TaskID            uint64 // unique ID for an execution of a statement
-	TaskMapBakTS      uint64 // counter for
+	lockWaitStartTime int64                     // LockWaitStartTime stores the pessimistic lock wait start time
+	LockTableIDs      map[int64]struct{}        `reset:"preserve"` // table IDs need to be locked, empty for lock all tables
+	TblInfo2UnionScan map[*model.TableInfo]bool `reset:"preserve"`
+	TaskID            uint64                    // unique ID for an execution of a statement
+	TaskMapBakTS      uint64                    // counter for
 
 	// stmtCache is used to store some statement-related values.
 	// add mutex to protect stmtCache concurrent access
 	// https://github.com/pingcap/tidb/issues/36159
-	stmtCache *stmtCache
+	stmtCache *stmtCache `reset:"preserve"`
 
 	// Map to store all CTE storages of current SQL.
 	// Will clean up at the end of the execution.
-	CTEStorageMap any
+	CTEStorageMap any `reset:"preserve"`
 
 	SetVarHintRestore map[string]string
 
@@ -587,16 +588,16 @@ type StatementContext struct {
 	}
 
 	// TableStats stores the visited runtime table stats by table id during query
-	TableStats map[int64]any
+	TableStats map[int64]any `reset:"preserve"`
 	// useChunkAlloc indicates whether statement use chunk alloc
 	useChunkAlloc bool
 	// Check if TiFlash read engine is removed due to strict sql mode.
 	TiFlashEngineRemovedDueToStrictSQLMode bool
 	// StaleTSOProvider is used to provide stale timestamp oracle for read-only transactions.
-	StaleTSOProvider *staleTSOProvider
+	StaleTSOProvider *staleTSOProvider `reset:"preserve"`
 
 	// RelatedTableIDs stores the IDs of tables used in statement.
-	RelatedTableIDs map[int64]struct{}
+	RelatedTableIDs map[int64]struct{} `reset:"preserve"`
 
 	// ForShareLockEnabledByNoop indicates whether the current statement contains `for share` clause
 	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
