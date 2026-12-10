@@ -2033,6 +2033,9 @@ mod tests {
     /// Go `TestSeverHealth`: a server is healthy while it runs.
     #[test]
     fn test_sever_health() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use crate::standby_node::SERVER_HEALTH;
         let users = ConfiguredUserStore::parse(
             "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
@@ -2057,6 +2060,9 @@ mod tests {
     /// Go `TestStartShutdownMarksUnhealthyBeforeStarterCallback`.
     #[test]
     fn test_start_shutdown_marks_unhealthy_before_starter_callback() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use crate::standby_node::{set_server_standby_controller, StandbyController, SERVER_HEALTH};
         if tidb_config_kerneltype::is_classic() {
             // only for nextgen kernel

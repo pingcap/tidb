@@ -663,6 +663,9 @@ mod tests {
     /// Go `AutoIDOwnerHandler`.
     #[test]
     fn auto_id_owner_status_answers_as_go() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         // An unhealthy server answers 500.
         SERVER_HEALTH.store(false, Ordering::Release);
         assert_eq!(auto_id_owner_status(true), Err(()));

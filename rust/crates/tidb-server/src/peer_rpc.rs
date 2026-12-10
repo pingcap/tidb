@@ -827,32 +827,53 @@ mod tests {
 
     #[test]
     fn digest_projection_batch_skips_unselected_transaction_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("TIDB_TRX", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_deadlock_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DEADLOCKS", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_lock_wait_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, true);
     }
 
     #[test]
     fn digest_readers_batch_transaction_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("TIDB_TRX", false, false);
     }
     #[test]
     fn digest_readers_batch_deadlock_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DEADLOCKS", false, false);
     }
     #[test]
     fn digest_readers_batch_lock_wait_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, false);
     }
 
     #[test]
     fn digest_readers_batch_persisted_history_all_consumers() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         for table in ["TIDB_TRX", "DEADLOCKS", "DATA_LOCK_WAITS"] {
             digest_reader_persistent_case(table, true, false);
         }
@@ -864,6 +885,9 @@ mod tests {
     /// first, then the cluster's, then the histories for what remains.
     #[test]
     fn digest_text_retrieval_runs_gos_restricted_queries() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use std::collections::HashMap;
         use std::sync::atomic::AtomicBool;
         use std::sync::Mutex;
@@ -1460,6 +1484,9 @@ mod tests {
 
     #[test]
     fn cluster_diagnostics_batch_live_registry_catalog_and_collector() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use tidb_deadlockhistory::{
             DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY,
         };
@@ -1988,6 +2015,9 @@ mod tests {
 
     #[test]
     fn cluster_summary_batch_persistent_owner_and_eviction_rows() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use tidb_stmtsummary::v2::stmtsummary::{
             global_stmt_summary, set_global_stmt_summary, StmtSummary,
         };

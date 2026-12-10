@@ -74,6 +74,9 @@ fn mock_domain() -> (Arc<tidb_session::domain::mock_store::MockStoreDomain>, Arc
 /// Go `TestKeyspaceActiveJobs/validation before checks`.
 #[test]
 fn test_keyspace_active_jobs_validation_before_checks() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let checked = AtomicBool::new(false);
     let acquire = |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
         checked.store(true, Ordering::Release);
@@ -105,6 +108,9 @@ fn test_keyspace_active_jobs_validation_before_checks() {
 /// Go `TestKeyspaceActiveJobs/request body size limit`.
 #[test]
 fn test_keyspace_active_jobs_request_body_size_limit() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     const MAX_BYTES: usize = 256 << 10;
     let input = r#"{"keyspaces":["ks"]}"#;
     let at_limit = format!("{input}{}", " ".repeat(MAX_BYTES - input.len()));
@@ -128,6 +134,9 @@ fn test_keyspace_active_jobs_request_body_size_limit() {
 /// Go `TestKeyspaceActiveJobs/batch size limit`.
 #[test]
 fn test_keyspace_active_jobs_batch_size_limit() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let names: Vec<String> = (0..1000).map(|i| format!("ks{i}")).collect();
     let checked = Mutex::new(Vec::new());
     let deadline = Mutex::new(None);
@@ -159,6 +168,9 @@ fn test_keyspace_active_jobs_batch_size_limit() {
 /// Go `TestKeyspaceActiveJobs/ordered deduplicated partial results`.
 #[test]
 fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let (_store, domain) = mock_domain();
     let events = Arc::new(Mutex::new(Vec::new()));
     let runtime: KsRuntime =
@@ -191,6 +203,9 @@ fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
 /// Go `TestKeyspaceActiveJobs/cancellation stops unchecked work`.
 #[test]
 fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let calls = AtomicI32::new(0);
     let (started_tx, started_rx) = mpsc::channel();
@@ -223,6 +238,9 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
 /// Go `TestKeyspaceActiveJobsConcurrency/overlapping requests`.
 #[test]
 fn test_keyspace_active_jobs_overlapping_requests() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     for cancel_request in [false, true] {
         let (started_tx, started_rx) = mpsc::channel();
         let started_tx = Mutex::new(Some(started_tx));
@@ -274,6 +292,9 @@ fn test_keyspace_active_jobs_overlapping_requests() {
 /// `mockNumCpu` of 3 (so at most 12 workers).
 #[test]
 fn test_keyspace_active_jobs_concurrency() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     tidb_failpoint::enable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(3)").unwrap();
     for (raw, want) in [
         ("", 1),
@@ -339,6 +360,9 @@ fn exec(ctx: &Context, se: &dyn SessionContext, sql: &str) {
 /// stops the DDL scheduler instead).
 #[test]
 fn test_keyspace_active_jobs_counts() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let (_store, domain) = mock_domain();
     let ctx = Context::background();
     with_session(&domain, |se| {
@@ -379,6 +403,9 @@ fn test_keyspace_active_jobs_counts() {
 /// teardown`.
 #[test]
 fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     let (_store, domain) = mock_domain();
     let events = Arc::new(Mutex::new(Vec::new()));
     let (release_tx, release_rx) = mpsc::channel::<bool>();
@@ -426,6 +453,9 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
 /// exists only for the next-gen SYSTEM keyspace.
 #[test]
 fn test_keyspace_active_jobs_route_not_registered_in_classic() {
+    if crate::isolate_process_globals() {
+        return;
+    }
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }

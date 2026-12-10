@@ -957,11 +957,17 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_uses_configured_ca_and_https() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(true);
     }
 
     #[test]
     fn tiflash_batch_cluster_http_rejects_an_untrusted_peer() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(false);
     }
 }

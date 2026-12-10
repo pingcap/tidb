@@ -295,6 +295,9 @@ mod tests {
     /// delete over a status listener that verifies client CNs.
     #[test]
     fn test_internal_user_admin_api_mtls() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let stack = stack();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let peer = crate::user_admin_handler::StatusPeer {
@@ -405,6 +408,9 @@ mod tests {
     /// Go `zzprobe/o15_dxf_context.TestDXFHistoryRequestCanceled`.
     #[test]
     fn test_dxf_history_request_canceled() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() {return;}
         let store=tidb_session::domain::mock_store::MockStoreDomain::create_for_keyspace("SYSTEM").unwrap();
         let factory=store.factory();
@@ -453,6 +459,9 @@ mod tests {
     /// Go `TestDXFAPI`: status, flags, active tasks, and in-memory limits.
     #[test]
     fn test_dxf_api() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let stack = stack();
         let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
@@ -619,6 +628,9 @@ mod tests {
     /// Go `TestDXFScheduleTuneAPI`.
     #[test]
     fn test_dxf_schedule_tune_api() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let stack = stack();
         let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
