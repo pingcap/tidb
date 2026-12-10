@@ -243,8 +243,20 @@ type TxnCtxNoNeedToRestore struct {
 	TemporaryTables map[int64]tableutil.TempTable
 	// EnableMDL indicates whether to enable the MDL lock for the transaction.
 	EnableMDL bool
+	// mdlRequestSource snapshots whether this transaction runs in an internal session and
+	// its request source type for concurrent MDL census logging. Protected by tdmLock.
+	mdlRequestSource kv.RequestSource
+	// skippedMDLTables maps physical table/partition IDs whose MDL lock was skipped in
+	// this transaction (requiring commit-time schema-delta validation) to whether a
+	// read-only access skipped MDL on them (disabling write-only auto-retry).
+	// Protected by tdmLock.
+	skippedMDLTables map[int64]bool
 	// relatedTableForMDL records the `lock` table for metadata lock. It maps from int64 to int64(version).
 	relatedTableForMDL *sync.Map
+	// relatedTableForReadOnly maps table IDs to database names for read-only
+	// draining and lazy activation checks, including when MDL is enabled:
+	// database read-only jobs do not acquire table metadata locks.
+	relatedTableForReadOnly *sync.Map
 
 	// FairLockingUsed marking whether at least one of the statements in the transaction was executed in
 	// fair locking mode.
@@ -254,39 +266,18 @@ type TxnCtxNoNeedToRestore struct {
 	// has occurred during execution of any statement).
 	FairLockingEffective bool
 
+	// RedactDiagnostics marks that a statement of the transaction reads a
+	// column that a masking policy masks for the session. The diagnostics of
+	// its later statements are redacted too: COMMIT and other statements may
+	// report an error about the rows it has read and written, such as that of
+	// a unique key check deferred to them.
+	RedactDiagnostics bool
+
 	// CurrentStmtPessimisticLockCache is the cache for pessimistic locked keys in the current statement.
 	// It is merged into `pessimisticLockCache` after a statement finishes.
 	// Read results cannot be directly written into pessimisticLockCache because failed statement need to rollback
 	// its pessimistic locks.
 	CurrentStmtPessimisticLockCache map[string][]byte
-}
-
-// RUV2Weights returns the active TiDB-side RU v2 weights for the current
-// session. The weights come from the global config, but the conversion is kept
-// in the session layer so lower-level utility packages remain config-free.
-func (s *SessionVars) RUV2Weights() execdetails.RUV2Weights {
-	if cfg := config.GetGlobalConfig(); cfg != nil {
-		return ruv2WeightsFromConfig(cfg.RUV2)
-	}
-	return ruv2WeightsFromConfig(config.DefaultRUV2Config())
-}
-
-func ruv2WeightsFromConfig(cfg config.RUV2Config) execdetails.RUV2Weights {
-	return execdetails.RUV2Weights{
-		RUScale:                 cfg.RUScale,
-		ResultChunkCells:        cfg.ResultChunkCells,
-		ExecutorL1:              cfg.ExecutorL1,
-		ExecutorL2:              cfg.ExecutorL2,
-		ExecutorL3:              cfg.ExecutorL3,
-		ExecutorL5InsertRows:    cfg.ExecutorL5InsertRows,
-		PlanCnt:                 cfg.PlanCnt,
-		PlanDeriveStatsPaths:    cfg.PlanDeriveStatsPaths,
-		ResourceManagerReadCnt:  cfg.ResourceManagerReadCnt,
-		ResourceManagerWriteCnt: cfg.ResourceManagerWriteCnt,
-		WriteKeys:               cfg.WriteKeys,
-		SessionParserTotal:      cfg.SessionParserTotal,
-		TxnCnt:                  cfg.TxnCnt,
-	}
 }
 
 // SavepointRecord indicates a transaction's savepoint record.
@@ -449,12 +440,25 @@ func (tc *TransactionContext) Cleanup() {
 	tc.tdmLock.Lock()
 	tc.TableDeltaMap = nil
 	tc.relatedTableForMDL = nil
+	tc.relatedTableForReadOnly = nil
+	tc.skippedMDLTables = nil
+	tc.mdlRequestSource = kv.RequestSource{}
 	tc.tdmLock.Unlock()
 	tc.pessimisticLockCache = nil
 	tc.CurrentStmtPessimisticLockCache = nil
 	tc.IsStaleness = false
 	tc.Savepoints = nil
 	tc.EnableMDL = false
+}
+
+// SetRequestSource updates the request source metadata for MDL diagnostics under tdmLock.
+func (tc *TransactionContext) SetRequestSource(isInternal bool, sourceType string) {
+	tc.tdmLock.Lock()
+	tc.mdlRequestSource = kv.RequestSource{
+		RequestSourceInternal: isInternal,
+		RequestSourceType:     sourceType,
+	}
+	tc.tdmLock.Unlock()
 }
 
 // ClearDelta clears the delta map.
@@ -811,11 +815,29 @@ type SessionVars struct {
 	MemQuota
 	BatchSize
 	PipelinedDMLConfig
+	// QueryCopStoreLimit limits TiKV cop request concurrency for each store within a single query.
+	// A value of 0 disables the limit.
+	QueryCopStoreLimit int
 	// DMLBatchSize indicates the number of rows batch-committed for a statement.
 	// It will be used when using LOAD DATA or BatchInsert or BatchDelete is on.
-	DMLBatchSize        int
-	RetryLimit          int64
-	DisableTxnAutoRetry bool
+	DMLBatchSize int
+	// MViewMaintainIsolationReadEngines controls the isolation read engines used by MV maintenance internal sessions.
+	MViewMaintainIsolationReadEngines string
+	// MViewMaintainImportThreads controls the thread count for MV initial build IMPORT INTO.
+	MViewMaintainImportThreads int
+	// MViewMaintainImportDiskQuota controls the disk quota for MV initial build IMPORT INTO.
+	MViewMaintainImportDiskQuota string
+	// MLogPurgeBatchSize indicates the maximum number of MLog rows deleted by one purge batch.
+	MLogPurgeBatchSize int
+	// MLogPurgeMinRate indicates the minimum target delete rate for adaptive MLog purge throttling.
+	MLogPurgeMinRate int
+	// MLogPurgeRateBudgetRatio indicates the fraction of the scheduling window that purge may spend deleting.
+	MLogPurgeRateBudgetRatio float64
+	// MLogPurgeDeleteTiFlashThreads controls TiFlash threads used by MLog purge DELETE statements.
+	// Zero means that the current tidb_max_tiflash_threads value is inherited.
+	MLogPurgeDeleteTiFlashThreads int64
+	RetryLimit                    int64
+	DisableTxnAutoRetry           bool
 	*UserVars
 	// systems variables, don't modify it directly, use GetSystemVar/SetSystemVar method.
 	systems map[string]string
@@ -840,6 +862,11 @@ type SessionVars struct {
 
 	// The Cached Plan for this execution, it should be *plannercore.PlanCacheValue.
 	PlanCacheValue any
+
+	// maskingPolicyExprCache caches compiled masking policy expressions per schema version.
+	maskingPolicyExprCache any
+	// maskingPolicyExprCacheSchemaVersion is the schema version for maskingPolicyExprCache.
+	maskingPolicyExprCacheSchemaVersion int64
 
 	// ActiveRoles stores active roles for current user
 	ActiveRoles []*auth.RoleIdentity
@@ -944,8 +971,6 @@ type SessionVars struct {
 	StmtCtx *stmtctx.StatementContext
 	// RUV2Metrics stores statement-level RU v2 metrics for current statement.
 	RUV2Metrics *execdetails.RUV2Metrics
-	// RUV2PendingSessionParserTotal stores session parser count before statement context reset.
-	RUV2PendingSessionParserTotal atomic.Int64
 
 	// RefCountOfStmtCtx indicates the reference count of StmtCtx. When the
 	// StmtCtx is accessed by other sessions, e.g. oom-alarm-handler/expensive-query-handler, add one first.
@@ -1240,6 +1265,9 @@ type SessionVars struct {
 	// EnableVectorizedExpression  enables the vectorized expression evaluation.
 	EnableVectorizedExpression bool
 
+	// EnableTiKVShortCircuitExpression enables short-circuit expression evaluation in TiKV.
+	EnableTiKVShortCircuitExpression bool
+
 	// DDLReorgPriority is the operation priority of adding indices.
 	DDLReorgPriority int
 
@@ -1306,6 +1334,9 @@ type SessionVars struct {
 	// If the value is 0, timeouts are not enabled.
 	// See https://dev.mysql.com/doc/refman/5.7/en/server-system-variables.html#sysvar_max_execution_time
 	MaxExecutionTime uint64
+	// DMLMaxExecutionTime is the timeout for transactional DML statements and COMMIT, in milliseconds.
+	// If the value is 0, timeouts are not enabled.
+	DMLMaxExecutionTime uint64
 
 	// MaxKeysRead is the maximum number of storage engine keys that a SELECT statement
 	// may examine. 0 means unlimited. Only applies to SELECT statements.
@@ -1385,6 +1416,9 @@ type SessionVars struct {
 
 	// preferRangeScan allows optimizer to always prefer range scan over table scan.
 	preferRangeScan bool
+
+	// enableSkipScan controls whether the optimizer can use skip index scan.
+	enableSkipScan bool
 
 	// EnableIndexMerge enables the generation of IndexMergePath.
 	enableIndexMerge bool
@@ -1481,6 +1515,9 @@ type SessionVars struct {
 	// EnabledRateLimitAction indicates whether enabled ratelimit action during coprocessor
 	EnabledRateLimitAction bool
 
+	// EnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
+	EnableAdaptiveLimitScan bool
+
 	// EnableAsyncCommit indicates whether to enable the async commit feature.
 	EnableAsyncCommit bool
 
@@ -1502,8 +1539,8 @@ type SessionVars struct {
 	// EnableFullOuterJoin indicates whether to enable full outer join.
 	EnableFullOuterJoin bool
 
-	// EnableHistoricalStats indicates whether to enable historical statistics.
-	EnableHistoricalStats bool
+	// EnableMView indicates whether to enable materialized view DDL.
+	EnableMView bool
 
 	// EnableIndexMergeJoin indicates whether to enable index merge join.
 	EnableIndexMergeJoin bool
@@ -1591,6 +1628,8 @@ type SessionVars struct {
 	// NonTransactionalIgnoreError indicates whether to ignore error in non-transactional statements.
 	// When set to false, returns immediately when it meets the first error.
 	NonTransactionalIgnoreError bool
+	// InNonTransactionalDML marks non-transactional DML execution and its internal statements.
+	InNonTransactionalDML bool
 
 	// MaxAllowedPacket indicates the maximum size of a packet for the MySQL protocol.
 	MaxAllowedPacket uint64
@@ -1684,6 +1723,8 @@ type SessionVars struct {
 
 	// EnableTiFlashReadForWriteStmt indicates whether to enable TiFlash to read for write statements.
 	EnableTiFlashReadForWriteStmt bool
+	// InMViewMaintenance indicates the session is executing internal MV build/refresh statements.
+	InMViewMaintenance bool
 
 	// EnableUnsafeSubstitute indicates whether to enable generate column takes unsafe substitute.
 	EnableUnsafeSubstitute bool
@@ -1698,6 +1739,9 @@ type SessionVars struct {
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no
 	// memory limit for ranges.
 	RangeMaxSize int64
+	// RangeMaxCount is the range-count threshold for preferring more equality/IN predicates in skyline pruning.
+	// It does not limit range construction. 0 disables the threshold.
+	RangeMaxCount int64
 
 	// LastPlanReplayerToken indicates the last plan replayer token
 	LastPlanReplayerToken string
@@ -1708,9 +1752,6 @@ type SessionVars struct {
 
 	// AnalyzePartitionConcurrency indicates concurrency for partitions in Analyze
 	AnalyzePartitionConcurrency int
-
-	// EnableAsyncMergeGlobalStats indicates whether to enable async merge global stats
-	EnableAsyncMergeGlobalStats bool
 
 	// EnableExternalTSRead indicates whether to enable read through external ts
 	EnableExternalTSRead bool
@@ -1765,10 +1806,6 @@ type SessionVars struct {
 	// NOTE: all statement relate operation should use StmtCtx.ResourceGroupName instead.
 	// NOTE: please don't change it directly. Use `SetResourceGroupName`, because it'll need to inc/dec the metrics
 	ResourceGroupName string
-
-	// PagingSizeBytes is the byte budget per page.
-	// 0 means disabled.
-	PagingSizeBytes int
 
 	// PessimisticTransactionFairLocking controls whether fair locking for pessimistic transaction
 	// is enabled.
@@ -1827,7 +1864,7 @@ type SessionVars struct {
 	FastCheckTable bool
 
 	// HypoIndexes are for the Index Advisor.
-	HypoIndexes map[string]map[string]map[string]*model.IndexInfo // dbName -> tblName -> idxName -> idxInfo
+	HypoIndexes map[string]map[string]map[string]*model.HypoIndexInfo // dbName -> tblName -> idxName -> idxInfo
 
 	// TiFlashReplicaRead indicates the policy of TiFlash node selection when the query needs the TiFlash engine.
 	TiFlashReplicaRead tiflash.ReplicaRead
@@ -1890,6 +1927,10 @@ type SessionVars struct {
 	// `select for update` statements which do acquire pessimsitic locks.
 	SharedLockPromotion bool
 
+	// EnableSharedLockUpgrade indicates whether shared locks may be upgraded to exclusive locks during
+	// pessimistic locking.
+	EnableSharedLockUpgrade bool
+
 	// ScatterRegion will scatter the regions for DDLs when it is "table" or "global", "" indicates not trigger scatter.
 	ScatterRegion string
 
@@ -1901,6 +1942,9 @@ type SessionVars struct {
 
 	// InternalSQLScanUserTable indicates whether to use user table for internal SQL. it will be used by TTL scan
 	InternalSQLScanUserTable bool
+	// TTLJobID attributes a user-table scan/delete transaction to a TTL job. Empty means
+	// no scan/delete attribution; TTL sessions restore it after draining the result.
+	TTLJobID string
 
 	// MemArbitrator represents the properties to be controlled by the memory arbitrator.
 	MemArbitrator struct {
@@ -2390,6 +2434,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		DDLReorgPriority:                 kv.PriorityLow,
 		allowInSubqToJoinAndAgg:          vardef.DefOptInSubqToJoinAndAgg,
 		preferRangeScan:                  vardef.DefOptPreferRangeScan,
+		enableSkipScan:                   vardef.DefOptEnableSkipScan,
 		EnableCorrelationAdjustment:      vardef.DefOptEnableCorrelationAdjustment,
 		LimitPushDownThreshold:           vardef.DefOptLimitPushDownThreshold,
 		CorrelationThreshold:             vardef.DefOptCorrelationThreshold,
@@ -2427,6 +2472,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		SelectivityFactor:                vardef.DefOptSelectivityFactor,
 		enableForceInlineCTE:             vardef.DefOptForceInlineCTE,
 		EnableVectorizedExpression:       vardef.DefEnableVectorizedExpression,
+		EnableTiKVShortCircuitExpression: vardef.DefTiDBEnableTiKVShortCircuitExpression,
 		CommandValue:                     uint32(mysql.ComSleep),
 		TiDBOptJoinReorderThreshold:      vardef.DefTiDBOptJoinReorderThreshold,
 		TiDBOptEnableAdvancedJoinReorder: vardef.DefTiDBOptEnableAdvancedJoinReorder,
@@ -2463,12 +2509,14 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		PartitionPruneMode:               *atomic2.NewString(vardef.DefTiDBPartitionPruneMode),
 		TxnScope:                         kv.NewDefaultTxnScopeVar(),
 		EnabledRateLimitAction:           vardef.DefTiDBEnableRateLimitAction,
+		EnableAdaptiveLimitScan:          vardef.DefTiDBEnableAdaptiveLimitScan,
 		EnableAsyncCommit:                vardef.DefTiDBEnableAsyncCommit,
 		Enable1PC:                        vardef.DefTiDBEnable1PC,
 		GuaranteeLinearizability:         vardef.DefTiDBGuaranteeLinearizability,
 		AnalyzeVersion:                   vardef.DefTiDBAnalyzeVersion,
 		AnalyzeStoreBatchSize:            vardef.DefTiDBAnalyzeStoreBatchSize,
 		EnableFullOuterJoin:              vardef.DefTiDBEnableFullOuterJoin,
+		EnableMView:                      vardef.DefTiDBMViewEnable,
 		EnableIndexMergeJoin:             vardef.DefTiDBEnableIndexMergeJoin,
 		AllowFallbackToTiKV:              make(map[kv.StoreType]struct{}),
 		CTEMaxRecursionDepth:             vardef.DefCTEMaxRecursionDepth,
@@ -2492,7 +2540,6 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		EnableLateMaterialization:        vardef.DefTiDBOptEnableLateMaterialization,
 		TiFlashComputeDispatchPolicy:     tiflashcompute.DispatchPolicyConsistentHash,
 		ResourceGroupName:                resourcegroup.DefaultResourceGroupName,
-		PagingSizeBytes:                  vardef.DefPagingSizeBytes,
 		DefaultCollationForUTF8MB4:       mysql.DefaultCollationName,
 		GroupConcatMaxLen:                vardef.DefGroupConcatMaxLen,
 		EnableRedactLog:                  vardef.DefTiDBRedactLog,
@@ -2507,9 +2554,11 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		OptPartialOrderedIndexForTopN:    vardef.DefTiDBOptPartialOrderedIndexForTopN,
 		EnableCachePrepareStmt:           vardef.DefEnableCachePrepareStmt,
 	}
+	vars.QueryCopStoreLimit = vardef.DefTiDBQueryCopStoreLimit
 	vars.TiFlashFineGrainedShuffleBatchSize = vardef.DefTiFlashFineGrainedShuffleBatchSize
 	vars.status.Store(uint32(mysql.ServerStatusAutocommit))
 	vars.StmtCtx.ResourceGroupName = resourcegroup.DefaultResourceGroupName
+	vars.StmtCtx.EnableTiKVShortCircuitExpression = vars.EnableTiKVShortCircuitExpression
 	vars.KVVars = tikvstore.NewVariables(&vars.SQLKiller.Signal)
 	vars.KVVars.KillSignalHandler = &vars.SQLKiller
 	vars.Concurrency = Concurrency{
@@ -2528,9 +2577,17 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		ExecutorConcurrency:               vardef.DefExecutorConcurrency,
 	}
 	vars.MemQuota = MemQuota{
-		MemQuotaQuery:      vardef.DefTiDBMemQuotaQuery,
-		MemQuotaApplyCache: vardef.DefTiDBMemQuotaApplyCache,
+		MemQuotaQuery:         vardef.DefTiDBMemQuotaQuery,
+		MViewMaintainMemQuota: vardef.DefTiDBMViewMaintainMemQuota,
+		MemQuotaApplyCache:    vardef.DefTiDBMemQuotaApplyCache,
 	}
+	vars.MViewMaintainIsolationReadEngines = defaultIsolationReadEnginesValue()
+	vars.MViewMaintainImportThreads = vardef.DefTiDBMViewMaintainImportThreads
+	vars.MViewMaintainImportDiskQuota = vardef.DefTiDBMViewMaintainImportDiskQuota
+	vars.MLogPurgeBatchSize = vardef.DefTiDBMLogPurgeBatchSize
+	vars.MLogPurgeMinRate = vardef.DefTiDBMLogPurgeMinRate
+	vars.MLogPurgeRateBudgetRatio = vardef.DefTiDBMLogPurgeRateBudgetRatio
+	vars.MLogPurgeDeleteTiFlashThreads = vardef.DefTiDBMLogPurgeDeleteTiFlashThreads
 	vars.BatchSize = BatchSize{
 		IndexJoinBatchSize: vardef.DefIndexJoinBatchSize,
 		IndexLookupSize:    vardef.DefIndexLookupSize,
@@ -2602,6 +2659,17 @@ func (s *SessionVars) GetAllowPreferRangeScan() bool {
 // SetAllowPreferRangeScan set SessionVars.preferRangeScan.
 func (s *SessionVars) SetAllowPreferRangeScan(val bool) {
 	s.preferRangeScan = val
+}
+
+// GetEnableSkipScan returns whether skip index scan is enabled.
+func (s *SessionVars) GetEnableSkipScan() bool {
+	s.RecordRelevantOptVar(vardef.TiDBOptEnableSkipScan)
+	return s.enableSkipScan
+}
+
+// SetEnableSkipScan sets whether skip index scan is enabled.
+func (s *SessionVars) SetEnableSkipScan(val bool) {
+	s.enableSkipScan = val
 }
 
 // GetEnableCascadesPlanner get EnableCascadesPlanner from sql hints and SessionVars.EnableCascadesPlanner.
@@ -2937,15 +3005,15 @@ func (s *SessionVars) GetNonPreparedPlanCacheStmt(sql string) any {
 }
 
 // PrepareDedupCacheKey builds the lookup key for the prepare dedup cache.
-// Including charset, collation, currentDB and sqlMode ensures that the cached
+// Including connection/client charsets, collation, currentDB and sqlMode ensures that the cached
 // PlanCacheStmt is only reused when the session context that affects parsing,
 // name-resolution and cacheability decisions is identical. sqlMode is included
 // because flags like PIPES_AS_CONCAT and ANSI_QUOTES change AST shape, and
 // IsASTCacheable (which computes StmtCacheable) runs on that AST.
-func PrepareDedupCacheKey(sql, charset, collation, currentDB string, sqlMode mysql.SQLMode) string {
+func PrepareDedupCacheKey(sql, charset, collation, currentDB, clientCharset string, sqlMode mysql.SQLMode) string {
 	var modeBuf [8]byte
 	binary.LittleEndian.PutUint64(modeBuf[:], uint64(sqlMode))
-	return sql + "\x00" + charset + "\x00" + collation + "\x00" + currentDB + "\x00" + string(modeBuf[:])
+	return sql + "\x00" + charset + "\x00" + collation + "\x00" + currentDB + "\x00" + clientCharset + "\x00" + string(modeBuf[:])
 }
 
 // GetPrepareStmtDedupCache returns the cached PrepareStmtCacheEntry for the given key,
@@ -3056,6 +3124,41 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 		return val, true, nil
 	}
 	return "", false, nil
+}
+
+// getSnapshotTSState preserves the effective timestamp, which can differ from
+// the cached string after changing time_zone or setting tx_read_ts.
+func getSnapshotTSState(s *SessionVars) (string, bool, error) {
+	if s.SnapshotTS == 0 {
+		return "", false, nil
+	}
+	// Preserve the client's spelling when it still denotes the effective timestamp.
+	if value, ok := s.systems[vardef.TiDBSnapshot]; ok {
+		if ts, err := parseTSFromNumberOrTime(s, value); err == nil && ts == s.SnapshotTS {
+			return value, true, nil
+		}
+	}
+	return strconv.FormatUint(s.SnapshotTS, 10), true, nil
+}
+
+// getTxnReadTSState must not replay a timestamp that has been consumed or cleared
+// by tidb_snapshot. Keep the existing datetime syntax for session-state compatibility.
+func getTxnReadTSState(s *SessionVars) (string, bool, error) {
+	ts := s.TxnReadTS.PeakTxnReadTS()
+	if ts == 0 {
+		return "", false, nil
+	}
+	value := oracle.GetTimeFromTS(ts).In(s.Location()).Format("2006-01-02 15:04:05.000")
+	// A timezone change can make the local time ambiguous during a DST rollback.
+	// Refuse migration if the datetime cannot represent the exact timestamp.
+	restoredTS, err := parseTSFromNumberOrTime(s, value)
+	if err != nil {
+		return "", false, err
+	}
+	if restoredTS != ts {
+		return "", false, sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("tx_read_ts cannot be represented in the session time zone")
+	}
+	return value, true, nil
 }
 
 // GetGlobalSystemVar gets a global system variable.
@@ -3180,6 +3283,57 @@ func (s *SessionVars) GetTemporaryTable(tblInfo *model.TableInfo) tableutil.Temp
 	}
 
 	return nil
+}
+
+// GetHypoIndexTableInfo returns private table metadata and name-sorted hypothetical
+// indexes. Expression columns are rebased against the current table and remaining
+// hypothetical indexes so dropping an index cannot leave stale column offsets.
+func (s *SessionVars) GetHypoIndexTableInfo(dbName string, tblInfo *model.TableInfo) (*model.TableInfo, []*model.IndexInfo) {
+	hypoIndexes := s.HypoIndexes[dbName][tblInfo.Name.L]
+	if len(hypoIndexes) == 0 {
+		return tblInfo, nil
+	}
+	ordered := make([]*model.HypoIndexInfo, 0, len(hypoIndexes))
+	for _, index := range hypoIndexes {
+		ordered = append(ordered, index)
+	}
+	slices.SortFunc(ordered, func(a, b *model.HypoIndexInfo) int {
+		return strings.Compare(a.Name.O, b.Name.O)
+	})
+	columnsByName := make(map[string]*model.ColumnInfo, len(tblInfo.Columns))
+	for _, col := range tblInfo.Columns {
+		columnsByName[col.Name.L] = col
+	}
+	hypoTblInfo := tblInfo
+	indexes := make([]*model.IndexInfo, 0, len(ordered))
+	for _, hypoIndex := range ordered {
+		index := hypoIndex.IndexInfo
+		if len(hypoIndex.HiddenColumns) > 0 {
+			for _, hiddenCol := range hypoIndex.HiddenColumns {
+				if columnsByName[hiddenCol.Name.L] != nil {
+					continue
+				}
+				if hypoTblInfo == tblInfo {
+					hypoTblInfo = tblInfo.Clone()
+				}
+				col := hiddenCol.Clone()
+				hypoTblInfo.MaxColumnID++
+				col.ID = hypoTblInfo.MaxColumnID
+				col.Offset = len(hypoTblInfo.Columns)
+				col.State = model.StatePublic
+				hypoTblInfo.Columns = append(hypoTblInfo.Columns, col)
+				columnsByName[col.Name.L] = col
+			}
+			index = index.Clone()
+			for _, indexCol := range index.Columns {
+				if col := columnsByName[indexCol.Name.L]; col != nil {
+					indexCol.Offset = col.Offset
+				}
+			}
+		}
+		indexes = append(indexes, index)
+	}
+	return hypoTblInfo, indexes
 }
 
 // EncodeSessionStates saves session states into SessionStates.
@@ -3508,6 +3662,8 @@ func (c *Concurrency) UnionConcurrency() int {
 type MemQuota struct {
 	// MemQuotaQuery defines the memory quota for a query.
 	MemQuotaQuery int64
+	// MViewMaintainMemQuota defines the memory quota used by MV maintenance internal sessions.
+	MViewMaintainMemQuota int64
 	// MemQuotaApplyCache defines the memory capacity for apply cache.
 	MemQuotaApplyCache int64
 }
@@ -3699,6 +3855,18 @@ func (s *SessionVars) GetNegateStrMatchDefaultSelectivity() float64 {
 	return 1 - s.GetStrMatchDefaultSelectivity()
 }
 
+// PlanRedactLog returns the tidb_redact_log mode to render the data values in
+// the plan of the current statement with. The plan of a statement that reads
+// a masked column holds original values, for example the result of a subquery
+// evaluated while planning and the ranges built from it, so it is rendered as
+// with tidb_redact_log = ON, whatever the session has set.
+func (s *SessionVars) PlanRedactLog() string {
+	if s.StmtCtx != nil && s.StmtCtx.ReadsMaskedColumn {
+		return errors.RedactLogEnable
+	}
+	return s.EnableRedactLog
+}
+
 // GetRelatedTableForMDL gets the related table for metadata lock.
 func (s *SessionVars) GetRelatedTableForMDL() *sync.Map {
 	mu := &s.TxnCtx.tdmLock
@@ -3710,6 +3878,20 @@ func (s *SessionVars) GetRelatedTableForMDL() *sync.Map {
 	return s.TxnCtx.relatedTableForMDL
 }
 
+// GetRelatedTableForReadOnly gets the MDL-independent table-access set used to
+// drain transactions before a database read-only transition finishes.
+func (s *SessionVars) GetRelatedTableForReadOnly() *sync.Map {
+	s.TxnCtxMu.Lock()
+	txnCtx := s.TxnCtx
+	s.TxnCtxMu.Unlock()
+	txnCtx.tdmLock.Lock()
+	defer txnCtx.tdmLock.Unlock()
+	if txnCtx.relatedTableForReadOnly == nil {
+		txnCtx.relatedTableForReadOnly = new(sync.Map)
+	}
+	return txnCtx.relatedTableForReadOnly
+}
+
 // ClearRelatedTableForMDL clears the related table for MDL.
 // related tables for MDL is filled during build logical plan or Preprocess for all DataSources,
 // even for queries inside DDLs like `create view as select xxx` and `create table as select xxx`.
@@ -3718,6 +3900,71 @@ func (s *SessionVars) ClearRelatedTableForMDL() {
 	s.TxnCtx.tdmLock.Lock()
 	defer s.TxnCtx.tdmLock.Unlock()
 	s.TxnCtx.relatedTableForMDL = nil
+}
+
+// RecordSkippedMDL records tblInfo and any physical partition IDs whose MDL lock was
+// skipped so commit-time schema-delta validation checks them. When readOnly is true,
+// the marker is sticky across subsequent writes and disables transparent write-only retry.
+func (s *SessionVars) RecordSkippedMDL(tblInfo *model.TableInfo, readOnly bool) {
+	if tblInfo == nil {
+		return
+	}
+	txnCtx := s.TxnCtx
+	if txnCtx == nil {
+		return
+	}
+	txnCtx.tdmLock.Lock()
+	if txnCtx.skippedMDLTables == nil {
+		txnCtx.skippedMDLTables = make(map[int64]bool, 1)
+	}
+	txnCtx.skippedMDLTables[tblInfo.ID] = txnCtx.skippedMDLTables[tblInfo.ID] || readOnly
+	if pi := tblInfo.GetPartitionInfo(); pi != nil {
+		for _, def := range pi.Definitions {
+			txnCtx.skippedMDLTables[def.ID] = txnCtx.skippedMDLTables[def.ID] || readOnly
+		}
+	}
+	txnCtx.tdmLock.Unlock()
+	if readOnly {
+		txnCtx.CouldRetry = false
+	}
+}
+
+// GetSkippedMDLTableIDs returns the physical IDs requiring commit-time schema-delta
+// validation because they skipped MDL in the current transaction.
+// Must not lock TxnCtxMu because CommitTxn may be invoked while TxnCtxMu is held.
+func (s *SessionVars) GetSkippedMDLTableIDs() []int64 {
+	txnCtx := s.TxnCtx
+	if txnCtx == nil {
+		return nil
+	}
+	txnCtx.tdmLock.Lock()
+	defer txnCtx.tdmLock.Unlock()
+	if len(txnCtx.skippedMDLTables) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(txnCtx.skippedMDLTables))
+	for id := range txnCtx.skippedMDLTables {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// HasReadOnlySkippedMDL reports whether the current transaction skipped MDL on a
+// read-only statement and therefore must not transparently auto-retry.
+// Must not lock TxnCtxMu because CommitTxn may be invoked while TxnCtxMu is held.
+func (s *SessionVars) HasReadOnlySkippedMDL() bool {
+	txnCtx := s.TxnCtx
+	if txnCtx == nil {
+		return false
+	}
+	txnCtx.tdmLock.Lock()
+	defer txnCtx.tdmLock.Unlock()
+	for _, ro := range txnCtx.skippedMDLTables {
+		if ro {
+			return true
+		}
+	}
+	return false
 }
 
 // EnableForceInlineCTE returns the session variable enableForceInlineCTE
@@ -3939,28 +4186,42 @@ func (s *SessionVars) PessimisticLockEligible() bool {
 }
 
 // RemoveLockDDLJobs removes the DDL jobs which doesn't get the metadata lock from jobs.
+// Both user sessions and internal sessions are checked. Internal sessions skip MDL only
+// for DDL framework system tables and non-pessimistic read-only scans (see
+// tryLockMDLAndUpdateSchemaIfNecessary), while taking MDL on other system and user tables.
 func RemoveLockDDLJobs(sv *SessionVars, jobs map[int64]*mdldef.JobMDL, printLog bool) {
-	if sv.InRestrictedSQL {
-		return
-	}
 	sv.TxnCtxMu.Lock()
 	defer sv.TxnCtxMu.Unlock()
 	if sv.TxnCtx == nil {
 		return
 	}
-	sv.GetRelatedTableForMDL().Range(func(tblID, value any) bool {
+	sv.TxnCtx.tdmLock.Lock()
+	related := sv.TxnCtx.relatedTableForMDL
+	reqSource := sv.TxnCtx.mdlRequestSource
+	sv.TxnCtx.tdmLock.Unlock()
+	if related == nil {
+		return
+	}
+	startTS := sv.TxnCtx.StartTS
+	related.Range(func(tblID, value any) bool {
 		for jobID, jobMDL := range jobs {
 			if _, ok := jobMDL.TableIDs[tblID.(int64)]; ok && value.(int64) < jobMDL.Ver {
 				delete(jobs, jobID)
-				elapsedTime := time.Since(oracle.GetTimeFromTS(sv.TxnCtx.StartTS))
+				elapsedTime := time.Since(oracle.GetTimeFromTS(startTS))
 				logFn := logutil.BgLogger().Debug
-				if elapsedTime > time.Minute && printLog {
+				// Only long-running transactions are logged at Info level, otherwise a steady
+				// stream of short transactions (for example TTL delete batches) would keep
+				// logging for as long as the DDL waits.
+				if printLog && elapsedTime > time.Minute {
 					logFn = logutil.BgLogger().Info
 				}
 				logFn("old running transaction block DDL",
 					zap.Int64("table ID", tblID.(int64)),
 					zap.Int64("jobID", jobID),
 					zap.Uint64("connection ID", sv.ConnectionID),
+					zap.Bool("internal", reqSource.RequestSourceInternal),
+					zap.String("requestSource", reqSource.RequestSourceType),
+					zap.Uint64("startTS", startTS),
 					zap.Duration("elapsed time", elapsedTime))
 			}
 		}

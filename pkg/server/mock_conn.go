@@ -26,7 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	tmysql "github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/server/internal"
+	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -67,7 +67,10 @@ func (mc *mockConn) Context() *TiDBContext {
 
 // Dispatch implements MockConn.Dispatch
 func (mc *mockConn) Dispatch(ctx context.Context, data []byte) error {
-	return mc.dispatch(ctx, data)
+	if len(data) == 0 {
+		return tmysql.ErrMalformPacket
+	}
+	return mc.dispatch(ctx, packetio.Command{Type: data[0], Data: data[1:]})
 }
 
 // Close implements MockConn.Close
@@ -124,7 +127,7 @@ func CreateMockConn(t *testing.T, server *Server) MockConn {
 		collation:    tmysql.DefaultCollationID,
 		alloc:        arena.NewAllocator(1024),
 		chunkAlloc:   chunk.NewAllocator(),
-		pkt:          internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		pkt:          packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
 		extensions:   tc.GetExtensions(),
 	}
 	cc.SetCtx(tc)

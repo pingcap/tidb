@@ -15,10 +15,14 @@
 package ddl
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -27,6 +31,35 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
+
+// checkStorageClassAdmission gates new SQL requests, not metadata parsing or
+// execution of already accepted jobs. CREATE checks built metadata to cover LIKE;
+// ALTER checks only its requested attribute so unrelated changes remain available.
+func checkStorageClassAdmission(engineAttribute string, tbInfo *model.TableInfo) error {
+	if config.GetGlobalConfig().EnableStorageClass {
+		return nil
+	}
+	hasStorageClass := false
+	if engineAttribute != "" {
+		attr, err := model.ParseEngineAttributeFromString(engineAttribute)
+		if err != nil {
+			return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
+		}
+		hasStorageClass = attr.StorageClass != nil
+	}
+	if tbInfo != nil {
+		hasStorageClass = hasStorageClass || tbInfo.StorageClassTier != "" || len(tbInfo.StorageClassTransitions) > 0
+		if tbInfo.Partition != nil {
+			for _, part := range tbInfo.Partition.Definitions {
+				hasStorageClass = hasStorageClass || part.StorageClassTier != "" || len(part.StorageClassTransitions) > 0
+			}
+		}
+	}
+	if hasStorageClass {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("Storage class is disabled; set enable-storage-class = true in the TiDB configuration")
+	}
+	return nil
+}
 
 func handleEngineAttributeForCreateTable(input string, tbInfo *model.TableInfo) error {
 	attr, err := model.ParseEngineAttributeFromString(input)
@@ -84,12 +117,13 @@ func rebuildStorageClassForPartitions(tbInfo *model.TableInfo, partitions []mode
 	return BuildStorageClassForPartitions(partitions, tbInfo, settings)
 }
 
-func onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetModifyTableEngineAttributeArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 
 	attr, err := model.ParseEngineAttributeFromString(args.EngineAttribute)
 	if err != nil {
@@ -102,25 +136,161 @@ func onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64
 		return ver, errors.Trace(err)
 	}
 
+	if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
+		logutil.BgLogger().Info("storage class interval recalculation skipped, engine attribute changed",
+			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
+		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+		return ver, nil
+	}
+	// SQL cannot change a table in import or restore mode. The recalculation
+	// does not go through SQL, so it leaves such a table alone: a log restore
+	// replays schema changes onto it at a fixed timestamp, which a newer
+	// metadata write would hide.
+	if intervalRecalculation && tblInfo.Mode != model.TableModeNormal {
+		logutil.BgLogger().Info("storage class interval recalculation skipped, table is not in normal mode",
+			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O), zap.Stringer("mode", tblInfo.Mode))
+		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+		return ver, nil
+	}
+
+	// An older SQL node submits a new rule without the admission checks, so the
+	// owner repeats them, as the schema read-only check does.
+	if !intervalRecalculation {
+		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+	}
+
 	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
 		job.MarkNonRevertible()
 		return ver, nil
 	}
+	oldState := snapshotPhysicalStorageClasses(tblInfo)
 
-	// Keep the original string for SHOW CREATE TABLE.
-	tblInfo.EngineAttribute = args.EngineAttribute
-
-	if err := onAlterTableStorageClassSettings(attr.StorageClass, tblInfo); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+	if intervalRecalculation {
+		// Move only the partitions that newly cross their less_than time from
+		// STANDARD to IA, evaluated on the current metadata with the owner's
+		// time. Other partitions keep their tiers, so one the rules would move
+		// out of IA, for example after the clock moved back, neither moves nor
+		// blocks the others.
+		changes, err := evalStorageClassIntervalChanges(tblInfo, storageClassIntervalNow())
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		if len(changes.toIA) == 0 {
+			logutil.BgLogger().Info("storage class interval recalculation skipped, no partition changes",
+				zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
+			job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+			return ver, nil
+		}
+		logutil.BgLogger().Info("storage class interval recalculation moves partitions to IA",
+			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O),
+			zap.Strings("partitions", applyStorageClassIntervalChanges(tblInfo, changes)))
+	} else {
+		// Keep the original string for SHOW CREATE TABLE.
+		tblInfo.EngineAttribute = args.EngineAttribute
+		if err := onAlterTableStorageClassSettings(attr.StorageClass, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
 	}
-
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
+	if attr.StorageClass != nil && kerneltype.IsNextGen() {
+		pending, err := prepareExplicitStorageClassTransition(jobCtx, job, tblInfo, oldState)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		pending.schemaVersion = ver
+		if pending.schemaVersion == 0 && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.SkipVersion {
+			pending.schemaVersion = jobCtx.sharedMultiSchemaVersion
+		}
+		if pending.schemaVersion <= 0 {
+			return ver, errors.New("storage class transition schema version is unavailable")
+		}
+		if jobCtx.deferStorageClassTransitionStaging {
+			jobCtx.pendingStorageClassTransitions = append(jobCtx.pendingStorageClassTransitions, pending)
+		} else if err := pending.stage(jobCtx.stepCtx, w.sess, jobCtx.storageClassTransitionManager); err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	return ver, nil
+}
+
+type pendingStorageClassTransition struct {
+	tblInfo       *model.TableInfo
+	old           map[int64]physicalStorageClass
+	schemaVersion int64
+	startTS       uint64
+	schemaName    string
+	tableName     string
+}
+
+func prepareExplicitStorageClassTransition(
+	jobCtx *jobContext,
+	job *model.Job,
+	tblInfo *model.TableInfo,
+	old map[int64]physicalStorageClass,
+) (pendingStorageClassTransition, error) {
+	startTS := job.RealStartTS
+	if startTS == 0 {
+		startTS = job.StartTS
+	}
+	if startTS == 0 {
+		startTS = jobCtx.metaMut.StartTS
+	}
+	if startTS == 0 {
+		return pendingStorageClassTransition{}, errors.New("storage class transition start TSO is unavailable")
+	}
+	dbInfo, err := jobCtx.metaMut.GetDatabase(job.SchemaID)
+	if err != nil {
+		return pendingStorageClassTransition{}, errors.Trace(err)
+	}
+	return pendingStorageClassTransition{
+		tblInfo:    tblInfo.Clone(),
+		old:        old,
+		startTS:    startTS,
+		schemaName: dbInfo.Name.O,
+		tableName:  tblInfo.Name.O,
+	}, nil
+}
+
+func (pending pendingStorageClassTransition) stage(
+	ctx context.Context,
+	se *sess.Session,
+	manager *storageClassTransitionManager,
+) error {
+	err := stageStorageClassTransitions(
+		ctx,
+		se,
+		manager,
+		pending.tblInfo,
+		pending.old,
+		pending.schemaVersion,
+		pending.startTS,
+		pending.schemaName,
+		pending.tableName,
+	)
+	return errors.Trace(err)
+}
+
+func (w *worker) flushPendingStorageClassTransitions(jobCtx *jobContext) error {
+	for _, pending := range jobCtx.pendingStorageClassTransitions {
+		if err := pending.stage(jobCtx.stepCtx, w.sess, jobCtx.storageClassTransitionManager); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	jobCtx.pendingStorageClassTransitions = nil
+	return nil
 }
 
 func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *model.TableInfo) error {
@@ -162,6 +332,12 @@ func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.I
 	}
 	if _, err = model.ParseEngineAttributeFromString(engineAttribute); err != nil {
 		return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
+	}
+	if err = checkStorageClassLessThanPartitionKey(engineAttribute, tb.Meta()); err != nil {
+		return err
+	}
+	if err = checkStorageClassIntervalCompatibility(e.ctx, engineAttribute); err != nil {
+		return err
 	}
 
 	job := &model.Job{

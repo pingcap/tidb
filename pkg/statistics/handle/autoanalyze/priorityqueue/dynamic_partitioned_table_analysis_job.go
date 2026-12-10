@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
@@ -100,8 +99,8 @@ func (j *DynamicPartitionedTableAnalysisJob) GetTableID() int64 {
 
 // Analyze analyzes the partitions or partition indexes.
 func (j *DynamicPartitionedTableAnalysisJob) Analyze(
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	pool statsutil.SessionPool,
+	runner *exec.Runner,
 ) error {
 	success := true
 	defer func() {
@@ -116,12 +115,12 @@ func (j *DynamicPartitionedTableAnalysisJob) Analyze(
 		}
 	}()
 
-	return statsutil.CallWithSCtx(statsHandle.SPool(), func(sctx sessionctx.Context) error {
+	return statsutil.CallWithSCtx(pool.SPool(), func(sctx sessionctx.Context) error {
 		switch j.getAnalyzeType() {
 		case analyzeDynamicPartition:
-			success = j.analyzePartitions(sctx, statsHandle, sysProcTracker)
+			success = j.analyzePartitions(sctx, runner)
 		case analyzeDynamicPartitionIndex:
-			success = j.analyzePartitionIndexes(sctx, statsHandle, sysProcTracker)
+			success = j.analyzePartitionIndexes(sctx, runner)
 		}
 		return nil
 	})
@@ -177,6 +176,10 @@ func (j *DynamicPartitionedTableAnalysisJob) ValidateAndPrepare(
 	if !ok {
 		callFailureHook(false)
 		return false, schemaNotExist
+	}
+	if valid, failReason, needRetry := checkTableReadyForAnalyze(tableInfo); !valid {
+		callFailureHook(needRetry)
+		return false, failReason
 	}
 	partitionInfo := tableInfo.GetPartitionInfo()
 	if partitionInfo == nil {
@@ -272,8 +275,7 @@ func (j *DynamicPartitionedTableAnalysisJob) String() string {
 // we can reduce the overhead of this merging process.
 func (j *DynamicPartitionedTableAnalysisJob) analyzePartitions(
 	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	runner *exec.Runner,
 ) bool {
 	analyzePartitionBatchSize := int(vardef.AutoAnalyzePartitionBatchSize.Load())
 	needAnalyzePartitionNames := make([]any, 0, len(j.PartitionNames))
@@ -286,7 +288,7 @@ func (j *DynamicPartitionedTableAnalysisJob) analyzePartitions(
 
 		sql := getPartitionSQL("analyze table %n.%n partition", "", end-start)
 		params := append([]any{j.SchemaName, j.GlobalTableName}, needAnalyzePartitionNames[start:end]...)
-		success := exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
+		success := runner.AutoAnalyze(sctx, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
 		if !success {
 			return false
 		}
@@ -297,8 +299,7 @@ func (j *DynamicPartitionedTableAnalysisJob) analyzePartitions(
 // analyzePartitionIndexes performs analysis on the specified partition indexes.
 func (j *DynamicPartitionedTableAnalysisJob) analyzePartitionIndexes(
 	sctx sessionctx.Context,
-	statsHandle statstypes.StatsHandle,
-	sysProcTracker sysproctrack.Tracker,
+	runner *exec.Runner,
 ) (success bool) {
 	analyzePartitionBatchSize := int(vardef.AutoAnalyzePartitionBatchSize.Load())
 	// Analyze version 2 refreshes the partition columns and other indexes when analyzing one index.
@@ -315,7 +316,7 @@ func (j *DynamicPartitionedTableAnalysisJob) analyzePartitionIndexes(
 			sql := getPartitionSQL("analyze table %n.%n partition", " index %n", end-start)
 			params := append([]any{j.SchemaName, j.GlobalTableName}, needAnalyzePartitionNames[start:end]...)
 			params = append(params, indexName)
-			success = exec.AutoAnalyze(sctx, statsHandle, sysProcTracker, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
+			success = runner.AutoAnalyze(sctx, j.TableStatsVer, j.NeedVersionRewriteWarn, sql, params...)
 			if !success {
 				return false
 			}

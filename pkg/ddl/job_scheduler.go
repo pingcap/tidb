@@ -21,6 +21,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -100,16 +101,22 @@ func (l *ownerListener) OnBecomeOwner() {
 	ctx, cancelFunc := context.WithCancelCause(l.ddl.ddlCtx.ctx)
 	sysTblMgr := systable.NewManager(l.ddl.sessPool)
 	l.scheduler = &jobScheduler{
-		schCtx:            ctx,
-		cancel:            cancelFunc,
-		runningJobs:       newRunningJobs(),
-		sysTblMgr:         sysTblMgr,
-		schemaLoader:      l.ddl.schemaLoader,
-		minJobIDRefresher: l.ddl.minJobIDRefresher,
-		unSyncedTracker:   newUnSyncedJobTracker(),
-		schemaVerMgr:      newSchemaVersionManager(l.ddl.store),
-		schemaVerSyncer:   l.ddl.schemaVerSyncer,
-		eventPublishStore: l.ddl.eventPublishStore,
+		schCtx:                        ctx,
+		cancel:                        cancelFunc,
+		runningJobs:                   newRunningJobs(),
+		sysTblMgr:                     sysTblMgr,
+		schemaLoader:                  l.ddl.schemaLoader,
+		minJobIDRefresher:             l.ddl.minJobIDRefresher,
+		unSyncedTracker:               newUnSyncedJobTracker(),
+		schemaVerMgr:                  newSchemaVersionManager(l.ddl.store),
+		schemaVerSyncer:               l.ddl.schemaVerSyncer,
+		eventPublishStore:             l.ddl.eventPublishStore,
+		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
+		storageClassTransitionReadyCh: make(chan struct{}),
+		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
+			infoCache: l.ddl.infoCache,
+			executor:  l.ddlExecutor,
+		},
 
 		ddlCtx:         l.ddl.ddlCtx,
 		ddlJobNotifyCh: l.jobSubmitter.ddlJobNotifyCh,
@@ -144,6 +151,13 @@ type jobScheduler struct {
 	schemaVerMgr      *schemaVersionManager
 	schemaVerSyncer   schemaver.Syncer
 	eventPublishStore notifier.Store
+
+	storageClassTransitionManager *storageClassTransitionManager
+	storageClassTransitionReady   atomic.Bool
+	storageClassTransitionReadyCh chan struct{}
+	// storageClassIntervalRecalculator runs separately from the transition
+	// poller so a slow round does not delay transition progress.
+	storageClassIntervalRecalculator *storageClassIntervalRecalculator
 
 	// those fields are created or initialized on start
 	reorgWorkerPool      *workerPool
@@ -188,6 +202,26 @@ func (s *jobScheduler) start() {
 	s.wg.RunWithLog(func() {
 		s.schemaVerSyncer.SyncJobSchemaVerLoop(s.schCtx)
 	})
+	if kerneltype.IsNextGen() && s.storageClassTransitionManager != nil {
+		s.wg.RunWithLog(func() {
+			select {
+			case <-s.storageClassTransitionReadyCh:
+				s.storageClassTransitionManager.run(s.schCtx, s.sessPool)
+			case <-s.schCtx.Done():
+			}
+		})
+	}
+	// Unlike the transition poller, recalculation only submits DDL jobs, so it
+	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
+	if s.storageClassIntervalRecalculator != nil {
+		s.wg.RunWithLog(func() {
+			select {
+			case <-s.storageClassTransitionReadyCh:
+				s.storageClassIntervalRecalculator.run(s.schCtx)
+			case <-s.schCtx.Done():
+			}
+		})
+	}
 }
 
 func (s *jobScheduler) close() {
@@ -298,6 +332,9 @@ func (s *jobScheduler) schedule() error {
 	ticker := time.NewTicker(dispatchLoopWaitingDuration)
 	defer ticker.Stop()
 	s.mustReloadSchemas()
+	if s.schCtx.Err() != nil {
+		return s.schCtx.Err()
+	}
 
 	trace := traceevent.NewTrace()
 	ctx := tracing.WithFlightRecorder(s.schCtx, trace)
@@ -461,6 +498,13 @@ func (s *jobScheduler) mustReloadSchemas() {
 	for {
 		err := s.schemaLoader.Reload()
 		if err == nil {
+			if s.schCtx.Err() != nil {
+				return
+			}
+			// Missing physical IDs become destructive SUPERSEDED decisions in
+			// the transition poller, so publish readiness only after this owner
+			// has loaded the current schema snapshot.
+			s.markStorageClassTransitionReady()
 			return
 		}
 		logutil.DDLLogger().Warn("reload schema failed, will retry later", zap.Error(err))
@@ -469,6 +513,12 @@ func (s *jobScheduler) mustReloadSchemas() {
 			return
 		case <-time.After(schedulerLoopRetryInterval):
 		}
+	}
+}
+
+func (s *jobScheduler) markStorageClassTransitionReady() {
+	if s.storageClassTransitionReadyCh != nil && s.storageClassTransitionReady.CompareAndSwap(false, true) {
+		close(s.storageClassTransitionReadyCh)
 	}
 }
 
@@ -504,6 +554,9 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 				logutil.DDLLogger().Error("panic in deliveryJob", zap.Any("recover", r), zap.Stack("stack"))
 			}
 			failpoint.InjectCall("afterDeliveryJob", jobW)
+			// Job-scoped advisory locks must outlive individual steps and schema
+			// synchronization, but must not leak into the next job on this worker.
+			wk.sess.ReleaseAllAdvisoryLocks()
 			// Because there is a gap between `allIDs()` and `checkRunnable()`,
 			// we append unfinished job to pending atomically to prevent `getJob()`
 			// choosing another runnable job that involves the same schema object.
@@ -550,6 +603,14 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 					continue
 				}
 			}
+			if !slices.Equal(jobW.GetInvolvingSchemaInfo(), involvedSchemaInfos) {
+				// The job changed the objects it involves, for example a masking
+				// policy job whose table was renamed. Give it back to the
+				// scheduler to check its dependencies on the new objects.
+				logutil.DDLLogger().Info("job involves other schema objects now, reschedule it",
+					zap.Int64("job_id", jobID))
+				return
+			}
 		}
 	})
 }
@@ -561,15 +622,16 @@ func (s *jobScheduler) getJobRunCtx(trace *traceevent.Trace, jobID int64, traceI
 		newCtx = traceevent.ContextWithTraceID(newCtx, traceInfo.TraceID)
 	}
 	return &jobContext{
-		ctx:                  newCtx,
-		unSyncedJobTracker:   s.unSyncedTracker,
-		schemaVersionManager: s.schemaVerMgr,
-		infoCache:            s.infoCache,
-		autoidCli:            s.autoidCli,
-		store:                s.store,
-		schemaVerSyncer:      s.schemaVerSyncer,
-		eventPublishStore:    s.eventPublishStore,
-		sysTblMgr:            s.sysTblMgr,
+		ctx:                           newCtx,
+		unSyncedJobTracker:            s.unSyncedTracker,
+		schemaVersionManager:          s.schemaVerMgr,
+		infoCache:                     s.infoCache,
+		autoidCli:                     s.autoidCli,
+		store:                         s.store,
+		schemaVerSyncer:               s.schemaVerSyncer,
+		eventPublishStore:             s.eventPublishStore,
+		sysTblMgr:                     s.sysTblMgr,
+		storageClassTransitionManager: s.storageClassTransitionManager,
 
 		notifyCh: ch,
 		logger: tidblogutil.LoggerWithTraceInfo(
@@ -618,6 +680,7 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 	}
 
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)
+	job = jobW.Job
 	if err != nil {
 		jobCtx.logger.Info("transit one job step failed", zap.Error(err), zap.Stringer("job", job))
 		return err
