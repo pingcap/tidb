@@ -356,40 +356,9 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 		Type:     job.Type,
 		SchemaID: job.SchemaID,
 	}
-	switch job.Type {
-	case model.ActionCreateTables:
-		err = SetSchemaDiffForCreateTables(diff, job)
-	case model.ActionTruncateTable:
-		err = SetSchemaDiffForTruncateTable(diff, job, jobCtx)
-	case model.ActionCreateView:
-		err = SetSchemaDiffForCreateView(diff, job)
-	case model.ActionRenameTable:
-		err = SetSchemaDiffForRenameTable(diff, job, jobCtx)
-	case model.ActionRenameTables:
-		err = SetSchemaDiffForRenameTables(diff, job, jobCtx)
-	case model.ActionExchangeTablePartition:
-		err = SetSchemaDiffForExchangeTablePartition(diff, job, multiInfos...)
-	case model.ActionTruncateTablePartition:
-		SetSchemaDiffForTruncateTablePartition(diff, job, jobCtx)
-	case model.ActionDropTablePartition:
-		SetSchemaDiffForDropTablePartition(diff, job, jobCtx)
-	case model.ActionRecoverTable:
-		SetSchemaDiffForRecoverTable(diff, job, jobCtx)
-	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
-		SetSchemaDiffForDropTable(diff, job, jobCtx)
-	case model.ActionReorganizePartition:
-		SetSchemaDiffForReorganizePartition(diff, job, jobCtx)
-	case model.ActionRemovePartitioning, model.ActionAlterTablePartitioning:
-		SetSchemaDiffForPartitionModify(diff, job, jobCtx)
-	case model.ActionCreateTable, model.ActionCreateMaterializedView, model.ActionCreateMaterializedViewLog, model.ActionCreateMaterializedViewShadow:
-		err = SetSchemaDiffForCreateTable(diff, job, jobCtx)
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		SetSchemaDiffForMViewRefreshOutOfPlaceCutover(diff, jobCtx)
-	case model.ActionRecoverSchema:
-		err = SetSchemaDiffForRecoverSchema(diff, job)
-	case model.ActionFlashbackCluster:
-		SetSchemaDiffForFlashbackCluster(diff, job)
-	default:
+	if spec, ok := lookupActionSpec(job.Type); ok && spec.fillSchemaDiff != nil {
+		err = spec.fillSchemaDiff(diff, job, jobCtx, multiInfos...)
+	} else {
 		diff.TableID = job.TableID
 	}
 	if err != nil {

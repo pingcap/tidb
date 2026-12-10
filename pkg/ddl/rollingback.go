@@ -643,35 +643,43 @@ func rollingbackTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64, er
 // It reads the metadata through the transaction that persists the cancellation
 // and only deletes groups that this metadata does not use. It is best effort.
 func deleteAffinityGroupsOfCancelledJob(jobCtx *jobContext, job *model.Job) {
-	var err error
-	switch job.Type {
-	case model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
-		var args *model.CreateTableArgs
-		if args, err = model.GetCreateTableArgs(job); err == nil {
-			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, []*model.TableInfo{args.TableInfo})
-		}
-	case model.ActionCreateTables:
-		var args *model.BatchCreateTableArgs
-		if args, err = model.GetBatchCreateTableArgs(job); err == nil {
-			tables := make([]*model.TableInfo, 0, len(args.Tables))
-			for _, tblArgs := range args.Tables {
-				tables = append(tables, tblArgs.TableInfo)
-			}
-			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, tables)
-		}
-	case model.ActionAlterTableAffinity:
-		err = deleteAlterTableAffinityNewGroups(jobCtx, job)
-	case model.ActionTruncateTable:
-		err = deleteTruncateTableReplacementAffinityGroups(jobCtx, job)
-	case model.ActionTruncateTablePartition:
-		err = deleteTruncatePartitionReplacementAffinityGroups(jobCtx, job)
-	default:
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok || spec.cleanupCancelledAffinity == nil {
 		return
 	}
-	if err != nil {
+	if err := spec.cleanupCancelledAffinity(jobCtx, job); err != nil {
 		logutil.DDLLogger().Warn("failed to delete affinity groups of the cancelled job",
 			zap.Int64("jobID", job.ID), zap.Stringer("type", job.Type), zap.Error(err))
 	}
+}
+
+func deleteCreateTableAffinityGroups(jobCtx *jobContext, job *model.Job) error {
+	args, err := model.GetCreateTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if args == nil {
+		return nil
+	}
+	return deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, []*model.TableInfo{args.TableInfo})
+}
+
+func deleteCreateTablesAffinityGroups(jobCtx *jobContext, job *model.Job) error {
+	args, err := model.GetBatchCreateTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if args == nil {
+		return nil
+	}
+	tables := make([]*model.TableInfo, 0, len(args.Tables))
+	for _, tblArgs := range args.Tables {
+		if tblArgs == nil {
+			continue
+		}
+		tables = append(tables, tblArgs.TableInfo)
+	}
+	return deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, tables)
 }
 
 // getTableOfCancelledJob returns the job's table as the cancellation persists

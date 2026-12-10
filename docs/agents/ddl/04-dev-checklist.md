@@ -28,8 +28,8 @@ If your logic must survive restart/owner transfer, it belongs in the **job execu
    - Add a method in `pkg/ddl/executor.go` (or reuse an existing one).
    - Build `model.Job` + typed args (prefer v2 if supported by the job type).
 5. Worker execution:
-   - Register the action's `runStep`, `cancelStep`, and `needGC` handlers in `pkg/ddl/action_spec.go` (`TestActionSpecsComplete` enforces completeness).
-   - If the action needs deferred physical data cleanup (any `needGC` handler other than `noGC`), also implement and test delete-range generation in `pkg/ddl/delete_range.go` (`insertJobIntoDeleteRangeTable`); registering `needGC` only marks the job eligible for cleanup and `TestActionSpecsComplete` does not verify range generation.
+   - Register the action's `runStep`, `cancelStep`, and `gc` contract (`noActionGC`, `gcSpec`, or `gcSpecWithCancelled`) in `pkg/ddl/action_spec.go` (`TestActionSpecsComplete` enforces completeness, including requiring both `pkg/ddl/delete_range.go` range generation and `pkg/ddl/sanity_check.go` expected-count wiring whenever GC is enabled).
+   - If the action needs non-default `SchemaDiff` fields, finish-time cleanup, post-commit cleanup, or cancelled-job affinity cleanup, register `fillSchemaDiff`, `onFinish`, `onDoneAfterCommit`, or `cleanupCancelledAffinity` on its `actionSpec` row.
    - Implement job step transitions and meta writes.
    - Ensure schema diff/version update and `WaitVersionSynced` happen at the right boundaries.
 6. Regression tests:

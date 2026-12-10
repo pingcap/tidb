@@ -416,7 +416,7 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 // Therefore, please make sure any modification is compatible with BR.
 func JobNeedGC(job *model.Job) bool {
 	spec, ok := lookupActionSpec(job.Type)
-	if !ok {
+	if !ok || spec.gc.mode != gcModeEnabled {
 		return false
 	}
 	if !job.IsCancelled() && job.Warning != nil && dbterror.ErrCantDropFieldOrKey.Equal(job.Warning) {
@@ -424,7 +424,7 @@ func JobNeedGC(job *model.Job) bool {
 		// delete the ranges.
 		return false
 	}
-	return spec.needGC(job)
+	return spec.gc.needGC(job)
 }
 
 // finishDDLJob deletes the finished DDL job from the DDL queue and puts it in the history queue.
@@ -442,31 +442,11 @@ func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs 
 		}
 	}
 
-	switch job.Type {
-	case model.ActionRecoverTable:
-		err = finishRecoverTable(w, job)
-	case model.ActionFlashbackCluster:
-		err = finishFlashbackCluster(w, job)
-	case model.ActionRecoverSchema:
-		err = finishRecoverSchema(w, job)
-	case model.ActionCreateTables:
-		if job.IsCancelled() {
-			// it may be too large that it can not be added to the history queue, so
-			// delete its arguments
-			job.ClearDecodedArgs()
-			updateRawArgs = true
+	if spec, ok := lookupActionSpec(job.Type); ok && spec.onFinish != nil {
+		updateRawArgs, err = spec.onFinish(w, job, updateRawArgs)
+		if err != nil {
+			return errors.Trace(err)
 		}
-	case model.ActionAlterNoCacheTable:
-		if !job.IsCancelled() {
-			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
-			_, err = w.sess.Execute(ctx, fmt.Sprintf("delete from mysql.table_cache_meta where tid = %d", job.TableID), "alter_table_nocache_cleanup")
-			if err != nil {
-				return errors.Trace(err)
-			}
-		}
-	}
-	if err != nil {
-		return errors.Trace(err)
 	}
 	err = w.deleteDDLJob(job)
 	if err != nil {
@@ -476,16 +456,41 @@ func (w *worker) finishDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs 
 	metaMut := jobCtx.metaMut
 	job.BinlogInfo.FinishedTS = metaMut.StartTS
 	jobCtx.logger.Info("finish DDL job", zap.String("job", job.String()))
-	if job.Type == model.ActionAddPrimaryKey && !job.IsCancelled() {
-		// ActionAddPrimaryKey needs to check the warnings information in job.Args.
-		// Notice: warnings is used to support non-strict mode.
-		updateRawArgs = false
-	}
 	job.SeqNum = w.seqAllocator.Add(1)
 	w.removeJobCtx(job)
 	failpoint.InjectCall("afterFinishDDLJob", job)
 	err = AddHistoryDDLJob(w.workCtx, w.sess, metaMut, job, updateRawArgs)
 	return errors.Trace(err)
+}
+
+func finishCreateTables(_ *worker, job *model.Job, updateRawArgs bool) (bool, error) {
+	if job.IsCancelled() {
+		// it may be too large that it can not be added to the history queue, so
+		// delete its arguments
+		job.ClearDecodedArgs()
+		return true, nil
+	}
+	return updateRawArgs, nil
+}
+
+func finishAlterNoCacheTable(w *worker, job *model.Job, updateRawArgs bool) (bool, error) {
+	if !job.IsCancelled() {
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		_, err := w.sess.Execute(ctx, fmt.Sprintf("delete from mysql.table_cache_meta where tid = %d", job.TableID), "alter_table_nocache_cleanup")
+		if err != nil {
+			return updateRawArgs, errors.Trace(err)
+		}
+	}
+	return updateRawArgs, nil
+}
+
+func finishAddPrimaryKey(_ *worker, job *model.Job, updateRawArgs bool) (bool, error) {
+	if !job.IsCancelled() {
+		// ActionAddPrimaryKey needs to check the warnings information in job.Args.
+		// Notice: warnings is used to support non-strict mode.
+		return false, nil
+	}
+	return updateRawArgs, nil
 }
 
 func (w *worker) deleteDDLJob(job *model.Job) error {
@@ -692,11 +697,8 @@ func (w *worker) transitOneJobStep(
 			if err := w.checkBeforeCommit(); err != nil {
 				return 0, err
 			}
-			switch job.Type {
-			case model.ActionMViewRefreshOutOfPlaceCutover:
-				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
-			case model.ActionAlterTableAffinity:
-				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
+			if spec, ok := lookupActionSpec(job.Type); ok && spec.onDoneAfterCommit != nil {
+				spec.onDoneAfterCommit(w, jobCtx, job)
 			}
 			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
