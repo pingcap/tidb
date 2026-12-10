@@ -765,6 +765,57 @@ impl Default for TiFlashComputeStoreState {
     }
 }
 
+/// client-go `reloadTiFlashComputeStores`'s selection: the Up stores labeled
+/// `<engine, tiflash_compute>` that can serve `keyspace`. A store bound to the
+/// requested keyspace is preferred. Stores without the `keyspace` label (or with
+/// an empty value) are shared and used as a fallback when no Up store is bound
+/// to the requested keyspace. For an empty keyspace, i.e. an API V1 client, only
+/// the shared stores are usable.
+///
+/// Non-Up stores are ignored, including when deciding whether a dedicated store
+/// exists. A dedicated store that is merely unreachable still reports Up in PD,
+/// so it keeps suppressing the fallback; once it has been recycled (Offline or
+/// Tombstone), the keyspace falls back to the shared stores instead of staying
+/// unavailable until the store record is removed.
+pub fn reload_tiflash_compute_stores(stores: Vec<Store>, keyspace: &str) -> Vec<Store> {
+    let mut matched = Vec::new();
+    let mut shared = Vec::new();
+    for store in stores {
+        if !metapb::StoreState::try_from(store.state)
+            .is_ok_and(|state| state == metapb::StoreState::Up)
+        {
+            continue;
+        }
+        if EndpointType::from_store(&store) != EndpointType::TiFlashCompute {
+            continue;
+        }
+        let value = store_keyspace(&store.labels);
+        if !keyspace.is_empty() && value == keyspace {
+            matched.push(store);
+        } else if value.is_empty() {
+            shared.push(store);
+        }
+    }
+    if keyspace.is_empty() || matched.is_empty() {
+        shared
+    } else {
+        matched
+    }
+}
+
+/// client-go `tikvrpc.KeyspaceLabelKey`: an optional store label that binds a
+/// tiflash_compute store to one keyspace.
+pub const KEYSPACE_LABEL_KEY: &str = "keyspace";
+
+/// client-go `storeKeyspace`: the store's keyspace label value. An absent
+/// label or an empty value means the store is shared by all keyspaces.
+fn store_keyspace(labels: &[metapb::StoreLabel]) -> &str {
+    labels
+        .iter()
+        .find(|label| label.key == KEYSPACE_LABEL_KEY)
+        .map_or("", |label| label.value.as_str())
+}
+
 /// Go's independent TiFlash-compute discovery cache, reusable by store adapters.
 /// Region peers, channel pools and retry lifetimes remain owned by their callers.
 #[derive(Default)]
@@ -775,7 +826,12 @@ pub struct TiFlashComputeStoreCache {
 impl TiFlashComputeStoreCache {
     /// Loads on demand. Like Go, no cache lock spans discovery and failures leave
     /// reload requested; a successfully discovered empty topology is cached too.
-    pub async fn get_or_load<F, Fut, E>(&self, fetch: F) -> std::result::Result<Vec<Store>, E>
+    /// `keyspace` is the keyspace the region cache is bound to (empty for API V1).
+    pub async fn get_or_load<F, Fut, E>(
+        &self,
+        keyspace: &str,
+        fetch: F,
+    ) -> std::result::Result<Vec<Store>, E>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = std::result::Result<Vec<Store>, E>>,
@@ -786,15 +842,7 @@ impl TiFlashComputeStoreCache {
                 return Ok(state.stores.clone());
             }
         }
-        let stores = fetch()
-            .await?
-            .into_iter()
-            .filter(|store| {
-                metapb::StoreState::try_from(store.state)
-                    .is_ok_and(|state| state == metapb::StoreState::Up)
-                    && EndpointType::from_store(store) == EndpointType::TiFlashCompute
-            })
-            .collect::<Vec<_>>();
+        let stores = reload_tiflash_compute_stores(fetch().await?, keyspace);
         let mut state = self.state.write().unwrap();
         state.stores.clone_from(&stores);
         state.need_reload = false;
@@ -1015,6 +1063,12 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     region_background_started: AtomicBool,
     store_background_started: AtomicBool,
     inner_client: Arc<Client>,
+    /// client-go `RegionCache.keyspace`: the name of the keyspace this cache is
+    /// bound to, empty when the client is not keyspace-aware (API V1). It
+    /// selects the tiflash_compute stores that may serve this keyspace. The
+    /// name is snapshotted at construction time and is not updated if the
+    /// keyspace is renamed in PD later.
+    keyspace: String,
 }
 
 impl<Client> RegionCache<Client> {
@@ -1047,7 +1101,15 @@ impl<Client> RegionCache<Client> {
             region_background_started: AtomicBool::new(false),
             store_background_started: AtomicBool::new(false),
             inner_client,
+            keyspace: String::new(),
         }
+    }
+
+    /// client-go `NewRegionCache`'s `c.keyspace = codec.GetKeyspaceMeta().GetName()`.
+    #[must_use]
+    pub fn with_keyspace(mut self, keyspace: String) -> Self {
+        self.keyspace = keyspace;
+        self
     }
 
     /// Returns the PD client view that owns this cache's region-key codec.
@@ -3276,7 +3338,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// explicit all-store discovery and remains separate from region peers.
     pub async fn get_tiflash_compute_stores(&self) -> Result<Vec<Store>> {
         self.tiflash_compute_store_cache
-            .get_or_load(|| self.inner_client.clone().get_all_stores())
+            .get_or_load(&self.keyspace, || self.inner_client.clone().get_all_stores())
             .await
     }
 
@@ -6555,25 +6617,25 @@ mod test {
         // Reused adapters retain Go's empty-result and failed-reload behavior.
         let owner = super::TiFlashComputeStoreCache::default();
         assert!(owner
-            .get_or_load(|| async { Ok::<_, &str>(Vec::new()) })
+            .get_or_load("", || async { Ok::<_, &str>(Vec::new()) })
             .await
             .unwrap()
             .is_empty());
         assert!(owner
-            .get_or_load(|| async { Err::<Vec<metapb::Store>, _>("must stay cached") })
+            .get_or_load("", || async { Err::<Vec<metapb::Store>, _>("must stay cached") })
             .await
             .unwrap()
             .is_empty());
         owner.invalidate();
         assert_eq!(
             owner
-                .get_or_load(|| async { Err::<Vec<metapb::Store>, _>("PD unavailable") })
+                .get_or_load("", || async { Err::<Vec<metapb::Store>, _>("PD unavailable") })
                 .await
                 .unwrap_err(),
             "PD unavailable"
         );
         assert!(owner
-            .get_or_load(|| async { Ok::<_, &str>(Vec::new()) })
+            .get_or_load("", || async { Ok::<_, &str>(Vec::new()) })
             .await
             .unwrap()
             .is_empty());
@@ -9116,5 +9178,63 @@ mod test {
         );
         assert_eq!(cache.get_store_by_id(2).await?.address, "store1");
         Ok(())
+    }
+
+    /// client-go `TestGetTiFlashComputeStoresKeyspace` (client-go 04ee9c45a7b9,
+    /// TiDB Go master bf9dbf9ad0): a keyspace's Up dedicated stores exclude the
+    /// shared ones; without one (or for API V1) the shared stores serve.
+    #[test]
+    fn tiflash_compute_stores_prefer_the_keyspace_dedicated_ones() {
+        let store = |id: u64, address: &str, keyspace: Option<&str>, state: metapb::StoreState| {
+            let mut labels = vec![metapb::StoreLabel {
+                key: "engine".to_owned(),
+                value: "tiflash_compute".to_owned(),
+            }];
+            if let Some(keyspace) = keyspace {
+                labels.push(metapb::StoreLabel {
+                    key: super::KEYSPACE_LABEL_KEY.to_owned(),
+                    value: keyspace.to_owned(),
+                });
+            }
+            metapb::Store {
+                id,
+                address: address.to_owned(),
+                labels,
+                state: state as i32,
+                ..Default::default()
+            }
+        };
+        let up = metapb::StoreState::Up;
+        let cluster = |ks1_state: metapb::StoreState| {
+            vec![
+                store(1, "shared:3930", None, up),
+                store(2, "ks1:3930", Some("KS1"), ks1_state),
+                store(3, "ks2:3930", Some("KS2"), up),
+                store(4, "empty:3930", Some(""), up),
+            ]
+        };
+        let addresses = |stores: Vec<metapb::Store>| {
+            let mut addresses: Vec<String> = stores.into_iter().map(|store| store.address).collect();
+            addresses.sort();
+            addresses
+        };
+        // API V1 returns only shared compute stores.
+        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "")), ["empty:3930", "shared:3930"]);
+        // API V2 prefers stores dedicated to the keyspace.
+        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "KS1")), ["ks1:3930"]);
+        // It falls back to the shared stores when the dedicated store is
+        // Offline or Tombstone, or when none is dedicated.
+        for recycled in [metapb::StoreState::Offline, metapb::StoreState::Tombstone] {
+            assert_eq!(
+                addresses(super::reload_tiflash_compute_stores(cluster(recycled), "KS1")),
+                ["empty:3930", "shared:3930"],
+                "{recycled:?}"
+            );
+        }
+        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "KS3")), ["empty:3930", "shared:3930"]);
+        // The Up dedicated store wins over a recycled one.
+        let mut stores = cluster(metapb::StoreState::Offline);
+        stores.push(store(5, "ks1b:3930", Some("KS1"), up));
+        assert_eq!(addresses(super::reload_tiflash_compute_stores(stores, "KS1")), ["ks1b:3930"]);
     }
 }
