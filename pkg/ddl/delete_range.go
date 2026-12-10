@@ -126,12 +126,10 @@ func (dr *delRange) addDelRangeJob(ctx context.Context, job *model.Job) error {
 func AddDelRangeJobInternal(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job) error {
 	var err error
 	var ea elementIDAlloc
-	if job.Type == model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil {
-		if spec, ok := lookupActionSpec(job.Type); ok && spec.gc.insertDelRange != nil {
+	if job.MultiSchemaInfo != nil {
+		if spec, ok := lookupActionSpec(model.ActionMultiSchemaChange); ok && spec.gc != nil && spec.gc.insertDelRange != nil {
 			err = spec.gc.insertDelRange(ctx, wrapper, job, &ea)
 		}
-	} else if job.MultiSchemaInfo != nil {
-		err = insertJobIntoDeleteRangeTableMultiSchema(ctx, wrapper, job, &ea)
 	} else {
 		err = insertJobIntoDeleteRangeTable(ctx, wrapper, job, &ea)
 	}
@@ -304,7 +302,7 @@ func insertJobIntoDeleteRangeTable(ctx context.Context, wrapper DelRangeExecWrap
 
 	ctx = kv.WithInternalSourceType(ctx, getDDLRequestSource(job.Type))
 	spec, ok := lookupActionSpec(job.Type)
-	if !ok || spec.gc.insertDelRange == nil {
+	if !ok || spec.gc == nil || spec.gc.insertDelRange == nil {
 		return nil
 	}
 	return spec.gc.insertDelRange(ctx, wrapper, job, ea)

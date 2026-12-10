@@ -25,80 +25,43 @@ import (
 )
 
 type actionStepFunc func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error)
-type insertDelRangeFunc func(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error
-type expectedDelRangeCntFunc func(ctx delRangeCntCtx, job *model.Job) (int, error)
-type fillSchemaDiffFunc func(diff *model.SchemaDiff, job *model.Job, jobCtx *jobContext, multiInfos ...schemaIDAndTableInfo) error
-type finishJobFunc func(w *worker, job *model.Job, updateRawArgs bool) (bool, error)
-type afterCommitHook func(w *worker, jobCtx *jobContext, job *model.Job)
-type cancelCleanupFunc func(jobCtx *jobContext, job *model.Job) error
-
-type actionGCMode uint8
-
-const (
-	gcModeUnset actionGCMode = iota
-	gcModeNone
-	gcModeEnabled
-)
 
 // actionGC bundles delete-range eligibility, range generation, and test sanity-check
 // counting so an action cannot opt into GC without implementing cleanup.
 type actionGC struct {
-	mode                actionGCMode
 	needGC              func(*model.Job) bool
-	insertDelRange      insertDelRangeFunc
-	expectedDelRangeCnt expectedDelRangeCntFunc
+	insertDelRange      func(context.Context, DelRangeExecWrapper, *model.Job, *elementIDAlloc) error
+	expectedDelRangeCnt func(delRangeCntCtx, *model.Job) (int, error)
 }
 
-var noActionGC = actionGC{mode: gcModeNone}
+var (
+	// noActionGC explicitly opts an active action out of delete-range GC.
+	noActionGC = &actionGC{}
 
-func gcSpec(
-	needGC func(*model.Job) bool,
-	insert insertDelRangeFunc,
-	expectedCnt expectedDelRangeCntFunc,
-) actionGC {
-	var wrappedCnt expectedDelRangeCntFunc
-	if expectedCnt != nil {
-		wrappedCnt = func(ctx delRangeCntCtx, job *model.Job) (int, error) {
-			if job.IsCancelled() {
-				return 0, nil
-			}
-			return expectedCnt(ctx, job)
-		}
+	dropTableGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertDropTableDelRange,
+		expectedDelRangeCnt: expectedDropTableDelRangeCnt,
 	}
-	return actionGC{
-		mode:                gcModeEnabled,
-		needGC:              needGC,
-		insertDelRange:      insert,
-		expectedDelRangeCnt: wrappedCnt,
+	addIndexGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertAddIndexDelRange,
+		expectedDelRangeCnt: expectedAddIndexDelRangeCnt,
 	}
-}
+	reorganizePartitionGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertReorganizePartitionDelRange,
+		expectedDelRangeCnt: expectedTablePartitionDelRangeCnt,
+	}
+)
 
-func gcSpecWithCancelled(
-	needGC func(*model.Job) bool,
-	insert insertDelRangeFunc,
-	expectedCnt expectedDelRangeCntFunc,
-) actionGC {
-	return actionGC{
-		mode:                gcModeEnabled,
-		needGC:              needGC,
-		insertDelRange:      insert,
-		expectedDelRangeCnt: expectedCnt,
-	}
-}
-
-// actionSpec declares the worker-side execution, cancellation, delete-range GC,
-// SchemaDiff, and finish/cleanup hooks for an active model.ActionType.
-// Every active action must populate runStep, cancelStep, and gc (via noActionGC, gcSpec,
-// or gcSpecWithCancelled). Optional lifecycle hooks (fillSchemaDiff, onFinish,
-// onDoneAfterCommit, cleanupCancelledAffinity) default to standard single-table behavior when nil.
+// actionSpec declares the worker-side execution, cancellation, and delete-range GC
+// contract for an active model.ActionType. Every active action must populate all three fields
+// (using noActionGC to opt out of delete-range GC).
 type actionSpec struct {
-	runStep                  actionStepFunc
-	cancelStep               actionStepFunc
-	gc                       actionGC
-	fillSchemaDiff           fillSchemaDiffFunc
-	onFinish                 finishJobFunc
-	onDoneAfterCommit        afterCommitHook
-	cleanupCancelledAffinity cancelCleanupFunc
+	runStep    actionStepFunc
+	cancelStep actionStepFunc
+	gc         *actionGC
 }
 
 func statelessStep(fn func(jobCtx *jobContext, job *model.Job) (int64, error)) actionStepFunc {
@@ -122,53 +85,6 @@ func sessionCtxStep(fn func(sctx sessionctx.Context, jobCtx *jobContext, job *mo
 func errOnlyStep(fn func(jobCtx *jobContext, job *model.Job) error) actionStepFunc {
 	return func(_ *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
 		return 0, fn(jobCtx, job)
-	}
-}
-
-func schemaDiffJobOnly(fn func(*model.SchemaDiff, *model.Job)) fillSchemaDiffFunc {
-	return func(diff *model.SchemaDiff, job *model.Job, _ *jobContext, _ ...schemaIDAndTableInfo) error {
-		fn(diff, job)
-		return nil
-	}
-}
-
-func schemaDiffJobErr(fn func(*model.SchemaDiff, *model.Job) error) fillSchemaDiffFunc {
-	return func(diff *model.SchemaDiff, job *model.Job, _ *jobContext, _ ...schemaIDAndTableInfo) error {
-		return fn(diff, job)
-	}
-}
-
-func schemaDiffJobCtx(fn func(*model.SchemaDiff, *model.Job, *jobContext)) fillSchemaDiffFunc {
-	return func(diff *model.SchemaDiff, job *model.Job, jobCtx *jobContext, _ ...schemaIDAndTableInfo) error {
-		fn(diff, job, jobCtx)
-		return nil
-	}
-}
-
-func schemaDiffJobCtxErr(fn func(*model.SchemaDiff, *model.Job, *jobContext) error) fillSchemaDiffFunc {
-	return func(diff *model.SchemaDiff, job *model.Job, jobCtx *jobContext, _ ...schemaIDAndTableInfo) error {
-		return fn(diff, job, jobCtx)
-	}
-}
-
-func fillExchangeTablePartitionSchemaDiff(diff *model.SchemaDiff, job *model.Job, _ *jobContext, multiInfos ...schemaIDAndTableInfo) error {
-	return SetSchemaDiffForExchangeTablePartition(diff, job, multiInfos...)
-}
-
-func fillMViewCutoverSchemaDiff(diff *model.SchemaDiff, _ *model.Job, jobCtx *jobContext, _ ...schemaIDAndTableInfo) error {
-	SetSchemaDiffForMViewRefreshOutOfPlaceCutover(diff, jobCtx)
-	return nil
-}
-
-func finishStep(fn func(w *worker, job *model.Job) error) finishJobFunc {
-	return func(w *worker, job *model.Job, updateRawArgs bool) (bool, error) {
-		return updateRawArgs, fn(w, job)
-	}
-}
-
-func statelessAfterCommit(fn func(jobCtx *jobContext, job *model.Job)) afterCommitHook {
-	return func(_ *worker, jobCtx *jobContext, job *model.Job) {
-		fn(jobCtx, job)
 	}
 }
 
@@ -257,20 +173,21 @@ func buildActionSpecs() *[256]actionSpec {
 		model.ActionDropSchema: {
 			runStep:    (*worker).onDropSchema,
 			cancelStep: errOnlyStep(rollingbackDropSchema),
-			gc:         gcSpec(gcUnlessCancelled, insertDropSchemaDelRange, expectedDropSchemaDelRangeCnt),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropSchemaDelRange,
+				expectedDelRangeCnt: expectedDropSchemaDelRangeCnt,
+			},
 		},
 		model.ActionCreateTable: {
-			runStep:                  (*worker).onCreateTable,
-			cancelStep:               cancelDirectly,
-			gc:                       noActionGC,
-			fillSchemaDiff:           schemaDiffJobCtxErr(SetSchemaDiffForCreateTable),
-			cleanupCancelledAffinity: deleteCreateTableAffinityGroups,
+			runStep:    (*worker).onCreateTable,
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionDropTable: {
-			runStep:        (*worker).onDropTableOrView,
-			cancelStep:     errOnlyStep(rollingbackDropTableOrView),
-			gc:             gcSpec(gcUnlessCancelled, insertDropTableDelRange, expectedDropTableDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForDropTable),
+			runStep:    (*worker).onDropTableOrView,
+			cancelStep: errOnlyStep(rollingbackDropTableOrView),
+			gc:         dropTableGC,
 		},
 		model.ActionAddColumn: {
 			runStep:    (*worker).onAddColumn,
@@ -280,17 +197,25 @@ func buildActionSpecs() *[256]actionSpec {
 		model.ActionDropColumn: {
 			runStep:    (*worker).onDropColumn,
 			cancelStep: statelessStep(rollingbackDropColumn),
-			gc:         gcSpec(gcUnlessCancelled, insertDropColumnDelRange, expectedDropColumnDelRangeCnt),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropColumnDelRange,
+				expectedDelRangeCnt: expectedDropColumnDelRangeCnt,
+			},
 		},
 		model.ActionAddIndex: {
 			runStep:    runAddIndexStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
-			gc:         gcSpec(gcUnlessCancelled, insertAddIndexDelRange, expectedAddIndexDelRangeCnt),
+			gc:         addIndexGC,
 		},
 		model.ActionDropIndex: {
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
-			gc:         gcSpec(dropIndexNeedGC, insertDropIndexDelRange, expectedDropIndexDelRangeCnt),
+			gc: &actionGC{
+				needGC:              dropIndexNeedGC,
+				insertDelRange:      insertDropIndexDelRange,
+				expectedDelRangeCnt: expectedDropIndexDelRangeCnt,
+			},
 		},
 		model.ActionAddForeignKey: {
 			runStep:    (*worker).onCreateForeignKey,
@@ -303,16 +228,22 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionTruncateTable: {
-			runStep:                  (*worker).onTruncateTable,
-			cancelStep:               statelessStep(rollingbackTruncateTable),
-			gc:                       gcSpec(gcUnlessCancelled, insertTruncateTableDelRange, expectedTruncateTableDelRangeCnt),
-			fillSchemaDiff:           schemaDiffJobCtxErr(SetSchemaDiffForTruncateTable),
-			cleanupCancelledAffinity: deleteTruncateTableReplacementAffinityGroups,
+			runStep:    (*worker).onTruncateTable,
+			cancelStep: statelessStep(rollingbackTruncateTable),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertTruncateTableDelRange,
+				expectedDelRangeCnt: expectedTruncateTableDelRangeCnt,
+			},
 		},
 		model.ActionModifyColumn: {
 			runStep:    (*worker).onModifyColumn,
 			cancelStep: statelessStep(rollingbackModifyColumn),
-			gc:         gcSpec(gcUnlessCancelled, insertModifyColumnDelRange, expectedModifyColumnDelRangeCnt),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertModifyColumnDelRange,
+				expectedDelRangeCnt: expectedModifyColumnDelRangeCnt,
+			},
 		},
 		model.ActionRebaseAutoID: {
 			runStep:    statelessStep(onRebaseAutoIncrementIDType),
@@ -320,10 +251,9 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionRenameTable: {
-			runStep:        (*worker).onRenameTable,
-			cancelStep:     cancelAtStateNone,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobCtxErr(SetSchemaDiffForRenameTable),
+			runStep:    (*worker).onRenameTable,
+			cancelStep: cancelAtStateNone,
+			gc:         noActionGC,
 		},
 		model.ActionSetDefaultValue: {
 			runStep:    statelessStep(onSetDefaultValue),
@@ -351,16 +281,18 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionDropTablePartition: {
-			runStep:        (*worker).onDropTablePartition,
-			cancelStep:     statelessStep(rollingbackDropTablePartition),
-			gc:             gcSpec(gcUnlessCancelled, insertDropTablePartitionDelRange, expectedTablePartitionDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForDropTablePartition),
+			runStep:    (*worker).onDropTablePartition,
+			cancelStep: statelessStep(rollingbackDropTablePartition),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropTablePartitionDelRange,
+				expectedDelRangeCnt: expectedTablePartitionDelRangeCnt,
+			},
 		},
 		model.ActionCreateView: {
-			runStep:        statelessStep(onCreateView),
-			cancelStep:     cancelDirectly,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobErr(SetSchemaDiffForCreateView),
+			runStep:    statelessStep(onCreateView),
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
 			runStep:    statelessStep(onModifyTableCharsetAndCollate),
@@ -368,11 +300,13 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionTruncateTablePartition: {
-			runStep:                  (*worker).onTruncateTablePartition,
-			cancelStep:               statelessStep(rollingbackTruncateTablePartition),
-			gc:                       gcSpec(gcUnlessCancelled, insertTruncateTablePartitionDelRange, expectedTruncateTablePartitionDelRangeCnt),
-			fillSchemaDiff:           schemaDiffJobCtx(SetSchemaDiffForTruncateTablePartition),
-			cleanupCancelledAffinity: deleteTruncatePartitionReplacementAffinityGroups,
+			runStep:    (*worker).onTruncateTablePartition,
+			cancelStep: statelessStep(rollingbackTruncateTablePartition),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertTruncateTablePartitionDelRange,
+				expectedDelRangeCnt: expectedTruncateTablePartitionDelRangeCnt,
+			},
 		},
 		model.ActionDropView: {
 			runStep:    (*worker).onDropTableOrView,
@@ -380,11 +314,9 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionRecoverTable: {
-			runStep:        (*worker).onRecoverTable,
-			cancelStep:     cancelDirectly,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForRecoverTable),
-			onFinish:       finishStep(finishRecoverTable),
+			runStep:    (*worker).onRecoverTable,
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionModifySchemaCharsetAndCollate: {
 			runStep:    statelessStep(onModifySchemaCharsetAndCollate),
@@ -419,13 +351,16 @@ func buildActionSpecs() *[256]actionSpec {
 		model.ActionAddPrimaryKey: {
 			runStep:    runAddPrimaryKeyStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
-			gc:         gcSpec(gcUnlessCancelled, insertAddIndexDelRange, expectedAddIndexDelRangeCnt),
-			onFinish:   finishAddPrimaryKey,
+			gc:         addIndexGC,
 		},
 		model.ActionDropPrimaryKey: {
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
-			gc:         gcSpec(gcUnlessCancelled, insertDropIndexDelRange, expectedDropIndexDelRangeCnt),
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropIndexDelRange,
+				expectedDelRangeCnt: expectedDropIndexDelRangeCnt,
+			},
 		},
 		model.ActionCreateSequence: {
 			runStep:    statelessStep(onCreateSequence),
@@ -458,10 +393,9 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionExchangeTablePartition: {
-			runStep:        (*worker).onExchangeTablePartition,
-			cancelStep:     statelessStep(rollingbackExchangeTablePartition),
-			gc:             noActionGC,
-			fillSchemaDiff: fillExchangeTablePartitionSchemaDiff,
+			runStep:    (*worker).onExchangeTablePartition,
+			cancelStep: statelessStep(rollingbackExchangeTablePartition),
+			gc:         noActionGC,
 		},
 		model.ActionAddCheckConstraint: {
 			runStep:    (*worker).onAddCheckConstraint,
@@ -479,10 +413,9 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionRenameTables: {
-			runStep:        (*worker).onRenameTables,
-			cancelStep:     cancelAtStateNone,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobCtxErr(SetSchemaDiffForRenameTables),
+			runStep:    (*worker).onRenameTables,
+			cancelStep: cancelAtStateNone,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTableAttributes: {
 			runStep:    statelessStep(onAlterTableAttributes),
@@ -533,40 +466,35 @@ func buildActionSpecs() *[256]actionSpec {
 			runStep:    statelessStep(onAlterNoCacheTable),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
-			onFinish:   finishAlterNoCacheTable,
 		},
 		model.ActionCreateTables: {
-			runStep:                  (*worker).onCreateTables,
-			cancelStep:               cancelDirectly,
-			gc:                       noActionGC,
-			fillSchemaDiff:           schemaDiffJobErr(SetSchemaDiffForCreateTables),
-			onFinish:                 finishCreateTables,
-			cleanupCancelledAffinity: deleteCreateTablesAffinityGroups,
+			runStep:    (*worker).onCreateTables,
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionMultiSchemaChange: {
 			runStep:    onMultiSchemaChange,
 			cancelStep: cancelMultiSchemaChangeStep,
-			gc:         gcSpec(gcSubJobs, insertJobIntoDeleteRangeTableMultiSchema, expectedMultiSchemaDelRangeCnt),
+			gc: &actionGC{
+				needGC:              gcSubJobs,
+				insertDelRange:      insertJobIntoDeleteRangeTableMultiSchema,
+				expectedDelRangeCnt: expectedMultiSchemaDelRangeCnt,
+			},
 		},
 		model.ActionFlashbackCluster: {
-			runStep:        (*worker).onFlashbackCluster,
-			cancelStep:     cancelDirectly,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobOnly(SetSchemaDiffForFlashbackCluster),
-			onFinish:       finishStep(finishFlashbackCluster),
+			runStep:    (*worker).onFlashbackCluster,
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionRecoverSchema: {
-			runStep:        (*worker).onRecoverSchema,
-			cancelStep:     cancelAtStateNone,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobErr(SetSchemaDiffForRecoverSchema),
-			onFinish:       finishStep(finishRecoverSchema),
+			runStep:    (*worker).onRecoverSchema,
+			cancelStep: cancelAtStateNone,
+			gc:         noActionGC,
 		},
 		model.ActionReorganizePartition: {
-			runStep:        (*worker).onReorganizePartition,
-			cancelStep:     statelessStep(onRollbackReorganizePartition),
-			gc:             gcSpec(gcUnlessCancelled, insertReorganizePartitionDelRange, expectedTablePartitionDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForReorganizePartition),
+			runStep:    (*worker).onReorganizePartition,
+			cancelStep: statelessStep(onRollbackReorganizePartition),
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionAlterTTLInfo: {
 			runStep:    statelessStep(onTTLInfoChange),
@@ -594,16 +522,14 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionAlterTablePartitioning: {
-			runStep:        (*worker).onReorganizePartition,
-			cancelStep:     statelessStep(onRollbackReorganizePartition),
-			gc:             gcSpec(gcUnlessCancelled, insertReorganizePartitionDelRange, expectedTablePartitionDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForPartitionModify),
+			runStep:    (*worker).onReorganizePartition,
+			cancelStep: statelessStep(onRollbackReorganizePartition),
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionRemovePartitioning: {
-			runStep:        (*worker).onReorganizePartition,
-			cancelStep:     statelessStep(onRollbackReorganizePartition),
-			gc:             gcSpec(gcUnlessCancelled, insertReorganizePartitionDelRange, expectedTablePartitionDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForPartitionModify),
+			runStep:    (*worker).onReorganizePartition,
+			cancelStep: statelessStep(onRollbackReorganizePartition),
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionAddColumnarIndex: {
 			runStep:    (*worker).onCreateColumnarIndex,
@@ -631,11 +557,9 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionAlterTableAffinity: {
-			runStep:                  statelessStep(onAlterTableAffinity),
-			cancelStep:               cancelDirectly,
-			gc:                       noActionGC,
-			onDoneAfterCommit:        statelessAfterCommit(cleanupAlterTableAffinityGroupsAfterCommit),
-			cleanupCancelledAffinity: deleteAlterTableAffinityNewGroups,
+			runStep:    statelessStep(onAlterTableAffinity),
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionCreateMaskingPolicy: {
 			runStep:    (*worker).onCreateMaskingPolicy,
@@ -658,28 +582,28 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionCreateMaterializedViewLog: {
-			runStep:        (*worker).onCreateMaterializedViewLog,
-			cancelStep:     cancelDirectly,
-			gc:             noActionGC,
-			fillSchemaDiff: schemaDiffJobCtxErr(SetSchemaDiffForCreateTable),
+			runStep:    (*worker).onCreateMaterializedViewLog,
+			cancelStep: cancelDirectly,
+			gc:         noActionGC,
 		},
 		model.ActionCreateMaterializedView: {
-			runStep:        (*worker).onCreateMaterializedView,
-			cancelStep:     statelessStep(rollingbackCreateMaterializedView),
-			gc:             gcSpec(createMaterializedViewNeedGC, insertCreateMaterializedViewDelRange, expectedCreateMaterializedViewDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtxErr(SetSchemaDiffForCreateTable),
+			runStep:    (*worker).onCreateMaterializedView,
+			cancelStep: statelessStep(rollingbackCreateMaterializedView),
+			gc: &actionGC{
+				needGC:              createMaterializedViewNeedGC,
+				insertDelRange:      insertCreateMaterializedViewDelRange,
+				expectedDelRangeCnt: expectedCreateMaterializedViewDelRangeCnt,
+			},
 		},
 		model.ActionDropMaterializedViewLog: {
-			runStep:        (*worker).onDropTableOrView,
-			cancelStep:     errOnlyStep(rollingbackDropTableOrView),
-			gc:             gcSpec(gcUnlessCancelled, insertDropTableDelRange, expectedDropTableDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForDropTable),
+			runStep:    (*worker).onDropTableOrView,
+			cancelStep: errOnlyStep(rollingbackDropTableOrView),
+			gc:         dropTableGC,
 		},
 		model.ActionDropMaterializedView: {
-			runStep:        (*worker).onDropTableOrView,
-			cancelStep:     errOnlyStep(rollingbackDropTableOrView),
-			gc:             gcSpec(gcUnlessCancelled, insertDropTableDelRange, expectedDropTableDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForDropTable),
+			runStep:    (*worker).onDropTableOrView,
+			cancelStep: errOnlyStep(rollingbackDropTableOrView),
+			gc:         dropTableGC,
 		},
 		model.ActionAlterMaterializedViewRefresh: {
 			runStep:    sessStep(onAlterMaterializedViewRefresh),
@@ -697,24 +621,23 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionMViewRefreshOutOfPlaceCutover: {
-			runStep:           (*worker).onRefreshMaterializedViewCompleteOutOfPlaceCutover,
-			cancelStep:        cancelAtStateNone,
-			gc:                gcSpecWithCancelled(mviewCutoverNeedGC, insertMViewCutoverDelRange, expectedMViewCutoverDelRangeCnt),
-			fillSchemaDiff:    fillMViewCutoverSchemaDiff,
-			onDoneAfterCommit: (*worker).cleanupMViewOutOfPlaceCutoverAfterCommit,
+			runStep:    (*worker).onRefreshMaterializedViewCompleteOutOfPlaceCutover,
+			cancelStep: cancelAtStateNone,
+			gc: &actionGC{
+				needGC:              mviewCutoverNeedGC,
+				insertDelRange:      insertMViewCutoverDelRange,
+				expectedDelRangeCnt: expectedMViewCutoverDelRangeCnt,
+			},
 		},
 		model.ActionCreateMaterializedViewShadow: {
-			runStep:                  (*worker).onCreateMaterializedViewShadow,
-			cancelStep:               cancelAtStateNone,
-			gc:                       noActionGC,
-			fillSchemaDiff:           schemaDiffJobCtxErr(SetSchemaDiffForCreateTable),
-			cleanupCancelledAffinity: deleteCreateTableAffinityGroups,
+			runStep:    (*worker).onCreateMaterializedViewShadow,
+			cancelStep: cancelAtStateNone,
+			gc:         noActionGC,
 		},
 		model.ActionDropMaterializedViewShadow: {
-			runStep:        (*worker).onDropTableOrView,
-			cancelStep:     errOnlyStep(rollingbackDropTableOrView),
-			gc:             gcSpec(gcUnlessCancelled, insertDropTableDelRange, expectedDropTableDelRangeCnt),
-			fillSchemaDiff: schemaDiffJobCtx(SetSchemaDiffForDropTable),
+			runStep:    (*worker).onDropTableOrView,
+			cancelStep: errOnlyStep(rollingbackDropTableOrView),
+			gc:         dropTableGC,
 		},
 		model.ActionAlterTableAffinityPolicy: {
 			runStep:    statelessStep(onAlterTableAffinityPolicy),

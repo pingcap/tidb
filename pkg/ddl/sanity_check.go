@@ -79,8 +79,12 @@ func queryDeleteRangeCnt(sessPool *sess.Pool, jobID int64) (int, error) {
 }
 
 func expectedDeleteRangeCnt(ctx delRangeCntCtx, job *model.Job) (int, error) {
+	if job.IsCancelled() && job.Type != model.ActionMViewRefreshOutOfPlaceCutover {
+		// A cancelled cutover can still retire an unused replacement log.
+		return 0, nil
+	}
 	spec, ok := lookupActionSpec(job.Type)
-	if !ok || spec.gc.expectedDelRangeCnt == nil {
+	if !ok || spec.gc == nil || spec.gc.expectedDelRangeCnt == nil {
 		return 0, nil
 	}
 	return spec.gc.expectedDelRangeCnt(ctx, job)
