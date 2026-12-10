@@ -299,17 +299,27 @@ def crate_of(path):
     return None
 
 
-def changed_old_lines(commit, path):
-    """Lines of `path` at `commit` that the working tree changed (a pure
-    insertion touches the lines around it)."""
-    diff = git("diff", "-U0", commit, "--", path)
+def hunk_lines(diff, side):
+    """Lines a `git diff -U0` touches on `side` ("old" or "new"); a pure
+    insertion or deletion touches the lines around it."""
     lines = set()
-    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", diff, re.M):
-        start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", diff, re.M):
+        start, count = (m.group(1), m.group(2)) if side == "old" else (m.group(3), m.group(4))
+        start, count = int(start), int(count if count is not None else 1)
         if count == 0:
             lines.update((start, start + 1))
         else:
             lines.update(range(start, start + count))
+    return lines
+
+
+def changed_map_lines(map_commit, base, path):
+    """Lines of `path`, numbered as at the map's commit, that differ between
+    `base` and the working tree: the map commit's lines changed since it, and
+    its lines that differ from `base`."""
+    lines = hunk_lines(git("diff", "-U0", map_commit, "--", path), "old")
+    if base and base != map_commit:
+        lines |= hunk_lines(git("diff", "-U0", base, map_commit, "--", path), "new")
     return lines
 
 
@@ -332,7 +342,9 @@ def select(args):
     for i, (path, lo, hi) in enumerate(spans):
         by_file.setdefault(path, []).append((lo, hi, i))
     try:
-        changed = git("diff", "--name-only", tia["commit"], "--", ".").splitlines()
+        changed = set(git("diff", "--name-only", tia["commit"], "--", ".").splitlines())
+        if args.base:
+            changed |= set(git("diff", "--name-only", args.base, tia["commit"], "--", ".").splitlines())
     except subprocess.CalledProcessError:
         return answer("all", note="tia select: map commit unknown")
     changed = [p[len("rust/"):] if p.startswith("rust/") else p for p in changed]
@@ -346,7 +358,7 @@ def select(args):
         if not path.endswith(".rs") or path not in by_file or not os.path.exists(os.path.join(ROOT, path)):
             crates.add(crate)
             continue
-        for line in changed_old_lines(tia["commit"], path):
+        for line in changed_map_lines(tia["commit"], args.base, path):
             inside = [i for lo, hi, i in by_file[path] if lo <= line <= hi]
             if inside:
                 hit.update(inside)
@@ -397,6 +409,7 @@ def main():
     sel = sub.add_parser("select")
     sel.add_argument("--list", required=True)
     sel.add_argument("--map", default=DEFAULT_MAP)
+    sel.add_argument("--base", help="the commit the change is verified against (the gate's merge base)")
     args = parser.parse_args()
     {"record": record, "select": select}[args.cmd](args)
 
