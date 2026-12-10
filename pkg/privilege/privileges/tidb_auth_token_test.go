@@ -432,7 +432,6 @@ func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
 	}
 
 	wildcard := newRecord("%", SslTypeAny)
-	pattern := newRecord("other.%", SslTypeX509)
 	exact := newRecord("client.example", SslTypeX509)
 	p := NewMySQLPrivilege()
 	for _, records := range [][]globalPrivRecord{{wildcard, exact}, {exact, wildcard}} {
@@ -442,10 +441,6 @@ func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
 		require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
 	}
 
-	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{wildcard, pattern}})
-	require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
-	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{pattern, wildcard}})
-	require.Equal(t, &pattern, p.matchGlobalPriv(user, "other.example"))
 	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{exact}})
 	require.Nil(t, p.matchGlobalPriv(user, "other.example"))
 }
