@@ -60,6 +60,11 @@ func convertAddIdxJob2RollbackJob(
 		job.State = model.JobStateRollingback
 		return 0, err
 	}
+	// The ingest error path can request conversion twice in one step. Preserve
+	// the first rollback transition and its schema version.
+	if job.IsRollingback() && jobCtx.stepOutcome != nil {
+		return jobCtx.stepOutcome.schemaVer, errors.Trace(err)
+	}
 
 	dropArgs := &model.ModifyIndexArgs{
 		PartitionIDs: getPartitionIDs(tblInfo),
@@ -67,6 +72,12 @@ func convertAddIdxJob2RollbackJob(
 	}
 
 	originalState := allIndexInfos[0].State
+	rollbackState := model.StateDeleteOnly
+	if originalState == model.StateWriteReorganization && allIndexInfos[0].BackfillState == model.BackfillStateRunning {
+		// Keep backfill delete markers (b) because backfill may leave stale normal index keys.
+		// Schema synchronization still precedes index removal.
+		rollbackState = model.StateDeleteReorganization
+	}
 	for _, indexInfo := range allIndexInfos {
 		if indexInfo.Primary {
 			nullCols := getNullColInfos(tblInfo, indexInfo.Columns)
@@ -75,11 +86,7 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
-		// If add index job rollbacks in write reorganization state, its need to delete all keys which has been added.
-		// Its work is the same as drop index job do.
-		// The write reorganization state in add index job that likes write only state in drop index job.
-		// So the next state is delete only state.
-		indexInfo.State = model.StateDeleteOnly
+		indexInfo.State = rollbackState
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,
 			IfExist:   false,
@@ -89,8 +96,8 @@ func convertAddIdxJob2RollbackJob(
 	// Convert to ModifyIndexArgs
 	job.FillFinishedArgs(dropArgs)
 
-	job.SchemaState = model.StateDeleteOnly
-	ver, err1 := updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != model.StateDeleteOnly)
+	job.SchemaState = rollbackState
+	ver, err1 := updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != rollbackState)
 	if err1 != nil {
 		return ver, errors.Trace(err1)
 	}
