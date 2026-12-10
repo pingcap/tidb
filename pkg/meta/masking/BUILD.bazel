@@ -2,13 +2,17 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "masking",
-    srcs = ["codec.go"],
+    srcs = [
+        "codec.go",
+        "expression.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/meta/masking",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/meta/model",
         "//pkg/parser/ast",
         "//pkg/util/chunk",
+        "//pkg/util/dbterror",
         "@com_github_pingcap_errors//:errors",
     ],
 )

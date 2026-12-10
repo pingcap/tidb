@@ -184,7 +184,7 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 	}
 	if args.AlterAction == model.MaskingPolicyAlterEnable {
 		// Check the current stored expression without evaluating a legacy policy.
-		if _, _, err := parseMaskingPolicyExpression(oldPolicy.Expression); err != nil {
+		if _, err := parseAndCheckMaskingPolicySyntax(oldPolicy.Expression); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
@@ -513,48 +513,40 @@ func restoreMaskingExpression(expr ast.ExprNode) (string, error) {
 	return sb.String(), nil
 }
 
-type maskingPolicyExprVisitor struct {
+type maskingPolicyColumnVisitor struct {
 	names []*ast.ColumnName
-	err   error
 }
 
-func (v *maskingPolicyExprVisitor) Enter(in ast.Node) bool {
-	switch node := in.(type) {
-	case *ast.ColumnNameExpr:
+func (v *maskingPolicyColumnVisitor) Enter(in ast.Node) bool {
+	if node, ok := in.(*ast.ColumnNameExpr); ok {
 		// Simple-expression binding falls back to the source table without
 		// checking the database qualifier. Match that lookup without changing the AST.
 		name := *node.Name
 		name.Schema = ast.CIStr{}
 		v.names = append(v.names, &name)
-	case *ast.DefaultExpr:
-		v.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("DEFAULT() in masking policy expressions")
-	case *ast.FuncCallExpr:
-		switch node.FnName.L {
-		case ast.NextVal, ast.SetVal, ast.LastVal:
-			v.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("sequence functions in masking policy expressions")
-		}
 	}
-	return v.err != nil
+	return false
 }
 
-func (v *maskingPolicyExprVisitor) Leave(ast.Node) bool { return v.err == nil }
+func (*maskingPolicyColumnVisitor) Leave(ast.Node) bool { return true }
 
-// parseMaskingPolicyExpression rejects unsupported syntax before expression
+// parseAndCheckMaskingPolicySyntax rejects unsupported syntax before expression
 // construction can resolve DEFAULT() or access a sequence.
-func parseMaskingPolicyExpression(exprStr string) (ast.ExprNode, []*ast.ColumnName, error) {
+func parseAndCheckMaskingPolicySyntax(exprStr string) (ast.ExprNode, error) {
 	// #nosec G202: the restored policy expression is parsed for validation, not executed against storage.
 	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
 	if err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
 	node := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
-	var visitor maskingPolicyExprVisitor
-	ast.Walk(node, &visitor)
-	return node, visitor.names, visitor.err
+	if err := maskingmeta.CheckExpressionSyntax(node); err != nil {
+		return nil, err
+	}
+	return node, nil
 }
 
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {
-	node, columnNames, err := parseMaskingPolicyExpression(exprStr)
+	node, err := parseAndCheckMaskingPolicySyntax(exprStr)
 	if err != nil {
 		return err
 	}
@@ -573,7 +565,9 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 	}
 	// Function construction can remove dependencies even with folding disabled.
 	// Check the stored syntax before those rewrites hide a reference to another column.
-	for _, name := range columnNames {
+	var visitor maskingPolicyColumnVisitor
+	ast.Walk(node, &visitor)
+	for _, name := range visitor.names {
 		idx, err := expression.FindFieldName(names, name)
 		if err != nil {
 			return errors.Trace(err)

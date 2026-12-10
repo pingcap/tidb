@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -666,6 +667,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.flag |= inCreateOrDropTable
 		p.resolveCreateTableStmt(node)
 		p.checkCreateTableGrammar(node)
+	case *ast.CreateMaskingPolicyStmt:
+		// Reject forbidden syntax before walking the expression and resolving sequence names.
+		p.err = masking.CheckExpressionSyntax(node.Expr)
 	case *ast.CreateViewStmt:
 		p.stmtTp = TypeCreate
 		p.flag |= inCreateOrDropTable
@@ -703,6 +707,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 		p.resolveAlterTableStmt(node)
 		p.checkAlterTableGrammar(node)
+	case *ast.AlterTableSpec:
+		if node.MaskingPolicyExpr != nil {
+			p.err = masking.CheckExpressionSyntax(node.MaskingPolicyExpr)
+		}
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
 		// ALTER MATERIALIZED VIEW validates its target during DDL handling; do not

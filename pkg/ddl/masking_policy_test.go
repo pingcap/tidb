@@ -84,10 +84,21 @@ func TestMaskingPolicyCaseExpression(t *testing.T) {
 }
 
 func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
+
+	operations := []struct {
+		name           string
+		existingPolicy bool
+		sql            string
+	}{
+		{name: "create", sql: "create masking policy p_masking on t_masking(c) as %s"},
+		{name: "create_disabled", sql: "create masking policy p_masking on t_masking(c) as %s disable"},
+		{name: "replace", existingPolicy: true, sql: "create or replace masking policy p_masking on t_masking(c) as %s"},
+		{name: "modify", existingPolicy: true, sql: "alter table t_masking modify masking policy p_masking set expression=%s"},
+	}
 	for _, expr := range []string{
 		"default(c)",
-		"DEFAULT(test.t_unsupported.c)",
-		"concat(default(t_unsupported.c), c)",
+		"DEFAULT(test.t_masking.c)",
+		"concat(default(t_masking.c), c)",
 		"case when 1 then c else default(c) end",
 		"nextval(s_unsupported)",
 		"NeXtVaL(test.s_unsupported)",
@@ -96,71 +107,57 @@ func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
 		"if(1, c, nextval(s_unsupported))",
 		"setval(s_unsupported, 50)",
 		"LaStVaL(s_unsupported)",
+		"nextval(s_missing)",
+		"`lastval`('s_unsupported')",
 	} {
-		for _, operation := range []string{"create", "create_disabled", "replace", "modify"} {
-			t.Run(expr+"/"+operation, func(t *testing.T) {
+		for _, operation := range operations {
+			t.Run(expr+"/"+operation.name, func(t *testing.T) {
 				store := testkit.CreateMockStore(t)
 				tk := testkit.NewTestKit(t, store)
 				tk.MustExec("use test")
 				tk.MustExec("create sequence s_unsupported start with 11 nocache")
-				tk.MustExec("create table t_unsupported(c bigint not null default 10)")
-				tk.MustExec("insert into t_unsupported values (7)")
+				tk.MustExec("create table t_masking(c bigint not null default 10)")
+				tk.MustExec("insert into t_masking values (7)")
 				result := "7"
-				if operation == "replace" || operation == "modify" {
-					tk.MustExec("create masking policy p_unsupported on t_unsupported(c) as c * 0")
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0")
 					result = "0"
 				}
-				query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_unsupported'"
+				query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_masking'"
 				before := tk.MustQuery(query).Rows()
-				sql := "create masking policy p_unsupported on t_unsupported(c) as " + expr
-				switch operation {
-				case "create_disabled":
-					sql += " disable"
-				case "replace":
-					sql = "create or replace masking policy p_unsupported on t_unsupported(c) as " + expr
-				case "modify":
-					sql = "alter table t_unsupported modify masking policy p_unsupported set expression=" + expr
-				}
+				sql := fmt.Sprintf(operation.sql, expr)
 				tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
 				tk.MustQuery(query).Check(before)
-				tk.MustQuery("select c from t_unsupported").Check(testkit.Rows(result))
+				tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
 				tk.MustQuery("select nextval(s_unsupported)").Check(testkit.Rows("11"))
 			})
 		}
 	}
 
 	for _, exhausted := range []bool{false, true} {
-		for _, operation := range []string{"create", "create_disabled", "replace", "modify"} {
-			t.Run(fmt.Sprintf("sequence_default/exhausted=%t/%s", exhausted, operation), func(t *testing.T) {
+		for _, operation := range operations {
+			t.Run(fmt.Sprintf("sequence_default/exhausted=%t/%s", exhausted, operation.name), func(t *testing.T) {
 				store := testkit.CreateMockStore(t)
 				tk := testkit.NewTestKit(t, store)
 				tk.MustExec("use test")
 				tk.MustExec("create sequence s_default start with 11 maxvalue 20 nocache")
-				tk.MustExec("create table t_default(c bigint default next value for s_default)")
-				tk.MustExec("insert into t_default values (7)")
+				tk.MustExec("create table t_masking(c bigint default next value for s_default)")
+				tk.MustExec("insert into t_masking values (7)")
 				result := "7"
-				if operation == "replace" || operation == "modify" {
-					tk.MustExec("create masking policy p_default on t_default(c) as c * 0 restrict on (ctas)")
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0 restrict on (ctas)")
 					result = "0"
 				}
 				if exhausted {
 					tk.MustQuery("select setval(s_default, 20)").Check(testkit.Rows("20"))
 				}
-				query := "select policy_id, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by from mysql.tidb_masking_policy where policy_name='p_default'"
+				query := "select policy_id, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by from mysql.tidb_masking_policy where policy_name='p_masking'"
 				before := tk.MustQuery(query).Rows()
 				for _, expr := range []string{"default(c)", "nextval(s_default)"} {
-					sql := "create masking policy p_default on t_default(c) as " + expr
-					switch operation {
-					case "create_disabled":
-						sql += " disable"
-					case "replace":
-						sql = "create or replace masking policy p_default on t_default(c) as " + expr
-					case "modify":
-						sql = "alter table t_default modify masking policy p_default set expression=" + expr
-					}
+					sql := fmt.Sprintf(operation.sql, expr)
 					tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
 					tk.MustQuery(query).Check(before)
-					tk.MustQuery("select c from t_default").Check(testkit.Rows(result))
+					tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
 				}
 				tk.MustQuery("select lastval(s_default)").Check(testkit.Rows("<nil>"))
 				if exhausted {
@@ -184,6 +181,8 @@ func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
 		tk.MustExec("alter table t_default disable masking policy p_default")
 		tk.MustQuery("select c from t_default").Check(testkit.Rows("11"))
 		tk.MustQuery("select nextval(s_default)").Check(testkit.Rows("12"))
+		tk.MustQuery("select `lastval`('s_default')").Check(testkit.Rows("12"))
+		tk.MustGetErrCode("select nextval(s_missing)", errno.ErrNoSuchTable)
 		tk.MustExec("create table t_literal(c bigint default 10)")
 		tk.MustExec("insert into t_literal values (default)")
 		tk.MustQuery("select c, default(c) from t_literal").Check(testkit.Rows("10 10"))
