@@ -267,14 +267,6 @@ func (pe JSONPathExpression) CouldMatchMultipleValues() bool {
 	return pe.flags.containsAnyAsterisk() || pe.flags.containsAnyRange()
 }
 
-// FirstMember returns the literal object member selected by the first path leg, if any.
-func (pe JSONPathExpression) FirstMember() (string, bool) {
-	if len(pe.legs) == 0 || pe.legs[0].typ != jsonPathLegKey || pe.legs[0].dotKey == "*" {
-		return "", false
-	}
-	return pe.legs[0].dotKey, true
-}
-
 // ContainsRecursiveDescent reports whether the path has a ** leg.
 func (pe JSONPathExpression) ContainsRecursiveDescent() bool {
 	return pe.flags&jsonPathExpressionContainsDoubleAsterisk != 0

@@ -163,14 +163,13 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.True(t, copChunk.GetRow(2).IsNull(2))
 	require.True(t, copChunk.GetRow(3).IsNull(2))
 
-	// Verify multi-index with different paths on the same JSON column pushes both
-	// expressions down and prunes raw `j`.
+	// Distinct extractions use the same table scan as a backfill without projection.
 	nameIdx := tblInfo.FindIndexByName("idx_name")
 	require.NotNil(t, nameIdx)
 	multiCopCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tblInfo, []*model.IndexInfo{mvIdx, nameIdx}, "")
 	require.NoError(t, err)
-	require.Len(t, multiCopCtx.GetBase().ScanColumnInfos, 4)   // id, j, _v_mv, _v_name
-	require.Len(t, multiCopCtx.GetBase().ProjectionPBExprs, 5) // id, _v_mv, _v_name, tags, name
+	require.Len(t, multiCopCtx.GetBase().ScanColumnInfos, 4) // id, j, _v_mv, _v_name
+	require.Empty(t, multiCopCtx.GetBase().ProjectionPBExprs)
 
 	// Verify JSON_LENGTH(j) also pushes down via ProjectionBenefitsFromPushedDown.
 	tk.MustExec("alter table t add index idx_len ((json_length(j)))")
@@ -209,10 +208,10 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
 	tk.MustExec("admin check table t")
 
-	tk.MustExec(`create table t_proj (id int primary key, j json, k json, fallback_path varchar(32),
+	tk.MustExec(`create table t_proj (id int primary key, j json, fallback_path varchar(32),
 		g_parent mediumtext as (json_extract(j, '$.payload')),
 		g_child mediumtext as (json_unquote(json_extract(j, '$."payload".payload'))),
-		g_other mediumtext as (json_extract(k, '$.payload')),
+		g_same mediumtext as (json_extract(j, '$.payload')),
 		g_recursive mediumtext as (json_extract(j, '$**.payload')),
 		g_nested mediumtext as (json_extract(json_extract(j, '$**.payload'), '$')),
 		g_if int as (json_length(if(id < 0, json_extract(j, '$['), j))),
@@ -223,9 +222,9 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 		g_multi mediumtext as (json_extract(j, '$', '$.payload')),
 		g_unquote mediumtext as (json_unquote(json_extract(j, '$', '$.payload'))),
 		g_len int as (json_length(json_extract(j, '$', '$.payload'))))`)
-	tk.MustExec("insert into t_proj (id, fallback_path, k, j) values (1, '$[', json_object('payload', 7), json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
+	tk.MustExec("insert into t_proj (id, fallback_path, j) values (1, '$[', json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
 	tk.MustExec(`alter table t_proj add index idx_recursive(g_recursive(20)), add index idx_quoted(g_quoted(20)),
-		add index idx_parent(g_parent(20)), add index idx_child(g_child(20)), add index idx_other(g_other(20)),
+		add index idx_parent(g_parent(20)), add index idx_child(g_child(20)), add index idx_same(g_same(10)),
 		add index idx_nested(g_nested(20)), add index idx_if(g_if), add index idx_case(g_case),
 		add index idx_ifnull(g_ifnull), add index idx_coalesce(g_coalesce),
 		add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
@@ -246,18 +245,9 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, pair.GetBase().ProjectionPBExprs)
 
-	other := tbl.Meta().FindIndexByName("idx_other")
-	mixed, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{parent, child, other}, "")
+	same := tbl.Meta().FindIndexByName("idx_same")
+	shared, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{parent, same}, "")
 	require.NoError(t, err)
-	base := mixed.GetBase()
-	require.NotEmpty(t, base.ProjectionPBExprs)
-	var rawColumns []string
-	for _, col := range base.ColumnInfos {
-		if col != nil && !col.IsVirtualGenerated() {
-			rawColumns = append(rawColumns, col.Name.L)
-		}
-	}
-	require.Contains(t, rawColumns, "j")
-	require.NotContains(t, rawColumns, "k")
+	require.Len(t, shared.GetBase().ProjectionPBExprs, 4) // id, g_parent, g_same, shared extraction
 	tk.MustExec("admin check table t_proj")
 }
