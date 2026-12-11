@@ -925,6 +925,48 @@ mod io_runtime_tests {
         assert_eq!(io, io.clone());
     }
 
+    /// A worker of a one-worker multi-thread runtime that waits on a
+    /// current-thread I/O runtime keeps its runtime running: the future it
+    /// waits for awaits a task scheduled back on that runtime, and the task
+    /// still runs (the worker is handed back with `block_in_place`, as the
+    /// callers did before the I/O runtime).
+    #[test]
+    fn a_runtime_worker_waiting_on_a_current_thread_runtime_lets_its_own_tasks_run() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let io = IoRuntime::from_runtime(std::sync::Arc::new(current));
+        // The test thread keeps the I/O runtime: it is never dropped on a
+        // worker.
+        let kept = io.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let caller = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let back = caller.handle().clone();
+            let answer = caller.block_on(async move {
+                tokio::spawn(async move {
+                    io.block_on(async move { back.spawn(async { 7 }).await.unwrap() })
+                })
+                .await
+                .unwrap()
+            });
+            let _ = done.send(answer);
+            // A worker still blocked must not hold up the test's end.
+            caller.shutdown_background();
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_millis(400)),
+            Ok(7),
+            "the waiting worker held up its runtime's other tasks"
+        );
+        drop(kept);
+    }
+
     /// `TikvStore::new` takes the runtime a store was built on, which tests
     /// build current-thread, and the pipelined helpers hold the handle of
     /// the runtime their client was built in. Only `Runtime::block_on`

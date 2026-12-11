@@ -132,9 +132,15 @@ impl IoRuntime {
     {
         if self.handle().runtime_flavor() == RuntimeFlavor::CurrentThread {
             // Only `Runtime::block_on` drives a current-thread runtime's I/O
-            // and timers, so the caller drives it while it waits (on a
-            // scoped thread if the caller is itself in a runtime).
+            // and timers, so the caller drives it while it waits. A worker of
+            // a multi-thread runtime hands its worker back first
+            // (`block_in_place`), so the caller's other tasks -- one the
+            // future waits for, too -- keep running; a current-thread caller,
+            // where `block_in_place` panics, drives it from a scoped thread.
             return match Handle::try_current() {
+                Ok(caller) if caller.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| self.runtime.block_on(future))
+                }
                 Ok(_) => std::thread::scope(|scope| {
                     scope
                         .spawn(|| self.runtime.block_on(future))
