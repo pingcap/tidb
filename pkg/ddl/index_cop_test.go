@@ -209,7 +209,10 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
 	tk.MustExec("admin check table t")
 
-	tk.MustExec(`create table t_proj (id int primary key, j json, fallback_path varchar(32),
+	tk.MustExec(`create table t_proj (id int primary key, j json, k json, fallback_path varchar(32),
+		g_parent mediumtext as (json_extract(j, '$.payload')),
+		g_child mediumtext as (json_unquote(json_extract(j, '$."payload".payload'))),
+		g_other mediumtext as (json_extract(k, '$.payload')),
 		g_recursive mediumtext as (json_extract(j, '$**.payload')),
 		g_nested mediumtext as (json_extract(json_extract(j, '$**.payload'), '$')),
 		g_if int as (json_length(if(id < 0, json_extract(j, '$['), j))),
@@ -220,8 +223,9 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 		g_multi mediumtext as (json_extract(j, '$', '$.payload')),
 		g_unquote mediumtext as (json_unquote(json_extract(j, '$', '$.payload'))),
 		g_len int as (json_length(json_extract(j, '$', '$.payload'))))`)
-	tk.MustExec("insert into t_proj (id, fallback_path, j) values (1, '$[', json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
+	tk.MustExec("insert into t_proj (id, fallback_path, k, j) values (1, '$[', json_object('payload', 7), json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
 	tk.MustExec(`alter table t_proj add index idx_recursive(g_recursive(20)), add index idx_quoted(g_quoted(20)),
+		add index idx_parent(g_parent(20)), add index idx_child(g_child(20)), add index idx_other(g_other(20)),
 		add index idx_nested(g_nested(20)), add index idx_if(g_if), add index idx_case(g_case),
 		add index idx_ifnull(g_ifnull), add index idx_coalesce(g_coalesce),
 		add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
@@ -236,5 +240,24 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 			require.Equal(t, name == "idx_len" || name == "idx_quoted", len(copCtx.GetBase().ProjectionPBExprs) > 0, name)
 		})
 	}
+	parent := tbl.Meta().FindIndexByName("idx_parent")
+	child := tbl.Meta().FindIndexByName("idx_child")
+	pair, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{parent, child}, "")
+	require.NoError(t, err)
+	require.Empty(t, pair.GetBase().ProjectionPBExprs)
+
+	other := tbl.Meta().FindIndexByName("idx_other")
+	mixed, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{parent, child, other}, "")
+	require.NoError(t, err)
+	base := mixed.GetBase()
+	require.NotEmpty(t, base.ProjectionPBExprs)
+	var rawColumns []string
+	for _, col := range base.ColumnInfos {
+		if col != nil && !col.IsVirtualGenerated() {
+			rawColumns = append(rawColumns, col.Name.L)
+		}
+	}
+	require.Contains(t, rawColumns, "j")
+	require.NotContains(t, rawColumns, "k")
 	tk.MustExec("admin check table t_proj")
 }

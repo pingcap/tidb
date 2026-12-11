@@ -85,7 +85,80 @@ func (c *CopContextBase) collectPushdownExprs() ([]expression.Expression, map[in
 		}
 		virtualToPushed[scanOff] = idx
 	}
-	return pushedExprs, virtualToPushed
+	if len(pushedExprs) < 2 {
+		return pushedExprs, virtualToPushed
+	}
+	local := overlappingExtracts(pushedExprs)
+	if len(local) == 0 {
+		return pushedExprs, virtualToPushed
+	}
+	kept := pushedExprs[:0]
+	newOffsets := make([]int, len(pushedExprs))
+	for i, expr := range pushedExprs {
+		if !local[i] {
+			newOffsets[i] = len(kept)
+			kept = append(kept, expr)
+		}
+	}
+	for scanOff, i := range virtualToPushed {
+		if local[i] {
+			delete(virtualToPushed, scanOff)
+		} else {
+			virtualToPushed[scanOff] = newOffsets[i]
+		}
+	}
+	return kept, virtualToPushed
+}
+
+// If two outputs can transfer the same subtree, keep all extractions from that
+// source local: the scan will already return the source for local evaluation.
+func overlappingExtracts(exprs []expression.Expression) map[int]bool {
+	type extraction struct {
+		offset int
+		member string
+		known  bool
+	}
+	bySource := make(map[int][]extraction)
+	for i, expr := range exprs {
+		sf := expr.(*expression.ScalarFunction)
+		for sf.FuncName.L == ast.JSONUnquote || sf.FuncName.L == ast.Cast {
+			var ok bool
+			sf, ok = sf.GetArgs()[0].(*expression.ScalarFunction)
+			if !ok {
+				break
+			}
+		}
+		if sf == nil || sf.FuncName.L != ast.JSONExtract {
+			continue
+		}
+		doc := sf.GetArgs()[0]
+		out := extraction{offset: i}
+		if _, direct := doc.(*expression.Column); direct {
+			// Eligibility already requires a single constant, valid path.
+			path, _ := types.ParseJSONPathExpr(sf.GetArgs()[1].(*expression.Constant).Value.GetString())
+			out.member, out.known = path.FirstMember()
+		}
+		for _, col := range expression.ExtractColumns(doc) {
+			bySource[col.Index] = append(bySource[col.Index], out)
+		}
+	}
+	local := make(map[int]bool)
+	for _, group := range bySource {
+		if len(group) < 2 {
+			continue
+		}
+		members := make(map[string]bool, len(group))
+		for _, out := range group {
+			if !out.known || members[out.member] {
+				for _, other := range group {
+					local[other.offset] = true
+				}
+				break
+			}
+			members[out.member] = true
+		}
+	}
+	return local
 }
 
 func (c *CopContextBase) markKeptScanCols(idxCols []*model.IndexColumn, virtualToPushed map[int]int) []bool {
