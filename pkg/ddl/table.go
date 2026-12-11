@@ -1497,32 +1497,7 @@ func isColumnAffectedByCharsetConversion(col *model.ColumnInfo, toCharset, toCol
 		(col.GetCharset() != toCharset || col.GetCollate() != toCollate)
 }
 
-// droppingColumnsBeforeCharsetConversion excludes only actual, preceding DROP
-// sub-jobs. MultiSchemaInfo.DropColumns also contains names from column renames.
-func droppingColumnsBeforeCharsetConversion(subJobs []*model.SubJob, version model.JobVersion) (map[string]struct{}, error) {
-	dropped := make(map[string]struct{})
-	for _, sub := range subJobs {
-		if sub.Type != model.ActionDropColumn || !sub.IsNormal() || sub.IsFinished() {
-			continue
-		}
-		args, ok := sub.JobArgs.(*model.TableColumnArgs)
-		if !ok {
-			proxy := &model.Job{Version: version, Type: sub.Type, RawArgs: sub.RawArgs}
-			var err error
-			args, err = model.GetTableColumnArgs(proxy)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-		}
-		if args == nil || args.Col == nil {
-			return nil, errors.New("drop-column job args missing column")
-		}
-		dropped[args.Col.Name.L] = struct{}{}
-	}
-	return dropped, nil
-}
-
-func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job, droppingColumns map[string]struct{}) (ver int64, _ error) {
+func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetModifyTableCharsetAndCollateArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -1546,31 +1521,34 @@ func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.J
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
+		job.MarkNonRevertible()
+		return ver, nil
+	}
+
+	var affectedColumnIDs map[int64]struct{}
 	if needsOverwriteCols {
-		// Recheck current policies before crossing the non-revertible boundary:
-		// a policy may have been created after submission-time validation.
+		// Preceding DROP sub-jobs have already made their columns non-public
+		// in this transaction. The parent must keep these writes revertible
+		// until the policy check passes.
+		affectedColumnIDs = make(map[int64]struct{})
+		for _, col := range tblInfo.Columns {
+			if isColumnAffectedByCharsetConversion(normalizeColumnCharsetForMaskingPolicy(tblInfo, col), toCharset, toCollate) {
+				affectedColumnIDs[col.ID] = struct{}{}
+			}
+		}
+	}
+	if len(affectedColumnIDs) > 0 {
 		policies, err := w.getMaskingPoliciesByTableIDFromSysTable(jobCtx.stepCtx, tblInfo.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
 		for _, policy := range policies {
-			col := findColumnInfoByID(tblInfo.Columns, policy.ColumnID)
-			if col != nil {
-				if _, dropping := droppingColumns[col.Name.L]; dropping {
-					continue
-				}
-				col = normalizeColumnCharsetForMaskingPolicy(tblInfo, col)
-			}
-			if isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+			if _, affected := affectedColumnIDs[policy.ColumnID]; affected {
 				job.State = model.JobStateCancelled
 				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
 			}
 		}
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
 	}
 
 	tblInfo.Charset = toCharset

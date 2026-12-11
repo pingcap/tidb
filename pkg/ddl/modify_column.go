@@ -204,7 +204,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Jobs on the same table run serially: checking once before the first step
 	// is enough.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
-		isMaskedColumnTypeOrCharsetChanged(normalizeColumnCharsetForMaskingPolicy(tblInfo, oldCol), args.Column) {
+		isMaskedColumnTypeOrCharsetChangedForJob(tblInfo, oldCol, args) {
 		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -2668,6 +2668,21 @@ func normalizeColumnCharsetForMaskingPolicy(tblInfo *model.TableInfo, col *model
 	infoschema.ConvertCharsetCollateToLowerCaseIfNeed(&normalized)
 	infoschema.ConvertOldVersionUTF8ToUTF8MB4IfNeed(&normalized)
 	return normalized.Columns[0]
+}
+
+func isMaskedColumnTypeOrCharsetChangedForJob(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs) bool {
+	effectiveOldCol := normalizeColumnCharsetForMaskingPolicy(tblInfo, oldCol)
+	newCol := args.Column
+	// RENAME clones the old column without a position. Older full InfoSchema
+	// loads lowercased uppercase UTF8 only after attempting the conversion,
+	// so a queued rename can carry the case-folded original attributes.
+	if args.Position == nil && oldCol.Name.L != newCol.Name.L &&
+		effectiveOldCol.GetCharset() == mysql.UTF8MB4Charset && newCol.GetCharset() == mysql.UTF8Charset &&
+		oldCol.GetCharset() != mysql.UTF8Charset && strings.EqualFold(oldCol.GetCharset(), mysql.UTF8Charset) &&
+		newCol.GetCollate() == strings.ToLower(oldCol.GetCollate()) {
+		newCol = normalizeColumnCharsetForMaskingPolicy(tblInfo, newCol)
+	}
+	return isMaskedColumnTypeOrCharsetChanged(effectiveOldCol, newCol)
 }
 
 func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {

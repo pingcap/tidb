@@ -111,21 +111,25 @@ releases the restriction. Submission and the owner's initial execution both
 check this rule, before changing column metadata or creating reorg objects.
 
 Table-level CONVERT TO applies the same charset/collation restriction only to
-character columns whose attributes would actually change. Its submission and
-owner checks use the current policy bindings without rebuilding expressions.
+character columns whose attributes would actually change. For standalone CONVERT,
+submission and the owner both check the current policy bindings.
+Both checks skip the policy lookup when no public character column changes.
 Changing only table defaults, repeating existing attributes, or converting only
 unprotected columns remains allowed. Ordinary column renames retain their
 existing behavior.
 
 The comparison uses InfoSchema's effective charset/collation even when the owner
-reads an older table's original metadata. Columns already in DROP states and
-columns removed by actual preceding DROP sub-jobs are excluded from CONVERT's
-protected targets. Renaming a column retains protection; a later DROP does not
-permit an earlier effective conversion of the protected column.
+reads an older table's original metadata. For a pure RENAME COLUMN, the owner
+also recognizes the case-folded attributes persisted by older full InfoSchema
+loads and compares their effective values. For combined ALTER, the owner checks
+policy bindings immediately before applying CONVERT in the shared publication
+transaction. A preceding DROP has already made its column non-public in that
+transaction, while a later DROP's column is still public during the check.
+Renaming a column retains protection.
 
-For combined ALTER, the existing reversible sub-job dispatcher supplies the
-preceding DROP column names directly; the charset handler keeps its early check
-without rereading the persisted parent job or introducing parent context fields.
+The parent job must remain revertible and keep earlier sub-jobs' writes staged
+until the CONVERT check succeeds. A rejection rolls back the whole publication
+transaction, including the preceding DROP.
 
 ## Partition-column compatibility gate
 

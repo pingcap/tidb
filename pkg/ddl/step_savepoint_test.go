@@ -799,7 +799,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		}
 
 		pausedJob := &model.Job{ID: 4, Type: model.ActionCreateTable, State: model.JobStatePausing}
-		res := w.runOneJobStep(jobCtx, pausedJob, nil)
+		res := w.runOneJobStep(jobCtx, pausedJob)
 		require.True(t, dbterror.ErrPausedDDLJob.Equal(res.err), "%v", res.err)
 		require.NotNil(t, res.outcome)
 		require.True(t, res.outcome.discardWrites)
@@ -808,7 +808,7 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		require.Same(t, outerOutcome, jobCtx.stepOutcome)
 
 		invalidJob := &model.Job{ID: 5, Type: model.ActionNone, State: model.JobStateRunning}
-		res = w.runOneJobStep(jobCtx, invalidJob, nil)
+		res = w.runOneJobStep(jobCtx, invalidJob)
 		require.NoError(t, res.err)
 		require.Equal(t, model.JobStateCancelled, invalidJob.State)
 		require.True(t, dbterror.ErrInvalidDDLJob.Equal(invalidJob.Error), "%v", invalidJob.Error)

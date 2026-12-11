@@ -1483,8 +1483,16 @@ func TestTreatOldVersionUTF8AsUTF8MB4(t *testing.T) {
 		restoreConfig := config.RestoreFunc()
 		defer restoreConfig()
 		config.UpdateGlobal(func(conf *config.Config) { conf.TreatOldVersionUTF8AsUTF8MB4 = true })
-		for _, state := range []string{"enable", "disable"} {
-			t.Run(state, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, state string
+			legacyArgs  bool
+		}{
+			{"enable", "enable", false},
+			{"disable", "disable", false},
+			{"legacy_enable", "enable", true},
+			{"legacy_disable", "disable", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				store, dom := testkit.CreateMockStoreAndDomain(t)
 				tk := testkit.NewTestKit(t, store)
 				cacheSize := vardef.SchemaCacheSize.Load()
@@ -1494,6 +1502,7 @@ func TestTreatOldVersionUTF8AsUTF8MB4(t *testing.T) {
 				tk.MustExec("use test")
 				tk.MustExec("create table t_legacy_uppercase(c varchar(20)) charset utf8 collate utf8_bin")
 				tk.MustExec("insert into t_legacy_uppercase values ('secret')")
+				tk.MustExec("create masking policy p_legacy_uppercase on t_legacy_uppercase(c) as mask_full(c) " + tc.state)
 				is := dom.InfoSchema()
 				db, ok := is.SchemaByName(ast.NewCIStr("test"))
 				require.True(t, ok)
@@ -1516,12 +1525,17 @@ func TestTreatOldVersionUTF8AsUTF8MB4(t *testing.T) {
 
 				var fullLoads atomic.Int64
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/infoschema/issyncer/beforeFullLoadFetchSchemas", func() { fullLoads.Add(1) })
+				if tc.legacyArgs {
+					// Disabling conversion only for this full load reproduces the old
+					// loader's utf8 view of the persisted uppercase metadata.
+					defer config.RestoreFunc()()
+					config.UpdateGlobal(func(conf *config.Config) { conf.TreatOldVersionUTF8AsUTF8MB4 = false })
+				}
 				dom.InfoCache().Reset(16)
 				require.NoError(t, dom.Reload())
 				require.Positive(t, fullLoads.Load())
 				isV2, _ := infoschema.IsV2(dom.InfoSchema())
 				require.False(t, isV2)
-				tk.MustExec("create masking policy p_legacy_uppercase on t_legacy_uppercase(c) as mask_full(c) " + state)
 				checkTxn, err := store.Begin()
 				require.NoError(t, err)
 				stored, err := meta.NewReader(checkTxn).GetTable(db.ID, legacy.ID)
@@ -1529,9 +1543,36 @@ func TestTreatOldVersionUTF8AsUTF8MB4(t *testing.T) {
 				require.Equal(t, "UTF8", stored.Columns[0].GetCharset())
 				require.NoError(t, checkTxn.Rollback())
 
-				tk.MustExec("alter table t_legacy_uppercase rename column c to renamed")
+				type queuedRename struct {
+					charset, collate string
+					position         *ast.ColumnPosition
+				}
+				var queuedArgs atomic.Pointer[queuedRename]
+				if tc.legacyArgs {
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", func(job *model.Job) {
+						if job.Type == model.ActionModifyColumn && job.TableID == legacy.ID && job.SchemaState == model.StateNone {
+							// The owner has read the persisted job. Run it with conversion enabled.
+							args, err := model.GetModifyColumnArgs(job)
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							queuedArgs.CompareAndSwap(nil, &queuedRename{args.Column.GetCharset(), args.Column.GetCollate(), args.Position})
+							config.UpdateGlobal(func(conf *config.Config) { conf.TreatOldVersionUTF8AsUTF8MB4 = true })
+						}
+					})
+				}
+				_, renameErr := tk.Exec("alter table t_legacy_uppercase rename column c to renamed")
+				if tc.legacyArgs {
+					args := queuedArgs.Load()
+					require.NotNil(t, args)
+					require.Nil(t, args.position)
+					require.Equal(t, charset.CharsetUTF8, args.charset)
+					require.Equal(t, charset.CollationUTF8, args.collate)
+				}
+				require.NoError(t, renameErr)
 				want := "secret"
-				if state == "enable" {
+				if tc.state == "enable" {
 					want = "XXXXXX"
 				}
 				tk.MustQuery("select renamed from t_legacy_uppercase").Check(testkit.Rows(want))

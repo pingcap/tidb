@@ -4338,18 +4338,9 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
-	if needsOverwriteCols {
-		var dropped map[string]struct{}
-		if info := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; info != nil {
-			dropped, err = droppingColumnsBeforeCharsetConversion(info.SubJobs, model.GetJobVerInUse())
-			if err != nil {
-				return errors.Trace(err)
-			}
-		}
+	// Combined ALTER reaches its actual column states in the owner's batch.
+	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
 		for _, col := range tb.Meta().Columns {
-			if _, dropping := dropped[col.Name.L]; dropping {
-				continue
-			}
 			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
 				continue
 			}

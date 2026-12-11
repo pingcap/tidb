@@ -404,6 +404,25 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		tk.MustExec("admin check table t_partial")
 	})
 
+	t.Run("charset_no_affected_columns", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_numeric_charset(n int) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table t_same_charset(c varchar(20) collate utf8mb4_general_ci) charset utf8mb4 collate utf8mb4_bin")
+
+		tk.MustExec("set @saved_ddl_error_count_limit = @@global.tidb_ddl_error_count_limit")
+		defer tk.MustExec("set global tidb_ddl_error_count_limit = @saved_ddl_error_count_limit")
+		tk.MustExec("set global tidb_ddl_error_count_limit = 0")
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable", "return(true)")
+
+		for _, table := range []string{"t_numeric_charset", "t_same_charset"} {
+			tk.MustExec("alter table " + table + " convert to charset utf8mb4 collate utf8mb4_general_ci")
+			tk.MustQuery("select table_collation from information_schema.tables where table_schema='test' and table_name='" + table + "'").
+				Check(testkit.Rows("utf8mb4_general_ci"))
+		}
+	})
+
 	t.Run("charset_owner_check", func(t *testing.T) {
 		for _, state := range []string{"enable", "disable"} {
 			for _, tc := range []struct{ name, sql, hook string }{
@@ -520,27 +539,52 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
-		tk.MustExec("create table t_drop_convert(c varchar(20), d varchar(20), key idx(d)) charset utf8 collate utf8_bin")
+		tk.MustExec("create table t_drop_convert(c varchar(20), d varchar(20), key idx_c(c), key idx_d(d)) charset utf8 collate utf8_bin")
 		tk.MustExec("insert into t_drop_convert values ('secret', 'public')")
 		tk.MustExec("create masking policy p_drop_convert on t_drop_convert(c) as mask_full(c)")
 		definition := tk.MustQuery("show create table t_drop_convert").Rows()
+		const policySQL = "select policy_name, table_id, column_id, column_name, status from mysql.tidb_masking_policy where db_name='test' and table_name='t_drop_convert' order by policy_name"
+		bindings := tk.MustQuery(policySQL).Rows()
 		for _, sql := range []string{
-			"alter table t_drop_convert convert to charset utf8mb4, drop column c",
+			"alter table t_drop_convert convert to charset utf8mb4 collate utf8mb4_bin, drop column c",
 			"alter table t_drop_convert rename column c to renamed, convert to charset utf8mb4",
 			"alter table t_drop_convert drop column d, convert to charset utf8mb4",
 		} {
 			require.ErrorContains(t, tk.ExecToErr(sql), "masked column")
 			tk.MustQuery("show create table t_drop_convert").Check(definition)
+			tk.MustQuery(policySQL).Check(bindings)
 		}
+
 		tk.MustExec("create masking policy p_drop_remaining on t_drop_convert(d) as mask_full(d) disable")
-		require.ErrorContains(t, tk.ExecToErr("alter table t_drop_convert drop column c, convert to charset utf8mb4"), "masked column")
-		tk.MustExec("alter table t_drop_convert drop masking policy p_drop_remaining")
+		definition = tk.MustQuery("show create table t_drop_convert").Rows()
+		bindings = tk.MustQuery(policySQL).Rows()
+		const dropThenConvert = "alter table t_drop_convert drop column c, convert to charset utf8mb4 collate utf8mb4_bin"
+		var stagedDrop, rejectedConvert atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate", func(parent, sub *model.Job) {
+			if parent.Query != dropThenConvert {
+				return
+			}
+			if sub.Type == model.ActionDropColumn && sub.SchemaState == model.StateWriteOnly {
+				stagedDrop.Store(true)
+			}
+			if sub.Type == model.ActionModifyTableCharsetAndCollate && sub.IsCancelled() {
+				rejectedConvert.Store(true)
+			}
+		})
+		require.ErrorContains(t, tk.ExecToErr(dropThenConvert), "masked column")
+		require.True(t, stagedDrop.Load(), "DROP must reach WriteOnly within the publication transaction")
+		require.True(t, rejectedConvert.Load(), "CONVERT must reject the remaining policy in that transaction")
 		tk.MustQuery("show create table t_drop_convert").Check(definition)
-		tk.MustExec("alter table t_drop_convert drop column c, convert to charset utf8mb4 collate utf8mb4_bin")
+		tk.MustQuery(policySQL).Check(bindings)
+		tk.MustQuery("select c, d from t_drop_convert").Check(testkit.Rows("XXXXXX public"))
+		tk.MustExec("admin check table t_drop_convert")
+
+		tk.MustExec("alter table t_drop_convert drop masking policy p_drop_remaining")
+		tk.MustExec(dropThenConvert)
 		tk.MustQuery("select d from t_drop_convert").Check(testkit.Rows("public"))
 		tk.MustQuery("select column_name, character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t_drop_convert'").
 			Check(testkit.Rows("d utf8mb4 utf8mb4_bin"))
-		tk.MustQuery("select count(*) from mysql.tidb_masking_policy where policy_name='p_drop_convert'").Check(testkit.Rows("0"))
+		tk.MustQuery(policySQL).Check(testkit.Rows())
 		tk.MustExec("admin check table t_drop_convert")
 	})
 

@@ -148,7 +148,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 					continue
 				}
 				proxyJob := sub.ToProxyJob(job, i)
-				res := w.runOneJobStep(jobCtx, &proxyJob, nil)
+				res := w.runOneJobStep(jobCtx, &proxyJob)
 				ver = res.ver
 				err = res.err
 				updateParentJobFromProxy(job, &proxyJob)
@@ -186,15 +186,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			prevSubState := sub.State
 			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			var droppingColumns map[string]struct{}
-			if sub.Type == model.ActionModifyTableCharsetAndCollate {
-				// Earlier DROP columns can still be Public in this reversible pass.
-				droppingColumns, err = droppingColumnsBeforeCharsetConversion(job.MultiSchemaInfo.SubJobs[:i], job.Version)
-				if err != nil {
-					return ver, errors.Trace(err)
-				}
-			}
-			res := w.runOneJobStep(jobCtx, &proxyJob, droppingColumns)
+			res := w.runOneJobStep(jobCtx, &proxyJob)
 			subKeptRollback := res.outcome != nil && !res.outcome.discardWrites
 			ver, err = res.ver, res.err
 			updateParentJobFromProxy(job, &proxyJob)
@@ -257,7 +249,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			if schemaVersionGenerated {
 				proxyJob.MultiSchemaInfo.SkipVersion = true
 			}
-			res := w.runOneJobStep(jobCtx, &proxyJob, nil)
+			res := w.runOneJobStep(jobCtx, &proxyJob)
 			proxyJobVer := res.ver
 			err = res.err
 			failpoint.InjectCall("beforeBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
@@ -330,7 +322,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 		prevSubState := sub.State
 		proxyJob := sub.ToProxyJob(job, i)
-		res := w.runOneJobStep(jobCtx, &proxyJob, nil)
+		res := w.runOneJobStep(jobCtx, &proxyJob)
 		ver, err = res.ver, res.err
 		updateParentJobFromProxy(job, &proxyJob)
 		sub.FromProxyJob(&proxyJob, ver)

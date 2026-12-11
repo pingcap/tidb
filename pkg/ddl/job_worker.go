@@ -735,7 +735,7 @@ func (w *worker) transitOneJobStep(
 	defer func() {
 		jobCtx.pendingReorgRU = 0
 	}()
-	res := w.runOneJobStep(jobCtx, job, nil)
+	res := w.runOneJobStep(jobCtx, job)
 
 	failpoint.InjectCall("afterRunOneJobStep", job)
 
@@ -945,7 +945,6 @@ func (*worker) processJobPausingRequest(jobCtx *jobContext, job *model.Job) (isR
 func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
-	droppingColumns map[string]struct{}, // Actual preceding DROP targets for CONVERT's reversible pass; nil otherwise.
 ) (res runStepResult) {
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
@@ -1094,11 +1093,7 @@ func (w *worker) runOneJobStep(
 	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
 	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
 	if spec, ok := lookupActionSpec(job.Type); ok {
-		if job.Type == model.ActionModifyTableCharsetAndCollate && droppingColumns != nil {
-			ver, err = w.onModifyTableCharsetAndCollate(jobCtx, job, droppingColumns)
-		} else {
-			ver, err = spec.runStep(w, jobCtx, job)
-		}
+		ver, err = spec.runStep(w, jobCtx, job)
 	} else {
 		// Invalid job, cancel it.
 		job.State = model.JobStateCancelled
