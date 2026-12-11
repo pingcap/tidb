@@ -1311,7 +1311,7 @@ func (c *convFunctionClass) getFunction(ctx BuildContext, args []Expression) (bu
 	charset, collate := ctx.GetCharsetInfo()
 	bf.tp.SetCharset(charset)
 	bf.tp.SetCollate(collate)
-	bf.tp.SetFlen(64)
+	bf.tp.SetFlen(65) // 64 binary digits plus a possible minus sign, as in MySQL.
 	sig := &builtinConvSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_Conv)
 	return sig, nil
