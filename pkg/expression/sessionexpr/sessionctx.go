@@ -324,7 +324,7 @@ func (ctx *EvalContext) RequestDynamicVerification(privName string, grantable bo
 // GetParamValue returns the value of the parameter by index.
 func (ctx *EvalContext) GetParamValue(idx int) (types.Datum, error) {
 	params := ctx.sctx.GetSessionVars().PlanCacheParams.AllParamValues()
-	if idx >= len(params) {
+	if idx < 0 || idx >= len(params) {
 		return types.Datum{}, exprctx.ErrParamIndexExceedParamCounts
 	}
 	return params[idx], nil

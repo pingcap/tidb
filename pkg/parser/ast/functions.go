@@ -21,6 +21,8 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/parser/types"
 )
 
@@ -29,6 +31,19 @@ var (
 	_ FuncNode = &FuncCallExpr{}
 	_ FuncNode = &FuncCastExpr{}
 	_ FuncNode = &WindowFuncExpr{}
+
+	// ErrWrongParamcountToNativeFct is returned when restoring a function call
+	// whose argument count does not match the function's signature.
+	ErrWrongParamcountToNativeFct = terror.ClassParser.NewStd(mysql.ErrWrongParamcountToNativeFct)
+)
+
+// Argument counts of the builtin calls that Restore rewrites into a
+// non-comma-separated form.
+const (
+	dateArithArgCount   = 3
+	binaryFuncArgCount  = 2
+	weightStringArgCnt1 = 1
+	weightStringArgCnt3 = 3
 )
 
 // List scalar function names.
@@ -646,6 +661,9 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 	ctx.WritePlain("(")
 	switch n.FnName.L {
 	case "convert":
+		if len(n.Args) != binaryFuncArgCount {
+			return ErrWrongParamcountToNativeFct.GenWithStackByArgs(n.FnName.O)
+		}
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCastExpr.Expr")
 		}
@@ -654,6 +672,9 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore FuncCastExpr.Expr")
 		}
 	case "adddate", "subdate", "date_add", "date_sub":
+		if len(n.Args) != dateArithArgCount {
+			return ErrWrongParamcountToNativeFct.GenWithStackByArgs(n.FnName.O)
+		}
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[0]")
 		}
@@ -667,6 +688,9 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[2]")
 		}
 	case "extract":
+		if len(n.Args) != binaryFuncArgCount {
+			return ErrWrongParamcountToNativeFct.GenWithStackByArgs(n.FnName.O)
+		}
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[0]")
 		}
@@ -675,6 +699,9 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[1]")
 		}
 	case "position":
+		if len(n.Args) != binaryFuncArgCount {
+			return ErrWrongParamcountToNativeFct.GenWithStackByArgs(n.FnName.O)
+		}
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr")
 		}
@@ -705,17 +732,37 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			}
 		}
 	case WeightString:
+		if len(n.Args) != weightStringArgCnt1 && len(n.Args) != weightStringArgCnt3 {
+			return ErrWrongParamcountToNativeFct.GenWithStackByArgs(n.FnName.O)
+		}
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.(WEIGHT_STRING).Args[0]")
 		}
-		if len(n.Args) == 3 {
-			ctx.WriteKeyWord(" AS ")
-			ctx.WriteKeyWord(n.Args[1].(ValueExpr).GetValue().(string))
-			ctx.WritePlain("(")
-			if err := n.Args[2].Restore(ctx); err != nil {
-				return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.(WEIGHT_STRING).Args[2]")
+		if len(n.Args) == weightStringArgCnt3 {
+			// The `AS CHAR(n)` / `AS BINARY(n)` form is only built by the parser with
+			// a string literal in the second argument. A plain three-argument call
+			// such as `weight_string(a, b, c)` or `weight_string(a, 1, 2)` keeps the
+			// comma form.
+			padding, isASForm := "", false
+			if val, isValue := n.Args[1].(ValueExpr); isValue {
+				padding, isASForm = val.GetValue().(string)
 			}
-			ctx.WritePlain(")")
+			if isASForm {
+				ctx.WriteKeyWord(" AS ")
+				ctx.WriteKeyWord(padding)
+				ctx.WritePlain("(")
+				if err := n.Args[2].Restore(ctx); err != nil {
+					return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.(WEIGHT_STRING).Args[2]")
+				}
+				ctx.WritePlain(")")
+			} else {
+				for _, arg := range n.Args[1:] {
+					ctx.WritePlain(", ")
+					if err := arg.Restore(ctx); err != nil {
+						return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.(WEIGHT_STRING).Args")
+					}
+				}
+			}
 		}
 	default:
 		for i, argv := range n.Args {

@@ -4965,3 +4965,51 @@ func TestGetLockIsNotRunWhilePlanning(t *testing.T) {
 	// Nothing is left to release.
 	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("0"))
 }
+
+func TestIssue73833(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	// A backtick-quoted builtin called with the wrong number of arguments used to
+	// panic in the planner or the executor, so the client got ERROR 1105 with a
+	// Go runtime error instead of ERROR 1582.
+	for _, sql := range []string{
+		"select `date_add`()",
+		"select `date_sub`(NULL)",
+		"select `extract`()",
+		"select `position`()",
+		"select `convert`()",
+		"select `weight_string`()",
+		"select `in`()",
+		"select `case`(NULL)",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrWrongParamcountToNativeFct)
+	}
+	// getparam() with an index outside the parameter list reports an error instead
+	// of panicking while the expression is evaluated.
+	err := tk.QueryToErr("select `getparam`(-1)")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Param index exceed param counts")
+	// The three-argument comma form is not the `AS CHAR(n)` form; restoring it used
+	// to hit a failed type assertion. The second argument may also be a non-string
+	// or NULL literal, which used to panic in the same place.
+	for _, sql := range []string{
+		"select `weight_string`('ab', concat('C'), 2)",
+		"select `weight_string`('ab', 1, 2)",
+		"select `weight_string`('ab', NULL, 2)",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrIncorrectType)
+	}
+	// Prepared statements go through the same path at prepare time.
+	tk.MustGetErrCode("prepare s from 'select `date_add`()'", errno.ErrWrongParamcountToNativeFct)
+	// Calls with the right argument count are still restored and evaluated as before.
+	tk.MustQuery("select date_add('2000-01-01', INTERVAL 1 DAY)").Check(testkit.Rows("2000-01-02"))
+	tk.MustQuery("select weight_string('ab')").Check(testkit.Rows("ab"))
+	tk.MustQuery("select weight_string('ab' AS CHAR(2))").Check(testkit.Rows("ab"))
+	tk.MustQuery("select weight_string('ab' AS BINARY(2))").Check(testkit.Rows("ab"))
+	tk.MustQuery("select extract(DAY FROM '2000-01-01')").Check(testkit.Rows("1"))
+	tk.MustQuery("select position('a' IN 'abc')").Check(testkit.Rows("1"))
+	tk.MustQuery("select convert('abc' USING utf8mb4)").Check(testkit.Rows("abc"))
+	tk.MustQuery("select 1 in (1, 2)").Check(testkit.Rows("1"))
+	tk.MustQuery("select case when 1 then 'a' else 'b' end").Check(testkit.Rows("a"))
+	tk.MustQuery("select case 1 when 1 then 'x' end").Check(testkit.Rows("x"))
+}
