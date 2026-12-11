@@ -54,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/redact"
+	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
@@ -1001,6 +1002,33 @@ func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 		tk.MustExec("set tidb_enable_fast_table_check = on")
 		tk.MustExec("admin check table t_partial")
 		tk.MustExec("admin check index t_partial idx")
+	}
+
+	tk.MustExec(`create table t_partial_ts (ts timestamp, j json, flag int,
+		index idx((cast(j as signed array))) where ts >= '2025-01-01 08:00:00',
+		index by_flag(ts, (cast(j as signed array))) where flag = 1)`)
+	tk.MustExec("insert into t_partial_ts values ('2025-01-01 01:00:00', '[1]', 1), ('2025-01-01 08:00:00', '[2]', 0)")
+	for _, tz := range []string{"+00:00", "+08:00"} {
+		tk.MustExec("set time_zone = ?", tz)
+		tk.MustGetErrCode("admin check index t_partial_ts idx", mysql.ErrNotSupportedYet)
+		tk.MustGetErrCode("admin check table t_partial_ts", mysql.ErrNotSupportedYet)
+		tk.MustExec("admin check index t_partial_ts by_flag")
+	}
+
+	for _, push := range []bool{true, false} {
+		if !push {
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", `return("")`)
+		}
+		var sawTableScan atomic.Bool
+		checkCtx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+			var dag tipb.DAGRequest
+			if assert.NoError(t, dag.Unmarshal(req.Data)) && len(dag.Executors) > 0 && dag.Executors[0].TblScan != nil {
+				sawTableScan.Store(true)
+				assert.Equal(t, push, dag.Executors[len(dag.Executors)-1].Selection != nil)
+			}
+		})
+		tk.MustExecWithContext(checkCtx, "admin check index t_partial_ts by_flag")
+		require.True(t, sawTableScan.Load())
 	}
 }
 

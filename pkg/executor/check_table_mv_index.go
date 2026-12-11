@@ -16,13 +16,13 @@ package executor
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"math"
 	"slices"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -38,11 +38,13 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tipb/go-tipb"
+	"github.com/twmb/murmur3"
 	"go.uber.org/zap"
 )
 
@@ -98,8 +100,7 @@ func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	sum := sha256.Sum256(buf)
-	return binary.LittleEndian.Uint64(sum[0:8]), binary.LittleEndian.Uint64(sum[8:16])
+	return murmur3.Sum128(buf)
 }
 
 func mvIndexHandleHash(handleEncoded []byte, phyID int64, isGlobal bool) uint64 {
@@ -118,8 +119,7 @@ func mvIndexHandleHash(handleEncoded []byte, phyID int64, isGlobal bool) uint64 
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	sum := sha256.Sum256(buf)
-	return binary.LittleEndian.Uint64(sum[0:8])
+	return murmur3.Sum64(buf)
 }
 
 func findTableIndexByID(t table.Table, idxID int64) table.Index {
@@ -135,6 +135,22 @@ func findTableIndexByID(t table.Table, idxID int64) table.Index {
 // scans with O(1) memory for the global quick pass and fixed-size bucket arrays for
 // localization, avoiding SQL HashAgg and disk spill on large tables.
 func (w *checkIndexWorker) checkMVIndex(ctx context.Context, se sessionctx.Context, idxInfo *model.IndexInfo) error {
+	// Until #70099 is resolved, the stored membership may depend on the writer's time zone.
+	if idxInfo.HasCondition() {
+		predicate, err := idxInfo.ConditionExpr()
+		if err != nil {
+			return err
+		}
+		for _, name := range ddl.FindColumnNamesInExpr(predicate) {
+			col := model.FindColumnInfo(w.table.Meta().Columns, name.Name.L)
+			if col == nil {
+				return plannererrors.ErrUnknownColumn.GenWithStackByArgs(name.Name.O, "index condition")
+			}
+			if types.IsTypeTemporal(col.GetType()) || col.GetType() == mysql.TypeYear {
+				return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("fast check of multi-valued indexes with temporal columns in the index condition")
+			}
+		}
+	}
 	startTS := se.GetSessionVars().SnapshotTS
 	if startTS == 0 {
 		if _, err := se.GetSQLExecutor().ExecuteInternal(ctx, "begin"); err != nil {
@@ -549,11 +565,22 @@ func (w *checkIndexWorker) scanMVTableSide(
 		ranges = ranger.FullIntRange(false)
 	}
 
+	canPushCondition := condExpr != nil && !expression.ContainVirtualColumn([]expression.Expression{condExpr})
+
 	for _, phyTbl := range target.phyTables {
 		phyID := phyTbl.GetPhysicalID()
 		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, base.ColumnInfos)
 		if err != nil {
 			return err
+		}
+
+		localCondition := condExpr
+		if canPushCondition {
+			selection, err := ddl.ConstructSelectionPB(base.ExprCtx, condExpr, se.GetDistSQLCtx(), dagReq.Executors[0])
+			if err == nil {
+				dagReq.Executors = append(dagReq.Executors, selection)
+				localCondition = nil
+			}
 		}
 
 		var builder distsql.RequestBuilder
@@ -593,8 +620,8 @@ func (w *checkIndexWorker) scanMVTableSide(
 				}
 				iter := chunk.NewIterator4Chunk(chk)
 				for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-					if condExpr != nil {
-						v, isNull, err := condExpr.EvalInt(evalCtx, row)
+					if localCondition != nil {
+						v, isNull, err := localCondition.EvalInt(evalCtx, row)
 						if err != nil {
 							return err
 						}

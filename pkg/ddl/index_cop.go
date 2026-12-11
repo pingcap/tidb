@@ -194,7 +194,7 @@ func buildDAGPB(ctx context.Context, exprCtx exprctx.BuildContext, distSQLCtx *d
 	// Pushdown cannot preserve the reorg task's captured collation mode when it
 	// differs from the executor's global mode. Evaluate the condition in TiDB instead.
 	if selectExpr != nil && useNewCollate == collate.NewCollationEnabled() {
-		selectionPB, err = constructSelectionPB(exprCtx, selectExpr, distSQLCtx, tblScanPB)
+		selectionPB, err = ConstructSelectionPB(exprCtx, selectExpr, distSQLCtx, tblScanPB)
 	}
 
 	// Now, the partial index doesn't support pushing down part of the condition.
@@ -234,7 +234,8 @@ func constructTableScanPB(ctx exprctx.BuildContext, tblInfo *model.TableInfo, co
 	return &tipb.Executor{Tp: tipb.ExecType_TypeTableScan, TblScan: tblScan}, err
 }
 
-func constructSelectionPB(ctx exprctx.BuildContext, expr expression.Expression, distSQLCtx *distsqlctx.DistSQLContext, child *tipb.Executor) (*tipb.Executor, error) {
+// ConstructSelectionPB builds a TiKV selection when the entire predicate can be pushed down.
+func ConstructSelectionPB(ctx exprctx.BuildContext, expr expression.Expression, distSQLCtx *distsqlctx.DistSQLContext, child *tipb.Executor) (*tipb.Executor, error) {
 	// Just use the default `vardef.DefGroupConcatMaxLen`, it only affects the AGG functions, so it doesn't matter here.
 	pc := expression.NewPushDownContext(ctx.GetEvalCtx(), distSQLCtx.Client, false, nil, nil, vardef.DefGroupConcatMaxLen)
 	// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here.
