@@ -205,9 +205,14 @@ impl std::fmt::Display for JobVersion {
     }
 }
 
-/// Go's `jobVerInUse`: the DDL-job version new jobs use on this node.
-// Go initializes classic TiDB to v1 and only selects v2 in NextGen mode.
-static JOB_VER_IN_USE: AtomicI64 = AtomicI64::new(JobVersion::V1.0);
+/// Go's `jobVerInUse`: the DDL-job version new jobs use on this node. Go's
+/// `init` starts classic TiDB at v1 (the cluster may be upgraded from an old
+/// TiDB; `ddl.Start` detects the right version) and NextGen at v2.
+static JOB_VER_IN_USE: AtomicI64 = AtomicI64::new(if tidb_config_kerneltype::is_next_gen() {
+    JobVersion::V2.0
+} else {
+    JobVersion::V1.0
+});
 
 /// Go `SetJobVerInUse`.
 pub fn set_job_ver_in_use(ver: JobVersion) {
@@ -301,6 +306,16 @@ mod tests {
         assert!(JobState::CANCELLED.in_final_state());
         assert!(JobState::PAUSED.in_final_state());
         assert!(!JobState::DONE.in_final_state());
+    }
+
+    /// Go's `model` `init`s: NextGen starts at job version 2 with global
+    /// index V1 supported; classic starts at v1 without it, until DDL detects
+    /// the cluster. Run in a fresh process (nextest), before any setter.
+    #[test]
+    fn the_initial_job_version_and_global_index_support_follow_go_init() {
+        let next_gen = tidb_config_kerneltype::is_next_gen();
+        assert_eq!(get_job_ver_in_use(), if next_gen { JobVersion::V2 } else { JobVersion::V1 });
+        assert_eq!(crate::index::get_global_index_v_1_supported(), next_gen);
     }
 
     #[test]

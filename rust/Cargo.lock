@@ -11648,6 +11648,7 @@ dependencies = [
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-errno",
