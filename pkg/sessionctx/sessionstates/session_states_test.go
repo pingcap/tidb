@@ -103,6 +103,38 @@ func TestSystemVars(t *testing.T) {
 // TestSessionStatesReadTimestamps checks both the restored timestamp and whether
 // it applies to one read or remains active across subsequent reads.
 func TestSessionStatesReadTimestamps(t *testing.T) {
+	t.Run("snapshot schema after table recreation", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		writer := testkit.NewTestKit(t, store)
+		writer.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'")
+		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null)")
+		writer.MustExec("insert into test.migration_snapshot_schema values (1, 11), (2, 22)")
+		writer.MustExec("begin")
+		writer.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		snapshotTS := writer.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
+		writer.MustExec("commit")
+		require.NotEqual(t, "0", snapshotTS)
+
+		src := testkit.NewTestKit(t, store)
+		src.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+		state := src.MustQuery("show session_states").Rows()[0][0].(string)
+		writer.MustExec("drop table test.migration_snapshot_schema")
+		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)")
+		writer.MustExec("insert into test.migration_snapshot_schema values (99, 999, 777)")
+
+		src.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		control := testkit.NewTestKit(t, store)
+		control.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+		control.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+
+		dst := testkit.NewTestKit(t, store)
+		dst.MustExec("set session_states " + strconv.Quote(state))
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
+	})
 	t.Run("destination DST gap", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		src := testkit.NewTestKit(t, store)
@@ -614,7 +646,7 @@ func TestSessionCtx(t *testing.T) {
 			// check LastFoundRows
 			setFunc: func(tk *testkit.TestKit) any {
 				tk.MustExec("insert test.t1 value(1), (2), (3), (4), (5)")
-				// SQL_CALC_FOUND_ROWS is not supported now, so we just test normal select.
+				// Normal SELECT reports its returned-row count.
 				rows := tk.MustQuery("select * from test.t1 limit 3").Rows()
 				require.Equal(t, 3, len(rows))
 				return "3"
@@ -741,6 +773,21 @@ func TestSessionCtx(t *testing.T) {
 			},
 		},
 		{
+			// Expression hypothetical indexes must retain their hidden columns after migration.
+			setFunc: func(tk *testkit.TestKit) any {
+				tk.MustExec("create index hypo_expr type hypo on test.t1 ((id + 1))")
+				return nil
+			},
+			checkFunc: func(tk *testkit.TestKit, param any) {
+				require.Contains(t, tk.MustQuery("show create table test.t1").Rows()[0][1], "KEY `hypo_expr` ((`id` + 1)) /* HYPO INDEX */")
+				plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' select id + 1 from test.t1 where id + 1 = 42").Rows())
+				require.Contains(t, plan, "IndexRangeScan")
+				require.Contains(t, plan, "range:[42,42]")
+				tk.MustExec("drop hypo index hypo_expr on test.t1")
+				require.NotContains(t, tk.MustQuery("show create table test.t1").Rows()[0][1], "HYPO INDEX")
+			},
+		},
+		{
 			// check empty HypoIndexes
 			setFunc: func(tk *testkit.TestKit) any {
 				tk.MustExec(`create index hypo_id type hypo on test.t1(id)`)
@@ -780,6 +827,40 @@ func TestSessionCtx(t *testing.T) {
 		showSessionStatesAndSet(t, tk1, tk2)
 		tt.checkFunc(tk2, param)
 	}
+
+	t.Run("native-found-rows", func(t *testing.T) {
+		src := testkit.NewTestKit(t, store)
+		dst := testkit.NewTestKit(t, store)
+		src.MustExec("create table test.found_rows_state(id int primary key)")
+		src.MustExec("insert into test.found_rows_state values (1), (2), (3), (4), (5)")
+		src.MustExec("prepare stmt from 'select sql_calc_found_rows id from test.found_rows_state order by id limit ?'")
+		src.MustExec("set @page_size = 2")
+		for _, tt := range []struct {
+			name  string
+			query string
+			rows  []string
+			total uint64
+		}{
+			{"page", "select sql_calc_found_rows id from test.found_rows_state order by id limit 2", []string{"1", "2"}, 5},
+			{"empty-page", "select sql_calc_found_rows id from test.found_rows_state limit 2 offset 10", nil, 5},
+			{"limit-zero", "select sql_calc_found_rows id from test.found_rows_state limit 0", nil, 5},
+			{"zero-total", "select sql_calc_found_rows id from test.found_rows_state where id > 5 limit 2", nil, 0},
+			{"prepared", "execute stmt using @page_size", []string{"1", "2"}, 5},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				src := testkit.NewTestKitWithSession(t, store, src.Session())
+				dst := testkit.NewTestKitWithSession(t, store, dst.Session())
+				// A zero total must replace the destination's preceding nonzero count.
+				dst.MustQuery("select 1 union all select 2 union all select 3").Sort().Check(testkit.Rows("1", "2", "3"))
+				src.MustQuery(tt.query).Check(testkit.Rows(tt.rows...))
+				for range 2 {
+					showSessionStatesAndSet(t, src, dst)
+					require.Equal(t, tt.total, src.Session().GetSessionVars().LastFoundRows)
+					dst.MustQuery("select found_rows()").Check(testkit.Rows(strconv.FormatUint(tt.total, 10)))
+				}
+			})
+		}
+	})
 }
 
 func TestStatementCtx(t *testing.T) {

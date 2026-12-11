@@ -37,6 +37,13 @@ func TestSessionTTLJobRU(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("statement RU collection requires NextGen")
 	}
+	calculator, compileErr := executor.CompileFormula(
+		"operatornum + writestatement", "operatornum + writekey + writebyte",
+		"operatornum", "tidbRU + tikvRU + tiflashRU")
+	require.NoError(t, compileErr)
+	previous := executor.StatementRUFormulaCalculator
+	executor.StatementRUFormulaCalculator = calculator
+	t.Cleanup(func() { executor.StatementRUFormulaCalculator = previous })
 	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(cfg *config.Config) { cfg.RUV2.ReportMode = config.RUReportModeFull })
 	original := config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load()

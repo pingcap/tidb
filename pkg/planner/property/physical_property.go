@@ -137,6 +137,15 @@ type MPPPartitionColumn struct {
 	CollateID int32
 }
 
+// IsProjectedUnchanged reports whether the projection outputs this key under
+// the same column ID and reads its value directly from the input.
+func (partitionCol *MPPPartitionColumn) IsProjectedUnchanged(
+	schema *expression.Schema, exprs []expression.Expression,
+) bool {
+	idx := schema.ColumnIndex(partitionCol.Col)
+	return idx >= 0 && partitionCol.Col.EqualColumn(exprs[idx])
+}
+
 // ResolveIndices resolve index for MPPPartitionColumn
 func (partitionCol *MPPPartitionColumn) ResolveIndices(schema *expression.Schema) (*MPPPartitionColumn, error) {
 	newColExpr, err := partitionCol.Col.ResolveIndices(schema)
@@ -324,6 +333,11 @@ type PhysicalProperty struct {
 	// index: (a, b(10) )
 	PartialOrderInfo *PartialOrderInfo
 
+	// SkipScanInfo requires an ordered, predicate-free TiKV skip scan.
+	// SortItems contains the full grouping key in scan order. The consumer
+	// creates a separate property without this requirement for fallback.
+	SkipScanInfo *SkipScanInfo
+
 	// AdvisorySortItems contains sort items that are preferred but not required.
 	// When SortItems is empty and AdvisorySortItems is not, DataSource can try to
 	// generate paths that satisfy these sort items, enabling Limit pushdown to
@@ -338,6 +352,14 @@ type PhysicalProperty struct {
 type PartialOrderInfo struct {
 	// SortItems are the ORDER BY columns from TopN
 	SortItems []*SortItem
+}
+
+// SkipScanInfo is immutable after the property is constructed.
+// With an index on (a, b, c), SELECT a, b, MIN(c) FROM t GROUP BY a, b
+// uses (a, b) as SortItems and c as TargetCol.
+type SkipScanInfo struct {
+	// TargetCol, when present, must immediately follow the grouping key.
+	TargetCol *expression.Column
 }
 
 // AllSameOrder checks if all the items have same order.
@@ -700,6 +722,18 @@ func (p *PhysicalProperty) HashCode() []byte {
 			p.hashcode = codec.EncodeInt(p.hashcode, 0)
 		}
 	}
+	if skip := p.SkipScanInfo; skip != nil {
+		p.hashcode = codec.EncodeInt(p.hashcode, 1)
+		p.hashcode = codec.EncodeInt(p.hashcode, int64(len(p.SortItems)))
+		if skip.TargetCol == nil {
+			p.hashcode = codec.EncodeInt(p.hashcode, 0)
+		} else {
+			p.hashcode = codec.EncodeInt(p.hashcode, 1)
+			p.hashcode = append(p.hashcode, skip.TargetCol.HashCode()...)
+		}
+	} else {
+		p.hashcode = codec.EncodeInt(p.hashcode, 0)
+	}
 	return p.hashcode
 }
 
@@ -708,8 +742,8 @@ func (p *PhysicalProperty) String() string {
 	return fmt.Sprintf("Prop{cols: %v, TaskTp: %s, expectedCount: %v}", p.SortItems, p.TaskTp, p.ExpectedCnt)
 }
 
-// CloneEssentialFields returns a copy of PhysicalProperty. We only copy the essential fields that really indicate the
-// property, specifically, `CanAddEnforcer` should not be included.
+// CloneEssentialFields returns a copy of the common physical property fields.
+// Callers must opt in to copying CanAddEnforcer, IndexJoinProp, and SkipScanInfo.
 func (p *PhysicalProperty) CloneEssentialFields() *PhysicalProperty {
 	prop := &PhysicalProperty{
 		SortItems:             p.SortItems,
@@ -764,6 +798,12 @@ func (p *PhysicalProperty) MemoryUsage() (sum int64) {
 	}
 	if p.PartialOrderInfo != nil {
 		sum += p.PartialOrderInfo.MemoryUsage()
+	}
+	if skip := p.SkipScanInfo; skip != nil {
+		sum += int64(unsafe.Sizeof(*skip))
+		if skip.TargetCol != nil {
+			sum += skip.TargetCol.MemoryUsage()
+		}
 	}
 	return
 }
