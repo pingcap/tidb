@@ -1033,7 +1033,7 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 		require.True(t, observation.owner.ConsumedForTest())
 	})
 
-	t.Run("execution returns result set and error", func(t *testing.T) {
+	t.Run("execution error closes result set", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
@@ -1056,9 +1056,8 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 
 		rs, err := tk.Exec("select v from t")
 		require.Error(t, err)
-		require.NotNil(t, rs)
+		require.True(t, rs == nil, "expected a nil RecordSet interface")
 		require.NotNil(t, observation)
-		require.NoError(t, rs.Close())
 		require.True(t, observation.owner.ConsumedForTest())
 
 		observation.stmt.RecordStatementRUFinalOutcome(true)
@@ -1095,6 +1094,100 @@ func TestStatementRUResultSetTerminalOutcomes(t *testing.T) {
 
 		observation.stmt.FinishExecuteStmt(0, nil, false)
 		require.True(t, observation.owner.ConsumedForTest())
+	})
+}
+
+func TestExecuteClosesFailedResults(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, v int)")
+	tk.MustExec("insert into t values (1, 1)")
+	se := tk.Session()
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	executions := []struct {
+		name string
+		exec func(string) (sqlexec.RecordSet, error)
+	}{
+		{"ExecuteInternal", func(sql string) (sqlexec.RecordSet, error) {
+			return se.GetSQLExecutor().ExecuteInternal(ctx, sql)
+		}},
+		{"ExecuteStmt", func(sql string) (sqlexec.RecordSet, error) {
+			stmts, err := se.Parse(ctx, sql)
+			if err != nil {
+				return nil, err
+			}
+			return se.GetSQLExecutor().ExecuteStmt(ctx, stmts[0])
+		}},
+	}
+	for _, sql := range []string{
+		"select v from t",
+		"explain analyze update t set v = 2 where id = 1",
+	} {
+		for _, execution := range executions {
+			t.Run(execution.name+"/"+sql, func(t *testing.T) {
+				var closeErrors []error
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeCloseRecordSetForTest", func(stmt *executor.ExecStmt, err *error) {
+					if stmt.Ctx == se {
+						closeErrors = append(closeErrors, *err)
+					}
+				})
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/statementRUResultSetErrorForTest",
+					fmt.Sprintf("return(%d)", se.GetSessionVars().ConnectionID))
+
+				rs, err := execution.exec(sql)
+				require.ErrorContains(t, err, "statement RU result-set test error")
+				require.True(t, rs == nil, "expected a nil RecordSet interface")
+				require.Len(t, closeErrors, 1)
+				require.ErrorIs(t, closeErrors[0], err)
+			})
+			tk.MustQuery("select v from t").Check(testkit.Rows("1"))
+		}
+	}
+
+	t.Run("PointGet failure returns a nil result", func(t *testing.T) {
+		tk.MustExec("prepare point_read from 'select v from t where id = ?'")
+		tk.MustExec("set @id = 1")
+		tk.MustQuery("execute point_read using @id").Check(testkit.Rows("1"))
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/statementRUPointGetErrorForTest",
+			fmt.Sprintf("return(%d)", se.GetSessionVars().ConnectionID))
+
+		for _, execution := range executions {
+			t.Run(execution.name, func(t *testing.T) {
+				rs, err := execution.exec("execute point_read using @id")
+				require.ErrorContains(t, err, "statement RU PointGet test error")
+				require.True(t, rs == nil, "expected a nil RecordSet interface")
+			})
+		}
+	})
+
+	t.Run("canceled result set reports the kill error", func(t *testing.T) {
+		killer := &se.GetSessionVars().SQLKiller
+		t.Cleanup(killer.Reset)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterRunStmtExec",
+			func(stmtKiller *sqlkiller.SQLKiller, hasResultSet bool, err *error) {
+				if stmtKiller == killer && hasResultSet {
+					stmtKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+					*err = context.Canceled
+				}
+			})
+
+		for _, execution := range executions {
+			t.Run(execution.name, func(t *testing.T) {
+				var closeErrors []error
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeCloseRecordSetForTest", func(stmt *executor.ExecStmt, err *error) {
+					if stmt.Ctx == se {
+						closeErrors = append(closeErrors, *err)
+					}
+				})
+
+				rs, err := execution.exec("select v from t")
+				require.ErrorContains(t, err, "Query execution was interrupted")
+				require.True(t, rs == nil, "expected a nil RecordSet interface")
+				require.Len(t, closeErrors, 1)
+				require.ErrorIs(t, closeErrors[0], err)
+			})
+		}
 	})
 }
 
@@ -2185,8 +2278,8 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table ru_scan_bytes (id int primary key, v varchar(30))")
-	tk.MustExec("insert into ru_scan_bytes values (1, 'abc'), (2, 'longer value')")
+	tk.MustExec("create table ru_scan_bytes (id int primary key, v varchar(30), payload int, key idx_v(v))")
+	tk.MustExec("insert into ru_scan_bytes (id,v) values (1, 'abc'), (2, 'longer value')")
 
 	var owner *executor.StatementRUOwnerObservationForTest
 	testfailpoint.EnableCall(t, statementRUOwnerInstallFailpoint, func(stmt *executor.ExecStmt) {
@@ -2195,15 +2288,15 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 		}
 	})
 	connectionID := tk.Session().GetSessionVars().ConnectionID
-	var observedBytes float64
+	var observedBytes, observedOperators float64
 	var published int
 	testfailpoint.EnableCall(t, statementRUCalibrationUnitsFailpoint, func(
-		observedConnectionID uint64, _ string, _, scanBytes, _, _, _, _, _, _, _, _, _ float64,
+		observedConnectionID uint64, _ string, _, scanBytes, _, _, _, _, _, operators, _, _, _ float64,
 	) {
 		if observedConnectionID != connectionID {
 			return
 		}
-		observedBytes = scanBytes
+		observedBytes, observedOperators = scanBytes, operators
 		published++
 	})
 	var responseBytes atomic.Uint64
@@ -2228,13 +2321,19 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 	t.Cleanup(func() { unistore.UnistoreRPCClientResponseHook.Store(nil) })
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook", "return(true)")
 	for _, tc := range []struct {
-		sql      string
-		nonempty bool
+		sql        string
+		readsBytes bool
+		operators  float64
 	}{
-		{"select * from ru_scan_bytes where id=1", true},
-		{"select * from ru_scan_bytes where id in (1,2)", true},
-		{"select * from ru_scan_bytes where id=999", false},
-		{"select * from ru_scan_bytes where id>0", true},
+		{"select * from ru_scan_bytes where id=1", true, 1},
+		{"select * from ru_scan_bytes where id in (1,2)", true, 1},
+		{"select * from ru_scan_bytes where id=999", false, 1},
+		{"select * from ru_scan_bytes force index(primary) where id>0", true, 1},
+		{"select v from ru_scan_bytes force index(idx_v) where v > 'a'", true, 1},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'a'", true, 2},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'z'", false, 1},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'a' and payload = 10", true, 3},
+		{"select * from ru_scan_bytes force index(idx_v) where v > 'z' and payload = 10", false, 1},
 	} {
 		owner, observedBytes, published = nil, 0, 0
 		responseBytes.Store(0)
@@ -2246,11 +2345,40 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 		}
 		require.NotNil(t, owner)
 		require.Equal(t, 1, published)
+		require.Equal(t, tc.operators, observedOperators, tc.sql)
 		require.Equal(t, float64(responseBytes.Load()), observedBytes)
-		if tc.nonempty {
+		if tc.readsBytes {
 			require.Positive(t, observedBytes)
 		} else {
 			require.Zero(t, observedBytes)
 		}
+	}
+
+	if !kerneltype.IsNextGen() {
+		return
+	}
+	tk.MustExec("create table ru_inner (id int primary key, a int, b int, key ia(a), key ib(b), key iab(a,b))")
+	tk.MustExec("insert into ru_inner values (1,1,1)")
+	tk.MustExec("create table ru_outer (id int primary key, a int)")
+	tk.MustExec("insert into ru_outer values (1,1)")
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		rows      int
+		operators float64
+	}{
+		{"table reader with pushed selection", "select * from ru_inner ignore index(ia,ib,iab) where b=1", 1, 2},
+		{"index reader with pushed selection", "select a,b from ru_inner force index(iab) where b=1", 1, 2},
+		{"merge skips table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=8 or b=9", 0, 3},
+		{"merge reads table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=1 or b=9", 1, 4},
+		{"join skips inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>9", 0, 3},
+		{"join reads inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>0", 1, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := published
+			require.Len(t, tk.MustQuery(tc.sql).Rows(), tc.rows)
+			require.Equal(t, before+1, published)
+			require.Equal(t, tc.operators, observedOperators)
+		})
 	}
 }

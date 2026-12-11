@@ -31,6 +31,7 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/keyspace"
@@ -338,7 +339,7 @@ func TestManager(t *testing.T) {
 		sysTK.MustQuery("select count(1) from mysql.tidb_import_jobs").Check(testkit.Rows("0"))
 	})
 
-	t.Run("check cross keyspace session are recorded in coordinator and contains related tables", func(t *testing.T) {
+	t.Run("check cross keyspace session are recorded in coordinator and take mdl for non-ddl system tables", func(t *testing.T) {
 		storeMap := make(map[string]kv.Storage, 2)
 		storeMap[keyspace.System] = sysKSStore
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/beforeGetStore",
@@ -394,13 +395,22 @@ func TestManager(t *testing.T) {
 			exec := se.GetSQLExecutor()
 			_, err2 := sqlexec.ExecSQL(ctx, exec, "select count(1) from mysql.tidb_import_jobs")
 			require.NoError(t, err2)
-			var tableIDCount int
-			se.GetSessionVars().GetRelatedTableForMDL().Range(func(key, value any) bool {
-				require.Equal(t, metadef.TiDBImportJobsTableID, key.(int64))
-				tableIDCount++
-				return true
-			})
-			require.EqualValues(t, 1, tableIDCount)
+			// Non-pessimistic read-only statements in internal explicit transactions skip MDL.
+			_, ok := se.GetSessionVars().GetRelatedTableForMDL().Load(metadef.TiDBImportJobsTableID)
+			require.False(t, ok)
+
+			// Non-readonly accesses to non-DDL system tables take MDL so SYSTEM-keyspace DDL
+			// coordinates with cross-keyspace transactions, whereas DDL framework tables skip MDL.
+			_, err2 = sqlexec.ExecSQL(ctx, exec, "delete from mysql.tidb_import_jobs where id = -1")
+			require.NoError(t, err2)
+			_, ok = se.GetSessionVars().GetRelatedTableForMDL().Load(metadef.TiDBImportJobsTableID)
+			require.True(t, ok)
+
+			_, err2 = sqlexec.ExecSQL(ctx, exec, "delete from mysql.tidb_ddl_job where job_id = -1")
+			require.NoError(t, err2)
+			_, ok = se.GetSessionVars().GetRelatedTableForMDL().Load(metadef.TiDBDDLJobTableID)
+			require.False(t, ok)
+
 			require.True(t, coordinator.ContainsInternalSession(se))
 			// Other background tasks might also use a session, so >= 1.
 			require.GreaterOrEqual(t, coordinator.InternalSessionCount(), 1)
@@ -418,7 +428,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	}
 	integration.BeforeTestExternal(t)
 	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 2})
-	defer cluster.Terminate(t)
+	t.Cleanup(func() { cluster.Terminate(t) })
 	keyspaceIDs := map[string]uint32{
 		keyspace.System:     1,
 		"ks-runtime-domain": 2,
@@ -475,7 +485,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 	handle, err := sysKSDom.AcquireKSRuntime(targetKS, "test/domain-runtime-handle")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		handle.Release()
+		handle.Release(false)
 		ksMgr := sysKSDom.GetCrossKSMgr()
 		ksMgr.CloseKS(targetKS)
 	})
@@ -553,7 +563,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 		ctx := util.WithInternalSourceType(context.Background(), kv.InternalDistTask)
 		sql := "import into unused_target from select /*+ STREAM_AGG() SET_VAR(tidb_mem_quota_query=1073741824) */ g,count(*) from query_source use index(idx_g) where v >= 10 group by g"
 		require.NoError(t, tk.Session().PrepareTxnCtx(ctx, nil))
-		require.NoError(t, importer.PlanImportQueryForTest(tk.Session(), sql))
+		require.NoError(t, executor.PlanImportQueryForTest(tk.Session(), sql))
 		captured, err := importer.CaptureQuerySource(tk.Session(), sql)
 		require.NoError(t, err)
 
@@ -569,7 +579,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 		require.NoError(t, err)
 		defer pool.Destroy(resource)
 		output := make(chan importer.QueryChunk, 4)
-		err = importer.RunImportQuery(ctx, resource.(sessionctx.Context), captured, sql, 1<<20, output)
+		err = executor.RunImportQuery(ctx, resource.(sessionctx.Context), captured, sql, 2, 1<<20, output)
 		require.NoError(t, err)
 		close(output)
 		result := make(map[int64]int64)
@@ -583,6 +593,28 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 			}
 		}
 		require.Equal(t, map[int64]int64{1: 2, 2: 1}, result)
+	})
+	t.Run("job check and ordinary holder share a runtime", func(t *testing.T) {
+		ctx := util.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+		check, err := sysKSDom.AcquireKSRuntimeWithContext(ctx, targetKS, "test/job-check")
+		require.NoError(t, err)
+		defer check.Release(true)
+		require.Same(t, handle.SysSessionPool(), check.SysSessionPool())
+		mgr := storage.NewTaskManager(check.SysSessionPool())
+		for _, sql := range []string{
+			"select count(1) from mysql.tidb_ddl_job",
+			"select count(1) from mysql.tidb_import_jobs where status in ('pending', 'running')",
+		} {
+			rows, err := mgr.ExecuteSQLWithNewSession(ctx, sql)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+		}
+		check.Release(true)
+		_, exists := crossKSMgr.Get(targetKS)
+		require.True(t, exists, "the ordinary holder still needs the runtime")
+		handle.Release(false)
+		_, exists = crossKSMgr.Get(targetKS)
+		require.True(t, exists, "ordinary release keeps the idle runtime available for reuse")
 	})
 }
 
@@ -776,7 +808,7 @@ func alterTableModeInKeyspaceForTest(
 	if err != nil {
 		return err
 	}
-	defer runtime.Release()
+	defer runtime.Release(false)
 	return runtime.AlterTableMode(ctx, req)
 }
 
