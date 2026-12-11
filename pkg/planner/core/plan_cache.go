@@ -338,6 +338,13 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context,
 			return nil, false, err
 		}
 	}
+	reusable, err := physicalop.PinAndCheckCachedPlanFKTables(ctx, sctx.GetPlanCtx(), is, plan)
+	if err != nil {
+		return nil, false, err
+	}
+	if !reusable {
+		return nil, false, nil
+	}
 	if !RebuildPlan4CachedPlan(plan) {
 		return nil, false, nil
 	}
