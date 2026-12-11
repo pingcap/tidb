@@ -297,9 +297,77 @@ fn calculate_statement_ru_plan(
         runtime_stats_coll,
         calculator,
         tree.len(),
+        true,
         root_owned_units,
         &mut operator_rus,
     )
+}
+
+/// Go `statementRUUnusedProbe` (Go master 7c8e52827d): only the parent can
+/// tell that a probe subtree was never started. Missing execution stats and
+/// a probe that actually ran but returned no rows both keep its charge.
+fn statement_ru_unused_probe(
+    tree: &FlatPlanTree<'_>,
+    parent: &FlatOperator<'_>,
+    stats: Option<&RuntimeStatsColl>,
+) -> bool {
+    let Some(stats) = stats else {
+        return false;
+    };
+    match parent.origin {
+        FlatOrigin::Plan(PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => {
+            // These joins create inner tasks from batches of outer rows.
+            // Labels identify the outer child in both physical and
+            // build-first display order.
+            for &index in &parent.children_idx {
+                let outer = &tree[index];
+                if outer.label == FlatOperatorLabel::BuildSide && outer.is_root {
+                    let rows = stats.get_root_rows_snapshot(i64::from(outer.origin.id()));
+                    return rows.observed() && rows.rows == 0;
+                }
+            }
+            false
+        }
+        FlatOrigin::Plan(PhysicalPlan::IndexMergeReader(_)) => {
+            statement_ru_table_task_count(stats, i64::from(parent.origin.id())) == Some(0)
+        }
+        FlatOrigin::Plan(PhysicalPlan::IndexLookUpReader(reader)) => {
+            if let Some(tasks) = statement_ru_table_task_count(stats, i64::from(parent.origin.id())) {
+                return tasks == 0;
+            }
+            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+                return false;
+            };
+            let build = stats.get_cop_rows_snapshot(i64::from(index_plan.id()));
+            if !build.complete() || build.rows != 0 {
+                return false;
+            }
+            // A recorded probe response is direct evidence of execution,
+            // including an empty scan.
+            let probe_id = i64::from(table_plan.id());
+            stats.get_cop_scan_detail(probe_id).is_none() && stats.get_cop_rows_snapshot(probe_id).expected_summaries == 0
+        }
+        _ => false,
+    }
+}
+
+/// Go `statementRUTableTaskCount`: the table tasks an IndexLookUp or
+/// IndexMerge reader's runtime stats recorded.
+fn statement_ru_table_task_count(stats: &RuntimeStatsColl, reader_id: i64) -> Option<i64> {
+    let root = stats.get_root_stats_if_exists(reader_id)?;
+    let root = root.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, groups) = root.merge_stats();
+    groups.iter().find_map(|group| {
+        let group = group.as_any();
+        group
+            .downcast_ref::<crate::index_lookup_stats::IndexLookUpRunTimeStatsSnapshot>()
+            .map(crate::index_lookup_stats::IndexLookUpRunTimeStatsSnapshot::table_task_num)
+            .or_else(|| {
+                group
+                    .downcast_ref::<crate::index_lookup_stats::IndexMergeRuntimeStatSnapshot>()
+                    .map(crate::index_lookup_stats::IndexMergeRuntimeStatSnapshot::table_task_num)
+            })
+    })
 }
 
 /// Go `validateStatementRUFlatTree`: every child subtree must begin
@@ -335,6 +403,7 @@ fn calculate_statement_ru_plan_child_first(
     runtime_stats_coll: Option<&RuntimeStatsColl>,
     calculator: &mut StatementRuCalculator,
     remaining_depth: usize,
+    mut count_operators: bool,
     root_owned_units: StmtUnits,
     operator_rus: &mut Option<&mut [ExplainRuOperatorResult]>,
 ) -> StatementRuOperatorResult {
@@ -352,12 +421,19 @@ fn calculate_statement_ru_plan_child_first(
     let mut children = Vec::with_capacity(operator.children_idx.len());
     let mut child_state = Complete;
     for &child_index in &operator.children_idx {
+        // Go master 7c8e52827d: a probe subtree its parent never started is
+        // not charged as operators.
+        let mut count_child = count_operators;
+        if count_child && tree[child_index].label == FlatOperatorLabel::ProbeSide {
+            count_child = !statement_ru_unused_probe(tree, operator, runtime_stats_coll);
+        }
         let child = calculate_statement_ru_plan_child_first(
             tree,
             child_index,
             runtime_stats_coll,
             calculator,
             remaining_depth - 1,
+            count_child,
             root_owned_units,
             operator_rus,
         );
@@ -434,8 +510,9 @@ fn calculate_statement_ru_plan_child_first(
             }
         }
         FlatOrigin::Plan(PhysicalPlan::TableReader(reader)) => {
-            // An MPP reader adds no CPU work: it owns all descendant scan
-            // bytes once, TiFlash's, while its operator count is TiDB's.
+            // Count the pushed operators. The reader owns their request-level
+            // scan bytes.
+            count_operators = false;
             if operator.is_root
                 && reader.store_type == StoreType::TiFlash
                 && reader.read_req_type == ReadReqType::Mpp
@@ -475,6 +552,7 @@ fn calculate_statement_ru_plan_child_first(
             if state != Complete {
                 return operator_state(state);
             }
+            count_operators = false;
         }
         FlatOrigin::Plan(PhysicalPlan::IndexLookUpReader(reader)) => {
             // Distinct index/build and table/probe requests, each collected
@@ -503,6 +581,8 @@ fn calculate_statement_ru_plan_child_first(
             if state != Complete {
                 return operator_state(state);
             }
+            // The build and probe plans own their respective operator charges.
+            count_operators = false;
         }
         FlatOrigin::Plan(PhysicalPlan::IndexMergeReader(reader)) => {
             // Child subtree RU plus the weighted partial and table scan
@@ -747,7 +827,6 @@ fn calculate_statement_ru_plan_child_first(
         _ => return operator_state(Unsupported),
     }
 
-    calculator.units.operator_num += 1.0;
     let engine = if statement_ru_operator_runs_at_mpp(operator) {
         StatementRuEngine::TiFlash
     } else if !operator.is_root {
@@ -759,7 +838,10 @@ fn calculate_statement_ru_plan_child_first(
     let compute = &mut calculator.compute[engine as usize];
     compute.cpu_work += units.cpu_work - before_cpu;
     compute.hash_state_rows += units.hash_state_rows - before_hash_state;
-    compute.operator_num += 1.0;
+    if count_operators {
+        calculator.units.operator_num += 1.0;
+        compute.operator_num += 1.0;
+    }
     compute.join_output_rows += units.join_output_rows - before_join_output;
     compute.net_bytes += units.net_bytes - before_net;
     compute.cross_az_net_bytes += units.cross_az_net_bytes - before_cross_az;

@@ -255,3 +255,135 @@ fn test_schema_read_only_block_fk_cascade_on_duplicate_key_update() {
     assert_eq!(rows(&mut tk, "select * from ro_fk_parent.parent"), [["2", "200"]]);
     assert_eq!(rows(&mut tk, "select * from ro_fk_child.child"), [["1", "2"]]);
 }
+
+fn executor_read_only_fp() -> tidb_failpoint::Guard {
+    tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+}
+
+fn bind_databases(tk: &mut Session) {
+    for sql in [
+        "create database bind_a",
+        "create database bind_b",
+        "create table bind_a.t(id int primary key)",
+        "create table bind_b.t(id int primary key)",
+        "insert into bind_a.t values (1)",
+        "insert into bind_b.t values (1)",
+    ] {
+        tk.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+}
+
+/// Go `TestPreparedMultiDeleteDatabaseBinding` (Go master 4239629bdd): a
+/// prepared multi-table DELETE's unqualified target keeps PREPARE's
+/// database after USE, with and without the plan cache, on a warmed cache
+/// and after a schema change, and its read-only check uses it too.
+#[test]
+fn test_prepared_multi_delete_database_binding() {
+    for cache in [0, 1] {
+        for phase in ["first execution", "warmed cache", "schema change"] {
+            for (name, sql) in [
+                ("unqualified", "delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?"),
+                ("qualified", "delete bind_a.t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?"),
+                ("alias", "delete x from bind_a.t x join bind_b.t y on x.id = y.id where x.id = ?"),
+                (
+                    "explain analyze",
+                    "explain analyze delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?",
+                ),
+            ] {
+                let case = format!("cache={cache}/{phase}/{name}");
+                let _ddl = enable_read_only_ddl_fp();
+                let _executor = executor_read_only_fp();
+                let mut tk = Session::new();
+                bind_databases(&mut tk);
+                for setup in [
+                    "alter database bind_b read only = 1".to_owned(),
+                    "use bind_a".to_owned(),
+                    format!("set tidb_enable_prepared_plan_cache = {cache}"),
+                    "set @id = 1".to_owned(),
+                    format!("prepare d from '{sql}'"),
+                    "prepare db from 'select database()'".to_owned(),
+                ] {
+                    tk.run(&setup).unwrap_or_else(|error| panic!("{case}: {setup}: {error:?}"));
+                }
+                if phase == "warmed cache" {
+                    tk.run("execute d using @id").unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    tk.run("insert into bind_a.t values (1)").unwrap();
+                }
+                tk.run("use bind_b").unwrap();
+                if phase == "schema change" {
+                    tk.run("alter table bind_a.t add column extra int").unwrap();
+                }
+                tk.run("execute d using @id").unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                if phase == "warmed cache" && matches!(name, "unqualified" | "qualified") {
+                    assert_eq!(rows(&mut tk, "select @@last_plan_from_cache"), [[cache.to_string()]], "{case}");
+                }
+                assert!(rows(&mut tk, "select id from bind_a.t").is_empty(), "{case}");
+                assert_eq!(rows(&mut tk, "select id from bind_b.t"), [["1"]], "{case}");
+                assert_eq!(rows(&mut tk, "execute db"), [["bind_b"]], "{case}");
+                assert_eq!(error_of(&mut tk, "delete from bind_b.t").0, 3989, "{case}");
+            }
+        }
+        let _ddl = enable_read_only_ddl_fp();
+        let _executor = executor_read_only_fp();
+        let mut tk = Session::new();
+        bind_databases(&mut tk);
+        for setup in [
+            "use bind_a".to_owned(),
+            format!("set tidb_enable_prepared_plan_cache = {cache}"),
+            "prepare d from 'delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id'".to_owned(),
+            "alter database bind_a read only = 1".to_owned(),
+            "use bind_b".to_owned(),
+        ] {
+            tk.run(&setup).unwrap();
+        }
+        assert_eq!(error_of(&mut tk, "execute d").0, 3989, "cache={cache}/read-only target");
+        assert_eq!(rows(&mut tk, "select * from bind_a.t"), [["1"]]);
+        assert_eq!(rows(&mut tk, "select * from bind_b.t"), [["1"]]);
+    }
+}
+
+/// Go `TestPreparedMultiDeletePrivilegeRevocation` (Go master 4239629bdd):
+/// a cached multi-table DELETE keeps PREPARE's target after the bypass
+/// privilege is revoked, which moves no schema version.
+#[test]
+fn test_prepared_multi_delete_privilege_revocation() {
+    let _ddl = enable_read_only_ddl_fp();
+    let _executor = executor_read_only_fp();
+    let registry = tidb_privilege::PrivilegeRegistry::default();
+    let mut admin = crate::tests_support::authenticated_session(&registry, "root", "%");
+    for sql in [
+        "create database bind_a",
+        "create database bind_b",
+        "create table bind_a.t(id int primary key)",
+        "create table bind_b.t(id int primary key)",
+        "insert into bind_a.t values (1), (2)",
+        "insert into bind_b.t values (1), (2)",
+        "create user 'writer'@'%'",
+        "grant select, delete on bind_a.* to 'writer'@'%'",
+        "grant select, delete on bind_b.* to 'writer'@'%'",
+        "grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'writer'@'%'",
+        "alter database bind_b read only = 1",
+    ] {
+        admin.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    let mut writer = crate::tests_support::session_as(&registry, admin.shared_catalog(), "writer", "%");
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "use bind_a",
+        "prepare d from 'delete t from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id where bind_a.t.id = ?'",
+        "use bind_b",
+        "set @id = 1",
+        "execute d using @id",
+    ] {
+        writer.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    // Revocation does not change the schema version or invalidate the cached plan.
+    admin.run("revoke RESTRICTED_REPLICA_WRITER_ADMIN on *.* from 'writer'@'%'").unwrap();
+    for sql in ["use bind_a", "set @id = 2", "execute d using @id"] {
+        writer.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    assert_eq!(rows(&mut writer, "select @@last_plan_from_cache"), [["1"]]);
+    assert!(rows(&mut admin, "select id from bind_a.t").is_empty());
+    assert_eq!(rows(&mut admin, "select id from bind_b.t order by id"), [["1"], ["2"]]);
+    assert_eq!(error_of(&mut writer, "delete from bind_b.t").0, 3989);
+}

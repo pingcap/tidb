@@ -288,13 +288,15 @@ pub trait HintWarningSink {
 /// ledger of the column and index statistics an estimate read.
 pub trait UsedStatsRecorder {
     /// Records the statistics item (`item_id`, a column or index id) the
-    /// estimate of `physical_table_id` just read. `in_pseudo_table` says
-    /// whether a fresh `PseudoTable` holds the item (a public, non-hidden
-    /// column or a public index).
+    /// estimate of `physical_table_id` just read from `statistics`, the
+    /// source's `StatisticTable` (`None` for a fresh `PseudoTable`).
+    /// `in_pseudo_table` says whether a fresh `PseudoTable` holds the item
+    /// (a public, non-hidden column or a public index).
     fn record_used_item(
         &self,
         physical_table_id: i64,
         table_name: &str,
+        statistics: Option<&tidb_stats::Table>,
         in_pseudo_table: bool,
         item_id: i64,
         is_index: bool,

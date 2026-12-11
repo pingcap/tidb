@@ -118,6 +118,86 @@ fn test_masking_policy_reject_folded_dependencies() {
         "alter table t_dependencies modify masking policy p set expression=if(1,a,b)",
         tidb_errno::errcode::ErrMaskingPolicyExprInvalidColumn,
     );
+
+    // Go master f4afcbefd2: the stored syntax is checked before function
+    // construction can drop a reference (NOT NULL `ifnull`, unsigned `>= 0`),
+    // and nothing is saved, so dropping `b` exposes no dependency. Go also
+    // reads `a` back masked after the drop; Rust applies no stored policy
+    // to query results yet (register: column masking, unported (3)).
+    struct Case {
+        name: &'static str,
+        columns: &'static str,
+        values: &'static str,
+        valid_expr: &'static str,
+        invalid: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "not_null",
+            columns: "a varchar(20) not null default '', b varchar(20) not null default ''",
+            values: "'secret', 'backup'",
+            valid_expr: "mask_full(a)",
+            invalid: &[
+                "mask_full(ifnull(a,b))",
+                "mask_full(ifnull(t_dependencies.a,t_dependencies.b))",
+                "mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))",
+                "if(1,a,b)",
+                "case when 1 then a else b end",
+                "default(b)",
+                "concat(a, default(t_dependencies.b))",
+                "if(1,a,default(b))",
+            ],
+        },
+        Case {
+            name: "unsigned",
+            columns: "a bigint unsigned not null default 0, b bigint unsigned not null default 0",
+            values: "7, 9",
+            valid_expr: "a",
+            invalid: &["b >= 0", "b >= default(a)", "test.t_dependencies.b >= 0"],
+        },
+    ];
+    let query = "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p'";
+    for case in &cases {
+        for expr in case.invalid {
+            for operation in ["create", "replace", "modify"] {
+                let name = format!("{}/{expr}/{operation}", case.name);
+                tk.must_exec("drop table if exists t_dependencies");
+                tk.must_exec(&format!("create table t_dependencies({})", case.columns));
+                tk.must_exec(&format!("insert into t_dependencies values ({})", case.values));
+                if operation != "create" {
+                    tk.must_exec(&format!("create masking policy p on t_dependencies(a) as {}", case.valid_expr));
+                }
+                let before = tk.must_query(query).rows().to_vec();
+                let stmt = match operation {
+                    "replace" => format!("create or replace masking policy p on t_dependencies(a) as {expr}"),
+                    "modify" => format!("alter table t_dependencies modify masking policy p set expression={expr}"),
+                    _ => format!("create masking policy p on t_dependencies(a) as {expr}"),
+                };
+                tk.must_get_err_code(&stmt, tidb_errno::errcode::ErrMaskingPolicyExprInvalidColumn);
+                assert_eq!(tk.must_query(query).rows(), before, "{name}");
+                // A schema change must not expose a saved dependency on b.
+                tk.must_exec("alter table t_dependencies drop column b");
+                assert_eq!(tk.must_query(query).rows(), before, "{name}");
+                tk.must_exec("drop table t_dependencies");
+            }
+        }
+    }
+
+    // Go's target references; `default(a)` and `concat(default(t_valid.A),
+    // '-', a)` need DEFAULT() in policies (register), and the masked reads
+    // need the query-time masking (register).
+    tk.must_exec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')");
+    tk.must_exec("insert into t_valid values ('secret', 'hidden')");
+    for expr in ["mask_full(a)", "mask_full(ifnull(a,a))", "mask_full(test.t_valid.a)", "if(1,a,a)"] {
+        tk.must_exec(&format!("create or replace masking policy p_valid on t_valid(a) as {expr}"));
+        tk.must_exec(&format!("alter table t_valid modify masking policy p_valid set expression={expr}"));
+    }
+    for expr in ["missing"] {
+        tk.must_get_err_code(
+            &format!("create masking policy p_unknown on t_valid(a) as {expr}"),
+            tidb_errno::errcode::ErrBadField,
+        );
+    }
 }
 
 /// Go `TestMaskingPolicyDropMixedCaseDatabase`.

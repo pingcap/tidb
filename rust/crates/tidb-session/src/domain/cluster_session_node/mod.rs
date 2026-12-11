@@ -1836,6 +1836,14 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         stmt: &tidb_ast::FlashbackToTimestampStmt,
         sql: &str,
     ) -> Result<tidb_ddl::JobWrapper, SqlQueryError> {
+        // Go `executeFlashBackCluster` and `executor.FlashbackCluster`
+        // (Go master 872f496b83): refused before any job is submitted.
+        if tidb_config_kerneltype::is_next_gen() {
+            return Err(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+                &tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
+                    .gen_with_stack_by_args(&["FLASHBACK CLUSTER".into()]),
+            )));
+        }
         // Check `TO TSO` clause, then the `TO TIMESTAMP` clause.
         let flashback_ts = if stmt.flashback_tso > 0 {
             stmt.flashback_tso

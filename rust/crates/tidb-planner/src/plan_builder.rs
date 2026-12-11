@@ -767,6 +767,10 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub alloc_id_for_cte_storage: i32,
     /// Go `buildingViewStack`, the recursive-view guard.
     pub building_view_stack: BTreeSet<SchemaTableKey>,
+    /// Go `tableModeCheckTables` (Go master 53dfbb9d6d): tables resolved
+    /// outside the statement's resolve context (those a view expands to)
+    /// that `CheckTableMode` still checks after the build.
+    pub table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
     /// Go `foundRowsPlan`: the logical count branch of the top-level
     /// SELECT's `SQL_CALC_FOUND_ROWS`.
     pub found_rows_plan: Option<LogicalPlan>,
@@ -1896,6 +1900,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             name_map_cte: BTreeSet::new(),
             alloc_id_for_cte_storage: 0,
             building_view_stack: BTreeSet::new(),
+            table_mode_check_tables: Vec::new(),
             found_rows_plan: None,
             building_found_rows: false,
             found_rows_stmt_ctx: None,
@@ -3692,6 +3697,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 tidb_plannererrors::ERR_VIEW_SELECT_TEMPORARY_TABLE
                     .gen_with_stack_by_args(&[(&table_name).into()]),
             ));
+        }
+        // Go master 53dfbb9d6d: a table a view expands to is outside the
+        // statement's resolve context; `CheckTableMode` checks it after the
+        // build.
+        if !self.building_view_stack.is_empty() && !self.is_create_view {
+            if let Some(info) = &table.table_info {
+                let info = info.read();
+                self.table_mode_check_tables.push((info.name.original().to_owned(), info.mode));
+            }
         }
         self.append_select_visit(&db_name, &table.table_name());
 

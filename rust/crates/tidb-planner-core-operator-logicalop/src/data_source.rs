@@ -751,9 +751,14 @@ impl DataSource {
                 .iter()
                 .any(|column| column.id == item_id && !column.is_hidden)
         };
+        // Go records the item of the collection the estimate read
+        // (`ds.TableStats.HistColl`, from `ds.StatisticTable`), not the
+        // cache's table now: an item a concurrent load cached since then is
+        // not this statement's.
         recorder.record_used_item(
             self.physical_table_id,
             &self.table_name(),
+            self.statistic_table.as_deref(),
             in_pseudo_table,
             item_id,
             is_index,

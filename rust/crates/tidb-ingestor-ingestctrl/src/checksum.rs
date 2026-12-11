@@ -259,6 +259,35 @@ mod tests {
         manager.close();
         assert!(!pd.points.lock().unwrap().contains_key(manager.service_id()));
     }
+    /// Go `TestGcTTLManagerMulti` "out of order and equal timestamps" (Go
+    /// master c9390c6a5b): the current timestamp is the oldest active job's,
+    /// and stays while another job still needs it.
+    #[test]
+    fn test_gc_ttl_manager_out_of_order_and_equal_timestamps() {
+        let pd = Arc::new(Pd::default());
+        let manager = GcTtlManager::new(pd.clone(), "lightning");
+        for (i, (ts, want)) in [5, 2, 4, 1, 3, 1].into_iter().zip([5, 2, 2, 1, 1, 1]).enumerate() {
+            manager.add_one_job(&Context::background(), &format!("test{i}"), ts).unwrap();
+            assert_eq!(manager.current_ts(), want, "add test{i}");
+        }
+        for (table, want) in [
+            ("missing", 1),
+            ("test3", 1),
+            ("test0", 1),
+            ("test5", 2),
+            ("test2", 2),
+            ("test1", 3),
+            ("test4", 0),
+            ("missing", 0),
+        ] {
+            manager.remove_one_job(table);
+            assert_eq!(manager.current_ts(), want, "{table}");
+        }
+        assert!(manager.inner.jobs.lock().unwrap().jobs.is_empty());
+        assert!(pd.points.lock().unwrap().contains_key(manager.service_id()));
+        manager.close();
+        assert!(!pd.points.lock().unwrap().contains_key(manager.service_id()));
+    }
     /// Go `TestPdServiceID`.
     #[test]
     fn test_pd_service_id() {

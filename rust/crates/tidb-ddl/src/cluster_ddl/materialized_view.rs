@@ -1426,6 +1426,10 @@ pub(super) fn on_create_materialized_view_shadow(
             ])),
         ));
     }
+    // Go master 53dfbb9d6d `checkTableModeIsNormal(sourceMViewInfo)`.
+    if let Err(error) = super::rename_table::check_table_mode_is_normal(&source) {
+        return Err(cancel_ddl_job(active, error));
+    }
     let database = job_schema_with_tables(txn, schema_id)?.ok_or_else(|| {
         cancel_ddl_job(
             active,
@@ -3498,6 +3502,10 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             ])),
         ));
     };
+    // Go master 53dfbb9d6d `checkTableModeIsNormal(oldMViewTblInfo)`.
+    if let Err(error) = super::rename_table::check_table_mode_is_normal(&old) {
+        return Err(cancel_ddl_job(active, error));
+    }
     let base_ids: Vec<i64> = old_mview.base_table_ids.iter().copied().collect();
     if base_ids.len() != 1 {
         let message = format!(

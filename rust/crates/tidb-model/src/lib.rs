@@ -21,6 +21,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod action_trait;
 pub mod action_type;
 pub mod bdr;
 pub mod column;

@@ -1048,7 +1048,7 @@ impl Session {
     /// statement's `PlanBuilder` visit infos
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
-    fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
+    pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
         let account = self.privilege_context().map(|(registry, user, host)| {
             (
                 registry.clone(),
@@ -1141,7 +1141,7 @@ impl Session {
     /// Go `core.CheckTableMode(node)` (`pkg/planner/core/optimizer.go:304`)
     /// as far as its answer: the first table `stmt`'s resolve context names
     /// that is not in `TableModeNormal`, with that mode.
-    fn protected_table_mode(
+    pub(crate) fn protected_table_mode(
         &self,
         stmt: &Stmt,
     ) -> Result<Option<(String, tidb_model::TableMode)>, DriverError> {

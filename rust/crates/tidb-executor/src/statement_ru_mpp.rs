@@ -19,10 +19,10 @@
 //! input rows come from direct children, output rows from the operator's own
 //! summary (no per-task sums or concurrency multipliers, Sort/TopN
 //! included). Missing evidence contributes zero without proving that no work
-//! occurred; invalid evidence fails the calculation. MPP operator units
-//! belong to TiFlash; the TiDB TableReader collects its subtree's scan bytes
-//! once and attributes them to TiFlash, while its own operator count stays
-//! TiDB work.
+//! occurred; invalid evidence fails the calculation. Every supported MPP
+//! occurrence adds one OperatorNum. MPP operator units belong to TiFlash;
+//! the TiDB TableReader collects its subtree's scan bytes once and
+//! attributes them to TiFlash (Go master 7c8e52827d).
 
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_kv::store_type::StoreType;

@@ -1043,20 +1043,16 @@ impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
         &self,
         physical_table_id: i64,
         table_name: &str,
+        statistics: Option<&tidb_stats::Table>,
         in_pseudo_table: bool,
         item_id: i64,
         is_index: bool,
     ) {
-        let statistics = crate::stats::stats_table::get_stats_table(
-            self.context,
-            self.catalog,
-            physical_table_id,
-        );
         record_used_item_stats_status(
             self.context,
             table_name,
             physical_table_id,
-            statistics.as_deref(),
+            statistics,
             in_pseudo_table,
             item_id,
             is_index,
@@ -1331,6 +1327,7 @@ pub fn optimize_built_logical(
             &self,
             physical_table_id: i64,
             table_name: &str,
+            statistics: Option<&tidb_stats::Table>,
             in_pseudo_table: bool,
             item_id: i64,
             is_index: bool,
@@ -1345,6 +1342,7 @@ pub fn optimize_built_logical(
                 },
                 physical_table_id,
                 table_name,
+                statistics,
                 in_pseudo_table,
                 item_id,
                 is_index,
@@ -1510,6 +1508,26 @@ mod predicate_column_tests {
                 .predicate_loaded_items(&source, Some(&statistics))
                 .is_none()
         );
+    }
+
+    /// Go `recordUsedItemStatsStatus` reads the item from the collection the
+    /// estimate used (`ds.StatisticTable`'s), not the cache's table at record
+    /// time: under load, a column a concurrent load cached after `initStats`
+    /// turned `explain_easy_stats`' `c1:missing` into `c1:unInitialized`.
+    #[test]
+    fn used_items_are_recorded_from_the_source_statistics() {
+        let mut source = DataSource::new(Default::default(), 7, "t2");
+        source.physical_table_id = 7;
+        // The source's snapshot holds an uninitialized column 1; the cache
+        // (the mock catalog's) holds nothing for the table.
+        let statistics = tidb_stats::Table::from_analyzed_items(7, 0, 0, [], []);
+        statistics.hist_coll.set_column(1, tidb_stats::column::Column::default());
+        source.statistic_table = Some(std::sync::Arc::new(statistics));
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
+        let context = tidb_sessionctx::StmtContext::default();
+        source.record_used_item(Some(&StatementUsedStats { catalog: &catalog, context: &context }), 1, false);
+        let recorded = context.used_stats_info(7).expect("the item is recorded");
+        assert_eq!(recorded.column_stats_load_status.get(&1).map(String::as_str), Some("unInitialized"));
     }
 }
 

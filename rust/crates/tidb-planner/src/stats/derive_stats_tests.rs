@@ -786,6 +786,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
             &self,
             physical_table_id: i64,
             _table_name: &str,
+            _statistics: Option<&tidb_stats::Table>,
             in_pseudo_table: bool,
             item_id: i64,
             is_index: bool,

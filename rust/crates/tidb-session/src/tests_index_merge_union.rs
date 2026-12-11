@@ -228,3 +228,103 @@ fn an_unpushable_condition_keeps_only_go_s_surviving_merges() {
         "└─IndexMerge  type: union"
     );
 }
+
+/// Go `TestOrderedIndexMergeLimitCost` (Go master 507265f23b): an ordered
+/// union consumes all its partial scans before its first lookup, so a LIMIT
+/// above it with residual table filters discounts the lookups but not the
+/// partial scans; without the residual filter the limit is embedded, and an
+/// unordered union still streams.
+#[test]
+fn test_ordered_index_merge_limit_cost() {
+    let mut tk = Session::new();
+    tk.run("use test").unwrap();
+    tk.run("create table t (id int primary key, a int, b int, k int, r int, key ia(a, k), key ib(b, k), key ik(k))").unwrap();
+    let values: Vec<String> = (0..256).map(|i| format!("({i},{},{},{i},{})", i % 10, i % 11, i % 2)).collect();
+    tk.run(&format!("insert into t values {}", values.join(","))).unwrap();
+    tk.run("analyze table t").unwrap();
+    // The old estimate favors an ordered union even though its k < 255
+    // branch must be exhausted before the first lookup.
+    tk.run("set tidb_opt_fix_control='52869:ON'").unwrap();
+    let plan = plan_tree(&mut tk, "select * from t where (k<255 or (b=2 and k>=255)) and r=1 order by k desc, id desc limit 1");
+    assert!(plan.iter().any(|row| row.contains("IndexLookUp")), "{plan:?}");
+
+    let keep_order =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/forceIndexMergeKeepOrder", "return(true)");
+    let verbose = |tk: &mut Session, sql: &str| row_text(tk.run(&format!("explain format=verbose {sql}")));
+    let number = |value: &str| value.parse::<f64>().unwrap();
+    for version in [1, 2] {
+        tk.run(&format!("set tidb_cost_model_version={version}")).unwrap();
+        for direction in ["asc", "desc"] {
+            let case = format!("v{version}/{direction}");
+            let query =
+                format!("select /*+ use_index_merge(t, ia, ib) */ * from t where (a=1 or b=1) and r=1 order by k {direction}");
+            let full = verbose(&mut tk, &query);
+            let limited = verbose(&mut tk, &format!("{query} limit 1"));
+            assert!(limited[0][0].contains("Limit"), "{case}: {limited:?}");
+            assert!(limited[1][0].contains("IndexMerge"), "{case}: {limited:?}");
+            assert!(limited[1][5].contains("type: union"), "{case}");
+            assert!(!limited[1][5].contains("limit embedded"), "{case}");
+            for i in 1..=2 {
+                assert!(full[i][0].contains("IndexRangeScan"), "{case}: {full:?}");
+                assert!(limited[i + 1][0].contains("IndexRangeScan"), "{case}: {limited:?}");
+                assert!(limited[i + 1][5].contains("keep order:true"), "{case}");
+                // The blocking ordered union reads every index candidate.
+                assert_eq!(full[i][1], limited[i + 1][1], "{case}: LIMIT must not discount blocking index candidates");
+                assert_eq!(full[i][2], limited[i + 1][2], "{case}: LIMIT must not discount blocking index scan cost");
+            }
+            assert!(
+                number(&limited[limited.len() - 1][1]) < number(&full[full.len() - 1][1]),
+                "{case}: table lookups can still stop after residual filters pass"
+            );
+
+            // An ordered single-index lookup streams its candidates.
+            let lookup = format!("select * from t use index(ik) where (a=1 or b=1) and r=1 order by k {direction}");
+            let lookup_full = verbose(&mut tk, &lookup);
+            let lookup_limited = verbose(&mut tk, &format!("{lookup} limit 1"));
+            assert!(lookup_limited[1][0].contains("IndexLookUp"), "{case}: {lookup_limited:?}");
+            assert!(lookup_limited[2][0].contains("IndexFullScan"), "{case}");
+            assert!(lookup_limited[2][5].contains("keep order:true"), "{case}");
+            assert!(number(&lookup_limited[2][1]) < number(&lookup_full[1][1]), "{case}");
+            assert!(number(&lookup_limited[0][2]) < number(&lookup_full[0][2]), "{case}");
+            assert_eq!(
+                row_text(tk.run(&format!("{query} limit 1"))),
+                row_text(tk.run(&format!("{lookup} limit 1"))),
+                "{case}"
+            );
+
+            // Without the residual filter, an embedded limit bounds the candidates.
+            let unfiltered = query.replacen(" and r=1", "", 1);
+            let embedded = verbose(&mut tk, &format!("{unfiltered} limit 1"));
+            assert!(embedded[0][0].contains("IndexMerge"), "{case}: {embedded:?}");
+            assert!(embedded[0][5].contains("limit embedded(offset:0, count:1)"), "{case}");
+            assert!(number(&embedded[0][2]) < number(&limited[0][2]), "{case}");
+            // A cop task without residual filters keeps the limit's expected
+            // count for its partial scans too (Go's `partialScanProp` is `prop`).
+            let unbounded = verbose(&mut tk, &unfiltered);
+            let scans = |plan: &[Vec<String>]| -> Vec<f64> {
+                plan.iter().filter(|row| row[0].contains("IndexRangeScan")).map(|row| number(&row[1])).collect()
+            };
+            let (embedded_scans, unbounded_scans) = (scans(&embedded), scans(&unbounded));
+            assert_eq!(embedded_scans.len(), 2, "{case}: {embedded:?}");
+            assert_eq!(unbounded_scans.len(), 2, "{case}: {unbounded:?}");
+            for (bounded, all) in embedded_scans.iter().zip(&unbounded_scans) {
+                assert!(bounded < all, "{case}: {embedded:?} {unbounded:?}");
+            }
+        }
+    }
+
+    // An unordered union streams candidates even with residual table filters.
+    drop(keep_order);
+    let scan_rows = |tk: &mut Session, sql: &str| {
+        let rows: Vec<Vec<String>> = verbose(tk, sql).into_iter().filter(|row| row[0].contains("IndexRangeScan")).collect();
+        assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
+        rows.iter()
+            .map(|row| {
+                assert!(row[5].contains("keep order:false"), "{sql}");
+                number(&row[1])
+            })
+            .sum::<f64>()
+    };
+    let unordered = "select /*+ use_index_merge(t, ia, ib) */ * from t where (a=1 or b=1) and r=1";
+    assert!(scan_rows(&mut tk, &format!("{unordered} limit 1")) < scan_rows(&mut tk, unordered));
+}

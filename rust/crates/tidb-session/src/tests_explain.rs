@@ -7500,7 +7500,8 @@ fn explain_formats_follow_go_format_list() {
             .message
     };
     // Go master `buildExplainPlan`: RU output needs ANALYZE, which renders
-    // it (gorun-master: `TableReader_5|root|0|18.00|19.00|100.00%|`).
+    // it (gorun-master at 77d801c00b: `TableReader_5|root|0|17.00|18.00|100.00%|`;
+    // 7c8e52827d stopped counting the reader as an operator).
     assert_eq!(
         error(&mut session, "EXPLAIN FORMAT = 'ru' SELECT * FROM t"),
         "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'"
@@ -7508,8 +7509,8 @@ fn explain_formats_follow_go_format_list() {
     assert_eq!(
         rows(&mut session, "EXPLAIN ANALYZE FORMAT = 'ru' SELECT * FROM t"),
         vec![
-            vec!["TableReader_5", "root", "0", "18.00", "19.00", "100.00%", ""],
-            vec!["\u{2514}\u{2500}TableFullScan_4", "cop[tikv]", "0", "1.00", "1.00", "5.26%", ""],
+            vec!["TableReader_5", "root", "0", "17.00", "18.00", "100.00%", ""],
+            vec!["\u{2514}\u{2500}TableFullScan_4", "cop[tikv]", "0", "1.00", "1.00", "5.56%", ""],
         ],
     );
     assert_eq!(

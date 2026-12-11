@@ -2711,7 +2711,11 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         let store_token_counts = Default::default();
         crate::kv::STORE_LIMIT.store(config.tikv_client.store_limit, Ordering::Relaxed);
         let codec_pd = Arc::new(CodecPdClient::new(pd.clone(), region_codec));
-        let region_cache = Arc::new(RegionCache::new(codec_pd));
+        let region_cache = Arc::new(RegionCache::new(codec_pd).with_keyspace(
+            keyspace_meta
+                .as_ref()
+                .map_or_else(String::new, |meta| meta.name.clone()),
+        ));
         let client = PdRpcClient {
             pd: pd.clone(),
             kv_client_cache,

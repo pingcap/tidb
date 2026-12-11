@@ -89,7 +89,7 @@ fn test_select_into_outfile_types() {
             &format!("SELECT * FROM t {into}"),
         ],
     );
-    cmp_and_rm(b"\x00\x00\n\x001\n\x002\n\x003\n", &outfile);
+    cmp_and_rm(b"\\0\\0\n\\01\n\\02\n\\03\n", &outfile);
 
     exec_all(
         &mut tk,
@@ -134,6 +134,61 @@ fn test_select_into_outfile_types() {
         ],
     );
     cmp_and_rm(b"1.00\n2.00\n3.40\n10.10\n", &outfile);
+}
+
+/// Go `TestSelectIntoOutfileVector` (Go master 44fda94bc9).
+#[test]
+fn test_select_into_outfile_vector() {
+    let enclosed_file = random_select_file_path("TestSelectIntoOutfileVectorEnclosed");
+    let escaped_file = random_select_file_path("TestSelectIntoOutfileVectorEscaped");
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(
+        &mut tk,
+        &[
+            "use test",
+            "create table v (id int, emb vector(3))",
+            "insert into v values (1, '[1,2,3]'), (2, '[0.5,-1,2]')",
+            &format!(
+                r#"SELECT * FROM v ORDER BY id INTO OUTFILE '{enclosed_file}' FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'"#
+            ),
+        ],
+    );
+    cmp_and_rm(b"1,\"[1,2,3]\"\n2,\"[0.5,-1,2]\"\n", &enclosed_file);
+    exec_all(
+        &mut tk,
+        &[&format!(
+            "SELECT * FROM v ORDER BY id INTO OUTFILE '{escaped_file}' FIELDS TERMINATED BY ',' ESCAPED BY '#'"
+        )],
+    );
+    cmp_and_rm(b"1,[1#,2#,3]\n2,[0.5#,-1#,2]\n", &escaped_file);
+}
+
+/// Go `TestSelectIntoOutfileBitEscaping` (Go master 44fda94bc9).
+#[test]
+fn test_select_into_outfile_bit_escaping() {
+    let outfile = random_select_file_path("TestSelectIntoOutfileBitEscaping");
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(
+        &mut tk,
+        &[
+            "use test",
+            "create table b (id int primary key, flags bit(8))",
+            "insert into b values (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000001')",
+            &format!("SELECT * FROM b ORDER BY id INTO OUTFILE '{outfile}'"),
+        ],
+    );
+    let expected = b"1\t\\\n\n2\t\\\\\n3\t\\\t\n4\t\x01\n";
+    cmp_and_rm(expected, &outfile);
+    let optionally_enclosed_file = random_select_file_path("TestSelectIntoOutfileBitEscapingOptionallyEnclosed");
+    exec_all(
+        &mut tk,
+        &[&format!(
+            r#"SELECT * FROM b ORDER BY id INTO OUTFILE '{optionally_enclosed_file}' FIELDS OPTIONALLY ENCLOSED BY '"'"#
+        )],
+    );
+    cmp_and_rm(expected, &optionally_enclosed_file);
 }
 
 #[test]
@@ -366,9 +421,9 @@ fn test_deliminators() {
             &format!("select * from tb into outfile '{outfile}'"),
         ],
     );
-    // bit type won't be escaped (verified on MySQL)
+    // BIT values use the same escaping as other byte fields.
     cmp_and_rm(
-        b"\\0\x08\\\n\r\\\t\x1a\t\x00\x08\n\r\t\x1a\t\\0\x08\\\n\r\\\t\x1a\n",
+        b"\\0\x08\\\n\r\\\t\x1a\t\\0\x08\\\n\r\\\t\x1a\t\\0\x08\\\n\r\\\t\x1a\n",
         &outfile,
     );
 

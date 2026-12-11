@@ -391,6 +391,10 @@ fn lazy_pessimistic_unique_check() {
 
 #[test]
 fn flashback_cluster_usage() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut tk = TestKit::new();
     let mut tk1 = tk.new_tk();
     assert_eq!(usage(&mut tk).ddl_usage_counter.flashback_cluster_used, 0);

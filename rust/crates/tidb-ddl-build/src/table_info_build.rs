@@ -840,6 +840,9 @@ pub fn build_table_info_with_like(
     info.materialized_view_shadow = None;
     info.materialized_view_log = None;
     info.table_cache_status_type = tidb_model::TableCacheStatusType::DISABLE;
+    // Go master 53dfbb9d6d: a copy of an importing or restoring table is a
+    // normal table.
+    info.mode = tidb_model::TableMode::NORMAL;
     if temporary == tidb_ast::CreateTableTemporary::None {
         if let Some(replica) = &info.tiflash_replica {
             // Go copies the replica before clearing availability, so the

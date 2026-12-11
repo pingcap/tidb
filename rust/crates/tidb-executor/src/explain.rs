@@ -956,6 +956,7 @@ pub fn explain_insert_stmt(
     let (physical, planned) =
         crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
+    tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
     let select_width = match &physical {
         PhysicalPlan::Dml(root) => root.select_plan.as_deref().and_then(|select| {

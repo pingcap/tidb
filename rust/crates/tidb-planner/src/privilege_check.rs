@@ -388,6 +388,21 @@ pub fn check_plan_privilege(
     Ok(())
 }
 
+/// Go `CheckTableMode(node, builder.GetTableModeCheckTables()...)`'s extra
+/// tables (Go master 53dfbb9d6d): those a statement's build resolved while
+/// expanding a view, checked after the statement's own names.
+///
+/// # Errors
+/// `ErrProtectedTableMode` for the first not in `TableModeNormal`.
+pub fn check_table_mode_check_tables(
+    tables: &[(String, tidb_model::TableMode)],
+) -> Result<(), tidb_driver_error::DriverError> {
+    for (table, mode) in tables {
+        tidb_infoschema::check_table_mode_is_normal(table, *mode)?;
+    }
+    Ok(())
+}
+
 /// [`request_of_visit`] under a query's or a DML's `VisitInfo4PrivCheck`:
 /// a local temporary table's visit is kept for the statement's tables but
 /// needs no grant.

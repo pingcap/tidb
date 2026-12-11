@@ -84,6 +84,20 @@ first-run scan of each new binary.
   Next: union each test's coverage across records (paths that vary by data
   accumulate).
 
+- Measured gates (2026-12-11): a typical body-only commit (one tidb-planner
+  function, 73 recorded tests) gated in 1 min 45 s (audits 7 s, test build
+  58 s, 74 of 9,656 tests 40 s, replay skipped) against ~29 min before this
+  plan; a full workspace gate (18,604 tests + replay) 9.3 min with a
+  test build from scratch. Remaining fixed costs: cargo's per-invocation
+  file listing in the fork (`SharedUnits::new` -> gix dirwalk per package,
+  ~1.4 s of 2.1 s), and the test build compiling every scoped package's
+  test binaries before selection.
+- Edit loop (tidb-session, one-line body edit to runnable test binary):
+  60-72 s -> 10.3 s (incremental, gate profile, no crate-local ThinLTO);
+  the test crate is 6.0 s of it (codegen 1.5, expansion 1.0, link 1.0,
+  dep-graph save 0.8). Splitting the in-crate tests (R4) would save
+  ~2-3 s per iteration for many days of work: not a speed item.
+
 ## Decision Log
 
 - 2026-12-10: no extra machines; the user left the long-term call to the

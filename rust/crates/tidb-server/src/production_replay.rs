@@ -501,6 +501,11 @@ fn replay_topics() {
     // `intest` tag; this test binary has it (one test feature set), so the
     // process takes the untagged behavior before it boots a store.
     tidb_intest::set_in_test(false);
+    // Go's run-tests.sh starts tidb-server inside `tests/integrationtest`, so
+    // the server's relative paths (`INTO OUTFILE`) and mysql-tester's
+    // (`LOAD DATA LOCAL INFILE`, `--remove_file`) name the same files.
+    std::env::set_current_dir(difftest_result_tests::replay::integrationtest_dir())
+        .expect("enter the integration test directory");
     for topic in topics
         .split(',')
         .map(str::trim)
@@ -560,11 +565,21 @@ fn replay_topics() {
 /// notifier (Go `NewDDLNotifier`'s 1s poll) has delivered CREATE TABLE's
 /// event, whose `mysql.stats_histograms` rows the `ANALYZE`'s cache refresh
 /// (`statsHandle.Update`) then keeps as index metadata; before that the
-/// global table is loaded without them (`TableStatsFromStorage`). Neither
-/// counts as a divergence.
+/// global table is loaded without them (`TableStatsFromStorage`). Likewise
+/// `explain_easy_stats`' statuses of the never-analyzed `t1.c2` and `t2.c1`:
+/// when CREATE TABLE's event lands before LOAD STATS refreshes the cache, the
+/// event's uninitialized `stats_histograms` row is loaded as a column object
+/// and the EXPLAIN prints `unInitialized` instead of the recorded `missing`
+/// (a Go master tidb-server prints it too when the topic runs with a 0.3 s
+/// pause after each statement, 2026-12-11; under gate load the topic takes
+/// seconds). Neither counts as a divergence.
 const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
     "[planner/core/casetest/partition/partition_pruner] explain format = 'brief' select * from t where b in (1,2);",
     "[planner/core/casetest/partition/partition_pruner] explain format = 'brief' select * from t where b in (1,2) and a like '%a%';",
+    "[explain_easy_stats] explain format = 'plan_tree' select t1.c1, t1.c2 from t1 where t1.c2 = 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select * from t1 left join t2 on t1.c2 = t2.c1 where t1.c1 > 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' delete from t1 where t1.c2 = 1;",
+    "[explain_easy_stats] explain format = 'plan_tree' select * from t1 where c1 > 1 and c2 = 1 and c3 < 1;",
 ];
 
 /// Statements whose recording is older than the Go this rewrite follows,
@@ -629,6 +644,16 @@ const STALE_RECORDINGS: &[&str] = &[
     // Go master 781f73cb132 re-recorded this estimate (5.00 -> 3.00): the
     // table row count reads the clustered primary key's statistics.
     "[planner/cardinality/selectivity] explain format = 'brief' select * from ct1 where pk>='1' and pk <='4';",
+    // Go master 507265f23b re-recorded these: an ordered IndexMerge union
+    // under LIMIT estimates its partial scans without the limit.
+    "[globalindex/mem_index_merge] explain format='brief' select /*+ use_index_merge(tpk2, uidx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c limit 1;",
+    "[globalindex/mem_index_merge] explain format='brief' select /*+ use_index_merge(tpk2, uidx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c desc limit 1;",
+    "[globalindex/mem_index_merge_non_unique] explain format='brief' select /*+ use_index_merge(tpk2, idx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c limit 1;",
+    "[globalindex/mem_index_merge_non_unique] explain format='brief' select /*+ use_index_merge(tpk2, idx_ac, idx_bc) */ * from tpk2 where a = 1 or b = 4 order by c desc limit 1;",
+    "[executor/index_merge_reader] explain select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a = 1 or b = 1 order by c limit 2;",
+    "[executor/index_merge_reader] explain select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a = 1 or b = 1 order by c desc limit 2;",
+    "[planner/core/grouped_ranges_order_by] explain format = 'brief' select /*+ use_index_merge(t_im_in, idx_a_c, idx_b_c) */ id,a,b,c from t_im_in where a = 4 or b in (1, 3, 5) order by c limit 7;",
+    "[planner/core/grouped_ranges_order_by] explain format = 'brief' select /*+ use_index_merge(t_im_table_path, primary, idx_b_c) */ a,b,c,d from t_im_table_path where a in (1, 4) or b in (1, 3, 5) order by c limit 7;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale

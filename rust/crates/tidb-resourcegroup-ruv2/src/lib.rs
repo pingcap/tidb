@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 pub struct StmtUnits {
     /// One for a write DML, including one affecting no rows.
     pub write_statement: f64,
-    /// Final plan occurrences, including pushed operators.
+    /// Chargeable plan occurrences, including pushed operators.
     pub operator_num: f64,
     /// Committed TiKV payload keys. Explicit transactions contribute these
     /// only on COMMIT, not on each DML.

@@ -126,6 +126,13 @@ pub struct IndexLookUpRunTimeStatsSnapshot {
         Option<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot>,
 }
 
+impl IndexLookUpRunTimeStatsSnapshot {
+    /// Go `IndexLookUpRunTimeStats.TableTaskNum`.
+    pub(crate) fn table_task_num(&self) -> i64 {
+        self.table_task_num
+    }
+}
+
 impl RuntimeStats for IndexLookUpRunTimeStatsSnapshot {
     /// Go `IndexLookUpRunTimeStats.String`.
     fn string(&self) -> String {
@@ -350,6 +357,13 @@ pub struct IndexMergeRuntimeStatSnapshot {
     fetch_row: i64,
     table_task_num: i64,
     concurrency: usize,
+}
+
+impl IndexMergeRuntimeStatSnapshot {
+    /// Go `IndexMergeRuntimeStat.TableTaskNum`.
+    pub(crate) fn table_task_num(&self) -> i64 {
+        self.table_task_num
+    }
 }
 
 impl RuntimeStats for IndexMergeRuntimeStatSnapshot {
