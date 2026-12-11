@@ -492,6 +492,58 @@ fn flashback_refused_after_closing_the_pd_schedule_restores_it() {
     assert_eq!(schedule.writes(), [serde_json::json!(0), serde_json::json!(2)]);
 }
 
+/// A job whose step closed the limits and then hit an error it retries
+/// (here the snapshot read of the flashback timestamp's schemas) keeps the
+/// close on record. Cancelled before the retry, it restores the limits
+/// rather than handing them off to the operator.
+#[test]
+fn flashback_cancelled_after_a_retryable_error_past_the_close_restores_it() {
+    let mut session = mock_store_session();
+    let session = &mut session;
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let ts = get_timestamp(session);
+    let _mock = mock_flashback(session, ts);
+
+    let schedule = RecordedSchedule::install(8);
+    let snapshot_read = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockFlashbackSnapshotSchemasError",
+        "1*return(true)",
+    );
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let seen = states.clone();
+    // The failed step committed its retry; the cancellation comes before
+    // the retry runs, as ADMIN CANCEL would.
+    let before = enable_call("beforeRunOneJobStep", move |job| {
+        if job.schema_state == SchemaState::DELETE_ONLY
+            && job.error_count > 0
+            && !job.is_cancelling()
+        {
+            seen.lock().unwrap().push(pd_schedule_state(job));
+            request_cancel(job);
+        }
+    });
+    // The cancelled job reports the error it last failed with.
+    assert_eq!(
+        error_of(session, &flashback_to(ts)),
+        (
+            1105,
+            "DDL job rollback, error msg: mock error reading the schemas at the flashback timestamp".to_owned()
+        )
+    );
+    drop(before);
+    drop(snapshot_read);
+    assert_eq!(
+        *states.lock().unwrap(),
+        [tidb_model::PD_SCHEDULE_CLOSED.to_owned()]
+    );
+    assert_eq!(
+        schedule.writes(),
+        [serde_json::json!(0), serde_json::json!(8)]
+    );
+    assert_eq!(schedule.limit(), serde_json::json!(8));
+    assert_eq!(last_history_warning(session), None);
+}
+
 /// A job cancelled after it saved the limits and before it asked PD to
 /// close them writes nothing to PD: an operator's later setting stays.
 #[test]
