@@ -1727,3 +1727,46 @@ func TestDisableReuseChunk(t *testing.T) {
 		tk.MustQuery(`select @@last_sql_use_alloc`).Check(testkit.Rows("0"))
 	})
 }
+
+func TestTopNPushDownOuterJoinCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table l (id int primary key, s varchar(10) collate utf8mb4_general_ci)")
+	tk.MustExec("create table r (s varchar(10) collate utf8mb4_bin not null unique)")
+	tk.MustExec("create table rb (s varchar(10) collate utf8mb4_bin not null unique)")
+	tk.MustExec("create table lb (id int primary key, s varchar(10) collate utf8mb4_bin)")
+	tk.MustExec("insert into l values (1, 'a')")
+	tk.MustExec("insert into r values ('A'), ('a')")
+	tk.MustExec("insert into lb values (1, 'a')")
+	tk.MustExec("insert into rb values ('A'), ('a')")
+
+	// The binary unique key allows 'A' and 'a', and the case-insensitive join matches both
+	// to l.id = 1, so the inner side isn't unique and LIMIT must stay above the join.
+	cases := []struct {
+		sql  string
+		rows int
+	}{
+		{"select l.id from l left join r on l.s collate utf8mb4_general_ci = r.s order by l.id limit 1", 1},
+		{"select l.id from l left join r on l.s collate utf8mb4_general_ci = r.s order by l.id limit 1 offset 1", 1},
+		{"select l.id, r.s from l left join r on l.s collate utf8mb4_general_ci = r.s order by l.id limit 1", 1},
+		{"select l.id from r right join l on r.s = l.s collate utf8mb4_general_ci order by l.id limit 1", 1},
+	}
+	for _, c := range cases {
+		require.Len(t, tk.MustQuery(c.sql).Rows(), c.rows, c.sql)
+		plan := tk.MustQuery("explain format='brief' " + c.sql).Rows()
+		require.Regexp(t, "^(Limit|TopN)", plan[0][0].(string), c.sql)
+	}
+
+	// Collations match, so the inner side is unique and the limit is pushed to the outer child.
+	for _, sql := range []string{
+		"select lb.id, rb.s from lb left join rb on lb.s = rb.s order by lb.id limit 1",
+		"select lb.id, rb.s from rb right join lb on rb.s = lb.s order by lb.id limit 1",
+	} {
+		require.Len(t, tk.MustQuery(sql).Rows(), 1, sql)
+		// The limit is pushed below the join, so the root isn't a Limit/TopN and the join is kept.
+		plan := tk.MustQuery("explain format='brief' " + sql).Rows()
+		require.NotRegexp(t, "^(Limit|TopN)", plan[0][0].(string), sql)
+		require.Contains(t, fmt.Sprint(plan), "Join", sql)
+	}
+}
