@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use tidb_proto::resource_manager as rmpb;
 
 use crate::checker::Checker;
@@ -598,13 +598,18 @@ impl Manager {
 
     /// Go `DeriveChecker`: the statement's checker, `None` when its group
     /// has neither runaway settings nor active watches, or it has no plan.
-    pub fn derive_checker(
+    ///
+    /// `start_time` is taken in any zone and becomes local time only when a
+    /// checker is built: the local offset is a time-zone lookup (`chrono`
+    /// stats `/etc/localtime` and reads `TZ`), which most statements, whose
+    /// group has no runaway settings, never need.
+    pub fn derive_checker<Tz: TimeZone>(
         self: &Arc<Self>,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
         plan_digest: &str,
-        start_time: DateTime<Local>,
+        start_time: DateTime<Tz>,
     ) -> Option<Arc<Checker>> {
         let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
             Ok(Some(group)) => group,
@@ -635,7 +640,7 @@ impl Manager {
             original_sql,
             sql_digest,
             plan_digest,
-            start_time,
+            start_time.with_timezone(&Local),
         )))
     }
 }
