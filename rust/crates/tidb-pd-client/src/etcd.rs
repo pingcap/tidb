@@ -1919,7 +1919,7 @@ async fn wait_until_cancelled(is_cancelled: &Cancelled) {
 /// Runs one watch stream to its end. `next_revision` follows clientv3's
 /// `serveSubstream`: a created response pins a current-revision watch to the
 /// store revision, and every response the consumer took moves it past its
-/// header and events.
+/// last event, or past its header revision when it has no events.
 #[allow(clippy::too_many_arguments)]
 async fn watch_one_stream(
     connections: &EtcdConnections,
@@ -1981,10 +1981,18 @@ async fn watch_one_stream(
             }
             continue;
         }
+        // clientv3 `serveSubstream`: a response's header revision is the
+        // store's progress, so an empty response (a progress notification)
+        // moves the watch past it; a response with events moves it past its
+        // last event only, since a response replayed from history carries a
+        // header revision past events not sent yet. (Fragments are merged
+        // before this in clientv3 and are not requested here; a compaction
+        // cancels the watch, which then ends.)
         let mut resume_revision = *next_revision;
         if header_revision != 0 {
             resume_revision = header_revision + 1;
         }
+        let mut last_event_revision = None;
         let raw_events = response.events();
         let mut events = Vec::with_capacity(raw_events.len());
         for event in raw_events {
@@ -1993,13 +2001,16 @@ async fn watch_one_stream(
                 || (Vec::new(), Vec::new(), 0),
                 |kv| (kv.key().to_vec(), kv.value().to_vec(), kv.mod_revision()),
             );
-            resume_revision = resume_revision.max(mod_revision + 1);
+            last_event_revision = Some(mod_revision);
             events.push(EtcdWatchEvent {
                 key,
                 deleted,
                 value,
                 mod_revision,
             });
+        }
+        if let Some(last) = last_event_revision {
+            resume_revision = last + 1;
         }
         let delivered = events.len() as u64;
         let canceled = response.canceled();
@@ -2473,6 +2484,151 @@ mod tests {
         assert!(a_revisions.try_recv().is_err(), "no revision is delivered twice");
         a.shutdown();
         b.shutdown();
+    }
+
+    /// A gate that lets a counted number of calls through: every call blocks
+    /// until the test grants it a pass, or opens the gate for good.
+    struct Passes(Mutex<Option<usize>>, std::sync::Condvar);
+
+    impl Passes {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(Some(0)), std::sync::Condvar::new()))
+        }
+
+        fn pass(&self) {
+            let mut passes = self.0.lock().unwrap();
+            loop {
+                match passes.as_mut() {
+                    None => return,
+                    Some(0) => passes = self.1.wait(passes).unwrap(),
+                    Some(left) => {
+                        *left -= 1;
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn grant(&self, count: usize) {
+            if let Some(left) = self.0.lock().unwrap().as_mut() {
+                *left += count;
+            }
+            self.1.notify_all();
+        }
+
+        fn open(&self) {
+            *self.0.lock().unwrap() = None;
+            self.1.notify_all();
+        }
+    }
+
+    /// Opens the passes when the test ends, so a failed test's watcher stops.
+    struct OpenOnDrop(Arc<Passes>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// etcd replays history with the store's current revision in each
+    /// response's header, past the response's last event. A consumer that
+    /// falls behind once, catches up for a few responses and falls behind
+    /// again in the middle of that replay must resume after the last event it
+    /// took (clientv3 `serveSubstream`), not after the header revision: it
+    /// gets every revision once, in order.
+    #[test]
+    fn a_consumer_that_falls_behind_again_during_a_replay_skips_and_repeats_nothing() {
+        let server = MockEtcd::start();
+        let io = IoRuntime::new(1, "etcd-replay-test").unwrap();
+        let client = EtcdClient::connect([server.endpoint()], Duration::from_secs(2), io).unwrap();
+        let passes = Passes::new();
+        let consumer = Arc::clone(&passes);
+        let (sender, revisions) = mpsc::channel();
+        let mut watcher = watch_with_capacity(&client, b"/r", 1, move |response| {
+            consumer.pass();
+            for event in &response.events {
+                sender.send(event.mod_revision).unwrap();
+            }
+        });
+        let _open = OpenOnDrop(Arc::clone(&passes));
+        eventually("the watch stream", || watcher.stats().streams == 1);
+        let writer =
+            EtcdClient::connect([server.endpoint()], Duration::from_secs(2), test_io()).unwrap();
+        let written = put_revisions(&writer, b"/r", 12);
+        eventually("the first fall behind", || watcher.stats().resumes >= 1);
+        // Everything is written: the resumed stream replays history, each
+        // response's header at the last write.
+        passes.grant(4);
+        eventually("a second fall behind during the replay", || {
+            watcher.stats().resumes >= 2
+        });
+        passes.open();
+        let seen: Vec<i64> = (0..written.len())
+            .map(|_| {
+                revisions
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("every written revision")
+            })
+            .collect();
+        assert_eq!(seen, written, "every revision once, in order");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(revisions.try_recv().is_err(), "no revision is delivered twice");
+        watcher.shutdown();
+    }
+
+    /// The replay case against a real etcd server, whose history responses
+    /// carry up to a thousand events each under the store's current revision
+    /// (etcd 3.5.15 sent headers at 3251 for batches ending at 1001 and
+    /// 2001): after a second fall behind mid-replay, every write arrives
+    /// once, in order. Run against an isolated server (PD's embedded etcd
+    /// serves too): `TIDB_ETCD_TEST_ENDPOINT=127.0.0.1:2379`.
+    #[test]
+    #[ignore = "requires TIDB_ETCD_TEST_ENDPOINT (an isolated etcd server)"]
+    fn a_consumer_that_falls_behind_again_during_a_real_etcd_replay_skips_nothing() {
+        const WRITES: usize = 3250;
+        let endpoint = std::env::var("TIDB_ETCD_TEST_ENDPOINT").unwrap();
+        let key = format!("/replay-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos());
+        let io = IoRuntime::new(1, "etcd-real-replay").unwrap();
+        let client = EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5), io).unwrap();
+        let passes = Passes::new();
+        let consumer = Arc::clone(&passes);
+        let (sender, revisions) = mpsc::channel();
+        let mut watcher = watch_with_capacity(&client, key.as_bytes(), 1, move |response| {
+            consumer.pass();
+            for event in &response.events {
+                sender.send(event.mod_revision).unwrap();
+            }
+        });
+        let _open = OpenOnDrop(Arc::clone(&passes));
+        eventually("the watch stream", || watcher.stats().streams == 1);
+        let writer =
+            EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5), test_io()).unwrap();
+        let written = put_revisions(&writer, key.as_bytes(), WRITES);
+        eventually("the first fall behind", || watcher.stats().resumes >= 1);
+        // The consumer finishes the response it holds and the queued one;
+        // the watch resumes once the consumer is idle.
+        passes.grant(2);
+        eventually("a second fall behind during the replay", || {
+            watcher.stats().resumes >= 2
+        });
+        passes.open();
+        let mut seen = Vec::with_capacity(WRITES);
+        while seen.len() < WRITES {
+            match revisions.recv_timeout(Duration::from_secs(10)) {
+                Ok(revision) => seen.push(revision),
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        seen.extend(revisions.try_iter());
+        assert_eq!(seen.len(), WRITES, "every write delivered once");
+        assert_eq!(seen, written, "in order, none skipped");
+        watcher.shutdown();
+        writer.delete(key.as_bytes()).unwrap();
     }
 
     /// A consumer that falls behind past a compaction is told so: its watch

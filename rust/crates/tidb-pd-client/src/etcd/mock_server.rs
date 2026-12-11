@@ -536,7 +536,8 @@ impl Watch for Services {
 }
 
 /// One watch: the created response, then every matching event from its start
-/// revision, one response per revision, until the client goes away.
+/// revision, one response per revision with the store's current revision in
+/// its header, until the client goes away.
 async fn serve_watch(
     services: Services,
     watch_id: i64,
@@ -577,7 +578,10 @@ async fn serve_watch(
         return;
     }
     loop {
-        let batches: Vec<(i64, Vec<Event>)> = {
+        // Like etcd's watchable store, every response carries the store's
+        // current revision in its header, so a response replayed from
+        // history has a header revision past its last event.
+        let (current, batches): (i64, Vec<(i64, Vec<Event>)>) = {
             let store = services.lock();
             let mut batches: Vec<(i64, Vec<Event>)> = Vec::new();
             for event in &store.history {
@@ -593,12 +597,12 @@ async fn serve_watch(
                 }
             }
             next = store.revision + 1;
-            batches
+            (store.revision, batches)
         };
-        for (revision, events) in batches {
+        for (_revision, events) in batches {
             let response = PbWatchResponse {
                 header: Some(ResponseHeader {
-                    revision,
+                    revision: current,
                     ..ResponseHeader::default()
                 }),
                 watch_id,
