@@ -212,6 +212,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 tidb-planner-init = { path = "../tidb-planner-init" }
+tidb-test-isolation = { path = "../tidb-test-isolation" }
 tikv-client = { workspace = true, features = ["failpoints"] }
 flate2 = "1"
 tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }

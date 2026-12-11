@@ -202,6 +202,11 @@ fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::Conn
 /// answers its error and keeps the connection's session and user.
 #[test]
 fn test_change_user_auth() {
+    // The failpoint is process-wide and fails every change of user, so the
+    // test runs in its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
+    }
     let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
     {
         let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch", r#"return("TestChangeUserAuth")"#);
@@ -238,13 +243,11 @@ fn a_reset_keeps_the_changed_user() {
 /// refused with the old session kept.
 #[test]
 fn a_change_of_user_stays_in_the_connections_keyspace() {
-    struct RestoreMode;
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            tidb_keyspace::set_multi_keyspace_mode(false);
-        }
+    // The mode is process-wide and every login reads it, so the test runs in
+    // its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
     }
-    let _mode = RestoreMode;
     tidb_keyspace::set_multi_keyspace_mode(true);
     let (mut wire, factory, worker) = serve_low_priv_in(
         Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
@@ -276,13 +279,11 @@ fn a_change_of_user_stays_in_the_connections_keyspace() {
 /// within the keyspace leaves its prefixed account.
 #[test]
 fn a_reset_after_a_change_of_user_keeps_the_user_and_its_keyspace() {
-    struct RestoreMode;
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            tidb_keyspace::set_multi_keyspace_mode(false);
-        }
+    // The mode is process-wide and every login reads it, so the test runs in
+    // its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
     }
-    let _mode = RestoreMode;
     tidb_keyspace::set_multi_keyspace_mode(true);
     let (mut wire, factory, worker) = serve_low_priv_in(
         Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),

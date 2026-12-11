@@ -14253,6 +14253,7 @@ dependencies = [
  "tidb-table",
  "tidb-tablecodec",
  "tidb-terror",
+ "tidb-test-isolation",
  "tidb-tidbmanager",
  "tidb-tiflashcompute",
  "tidb-timeutil",
