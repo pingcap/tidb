@@ -1678,18 +1678,31 @@ impl std::fmt::Debug for ProcessGuard {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in the next guard drop on this thread, just before it takes
+    /// the registry lock: a test interleaves another drop there.
+    static BEFORE_GUARD_LOCKS_REGISTRY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         self.transaction_observer().finished();
         let retired = |entry: &SharedProcessEntry| {
             entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired
         };
-        self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired = true;
-        // The connection's other session keeps its place in the list.
-        let replaced = self.replaced.take().filter(|entry| !retired(entry));
+        #[cfg(test)]
+        BEFORE_GUARD_LOCKS_REGISTRY.with(|hook| hook.take().map(|hook| hook()));
+        // Retiring this entry and checking the replaced one happen under the
+        // registry lock: a replaced session that closes concurrently is then
+        // either seen as retired here, or finds itself restored and removes
+        // itself.
         let mut entries = self.registry.lock();
+        self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired = true;
         if entries.get(&self.id).is_some_and(|entry| Arc::ptr_eq(entry, &self.entry)) {
-            match replaced {
+            // The connection's other session keeps its place in the list.
+            match self.replaced.take().filter(|entry| !retired(entry)) {
                 Some(entry) => entries.insert(self.id, entry),
                 None => entries.remove(&self.id),
             };
@@ -1751,6 +1764,25 @@ mod tests {
         assert_eq!(users(), ["second"]);
         drop(second);
         assert!(users().is_empty());
+    }
+
+    /// The old session closes while the new one's guard drops. The new guard
+    /// must not put the closed session back into the process list.
+    #[test]
+    fn a_closed_session_stays_out_when_both_guards_drop_at_once() {
+        let registry = ProcessRegistry::default();
+        let open =
+            |user: &str| registry.register(1, user.to_owned(), "%".to_owned(), String::new(), None);
+        let first = open("first");
+        let second = open("second");
+        BEFORE_GUARD_LOCKS_REGISTRY.with(|hook| hook.set(Some(Box::new(move || drop(first)))));
+        drop(second);
+        let users = registry
+            .snapshot()
+            .into_iter()
+            .map(|row| row.user)
+            .collect::<Vec<_>>();
+        assert!(users.is_empty(), "closed sessions still listed: {users:?}");
     }
 
     /// Go `Server.GetConAttrs` and `GetStatusVars`: every client, or the
