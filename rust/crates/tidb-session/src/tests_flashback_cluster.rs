@@ -583,6 +583,59 @@ fn flashback_cancelled_after_a_retryable_error_past_the_close_restores_it() {
     assert_eq!(last_history_warning(session), None);
 }
 
+/// A FLASHBACK CLUSTER job admitted before the next-gen refusal (Go
+/// 872f496b83), on a single-keyspace node of either kernel, is queued
+/// directly through the DDL as such a node did. Its `DELETE_ONLY` step
+/// records PD's acknowledged close, then hits an error it retries; cancelled
+/// before the retry, the job restores the saved limits exactly once, and its
+/// record reads CLOSED.
+#[test]
+fn a_queued_flashback_cancelled_after_a_retryable_error_past_the_close_restores_it() {
+    let mut session = mock_store_session();
+    let session = &mut session;
+    assert!(!tidb_keyspace::is_multi_keyspace_mode(), "a single-keyspace node");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let ts = get_timestamp(session);
+    let _mock = mock_flashback(session, ts);
+
+    let schedule = RecordedSchedule::install(8);
+    let snapshot_read = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockFlashbackSnapshotSchemasError",
+        "1*return(true)",
+    );
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let seen = states.clone();
+    let before = enable_call("beforeRunOneJobStep", move |job| {
+        if job.schema_state == SchemaState::DELETE_ONLY && job.error_count > 0 && !job.is_cancelling() {
+            seen.lock().unwrap().push(pd_schedule_state(job));
+            request_cancel(job);
+        }
+    });
+    let context = tidb_sessionctx::StmtContext::default().with_ddl_query(flashback_to(ts));
+    let job = tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster_job((ts >> 18) << 18, &context);
+    let error = session.ddl_for_test().do_ddl_job_wrapper(&context, job).expect_err("the job was cancelled");
+    drop(before);
+    drop(snapshot_read);
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (1105, "DDL job rollback, error msg: mock error reading the schemas at the flashback timestamp")
+    );
+    // One close and one restore of the saved value.
+    assert_eq!(schedule.writes(), [serde_json::json!(0), serde_json::json!(8)]);
+    assert_eq!(schedule.limit(), serde_json::json!(8));
+    assert_eq!(*states.lock().unwrap(), [tidb_model::PD_SCHEDULE_CLOSED.to_owned()], "one retry, cancelled");
+    assert_eq!(last_history_warning(session), None);
+    let meta = rows(session, "select hex(job_meta) from mysql.tidb_ddl_history order by job_id desc limit 1")
+        .remove(0)
+        .remove(0);
+    let bytes: Vec<u8> = (0..meta.len()).step_by(2).map(|i| u8::from_str_radix(&meta[i..i + 2], 16).unwrap()).collect();
+    let mut job = Job::default();
+    job.decode(&bytes).unwrap();
+    assert_eq!(job.type_, ActionType::ACTION_FLASHBACK_CLUSTER);
+    assert_eq!(job.state, JobState::CANCELLED);
+    assert_eq!(pd_schedule_state(&mut job), tidb_model::PD_SCHEDULE_CLOSED);
+}
+
 /// A job cancelled after it saved the limits and before it asked PD to
 /// close them writes nothing to PD: an operator's later setting stays.
 #[test]
