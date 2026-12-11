@@ -787,9 +787,15 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 		// Check visibility before applying LIKE so an empty match does not become an access denial.
 		accessibleCols := make([]*table.Column, 0, len(cols))
 		for _, col := range cols {
-			if checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, columnPrivs) {
-				accessibleCols = append(accessibleCols, col)
+			if !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, columnPrivs) {
+				continue
 			}
+			// The privilege check treats column "*" as the COUNT(*) placeholder, which any
+			// column-level SELECT grant satisfies. A column literally named "*" needs a grant on itself.
+			if col.Name.O == "*" && !checker.HasExplicitColumnPrivilege(activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, columnPrivs) {
+				continue
+			}
+			accessibleCols = append(accessibleCols, col)
 		}
 		if len(accessibleCols) == 0 {
 			return e.tableAccessDenied("SELECT", tb.Meta().Name.O)

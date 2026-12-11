@@ -55,6 +55,12 @@ type Manager interface {
 	// this means any privilege would be OK.
 	RequestVerification(activeRole []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool
 
+	// HasExplicitColumnPrivilege reports whether the current user or an active role has priv
+	// granted on the column itself. Unlike RequestVerification, column "*" is not treated as
+	// the COUNT(*) placeholder. It only looks at column grants, so use it together with
+	// RequestVerification, which applies the other access rules.
+	HasExplicitColumnPrivilege(activeRole []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool
+
 	// RequestVerificationWithUser verifies specific user privilege for the request.
 	RequestVerificationWithUser(ctx context.Context, db, table, column string, priv mysql.PrivilegeType, user *auth.UserIdentity) bool
 

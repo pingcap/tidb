@@ -1555,6 +1555,40 @@ func (p *MySQLPrivilege) matchTables(user, host, db, table string) *tablesPrivRe
 	return nil
 }
 
+// HasExplicitColumnPrivilege reports whether the user or one of its active roles has
+// priv granted on the column itself. Unlike RequestVerification it does not treat
+// column "*" as the COUNT(*) placeholder, so a column literally named "*" only
+// matches a grant on that column.
+func (p *MySQLPrivilege) HasExplicitColumnPrivilege(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
+	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
+	matchExact := func(records []columnsPrivRecord, r *auth.RoleIdentity) bool {
+		for i := range records {
+			record := &records[i]
+			if record.baseRecord.match(r.Username, r.Hostname) &&
+				strings.EqualFold(record.DB, db) &&
+				strings.EqualFold(record.TableName, table) &&
+				strings.EqualFold(record.ColumnName, column) &&
+				record.ColumnPriv&priv > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range roleList {
+		if p.ColumnsPrivMap != nil {
+			if matchExact(p.ColumnsPrivMap[r.Username], r) {
+				return true
+			}
+			continue
+		}
+		if item, exists := p.columnsPriv.Get(itemColumnsPriv{username: r.Username}); exists && matchExact(item.data, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchColumns is exported only for test
 func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *columnsPrivRecord {
 	if p.ColumnsPrivMap != nil {
