@@ -267,6 +267,15 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	// Reject invalid positions before migrating the allocator used by the
+	// unchanged AUTO_INCREMENT table.
+	if args.NewShardBits != 0 {
+		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
