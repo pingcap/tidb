@@ -227,13 +227,17 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 	return nil
 }
 
-// Keep IF and CASE on TiDB until TiKV skips evaluation of unselected branches.
+// Keep these functions on TiDB until TiKV skips evaluation of unused arguments.
 func containsConditionalBranch(expr expression.Expression) bool {
 	sf, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
 	}
-	return sf.FuncName.L == ast.If || sf.FuncName.L == ast.Case || slices.ContainsFunc(sf.GetArgs(), containsConditionalBranch)
+	switch sf.FuncName.L {
+	case ast.If, ast.Case, ast.Ifnull, ast.Coalesce:
+		return true
+	}
+	return slices.ContainsFunc(sf.GetArgs(), containsConditionalBranch)
 }
 
 // Multiple paths or recursive descent can return both a document and one of its descendants,
