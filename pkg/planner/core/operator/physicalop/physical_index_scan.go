@@ -486,6 +486,13 @@ func (p *PhysicalIndexScan) AddSelectionConditionForGlobalIndex(ds *logicalop.Da
 	if err != nil {
 		return nil, err
 	}
+	// The pids below are baked into the plan, and a cache hit only rebuilds ranges.
+	// If pruning narrowed the partitions based on parameters, the cached plan would
+	// keep reading the partitions pruned for the first parameter values.
+	if !(len(idxArr) == 1 && idxArr[0] == FullRange) &&
+		expression.MaybeOverOptimized4PlanCache(ds.SCtx().GetExprCtx(), physPlanPartInfo.PruningConds...) {
+		ds.SCtx().GetSessionVars().StmtCtx.SetSkipPlanCache("global index with partition pruning depending on parameters")
+	}
 	needNot := false
 	// TODO: Move all this into PartitionPruning or the PartitionProcessor!
 	pInfo := ds.TableInfo.GetPartitionInfo()
