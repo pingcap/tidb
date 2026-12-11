@@ -256,12 +256,19 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
 		privVisitInfo = vs
 	default:
-		privVisitInfo = make([]visitInfo, 0, len(vs))
-		for _, v := range vs {
-			if needCheckTmpTablePriv(ctx, is, v) {
-				privVisitInfo = append(privVisitInfo, v)
+		for i, v := range vs {
+			if !needCheckTmpTablePriv(ctx, is, v) {
+				privVisitInfo = make([]visitInfo, 0, len(vs)-1)
+				privVisitInfo = append(privVisitInfo, vs[:i]...)
+				for _, rest := range vs[i+1:] {
+					if needCheckTmpTablePriv(ctx, is, rest) {
+						privVisitInfo = append(privVisitInfo, rest)
+					}
+				}
+				return privVisitInfo
 			}
 		}
+		privVisitInfo = vs
 	}
 	return
 }

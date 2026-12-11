@@ -17,10 +17,12 @@ package core
 import (
 	"context"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -35,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -43,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"go.uber.org/zap"
 )
 
@@ -104,6 +108,19 @@ func SetParameterValuesIntoSCtx(sctx base.PlanContext, isNonPrep bool, markers [
 	return nil
 }
 
+func isUnmodifiedSessionInfoSchema(is infoschema.InfoSchema) bool {
+	for {
+		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
+		if !ok {
+			return true
+		}
+		if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+			return false
+		}
+		is = extended.InfoSchema
+	}
+}
+
 func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrepared bool, is infoschema.InfoSchema, stmt *PlanCacheStmt, params []expression.Expression) error {
 	vars := sctx.GetSessionVars()
 	stmtAst := stmt.PreparedAst
@@ -120,26 +137,68 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 	}
 
 	// step 3: add metadata lock and check each table's schema version
+	// Clear snapshotVersion before touching stmt.RelateVersion (which may alias it).
+	stmt.snapshotVersion = nil
 	schemaNotMatch := false
 	metadataLockFailed := false
-	// Clear the statement-owned map before rebuilding it to handle table ID swaps
-	// and avoid allocating a new map for every execution.
+	unmodifiedIS := isUnmodifiedSessionInfoSchema(is)
+	canReuseStmtTbls := stmt.tblsFromUnmodifiedIS &&
+		len(stmt.tbls) == len(stmt.dbName) &&
+		stmt.SchemaVersion != 0 &&
+		is.SchemaMetaVersion() == stmt.SchemaVersion &&
+		unmodifiedIS
 	relateVersion := stmt.RelateVersion
-	clear(relateVersion)
+	if !canReuseStmtTbls || len(relateVersion) != len(stmt.dbName) {
+		clear(relateVersion)
+		canReuseStmtTbls = false
+	}
+	allNonTemp := unmodifiedIS
+	stmt.tblsFromUnmodifiedIS = false
 	for i := range stmt.dbName {
-		tbl, err := is.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
-		if err != nil {
-			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
+		var (
+			tbl table.Table
+			err error
+		)
+		if canReuseStmtTbls {
+			tbl = stmt.tbls[i]
+		} else {
+			tbl, err = is.TableByName(ctx, stmt.dbName[i], stmt.tblName[i])
+			if err != nil {
+				return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
+			}
 		}
 		// newTbl is the 'should be used' table info for this execution.
 		newTbl, err := tryLockMDLAndUpdateSchemaIfNecessary(ctx, sctx.GetPlanCtx(), stmt.dbName[i], tbl, is)
 		if err != nil {
 			logutil.BgLogger().Warn("meet error during tryLockMDLAndUpdateSchemaIfNecessary", zap.String("table name", tbl.Meta().Name.String()), zap.Error(err))
+			if canReuseStmtTbls {
+				// Rebuild relateVersion cleanly on MDL failure so subsequent iterations
+				// cannot skip recording their revisions or retain stale entries.
+				canReuseStmtTbls = false
+				clear(relateVersion)
+				for j := range i {
+					relateVersion[stmt.tbls[j].Meta().ID] = stmt.tbls[j].Meta().Revision
+				}
+			}
 			// Invalid the cache key related fields to avoid using plan cache.
 			relateVersion[tbl.Meta().ID] = math.MaxUint64
 			schemaNotMatch = true
 			metadataLockFailed = true
+			allNonTemp = false
 			continue
+		}
+		if newTbl.Meta().TempTableType != model.TempTableNone || newTbl != tbl {
+			allNonTemp = false
+		}
+		if canReuseStmtTbls && newTbl == tbl {
+			continue
+		}
+		if canReuseStmtTbls {
+			canReuseStmtTbls = false
+			clear(relateVersion)
+			for j := range i {
+				relateVersion[stmt.tbls[j].Meta().ID] = stmt.tbls[j].Meta().Revision
+			}
 		}
 		// A table name may resolve to a different ID after RENAME TABLE even if the revision is the same.
 		if stmt.tbls[i].Meta().ID != newTbl.Meta().ID || stmt.tbls[i].Meta().Revision != newTbl.Meta().Revision {
@@ -220,12 +279,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		}
 	}
 
+	stmt.tblsFromUnmodifiedIS = allNonTemp && !metadataLockFailed && isUnmodifiedSessionInfoSchema(is)
+
 	stmt.snapshotVersion = nil
 	cacheEnabled := vars.EnablePreparedPlanCache
 	if isNonPrepared {
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
-	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
+	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && stmt.IsReadOnlyCached() {
 		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
 	}
 
@@ -257,10 +318,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
 func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
+	hasMdlOverride := false
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
+		}
+		if extended.MdlTables != nil || extended.LocalTemporaryTables != nil {
+			hasMdlOverride = true
 		}
 		is = extended.InfoSchema
 	}
@@ -276,6 +341,17 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	}
 	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
 		return nil
+	}
+	if !hasMdlOverride {
+		for _, tbl := range stmt.tbls {
+			if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
+				return nil
+			}
+			if _, ok := stmt.RelateVersion[tbl.Meta().ID]; !ok {
+				return nil
+			}
+		}
+		return stmt.RelateVersion
 	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
@@ -341,7 +417,7 @@ func GetPlanFromPlanCache(ctx context.Context, sctx sessionctx.Context,
 	var cacheKey, binding, reason string
 	var cacheable bool
 	if stmtCtx.UseCache() {
-		cacheKey, binding, cacheable, reason, err = newPlanCacheKeyWithMatchedBinding(sctx, stmt, matchedBinding, bindingMatched)
+		cacheKey, binding, cacheable, reason, err = newPlanCacheKeyWithMatchedBinding(sctx, stmt, matchedBinding, bindingMatched, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -352,7 +428,7 @@ func GetPlanFromPlanCache(ctx context.Context, sctx sessionctx.Context,
 
 	paramTypes := parseParamTypes(sctx, params)
 	if stmtCtx.UseCache() {
-		plan, outputCols, stmtHints, lockTableIDs, hit := lookupPlanCache(ctx, sctx, cacheKey, paramTypes)
+		plan, outputCols, stmtHints, lockTableIDs, hit := lookupPlanCache(ctx, sctx, stmt, cacheKey, paramTypes)
 		if hit && instancePlanCacheEnabled(ctx) {
 			plan, hit = clonePlanForInstancePlanCache(ctx, sctx, stmt, plan)
 		}
@@ -401,9 +477,39 @@ func instancePlanCacheEnabled(ctx context.Context) bool {
 	return enableInstancePlanCache
 }
 
-func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, cacheKey string,
+func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, cacheKey string,
 	paramTypes []*types.FieldType) (plan base.Plan, outputCols types.NameSlice, stmtHints *hint.StmtHints, lockTableIDs map[int64]struct{}, hit bool) {
 	useInstanceCache := instancePlanCacheEnabled(ctx)
+	if !useInstanceCache && stmt != nil {
+		if lru, ok := sctx.GetSessionPlanCache().(*LRUPlanCache); ok {
+			epoch := lru.MutationEpoch()
+			if stmt.lastCache == lru && stmt.lastCacheEpoch == epoch && stmt.lastCacheEntry != nil && stmt.lastCacheKey == cacheKey {
+				if pcv, ok := stmt.lastCacheEntry.PlanValue.(*PlanCacheValue); ok && pcv != nil && pcv.matchesParamTypes(paramTypes) {
+					stmt.lastCacheHits++
+					if (stmt.lastCacheHits & 63) != 0 {
+						sctx.GetSessionVars().PlanCacheValue = pcv
+						return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
+					}
+				}
+			}
+			begin := time.Now()
+			entry, ok := lru.GetEntry(cacheKey, paramTypes)
+			if !ok {
+				stmt.lastCache = nil
+				stmt.lastCacheEntry = nil
+				stmt.lastCacheKey = ""
+				return nil, nil, nil, nil, false
+			}
+			core_metrics.GetPlanCacheLookupDuration(false).Observe(time.Since(begin).Seconds())
+			pcv := entry.PlanValue.(*PlanCacheValue)
+			stmt.lastCache = lru
+			stmt.lastCacheEpoch = epoch
+			stmt.lastCacheKey = strings.Clone(cacheKey)
+			stmt.lastCacheEntry = entry
+			sctx.GetSessionVars().PlanCacheValue = pcv
+			return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
+		}
+	}
 	defer func(begin time.Time) {
 		if hit {
 			core_metrics.GetPlanCacheLookupDuration(useInstanceCache).Observe(time.Since(begin).Seconds())
@@ -480,6 +586,10 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	sessVars := sctx.GetSessionVars()
 	stmtCtx := sessVars.StmtCtx
 
+	if stmtCtx.UseCache() {
+		cacheKey = strings.Clone(cacheKey)
+	}
+
 	core_metrics.GetPlanCacheMissCounter(isNonPrepared).Inc()
 	nodeW := resolve.NewNodeWWithCtx(stmtAst.Stmt, stmt.ResolveCtx)
 	stmtNode := stmtAst.Stmt
@@ -532,14 +642,43 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 
 // checkPreparedPriv checks the privilege of the prepared statement
 func checkPreparedPriv(ctx context.Context, sctx sessionctx.Context, stmt *PlanCacheStmt, is infoschema.InfoSchema) error {
-	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
+	vars := sctx.GetSessionVars()
+	pm := privilege.GetPrivilegeManager(sctx)
+	var (
+		privEpoch     uint64
+		schemaVer     int64
+		canCacheCheck bool
+	)
+	if pm != nil && stmt != nil && len(vars.ActiveRoles) == 0 && !config.TableLockEnabled() && !sem.IsEnabled() && vars.User != nil {
+		if epochProvider, ok := pm.(interface{ PrivSnapshotEpoch() uint64 }); ok {
+			if ep := epochProvider.PrivSnapshotEpoch(); ep != 0 && isUnmodifiedSessionInfoSchema(is) {
+				schemaVer = is.SchemaMetaVersion()
+				if schemaVer != 0 {
+					privEpoch = ep
+					canCacheCheck = true
+					if stmt.privUserValid && stmt.privEpoch == privEpoch && stmt.privSchemaVer == schemaVer && stmt.privUser == *vars.User {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	if pm != nil {
 		visitInfo := VisitInfo4PrivCheck(ctx, is, stmt.PreparedAst.Stmt, stmt.VisitInfos)
-		if err := CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
+		if err := CheckPrivilege(vars.ActiveRoles, pm, visitInfo); err != nil {
 			return err
 		}
 	}
-	err := CheckTableLock(sctx, is, stmt.VisitInfos)
-	return err
+	if err := CheckTableLock(sctx, is, stmt.VisitInfos); err != nil {
+		return err
+	}
+	if canCacheCheck {
+		stmt.privEpoch = privEpoch
+		stmt.privSchemaVer = schemaVer
+		stmt.privUser = *vars.User
+		stmt.privUserValid = true
+	}
+	return nil
 }
 
 // IsSafeToReusePointGetExecutor checks whether this is a PointGet Plan and safe to reuse its executor.
