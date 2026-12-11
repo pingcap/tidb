@@ -1494,7 +1494,7 @@ func onModifyTableComment(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 
 func isColumnAffectedByCharsetConversion(col *model.ColumnInfo, toCharset, toCollate string) bool {
 	return col != nil && col.State == model.StatePublic && field_types.HasCharset(&col.FieldType) &&
-		(col.GetCharset() != toCharset || col.GetCollate() != toCollate)
+		(!strings.EqualFold(col.GetCharset(), toCharset) || !strings.EqualFold(col.GetCollate(), toCollate))
 }
 
 func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
@@ -1533,7 +1533,7 @@ func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.J
 		// until the policy check passes.
 		affectedColumnIDs = make(map[int64]struct{})
 		for _, col := range tblInfo.Columns {
-			if isColumnAffectedByCharsetConversion(normalizeColumnCharsetForMaskingPolicy(tblInfo, col), toCharset, toCollate) {
+			if isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
 				affectedColumnIDs[col.ID] = struct{}{}
 			}
 		}

@@ -118,14 +118,14 @@ Changing only table defaults, repeating existing attributes, or converting only
 unprotected columns remains allowed. Ordinary column renames retain their
 existing behavior.
 
-The comparison uses InfoSchema's effective charset/collation even when the owner
-reads an older table's original metadata. For a pure RENAME COLUMN, the owner
-also recognizes the case-folded attributes persisted by older full InfoSchema
-loads and compares their effective values. For combined ALTER, the owner checks
-policy bindings immediately before applying CONVERT in the shared publication
-transaction. A preceding DROP has already made its column non-public in that
-transaction, while a later DROP's column is still public during the check.
-Renaming a column retains protection.
+The owner compares charset and collation names case-insensitively, so stored
+names that differ from InfoSchema only in letter case do not trigger the
+restriction.
+
+For combined ALTER, the owner checks policy bindings immediately before applying
+CONVERT in the shared publication transaction. A preceding DROP has already
+made its column non-public in that transaction, while a later DROP's column is
+still public during the check.
 
 The parent job must remain revertible and keep earlier sub-jobs' writes staged
 until the CONVERT check succeeds. A rejection rolls back the whole publication

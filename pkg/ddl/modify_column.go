@@ -204,7 +204,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Jobs on the same table run serially: checking once before the first step
 	// is enough.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
-		isMaskedColumnTypeOrCharsetChangedForJob(tblInfo, oldCol, args) {
+		isMaskedColumnTypeOrCharsetChanged(oldCol, args.Column) {
 		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -2657,34 +2657,6 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 	return nil
 }
 
-// normalizeColumnCharsetForMaskingPolicy matches InfoSchema's effective column
-// attributes without rewriting persisted metadata from older table versions.
-func normalizeColumnCharsetForMaskingPolicy(tblInfo *model.TableInfo, col *model.ColumnInfo) *model.ColumnInfo {
-	if col == nil || tblInfo.Version >= model.TableInfoVersion3 {
-		return col
-	}
-	normalized := *tblInfo
-	normalized.Columns = []*model.ColumnInfo{col.Clone()}
-	infoschema.ConvertCharsetCollateToLowerCaseIfNeed(&normalized)
-	infoschema.ConvertOldVersionUTF8ToUTF8MB4IfNeed(&normalized)
-	return normalized.Columns[0]
-}
-
-func isMaskedColumnTypeOrCharsetChangedForJob(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs) bool {
-	effectiveOldCol := normalizeColumnCharsetForMaskingPolicy(tblInfo, oldCol)
-	newCol := args.Column
-	// RENAME clones the old column without a position. Older full InfoSchema
-	// loads lowercased uppercase UTF8 only after attempting the conversion,
-	// so a queued rename can carry the case-folded original attributes.
-	if args.Position == nil && oldCol.Name.L != newCol.Name.L &&
-		effectiveOldCol.GetCharset() == mysql.UTF8MB4Charset && newCol.GetCharset() == mysql.UTF8Charset &&
-		oldCol.GetCharset() != mysql.UTF8Charset && strings.EqualFold(oldCol.GetCharset(), mysql.UTF8Charset) &&
-		newCol.GetCollate() == strings.ToLower(oldCol.GetCollate()) {
-		newCol = normalizeColumnCharsetForMaskingPolicy(tblInfo, newCol)
-	}
-	return isMaskedColumnTypeOrCharsetChanged(effectiveOldCol, newCol)
-}
-
 func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -2695,8 +2667,10 @@ func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol.GetFlen() != newCol.GetFlen() {
 		return true
 	}
+	// The owner may read mixed-case names from stored metadata.
 	return oldCol.GetDecimal() != newCol.GetDecimal() ||
-		oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
+		!strings.EqualFold(oldCol.GetCharset(), newCol.GetCharset()) ||
+		!strings.EqualFold(oldCol.GetCollate(), newCol.GetCollate())
 }
 
 // ProcessModifyColumnOptions processes column options.
