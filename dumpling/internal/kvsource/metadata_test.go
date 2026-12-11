@@ -30,7 +30,8 @@ import (
 
 func TestMetadataSnapshotMatchesSQLMetadata(t *testing.T) {
 	t.Run("session migration is unavailable", func(t *testing.T) {
-		ctx := newSchemaContext()
+		ctx, err := newOfflineContext(offlineShowCreate, SessionParams{})
+		require.NoError(t, err)
 		require.Panics(t, func() { _ = ctx.CheckCanMigrateStates() })
 	})
 
@@ -102,7 +103,7 @@ func TestMetadataSnapshotMatchesSQLMetadata(t *testing.T) {
 		for _, listed := range tables {
 			table, err := reader.GetTable(databaseID, listed.ID)
 			require.NoError(t, err)
-			createSQL, err := CreateTableSQL(reader, database, table)
+			createSQL, err := CreateTableSQL(reader, database, table, SessionParams{})
 			require.NoError(t, err)
 			want := wantTables[table.Name.O]
 			if table.SepAutoInc() {
