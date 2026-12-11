@@ -270,6 +270,44 @@ fn a_change_of_user_stays_in_the_connections_keyspace() {
     quit(wire, worker);
 }
 
+/// On a multi-keyspace node a reset reopens the session in the connection's
+/// keyspace for the account the last change of user left: a refused change
+/// to another keyspace leaves the login's account, and an accepted change
+/// within the keyspace leaves its prefixed account.
+#[test]
+fn a_reset_after_a_change_of_user_keeps_the_user_and_its_keyspace() {
+    struct RestoreMode;
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            tidb_keyspace::set_multi_keyspace_mode(false);
+        }
+    }
+    let _mode = RestoreMode;
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let (mut wire, factory, worker) = serve_low_priv_in(
+        Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
+        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1"].map(|user| account(user, NATIVE, "")).to_vec(),
+    );
+    // A change to another keyspace's account is refused, so the reset
+    // reopens the login's account.
+    write_packet(&mut wire.client, 0, &change_user_packet("ks_b.user1", &[], Some(NATIVE)));
+    let error = wire.read(1);
+    assert_eq!(error[0], 0xff, "an error packet");
+    assert_eq!(u16::from_le_bytes([error[1], error[2]]), tidb_errno::errcode::ErrUserPrefixMismatch);
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    // A change within the keyspace, then a reset, keeps the new account.
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    let users: Vec<_> =
+        factory.contexts.lock().unwrap().iter().map(|context| context.identity.username().to_owned()).collect();
+    // Every session, the resets' included, opened through ks_a's factory.
+    assert_eq!(users, ["ks_a.low_priv", "ks_a.low_priv", "ks_a.user1", "ks_a.user1"]);
+    quit(wire, worker);
+}
+
 struct Case {
     name: &'static str,
     plugin: &'static str,
