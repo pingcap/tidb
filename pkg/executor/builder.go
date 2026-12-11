@@ -573,7 +573,13 @@ func (b *executorBuilder) buildCheckTable(v *plannercore.CheckTable) exec.Execut
 		}
 	}
 	if b.sctx.GetSessionVars().FastCheckTable && canUseFastCheck {
+		readTS, err := b.getSnapshotTS()
+		if err != nil {
+			b.err = err
+			return nil
+		}
 		e := &FastCheckTableExec{
+			readTS:       readTS,
 			BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 			dbName:       v.DBName,
 			table:        v.Table,

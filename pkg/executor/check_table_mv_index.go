@@ -151,25 +151,13 @@ func (w *checkIndexWorker) checkMVIndex(ctx context.Context, se sessionctx.Conte
 			}
 		}
 	}
-	startTS := se.GetSessionVars().SnapshotTS
-	if startTS == 0 {
-		if _, err := se.GetSQLExecutor().ExecuteInternal(ctx, "begin"); err != nil {
-			return err
-		}
-		txn, err := se.Txn(true)
-		if err != nil {
-			return err
-		}
-		startTS = txn.StartTS()
-	}
-
 	targets, err := w.buildMVCheckTargets(idxInfo)
 	if err != nil {
 		return err
 	}
 
 	for _, target := range targets {
-		if err := w.checkMVIndexTarget(ctx, se, idxInfo, target, startTS); err != nil {
+		if err := w.checkMVIndexTarget(ctx, se, idxInfo, target, w.e.readTS); err != nil {
 			return err
 		}
 	}

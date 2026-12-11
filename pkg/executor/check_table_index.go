@@ -271,6 +271,7 @@ type FastCheckTableExec struct {
 	indexInfos []*model.IndexInfo
 	done       bool
 	is         infoschema.InfoSchema
+	readTS     uint64
 	contextCtx context.Context
 }
 
@@ -409,30 +410,6 @@ func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
 	}
 }
 
-func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func(), err error) {
-	sessVars := se.GetSessionVars()
-	backup := backupFastCheckSysSessionVars(sessVars)
-	applyFastCheckSysSessionVars(sessVars, w.sctx.GetSessionVars())
-	snapshot := w.e.Ctx().GetSessionVars().SnapshotTS
-	if snapshot != 0 {
-		if _, err = se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, fmt.Sprintf("set session tidb_snapshot = %d", snapshot)); err != nil {
-			logutil.BgLogger().Error("fail to set tidb_snapshot", zap.Error(err), zap.Uint64("snapshot ts", snapshot))
-			backup.restoreTo(sessVars)
-			return nil, err
-		}
-	}
-
-	return func() {
-		backup.restoreTo(sessVars)
-		if snapshot != 0 {
-			_, err := se.GetSQLExecutor().ExecuteInternal(w.e.contextCtx, "set session tidb_snapshot = 0")
-			if err != nil {
-				logutil.BgLogger().Error("fail to set tidb_snapshot to 0", zap.Error(err))
-			}
-		}
-	}, nil
-}
-
 func queryToRow(ctx context.Context, se sessionctx.Context, sql string) ([]chunk.Row, error) {
 	rs, err := se.GetSQLExecutor().ExecuteInternal(ctx, sql)
 	if err != nil {
@@ -514,13 +491,14 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	if err != nil {
 		return err
 	}
-	restoreCtx, err := w.initSessCtx(se)
-	if err != nil {
-		w.e.BaseExecutor.ReleaseSysSession(ctx, se)
-		return err
-	}
+	vars := se.GetSessionVars()
+	backup := backupFastCheckSysSessionVars(vars)
+	applyFastCheckSysSessionVars(vars, w.sctx.GetSessionVars())
+	previousTS, previousSchema := vars.SnapshotTS, vars.SnapshotInfoschema
+	vars.SnapshotTS, vars.SnapshotInfoschema = w.e.readTS, w.e.is
 	defer func() {
-		restoreCtx()
+		vars.SnapshotTS, vars.SnapshotInfoschema = previousTS, previousSchema
+		backup.restoreTo(vars)
 		w.e.BaseExecutor.ReleaseSysSession(ctx, se)
 	}()
 	var fpErr error
@@ -529,6 +507,11 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 		return fpErr
 	}
 
+	// Initialize the worker's statement context with the caller's session settings
+	// before the MV checker evaluates expressions directly.
+	if _, err := se.GetSQLExecutor().ExecuteInternal(ctx, "begin"); err != nil {
+		return err
+	}
 	if idxInfo.MVIndex {
 		return w.checkMVIndex(ctx, se, idxInfo)
 	}
@@ -581,11 +564,6 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	idxCondition := ""
 	if idxInfo.HasCondition() {
 		idxCondition = fmt.Sprintf("(%s) AND ", idxInfo.ConditionExprString)
-	}
-
-	_, err = se.GetSQLExecutor().ExecuteInternal(ctx, "begin")
-	if err != nil {
-		return err
 	}
 
 	// Quick pass: avoid bucketed grouping if table/index checksum already matches.
