@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/cascades/memo"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -308,6 +309,9 @@ func constructIndexJoinStatic(
 	} else {
 		innerJoinKeys, outerJoinKeys, isNullEQ, _ = p.GetJoinKeys()
 	}
+	if indexJoinProp != nil && len(indexJoinProp.InnerJoinKeys) == len(innerJoinKeys) {
+		innerJoinKeys = slices.Clone(indexJoinProp.InnerJoinKeys)
+	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
 		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
@@ -496,6 +500,15 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	} else {
 		innerJoinKeys, outerJoinKeys, _, _ = p.GetJoinKeys()
 	}
+	if 1-outerIdx < len(p.Children()) {
+		if proj, ok := p.Children()[1-outerIdx].(*logicalop.LogicalProjection); ok {
+			for i := range innerJoinKeys {
+				if srcCol, ok := unwrapLosslessIntToDecimalCast(proj, innerJoinKeys[i], outerJoinKeys[i]); ok {
+					innerJoinKeys[i] = srcCol
+				}
+			}
+		}
+	}
 	// computed the avgInnerRowCnt
 	var avgInnerRowCnt float64
 	buildRows := 0.0
@@ -536,6 +549,61 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)...)
 	indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
 	return indexJoins
+}
+
+func maxIntDecimalDigits(ft *types.FieldType) (int, bool) {
+	switch ft.GetType() {
+	case mysql.TypeTiny:
+		return 3, true
+	case mysql.TypeShort:
+		return 5, true
+	case mysql.TypeInt24:
+		return 8, true
+	case mysql.TypeLong:
+		return 10, true
+	case mysql.TypeLonglong:
+		if mysql.HasUnsignedFlag(ft.GetFlag()) {
+			return 20, true
+		}
+		return 19, true
+	default:
+		return 0, false
+	}
+}
+
+// unwrapLosslessIntToDecimalCast unwraps `CAST(int_col AS DECIMAL(M, D))` on the
+// inner projection when the outer join key is an integer-scale DECIMAL(N, 0) and
+// the cast preserves every value of `int_col`. This lets IndexJoin look up the
+// underlying integer index/PK while the executor safely converts outer DECIMAL
+// keys (skipping out-of-range values).
+func unwrapLosslessIntToDecimalCast(proj *logicalop.LogicalProjection, innerKey, outerKey *expression.Column) (*expression.Column, bool) {
+	if outerKey.RetType.GetType() != mysql.TypeNewDecimal || outerKey.RetType.GetDecimal() != 0 {
+		return nil, false
+	}
+	colIdx := proj.Schema().ColumnIndex(innerKey)
+	if colIdx < 0 || colIdx >= len(proj.Exprs) {
+		return nil, false
+	}
+	sf, ok := proj.Exprs[colIdx].(*expression.ScalarFunction)
+	if !ok || sf.FuncName.L != ast.Cast {
+		return nil, false
+	}
+	srcCol, ok := sf.GetArgs()[0].(*expression.Column)
+	if !ok {
+		return nil, false
+	}
+	maxDigits, ok := maxIntDecimalDigits(srcCol.RetType)
+	if !ok {
+		return nil, false
+	}
+	castType := sf.RetType
+	if castType.GetType() != mysql.TypeNewDecimal || castType.GetFlen() == types.UnspecifiedLength || castType.GetDecimal() < 0 {
+		return nil, false
+	}
+	if castType.GetFlen()-castType.GetDecimal() < maxDigits {
+		return nil, false
+	}
+	return srcCol, true
 }
 
 func getProbeFullScanRowsForIndexJoinPrune(p base.LogicalPlan) float64 {

@@ -478,3 +478,57 @@ func TestIssue70757IndexJoinInnerIndexSelection(t *testing.T) {
 	plan.CheckContain("table:i, index:idx_k(k)")
 	plan.CheckNotContain("table:i, index:idx_c(c)")
 }
+
+func TestIssue74347IndexJoinDecimalUnionOnIntPK(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t_s, t_u, t_big")
+	tk.MustExec("create table t_s (id bigint primary key)")
+	tk.MustExec("create table t_u (id bigint unsigned primary key)")
+	tk.MustExec("create table t_big (id bigint primary key clustered, v int)")
+	tk.MustExec("insert into t_s values (-1), (1)")
+	tk.MustExec("insert into t_u values (1), (18446744073709551615)")
+	tk.MustExec("insert into t_big values (-1, 20), (1, 10)")
+
+	query := `select /*+ inl_join(t_big) */ t_big.id, t_big.v
+		from t_big
+		join (
+			select id from t_s
+			union all
+			select id from t_u
+		) u on t_big.id = u.id
+		order by t_big.id, t_big.v`
+	plan := tk.MustQuery("explain format='plan_tree' " + query)
+	plan.CheckContain("IndexJoin")
+	plan.CheckContain("TableRangeScan")
+	plan.CheckNotContain("TableFullScan")
+	tk.MustQuery(query).Check(testkit.Rows("-1 20", "1 10", "1 10"))
+
+	// Also verify when the PK column is not in the SELECT list (pruned from Projection).
+	queryNoPK := `select /*+ inl_join(t_big) */ t_big.v
+		from t_big
+		join (
+			select id from t_s
+			union all
+			select id from t_u
+		) u on t_big.id = u.id
+		order by t_big.v`
+	planNoPK := tk.MustQuery("explain format='plan_tree' " + queryNoPK)
+	planNoPK.CheckContain("IndexJoin")
+	planNoPK.CheckContain("TableRangeScan")
+	tk.MustQuery(queryNoPK).Check(testkit.Rows("10", "10", "20"))
+
+	// Also verify LEFT JOIN preserves unmatched out-of-range outer DECIMAL(20,0) rows.
+	queryLeft := `select /*+ inl_join(t_big) */ u.id, t_big.v
+		from (
+			select id from t_s
+			union all
+			select id from t_u
+		) u
+		left join t_big on t_big.id = u.id
+		order by u.id`
+	planLeft := tk.MustQuery("explain format='plan_tree' " + queryLeft)
+	planLeft.CheckContain("IndexJoin")
+	tk.MustQuery(queryLeft).Check(testkit.Rows("-1 20", "1 10", "1 10", "18446744073709551615 <nil>"))
+}

@@ -58,6 +58,21 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 	if !ok {
 		return nil, true, nil
 	}
+	exprs := p.Exprs
+	schema := p.Schema()
+	if prop.IndexJoinProp != nil && childSchema != nil {
+		for _, key := range prop.IndexJoinProp.InnerJoinKeys {
+			if schema.ColumnIndex(key) == -1 && childSchema.ColumnIndex(key) != -1 {
+				if len(exprs) == len(p.Exprs) {
+					exprs = util.CloneExprs(p.Exprs)
+					schema = p.Schema().Clone()
+				}
+				exprs = append(exprs, key)
+				schema.Append(key)
+			}
+		}
+	}
+
 	newProps := []*property.PhysicalProperty{newProp}
 	// generate a mpp task candidate if mpp mode is allowed
 	ctx := p.SCtx()
@@ -66,15 +81,15 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 	// lift the recursive check of canPushToCop(tiFlash)
 	if newProp.SkipScanInfo == nil && util.ShouldCheckTiFlashPushDown(ctx, logicalop.GetHasTiFlash(p)) &&
 		newProp.TaskTp != property.MppTaskType && sessionVars.IsMPPAllowed() &&
-		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiFlash) {
+		expression.CanExprsPushDown(pushDownCtx, exprs, kv.TiFlash) {
 		mppProp := newProp.CloneEssentialFields()
 		mppProp.TaskTp = property.MppTaskType
 		newProps = append(newProps, mppProp)
 	}
 	// lift the recursive check of canPushToCop(tikv)
 	if newProp.TaskTp != property.CopSingleReadTaskType && sessionVars.AllowProjectionPushDown &&
-		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiKV) && !expression.ContainVirtualColumn(p.Exprs) &&
-		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {
+		expression.CanExprsPushDown(pushDownCtx, exprs, kv.TiKV) && !expression.ContainVirtualColumn(exprs) &&
+		expression.ProjectionBenefitsFromPushedDown(exprs, childSchema.Len()) {
 		copProp := newProp.CloneEssentialFields()
 		copProp.TaskTp = property.CopSingleReadTaskType
 		copProp.SkipScanInfo = newProp.SkipScanInfo
@@ -85,10 +100,10 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 	newProps = admitIndexJoinProps(newProps, prop)
 	for _, newProp := range newProps {
 		proj := PhysicalProjection{
-			Exprs:            p.Exprs,
+			Exprs:            exprs,
 			CalculateNoDelay: p.CalculateNoDelay,
 		}.Init(ctx, p.StatsInfo().ScaleByExpectCnt(sessionVars, prop.ExpectedCnt), p.QueryBlockOffset(), newProp)
-		proj.SetSchema(p.Schema())
+		proj.SetSchema(schema)
 		ret = append(ret, proj)
 	}
 	return ret, true, nil
