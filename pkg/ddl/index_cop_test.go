@@ -210,19 +210,22 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	tk.MustExec("admin check table t")
 
 	tk.MustExec(`create table t_proj (id int primary key, j json,
+		g_recursive mediumtext as (json_extract(j, '$**.payload')),
+		g_quoted mediumtext as (json_extract(j, '$."a**b"')),
 		g_multi mediumtext as (json_extract(j, '$', '$.payload')),
 		g_unquote mediumtext as (json_unquote(json_extract(j, '$', '$.payload'))),
 		g_len int as (json_length(json_extract(j, '$', '$.payload'))))`)
-	tk.MustExec("insert into t_proj (id, j) values (1, json_object('payload', repeat('x', 65536)))")
-	tk.MustExec(`alter table t_proj add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
+	tk.MustExec("insert into t_proj (id, j) values (1, json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
+	tk.MustExec(`alter table t_proj add index idx_recursive(g_recursive(20)), add index idx_quoted(g_quoted(20)),
+		add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_proj"))
 	require.NoError(t, err)
-	for _, name := range []string{"idx_multi", "idx_unquote", "idx_len"} {
+	for _, name := range []string{"idx_recursive", "idx_quoted", "idx_multi", "idx_unquote", "idx_len"} {
 		idx := tbl.Meta().FindIndexByName(name)
 		require.NotNil(t, idx, name)
 		copCtx, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{idx}, "")
 		require.NoError(t, err, name)
-		require.Equal(t, name == "idx_len", len(copCtx.GetBase().ProjectionPBExprs) > 0, name)
+		require.Equal(t, name == "idx_len" || name == "idx_quoted", len(copCtx.GetBase().ProjectionPBExprs) > 0, name)
 	}
 	tk.MustExec("admin check table t_proj")
 }

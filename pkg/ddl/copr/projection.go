@@ -205,7 +205,7 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 			return nil
 		}
 		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) {
-			if returnsMultiPathExtract(sf) {
+			if mayReturnOverlappingJSON(sf) {
 				return nil
 			}
 			if slices.ContainsFunc(expression.ExtractColumns(sf), func(col *expression.Column) bool {
@@ -227,18 +227,27 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 	return nil
 }
 
-// Multi-path extraction can return both a document and one of its descendants,
+// Multiple paths or recursive descent can return both a document and one of its descendants,
 // duplicating the descendant in the transferred value even after a cast or unquote.
-func returnsMultiPathExtract(expr expression.Expression) bool {
+func mayReturnOverlappingJSON(expr expression.Expression) bool {
 	sf, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return false
 	}
 	switch sf.FuncName.L {
 	case ast.Cast, ast.JSONUnquote:
-		return returnsMultiPathExtract(sf.GetArgs()[0])
+		return mayReturnOverlappingJSON(sf.GetArgs()[0])
 	case ast.JSONExtract:
-		return len(sf.GetArgs()) > 2
+		args := sf.GetArgs()
+		if len(args) > 2 {
+			return true
+		}
+		path, ok := args[1].(*expression.Constant)
+		if !ok {
+			return true
+		}
+		parsed, err := types.ParseJSONPathExpr(path.Value.GetString())
+		return err != nil || parsed.ContainsRecursiveDescent()
 	}
 	return false
 }
