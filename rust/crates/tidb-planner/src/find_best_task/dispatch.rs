@@ -4282,16 +4282,7 @@ fn find_best_task_4_logical_data_source_paths(
                             .iter()
                             .all(|range| range.low_val.len() == index.read().columns.len())
                 });
-                // Go `isPointGetConvertableSchema(ds, len(path.Ranges) == 1)`:
-                // every column must be public. The extra partition-id column
-                // a lock or union scan adds carries no public state; a single
-                // point read supplies it from its key (e5c382810a7), a batch
-                // cannot.
-                let convertable_schema = ranges.len() == 1
-                    || !ds
-                        .columns
-                        .iter()
-                        .any(|column| column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID);
+                let convertable_schema = is_point_get_convertable_schema(ds, ranges.len() == 1);
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
                     && convertable_schema
@@ -5199,6 +5190,7 @@ fn find_best_task_4_logical_data_source_paths(
                 // as the ordinary root Selection above it.
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
+                    && is_point_get_convertable_schema(ds, ranges.len() == 1)
                     // Go `convertToPointGet`: a partitioned table converts
                     // one range (the executor routes the key to its
                     // partition, a global index carries it), and a batch
@@ -6059,6 +6051,25 @@ fn find_best_task_4_logical_data_source_paths(
         }
     }
     Ok(best)
+}
+
+/// Go `isPointGetConvertableSchema`: every column the source reads must be
+/// public -- a DML source reads the columns a running DDL has not published
+/// yet (Go `WritableCols` / `DeletableCols`), and then the scan stays under
+/// its `SelectLock`. The extra partition-id column a lock or union scan adds
+/// carries no public state; a single point read supplies it from its key
+/// (e5c382810a7), a batch cannot.
+fn is_point_get_convertable_schema(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    single_point: bool,
+) -> bool {
+    !ds.dml_reads_non_public_columns
+        && ds.columns.iter().all(|column| {
+            let column = column.read();
+            column.name.lowercase() == tidb_model::column::EXTRA_HANDLE_NAME
+                || (single_point && column.id == tidb_model::column::EXTRA_PHYS_TBL_ID)
+                || column.state == tidb_model::SchemaState::PUBLIC
+        })
 }
 
 /// Go `accessesExtraCommitTSColumn`.

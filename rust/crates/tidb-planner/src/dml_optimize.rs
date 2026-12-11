@@ -1214,6 +1214,7 @@ pub fn physical_dml_source_plan_with_allocators(
             builder.delete_prune_has_fk = delete_prune_has_fk;
             builder.delete_multi = delete_multi;
             builder.allocate_delete_root = operator.eq_ignore_ascii_case("Delete");
+            builder.in_delete_stmt = builder.allocate_delete_root;
             // Go `buildUpdate`/`buildDelete` lock the read only for a single-table
             // source (`TableRefs.Right == nil` / `!IsMultiTable`); a multi-table
             // write locks the rows it writes instead.

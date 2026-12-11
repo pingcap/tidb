@@ -148,9 +148,10 @@
 //! * `rewriterPool` / `rewriterCounter` (`:229`) — DROPPED. A free-list of
 //!   `*expressionRewriter` to dodge Go's allocator. Rust constructs a rewriter
 //!   by value; pooling would be a pessimisation with no semantic content.
-//! * `isCreateView` / `capFlag`'s `canExpandAST` (`:267`), `inUpdateStmt` /
-//!   `inDeleteStmt` (`:234`) — DROPPED. These gate statement kinds this batch
-//!   does not build.
+//! * `isCreateView` / `capFlag`'s `canExpandAST` (`:267`) — DROPPED. It
+//!   gates a statement kind this batch does not build. `inUpdateStmt` /
+//!   `inDeleteStmt` (`:234`) are `in_update_or_delete_stmt` and
+//!   `in_delete_stmt`.
 //! * `partitionedTable []table.PartitionedTable`, `hintProcessor`,
 //!   `renamingViewName`, `nonViableFTSMatch`, `predicateMatchSeen`,
 //!   — no reader on the SELECT spine; each belongs to a boundary above.
@@ -798,6 +799,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// merged child schema of a `USING`/`NATURAL` join, so every target's
     /// columns and handle stay in the joined row (`buildUsingClause`).
     pub in_update_or_delete_stmt: bool,
+    /// Go `inDeleteStmt`: a DELETE's read is over `DeletableCols()`, an
+    /// UPDATE's over `WritableCols()` (`buildDataSource`).
+    pub in_delete_stmt: bool,
     /// The columns a DML read keeps, as `(table or alias, column)` pairs in
     /// lower case (Go `pruneAndBuildColPositionInfoForDelete` for DELETE; the
     /// `used` set of `buildUpdate` for a multi-table UPDATE): everything
@@ -1910,6 +1914,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             no_decorrelate: false,
             is_for_update_read: false,
             in_update_or_delete_stmt: false,
+            in_delete_stmt: false,
             dml_keep: None,
             update_commit_ts_refs: BTreeSet::new(),
             allocate_delete_root: false,
@@ -4055,6 +4060,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // last decides.
         self.is_sampling = sample_info.is_some();
 
+        // Go `buildDataSource` reads `WritableCols()` for an UPDATE source and
+        // `DeletableCols()` (then pruned) for a DELETE one; this read carries
+        // the public columns only, so whether Go's `Columns` would hold a
+        // column a running DDL has not published is kept for
+        // `isPointGetConvertableSchema`.
+        let dml_reads_non_public_columns = self.in_update_or_delete_stmt
+            && if self.in_delete_stmt {
+                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_prune_has_fk.unwrap_or(false))
+            } else {
+                table
+                    .table
+                    .as_ref()
+                    .is_some_and(|stored| stored.writable_columns().len() != table.columns.len())
+            };
         let mut data_source = DataSource {
             base: self.base(DataSource::TYPE),
             table_info: table.table_info.clone(),
@@ -4074,6 +4093,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             common_handle_lens: table.common_handle_lens().clone(),
             used_hypo_tiflash_replica: hypo_tiflash_replica,
             is_for_update_read: self.is_for_update_read,
+            dml_reads_non_public_columns,
             ast_index_hints: table_ref.hints.clone(),
             index_hints,
             index_merge_hints,

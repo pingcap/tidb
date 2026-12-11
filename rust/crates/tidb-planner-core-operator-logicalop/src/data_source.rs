@@ -187,6 +187,10 @@ pub struct DataSource {
     pub prefer_partitions: std::collections::BTreeMap<i32, Vec<String>>,
     /// Go `IsForUpdateRead`.
     pub is_for_update_read: bool,
+    /// Whether Go's `Columns` holds a non-public column: an UPDATE / DELETE
+    /// source reads `WritableCols()` / `DeletableCols()`, which the Rust read
+    /// (public columns only) leaves out.
+    pub dml_reads_non_public_columns: bool,
     /// Go `ContainExprPrefixUk`: a `tidb_shard()` prefix unique key exists, so
     /// its generated column must never be pruned.
     pub contain_expr_prefix_uk: bool,
@@ -1606,6 +1610,7 @@ impl DataSource {
             prefer_store_type: self.prefer_store_type,
             prefer_partitions: self.prefer_partitions.clone(),
             is_for_update_read: self.is_for_update_read,
+            dml_reads_non_public_columns: self.dml_reads_non_public_columns,
             contain_expr_prefix_uk: self.contain_expr_prefix_uk,
             cols_requiring_full_len: self.cols_requiring_full_len.clone(),
             partial_index_parent_schema: self.partial_index_parent_schema.clone(),
