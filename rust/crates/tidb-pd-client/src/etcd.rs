@@ -1573,6 +1573,10 @@ impl WatchDelivery {
     /// drops the consumer's callback after the last one of an ended watch.
     fn drain(&self) {
         self.lock().drainer = Some(std::thread::current().id());
+        // A callback that panics ends this drainer: the guard releases it,
+        // so a close waiting for it and the watch waiting for the consumer
+        // to catch up both return.
+        let _released = DrainerExit(self);
         loop {
             let response = {
                 let mut state = self.lock();
@@ -1604,6 +1608,24 @@ impl WatchDelivery {
             self.drained.notify_one();
             return;
         }
+    }
+
+    /// The drainer is unwinding from a panic in the consumer's callback: the
+    /// consumer is gone. Close the delivery (what is queued and what comes
+    /// later is dropped), release the drainer and wake both waiters.
+    fn release_after_panic(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.queue.clear();
+        state.draining = false;
+        state.drainer = None;
+        drop(state);
+        tidb_logutil::bg_logger().warn(
+            "etcd watch consumer panicked; its deliveries stop",
+            &[Field::new("tenant", Value::Str(self.tenant.to_string()))],
+        );
+        self.idle.notify_all();
+        self.drained.notify_one();
     }
 
     /// The watch ended: the callback goes once the consumer has taken what
@@ -1646,6 +1668,17 @@ impl WatchDelivery {
         }
         drop(state);
         drop(self.callback().take());
+    }
+}
+
+/// Releases a drainer whose consumer's callback panicked.
+struct DrainerExit<'a>(&'a WatchDelivery);
+
+impl Drop for DrainerExit<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.release_after_panic();
+        }
     }
 }
 
@@ -2629,6 +2662,48 @@ mod tests {
         assert_eq!(seen, written, "in order, none skipped");
         watcher.shutdown();
         writer.delete(key.as_bytes()).unwrap();
+    }
+
+    /// A consumer whose callback panics ends its own deliveries, nothing
+    /// else: the drainer is released, so the watcher still shuts down (a
+    /// close waits for a running drainer) and other watches keep going.
+    #[test]
+    fn a_panicking_watch_consumer_does_not_hang_its_watcher() {
+        let server = MockEtcd::start();
+        let client =
+            EtcdClient::connect([server.endpoint()], Duration::from_secs(2), test_io()).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let watcher = watch_with_capacity(&client, b"/panics", 4, move |_| {
+            seen.fetch_add(1, Ordering::AcqRel);
+            panic!("the consumer panics");
+        });
+        let (sender, other_events) = mpsc::channel();
+        let mut other = watch_with_capacity(&client, b"/fine", 4, move |response| {
+            for event in &response.events {
+                sender.send(event.mod_revision).unwrap();
+            }
+        });
+        eventually("both watch streams", || watcher.stats().streams == 1 && other.stats().streams == 1);
+        client.put(b"/panics", b"1").unwrap();
+        client.put(b"/panics", b"2").unwrap();
+        eventually("the callback to panic", || calls.load(Ordering::Acquire) >= 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(calls.load(Ordering::Acquire), 1, "a panicked consumer gets nothing more");
+        client.put(b"/fine", b"v").unwrap();
+        other_events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("another watch keeps its deliveries");
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut watcher = watcher;
+            watcher.shutdown();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watcher of a panicked consumer shuts down");
+        other.shutdown();
     }
 
     /// A consumer that falls behind past a compaction is told so: its watch
