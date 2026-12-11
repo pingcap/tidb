@@ -414,6 +414,65 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     );
 }
 
+/// The brief binary plan Go's `SetProcessInfo(..., mysql.ComSleep, ...)`
+/// re-encodes when a statement ends is rendered when the process info is
+/// first read, to the same bytes, and once; the next statement keeps it
+/// pending as the previous statement's plan.
+#[test]
+fn the_finished_statement_brief_plan_renders_on_first_read() {
+    let registry = process::ProcessRegistry::default();
+    let mut session = Session::new();
+    let guard = registry.register(
+        41,
+        "root".to_owned(),
+        "127.0.0.1:4000".to_owned(),
+        "test".to_owned(),
+        None,
+    );
+    session.attach_process(41, guard);
+    session.run("CREATE TABLE src (a BIGINT)").unwrap();
+    session.run("INSERT INTO src VALUES (1), (2)").unwrap();
+
+    session.run("SELECT * FROM src WHERE a > 0").unwrap();
+    let pending = session
+        .process_plan_info
+        .lock()
+        .unwrap()
+        .finished_brief_plan_source
+        .clone()
+        .expect("the ended statement's encoding is pending");
+    let finished = (pending.0)();
+    assert!(!finished.is_empty());
+    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+        .expect("registered process");
+    assert_eq!(
+        info.brief_binary_plan, finished,
+        "the read renders the end-of-statement encoding"
+    );
+    {
+        let cell = session.process_plan_info.lock().unwrap();
+        assert!(cell.finished_brief_plan_source.is_none(), "rendered once");
+        assert_eq!(cell.brief_binary_plan, finished);
+    }
+
+    session.run("SELECT a FROM src WHERE a > 1").unwrap();
+    let pending = session
+        .process_plan_info
+        .lock()
+        .unwrap()
+        .finished_brief_plan_source
+        .clone()
+        .expect("the ended statement's encoding is pending");
+    let finished = (pending.0)();
+    // A planless statement moves the unread plan to the previous slot.
+    session.run("SET @lazy_brief = 1").unwrap();
+    let mut cell = session.process_plan_info.lock().unwrap();
+    assert!(cell.previous_plan.is_some());
+    assert!(cell.previous_brief_plan_source.is_some(), "still pending");
+    cell.resolve_previous_brief_binary_plan();
+    assert_eq!(cell.previous_brief_binary_plan, finished);
+}
+
 /// `EXPLAIN <select>` reports the plan this tier would run, in Go's five
 /// columns, without executing anything.
 ///

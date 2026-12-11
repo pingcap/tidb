@@ -6839,6 +6839,9 @@ impl StmtContext {
             // protocol EXECUTE's `currentPlan` is nil) keeps the last valid
             // plan, its brief binary plan and its `RuntimeStatsColl`, so
             // `EXPLAIN FOR CONNECTION` can still query it.
+            if plan.plan.is_none() && cell.previous_plan.is_some() {
+                cell.resolve_previous_brief_binary_plan();
+            }
             if plan.plan.is_none()
                 && cell.previous_plan.is_some()
                 && !cell.previous_brief_binary_plan.is_empty()

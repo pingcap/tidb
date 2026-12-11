@@ -1045,9 +1045,13 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map_or(ProcessPlan::None, |plan| {
-                    let cell = plan
+                    let mut cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    if cell.plan.is_none() {
+                        cell.resolve_previous_brief_binary_plan();
+                    }
                     let current = cell.plan.clone().map(|plan| PublishedPlan {
                         plan,
                         runtime_stats_coll: cell.runtime_stats_coll.clone(),
@@ -1119,9 +1123,11 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map(|plan| {
-                    plan.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
+                    let mut cell = plan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    cell.clone()
                 })
                 .unwrap_or_default();
             // A running statement's `Time` is its execution start, which Go's
