@@ -34,13 +34,11 @@ func (tikvPushDownClient) IsRequestTypeSupported(reqType, subType int64) bool {
 	return kv.RequestTypeSupportedChecker{}.IsRequestTypeSupported(reqType, subType)
 }
 
-// initProjectionPlan pushes beneficial virtual-column expressions (per
-// expression.ProjectionBenefitsFromPushedDown) into a TiKV Projection when
-// the projection replaces all of its source columns in the transferred chunk.
+// initProjectionPlan pushes a backfill projection only when exactly one distinct
+// beneficial TiKV expression replaces all its input columns in the scan output.
+// Candidates that rely on short-circuit evaluation or may return overlapping JSON stay local.
 func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 	pushedExprs, virtualToPushed := c.collectPushdownExprs()
-	// Distinct outputs can contain the same JSON subtree. In that case,
-	// transfer the source columns once and evaluate the expressions locally.
 	if len(pushedExprs) != 1 {
 		return
 	}
