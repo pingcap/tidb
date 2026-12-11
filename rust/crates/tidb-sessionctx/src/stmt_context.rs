@@ -2461,8 +2461,10 @@ pub struct StmtContextData {
     /// knows.
     planned_apply: Arc<AtomicBool>,
     /// The session-owned publication cell for the plan-derived fields Go
-    /// stores on `ProcessInfo` while building the ordinary executor.
-    process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
+    /// stores on `ProcessInfo` while building the ordinary executor. Weak:
+    /// the cell keeps lazy plan sources that hold this statement's context,
+    /// and the session owns the cell for as long as it publishes.
+    process_plan_info: Option<Weak<Mutex<ProcessPlanInfo>>>,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -3816,7 +3818,7 @@ context_configuration! {
     /// Installs the current session's process-plan publication cell.
     #[must_use]
     pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
-        self.process_plan_info = Some(sink);
+        self.process_plan_info = Some(Arc::downgrade(&sink));
         self
     }
 
@@ -6808,7 +6810,7 @@ impl StmtContext {
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`, which the process list
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             sink.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_ddl_job_in_queue = in_queue;
@@ -6821,7 +6823,7 @@ impl StmtContext {
     /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
     /// no physical plan, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.stmt_plan = Some(plan);
             cell.stmt_runtime_stats_coll = runtime_stats_coll;
@@ -6829,7 +6831,7 @@ impl StmtContext {
     }
 
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             let mut cell = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6861,7 +6863,11 @@ impl StmtContext {
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
         self.phase_durations.finish_optimize();
-        if self.process_plan_info.is_none() {
+        if self
+            .process_plan_info
+            .as_ref()
+            .is_none_or(|sink| sink.strong_count() == 0)
+        {
             return None;
         }
         if let Some(observer) = &self.statement_phase_observer {
@@ -6883,13 +6889,10 @@ impl StmtContext {
         self
     }
 
-    /// This context without its process-info sink: what a value the
-    /// process info itself keeps (its lazy plan source) plans under, so the
-    /// two do not own each other.
-    #[must_use]
-    pub fn without_process_plan_info(mut self) -> Self {
-        self.process_plan_info = None;
-        self
+    /// The session's process-plan publication cell, while the session that
+    /// installed it lives.
+    fn process_plan_sink(&self) -> Option<Arc<Mutex<ProcessPlanInfo>>> {
+        self.process_plan_info.as_ref()?.upgrade()
     }
 
     /// The cached plan's normalized form and digest, when this statement
@@ -6928,8 +6931,7 @@ impl StmtContext {
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
-        self.process_plan_info
-            .as_ref()?
+        self.process_plan_sink()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stmt_plan
