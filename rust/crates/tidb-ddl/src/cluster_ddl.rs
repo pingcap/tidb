@@ -2227,7 +2227,7 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
     default_schema: &str,
     primary: bool,
     context: &DdlContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<add_index::AddIndexSubmission>, DdlPlanError> {
     let (schema, table) = split_name(&create.table, default_schema, "table")?;
     let mut build = |index: Box<IndexInfo>,
@@ -2246,7 +2246,7 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
             &DdlStatementContext(context.clone()),
             &columnar,
             create.options.pre_split_regions.as_ref(),
-            store_count,
+            reorg_store,
             context.as_ref(),
         )?;
         Ok(built)

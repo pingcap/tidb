@@ -20,6 +20,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+/// Go `sessionctx.Initing`: the context-value key of a session running the
+/// bootstrap or an upgrade (`runInBootstrapSession`, the starter bootstrap).
+pub const INITING: &str = "initing";
+
 pub mod statement_pushdown;
 pub mod advisory_lock_state;
 pub mod explain_format;

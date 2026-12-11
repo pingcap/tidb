@@ -57,7 +57,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
     rename_from: &Option<String>,
     if_exists: &bool,
     job_context: &dyn DdlSessionContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema, stored, schema_id, args, need_reorg) = {
@@ -149,7 +149,8 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
     job.reorg_meta = Some(GoShared::new(add_index::init_job_reorg_meta_from_variables(
         job_context,
         schema,
-        store_count,
+        &stored,
+        reorg_store,
         true,
         true,
         false,
@@ -176,7 +177,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
     from: &String,
     to: &String,
     job_context: &dyn DdlSessionContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema, stored, schema_id, args, need_reorg) = {
@@ -220,7 +221,8 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
     job.reorg_meta = Some(GoShared::new(add_index::init_job_reorg_meta_from_variables(
         job_context,
         schema,
-        store_count,
+        &stored,
+        reorg_store,
         true,
         true,
         false,

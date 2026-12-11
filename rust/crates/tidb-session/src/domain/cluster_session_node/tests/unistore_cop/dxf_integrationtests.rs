@@ -30,7 +30,7 @@ use tidb_gomock::{Controller, Times};
 /// Go's test store and its task manager (Go `testkit.CreateMockStore` and a
 /// pool of sessions over it).
 fn store_and_task_manager() -> (UnistoreClusterStack, Arc<TaskManager>) {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let task_mgr = Arc::new(TaskManager::new(stack.factory.dxf_session_pool()));
     (stack, task_mgr)
 }
@@ -648,7 +648,7 @@ fn test_tidb_max_dist_task_nodes_settings() {
         // tidb_max_dist_task_nodes in nextgen is not supported to be changed
         return;
     }
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(4003)).unwrap();
     let max_nodes = |tk: &mut Session| displayed(rows(tk, "select @@global.tidb_max_dist_task_nodes"));
 

@@ -197,6 +197,16 @@ impl MockStoreDomain {
 /// histogram an ANALYZE or `h.Update` reads (`columnStatsFromStorage`'s
 /// `lease > 0` condition), and no background worker reloads statistics.
 fn testkit_config() -> Result<NodeConfig, String> {
+    // Go `teststore.NewMockStoreWithoutBootstrap`: a NextGen mock store runs in
+    // the SYSTEM keyspace with the DXF service scope, so its node registers
+    // as a `dxf_service` node.
+    if tidb_config_kerneltype::is_next_gen() {
+        tidb_config::config_tree::config::update_global(|conf| {
+            conf.keyspace_name = "SYSTEM".to_owned();
+            conf.instance.tidb_service_scope = tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned();
+        });
+        tidb_vardef::set_service_scope(tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned());
+    }
     let mut config = NodeConfig::with_defaults(
         |config| {
             config.store = tidb_config::store::StoreType("unistore".to_owned());

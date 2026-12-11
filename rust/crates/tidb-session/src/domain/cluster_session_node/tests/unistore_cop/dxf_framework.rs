@@ -26,7 +26,7 @@ use tidb_dxf_testutil as testutil;
 /// DXF session pool, set as the instance's task manager. Go mocks the CPU
 /// count to 8, the node resource's default.
 fn init_table_test() -> (UnistoreClusterStack, Arc<TaskManager>) {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let gm = Arc::new(TaskManager::new(stack.factory.dxf_session_pool()));
     set_task_manager(Some(Arc::clone(&gm)));
     (stack, gm)
@@ -2158,7 +2158,7 @@ fn local_exec_id(stack: &UnistoreClusterStack) -> String {
 /// Go `TestSetTiDBServiceScopeCaseInsensitive` (`pkg/executor/set_test.go`).
 #[test]
 fn test_set_tidb_service_scope_case_insensitive() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     bootstrap_task_manager(&stack);
     let mut tk = stack.factory.open_session(session_context(308)).unwrap();
     let role = format!("select role from mysql.dist_framework_meta where host='{}'", local_exec_id(&stack));
@@ -2187,7 +2187,7 @@ fn test_set_tidb_service_scope_case_insensitive() {
 /// and leaves the previous value untouched when validation fails.
 #[test]
 fn service_scope_uses_the_shared_naming_contract() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     bootstrap_task_manager(&stack);
     let mut first = stack.factory.open_session(session_context(309)).unwrap();
     let mut second = stack.factory.open_session(session_context(310)).unwrap();
@@ -2345,7 +2345,7 @@ fn test_example_application() {
 
     // Go `testkit.CreateMockStore`: `BootstrapSession` ends with
     // `InitDistTaskLoop`.
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let _dist_task_loop = stack.factory.init_dist_task_loop().unwrap();
     let ctx = tidb_gocontext::Context::background();
     let meta = TaskMeta { subtask_count: 3 };
@@ -2359,7 +2359,7 @@ fn test_example_application() {
 /// `:4000` is the node's exec ID under Go's mock infosync.
 #[test]
 fn test_set_scope() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     bootstrap_task_manager(&stack);
     let mut tk = stack.factory.open_session(session_context(311)).unwrap();
     let host = local_exec_id(&stack);

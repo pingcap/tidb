@@ -85,6 +85,7 @@ pub fn run_unistore_cluster_session(
         mock_tiflash_stores: _,
         set_tiflash_poll: _,
         mock_region_manager: _,
+        dist_task_loop: _,
         // Go `PollTiFlashRoutine`: lives as long as the server (last here,
         // so it stops first).
         _tiflash_replica_poll,

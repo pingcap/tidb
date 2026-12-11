@@ -945,6 +945,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mview_execution: tidb_variable::mview_execution::MViewExecutionSessionVars::capture(|name| {
                 self.session_vars().get_system(name).ok()
             }),
+            initing: tidb_context::ValueStoreContext::value(self, tidb_sessionctx::INITING).is_some(),
         }
     }
 

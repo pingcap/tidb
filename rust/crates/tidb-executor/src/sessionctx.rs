@@ -38,8 +38,8 @@ pub enum StmtOutput {
     Done(bool),
 }
 
-/// Go `sessionctx.Context`.
-pub trait SessionContext {
+/// Go `sessionctx.Context`, which embeds `contextutil.ValueStoreContext`.
+pub trait SessionContext: tidb_context::ValueStoreContext<Key = str> {
     /// Go `GetSessionVars`.
     fn session_vars(&self) -> &SessionVars;
     /// Go `GetSessionVars`, for an executor that changes them.

@@ -151,14 +151,7 @@ fn cop_backed_stack_with_stats_lease(
 pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
-    // Go `testenv.UpdateConfigForNextgen`, called by CreateMockStore.
-    if tidb_config_kerneltype::is_next_gen() {
-        tidb_config::config_tree::config::update_global(|config| {
-            config.keyspace_name = tidb_keyspace::SYSTEM.to_owned();
-            config.instance.tidb_service_scope = tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned();
-        });
-        tidb_vardef::set_service_scope(tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned());
-    }
+    update_config_for_nextgen();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {
             config.store = tidb_config::store::StoreType("unistore".to_owned());
@@ -177,7 +170,7 @@ pub(super) fn cop_backed_stack_with_config(
     // dozens of DDL jobs run once per test binary, not once per test.
     let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
         .expect("bootstrap image");
-    let stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
+    let mut stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
         &config,
         &users,
         None,
@@ -186,7 +179,35 @@ pub(super) fn cop_backed_stack_with_config(
         0,
     )
     .expect("unistore stack");
+    start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
+}
+
+/// Go `testutil`'s DXF stores (`InitTableTest`, `NewDXFContext`): the domain's
+/// DXF loop is disabled (`MockDisableDistTask`) so the test drives its own
+/// managers and nodes.
+pub(super) fn dxf_cop_backed_stack() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
+    let _off = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)");
+    cop_backed_stack()
+}
+
+/// Go `testenv.UpdateConfigForNextgen`, called by CreateMockStore.
+pub(super) fn update_config_for_nextgen() {
+    if tidb_config_kerneltype::is_next_gen() {
+        tidb_config::config_tree::config::update_global(|config| {
+            config.keyspace_name = tidb_keyspace::SYSTEM.to_owned();
+            config.instance.tidb_service_scope = tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned();
+        });
+        tidb_vardef::set_service_scope(tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned());
+    }
+}
+
+/// Go's testkit domain runs `InitDistTaskLoop`: a NextGen DDL job sizes its
+/// resources from the DXF nodes (`initJobReorgMetaFromVariables`).
+pub(super) fn start_dist_task_loop_on_next_gen(stack: &mut UnistoreClusterStack) {
+    if tidb_config_kerneltype::is_next_gen() {
+        stack.dist_task_loop = Some(stack.factory.init_dist_task_loop().expect("dist task loop"));
+    }
 }
 
 pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
