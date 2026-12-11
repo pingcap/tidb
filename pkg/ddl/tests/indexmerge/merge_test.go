@@ -1148,14 +1148,20 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 	for _, tc := range []struct {
-		name        string
-		deleteState model.SchemaState
-		deleteSQL   string
-		reinsert    bool
+		name         string
+		deleteState  model.SchemaState
+		deleteSQL    string
+		reinsert     bool
+		oldSQL       string
+		commitOld    bool
+		expectedRows []string
 	}{
-		{"delete-only-tombstone-after-merge", model.StateDeleteOnly, "delete from t where a = 1", true},
-		{"write-only-tombstone-after-merge", model.StateWriteOnly, "delete from t where a = 1", true},
-		{"delete-only-update-frees-value", model.StateDeleteOnly, "update t set b = 9 where a = 1", false},
+		{"delete-only-tombstone-after-merge", model.StateDeleteOnly, "delete from t where a = 1", true, "insert into t values (3, 1)", false, []string{"1 1", "2 2"}},
+		{"write-only-tombstone-after-merge", model.StateWriteOnly, "delete from t where a = 1", true, "insert into t values (3, 1)", false, []string{"1 1", "2 2"}},
+		{"delete-only-update-frees-value", model.StateDeleteOnly, "update t set b = 9 where a = 1", false, "insert into t values (3, 1)", true, []string{"1 9", "2 2", "3 1"}},
+		{"delete-only-tombstone-insert-ignore", model.StateDeleteOnly, "delete from t where a = 1", true, "insert ignore into t values (3, 1)", true, []string{"1 1", "2 2"}},
+		{"delete-only-tombstone-on-duplicate-update", model.StateDeleteOnly, "delete from t where a = 1", true, "insert into t values (3, 1) on duplicate key update b = 3", true, []string{"1 3", "2 2"}},
+		{"delete-only-tombstone-replace", model.StateDeleteOnly, "delete from t where a = 1", true, "replace into t values (3, 1)", true, []string{"2 2", "3 1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
@@ -1238,8 +1244,8 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 							return err
 						}
 					}
-					insertErr = execSQL(tkOld, "insert into t values (3, 1)")
-					if !tc.reinsert && insertErr == nil {
+					insertErr = execSQL(tkOld, tc.oldSQL)
+					if insertErr == nil && tc.commitOld {
 						return execSQL(tkOld, "commit")
 					}
 					return nil
@@ -1251,12 +1257,15 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 			require.True(t, started)
 			require.True(t, checked)
 			if tc.reinsert {
-				require.ErrorContains(t, insertErr, "Duplicate entry '1' for key 't.idx'")
-				tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "2 2"))
+				if !tc.commitOld {
+					require.ErrorContains(t, insertErr, "Duplicate entry '1' for key 't.idx'")
+				} else {
+					require.NoError(t, insertErr)
+				}
 			} else {
 				require.NoError(t, insertErr)
-				tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 9", "2 2", "3 1"))
 			}
+			tk.MustQuery("select * from t order by a").Check(testkit.Rows(tc.expectedRows...))
 			tk.MustExec("admin check table t")
 		})
 	}

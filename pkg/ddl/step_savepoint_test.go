@@ -653,6 +653,25 @@ func TestResolveStepOutcomeContracts(t *testing.T) {
 		require.NoError(t, outcome.err)
 	})
 
+	t.Run("second add-index rollback conversion preserves the first transition", func(t *testing.T) {
+		job := &model.Job{
+			Type:        model.ActionAddIndex,
+			State:       model.JobStateRollingback,
+			SchemaState: model.StateDeleteReorganization,
+		}
+		before := job.Clone()
+		jobCtx := &jobContext{}
+		keepRollbackTransition(jobCtx, 27)
+		firstOutcome := jobCtx.stepOutcome
+		triggerErr := errors.New("ingest failure")
+
+		ver, err := convertAddIdxJob2RollbackJob(jobCtx, job, nil, nil, triggerErr)
+		require.ErrorIs(t, err, triggerErr)
+		require.Equal(t, int64(27), ver)
+		require.Same(t, firstOutcome, jobCtx.stepOutcome)
+		require.Equal(t, before, job)
+	})
+
 	t.Run("explicit stepOutcome upgrades cancelled discard to finalize", func(t *testing.T) {
 		job := &model.Job{Type: model.ActionMultiSchemaChange, State: model.JobStateCancelled}
 		outcome := resolveStepOutcome(job, runStepResult{

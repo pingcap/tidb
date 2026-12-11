@@ -582,7 +582,8 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 	deleteOnlyInfo.BackfillState = model.BackfillStateRunning
 	deleteOnlyIdx, err := tables.NewIndex(tblInfo.ID, tblInfo, deleteOnlyInfo)
 	require.NoError(t, err)
-	ctx := mock.NewContext().GetTableCtx()
+	mockCtx := mock.NewContext()
+	ctx := mockCtx.GetTableCtx()
 	value := []types.Datum{types.NewIntDatum(1)}
 	otherValue := []types.Datum{types.NewIntDatum(2)}
 	h1, h2 := kv.IntHandle(1), kv.IntHandle(2)
@@ -653,7 +654,19 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 
 		txn, err = store.Begin()
 		require.NoError(t, err)
-		dupHandle, err := mergingIdx.Create(ctx, txn, value, h2, nil)
+		indexKey, distinct, err := mergingIdx.GenIndexKey(mockCtx.ErrCtx(), time.UTC, value, h1, nil)
+		require.NoError(t, err)
+		require.True(t, distinct)
+		_, tempKey, _ := tables.GenTempIdxKeyByState(mergingIdx.Meta(), indexKey)
+		dupHandle, err := tables.FetchDuplicatedHandle(context.Background(), tempKey, txn, tablecodec.TempIndexKeyTypeDelete)
+		require.NoError(t, err)
+		require.Nil(t, dupHandle)
+		dupHandle, err = tables.FetchDuplicatedHandle(context.Background(), tempKey, txn, tablecodec.TempIndexKeyTypeMerge)
+		require.NoError(t, err)
+		require.NotNil(t, dupHandle)
+		require.True(t, dupHandle.Equal(h1))
+
+		dupHandle, err = mergingIdx.Create(ctx, txn, value, h2, nil)
 		require.ErrorIs(t, err, kv.ErrKeyExists)
 		require.True(t, dupHandle.Equal(h1))
 		require.NoError(t, txn.Rollback())
