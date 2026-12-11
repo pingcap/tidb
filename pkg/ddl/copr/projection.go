@@ -35,8 +35,8 @@ func (tikvPushDownClient) IsRequestTypeSupported(reqType, subType int64) bool {
 }
 
 // initProjectionPlan pushes beneficial virtual-column expressions (per
-// expression.ProjectionBenefitsFromPushedDown) into a TiKV Projection when doing
-// so prunes at least one unneeded base column from the transferred chunk.
+// expression.ProjectionBenefitsFromPushedDown) into a TiKV Projection when
+// the projection replaces all of its source columns in the transferred chunk.
 func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 	pushedExprs, virtualToPushed := c.collectPushdownExprs()
 	// Distinct outputs can contain the same JSON subtree. In that case,
@@ -45,7 +45,10 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 		return
 	}
 	keepScanCol := c.markKeptScanCols(idxCols, virtualToPushed)
-	if !slices.Contains(keepScanCol, false) {
+	inputs := expression.ExtractColumns(pushedExprs[0])
+	if len(inputs) == 0 || slices.ContainsFunc(inputs, func(col *expression.Column) bool {
+		return keepScanCol[col.Index]
+	}) {
 		return
 	}
 

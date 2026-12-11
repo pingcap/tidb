@@ -208,7 +208,8 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	tk.MustExec("alter table t add index idx_mv ((cast(j->'$.tags' as signed array))), add index idx_name ((cast(j->>'$.name' as char(32))))")
 	tk.MustExec("admin check table t")
 
-	tk.MustExec(`create table t_proj (id int primary key, j json, fallback_path varchar(32),
+	tk.MustExec(`create table t_proj (id int primary key, j json, patch json, fallback_path varchar(32),
+		g_patched mediumtext as (json_extract(json_merge_patch(j, patch), '$.payload')),
 		g_parent mediumtext as (json_extract(j, '$.payload')),
 		g_child mediumtext as (json_unquote(json_extract(j, '$."payload".payload'))),
 		g_same mediumtext as (json_extract(j, '$.payload')),
@@ -222,9 +223,9 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 		g_multi mediumtext as (json_extract(j, '$', '$.payload')),
 		g_unquote mediumtext as (json_unquote(json_extract(j, '$', '$.payload'))),
 		g_len int as (json_length(json_extract(j, '$', '$.payload'))))`)
-	tk.MustExec("insert into t_proj (id, fallback_path, j) values (1, '$[', json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
+	tk.MustExec("insert into t_proj (id, fallback_path, patch, j) values (1, '$[', json_object('updated', 1), json_object('payload', json_object('payload', repeat('x', 65536)), 'a**b', 'small'))")
 	tk.MustExec(`alter table t_proj add index idx_recursive(g_recursive(20)), add index idx_quoted(g_quoted(20)),
-		add index idx_parent(g_parent(20)), add index idx_child(g_child(20)), add index idx_same(g_same(10)),
+		add index idx_patched(g_patched(20)), add index idx_parent(g_parent(20)), add index idx_child(g_child(20)), add index idx_same(g_same(10)),
 		add index idx_nested(g_nested(20)), add index idx_if(g_if), add index idx_case(g_case),
 		add index idx_ifnull(g_ifnull), add index idx_coalesce(g_coalesce),
 		add index idx_multi(g_multi(20)), add index idx_unquote(g_unquote(20)), add index idx_len(g_len)`)
@@ -249,5 +250,15 @@ func TestAddIndexJSONExtractProjectionPushdown(t *testing.T) {
 	shared, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{parent, same}, "")
 	require.NoError(t, err)
 	require.Len(t, shared.GetBase().ProjectionPBExprs, 4) // id, g_parent, g_same, shared extraction
+	patched := tbl.Meta().FindIndexByName("idx_patched")
+	patchOnly, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{patched}, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, patchOnly.GetBase().ProjectionPBExprs)
+
+	// idx_case needs j on TiDB, so projecting g_patched would transfer its payload twice.
+	local := tbl.Meta().FindIndexByName("idx_case")
+	withLocal, err := ddl.NewReorgCopContext(ddl.NewDDLReorgMeta(tk.Session()), tbl.Meta(), []*model.IndexInfo{patched, local}, "")
+	require.NoError(t, err)
+	require.Empty(t, withLocal.GetBase().ProjectionPBExprs)
 	tk.MustExec("admin check table t_proj")
 }
