@@ -28,6 +28,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
@@ -452,6 +453,9 @@ func TestTiFlashDropPartition(t *testing.T) {
 }
 
 func TestTiFlashFlashbackCluster(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("FLASHBACK CLUSTER is not supported in nextgen")
+	}
 	s, teardown := createTiFlashContext(t)
 	defer teardown()
 	tk := testkit.NewTestKit(t, s.store)

@@ -283,6 +283,7 @@ go_test(
         "//pkg/domain",
         "//pkg/domain/infosync",
         "//pkg/errno",
+        "//pkg/executor",
         "//pkg/executor/join/joinversion",
         "//pkg/expression",
         "//pkg/expression/aggregation",
