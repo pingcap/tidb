@@ -104,6 +104,42 @@ func TestDropSchemaArgs(t *testing.T) {
 		args, err := GetFinishedDropSchemaArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2}, args.AllDroppedTableIDs)
+		require.Nil(t, args.HasAffinityTables)
+		if v == JobVersion1 {
+			var rawSlots []json.RawMessage
+			require.NoError(t, json.Unmarshal(j2.RawArgs, &rawSlots))
+			require.Len(t, rawSlots, 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot")
+		} else {
+			require.NotContains(t, string(j2.RawArgs), "has_affinity_tables")
+		}
+	}
+
+	for _, hasAff := range []bool{false, true} {
+		vAff := hasAff
+		inArgsExplicit := &DropSchemaArgs{
+			AllDroppedTableIDs: []int64{10, 11, 12},
+			HasAffinityTables:  &vAff,
+		}
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getFinishedJobBytes(t, inArgsExplicit, v, ActionDropSchema)))
+			args, err := GetFinishedDropSchemaArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args.AllDroppedTableIDs)
+			require.NotNil(t, args.HasAffinityTables)
+			require.Equal(t, hasAff, *args.HasAffinityTables)
+
+			// Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob does) preserves HasAffinityTables.
+			reEncoded, err := j2.Encode(true)
+			require.NoError(t, err)
+			j3 := &Job{}
+			require.NoError(t, j3.Decode(reEncoded))
+			args2, err := GetFinishedDropSchemaArgs(j3)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args2.AllDroppedTableIDs)
+			require.NotNil(t, args2.HasAffinityTables)
+			require.Equal(t, hasAff, *args2.HasAffinityTables)
+		}
 	}
 }
 
@@ -131,6 +167,18 @@ func TestModifySchemaArgs(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, inArgs.PolicyRef, args.PolicyRef)
 		}
+	}
+	inArgs = &ModifySchemaArgs{
+		ReadOnly:   true,
+		DDLStartTS: 123,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionModifySchemaReadOnly)))
+		args, err := GetModifySchemaArgs(j2)
+		require.NoError(t, err)
+		require.True(t, args.ReadOnly)
+		require.Equal(t, uint64(123), args.DDLStartTS)
 	}
 }
 
@@ -301,9 +349,25 @@ func TestTruncateTableArgs(t *testing.T) {
 				require.Equal(t, true, args.FKCheck)
 			} else {
 				require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+				require.False(t, args.AffinityGroupsPrepared)
 			}
 			require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
 		}
+	}
+
+	preparedArgs := &TruncateTableArgs{
+		OldPartitionIDs:        []int64{11, 2},
+		NewPartitionIDs:        []int64{2, 3},
+		AffinityGroupsPrepared: true,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, preparedArgs, v, ActionTruncateTablePartition)))
+		args, err := GetTruncateTableArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+		require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
+		require.True(t, args.AffinityGroupsPrepared)
 	}
 
 	inArgs = &TruncateTableArgs{
@@ -496,6 +560,29 @@ func TestRenameTableArgs(t *testing.T) {
 		args, err := GetRenameTableArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, inArgs, args)
+
+		// Compacted history jobs can persist null raw_args; GetRenameTableArgs
+		// must not panic on null arguments.
+		nullJob := &Job{
+			Version:  jobver,
+			Type:     ActionRenameTable,
+			SchemaID: 42,
+			RawArgs:  []byte("null"),
+		}
+		gotArgs, err := GetRenameTableArgs(nullJob)
+		if jobver == JobVersion2 {
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+			// Cached nil args on subsequent lookups must still return an error.
+			gotArgs, err = GetRenameTableArgs(nullJob)
+			require.Error(t, err)
+			require.Nil(t, gotArgs)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, gotArgs)
+			require.Empty(t, gotArgs.NewTableName.L)
+			require.Equal(t, int64(42), gotArgs.NewSchemaID)
+		}
 	}
 }
 
@@ -678,19 +765,23 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 	revision := uint64(789)
 	testCases := []*RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
 		{
+			OldMLogID:                          501,
+			NewMLogID:                          502,
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
+			BuildSources:                       []MViewRefreshSource{{TableID: 20, MLogID: 30}, {TableID: 21}},
 			ExpectedOldMViewRevision:           &revision,
 			ExpectedLastSuccessReadTSO:         404,
 			ExpectedLastSuccessReadTSONull:     false,
 			NextRefreshUnixSeconds:             &nextRefreshUnixSeconds,
 			ShouldUpdateNextRefreshUnixSeconds: true,
+			OldMViewHasAffinity:                true,
 		},
 		{
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
 			ExpectedLastSuccessReadTSONull:     true,
 			NextRefreshUnixSeconds:             nil,
 			ShouldUpdateNextRefreshUnixSeconds: true,
@@ -698,7 +789,7 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 		{
 			OldMViewID:                         101,
 			ShadowTableID:                      202,
-			BuildReadTSO:                       303,
+			BuildReadTSO:                       (uint64(1) << 63) + 303,
 			ExpectedLastSuccessReadTSONull:     true,
 			NextRefreshUnixSeconds:             nil,
 			ShouldUpdateNextRefreshUnixSeconds: false,
@@ -1050,6 +1141,7 @@ func TestMaskingPolicyArgs(t *testing.T) {
 		PolicyName:     ast.NewCIStr("policy_name"),
 		PolicyID:       123,
 		ReplaceOnExist: false,
+		AlterAction:    MaskingPolicyAlterRestrictOn,
 	}
 	for _, tp := range []ActionType{ActionCreateMaskingPolicy, ActionAlterMaskingPolicy, ActionDropMaskingPolicy} {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1064,10 +1156,54 @@ func TestMaskingPolicyArgs(t *testing.T) {
 			} else if tp == ActionAlterMaskingPolicy {
 				require.EqualValues(t, inArgs.Policy, args.Policy)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
+				require.EqualValues(t, inArgs.AlterAction, args.AlterAction)
 			} else {
 				require.EqualValues(t, inArgs.PolicyName, args.PolicyName)
 				require.EqualValues(t, inArgs.PolicyID, args.PolicyID)
 			}
+		}
+	}
+
+	// Golden payloads use release-8.5's persisted values. Parser AST enums
+	// differ between branches and must not change the meaning of these jobs.
+	for _, tc := range []struct {
+		name, v1, v2 string
+		action       MaskingPolicyAlterAction
+	}{
+		{"enable", `[{"id":1},61]`, `{"policy":{"id":1},"policy_id":1,"alter_action":61}`, MaskingPolicyAlterEnable},
+		{"disable", `[{"id":1},62]`, `{"policy":{"id":1},"policy_id":1,"alter_action":62}`, MaskingPolicyAlterDisable},
+		{"expression", `[{"id":1},64]`, `{"policy":{"id":1},"policy_id":1,"alter_action":64}`, MaskingPolicyAlterExpression},
+		{"restrict_on", `[{"id":1},65]`, `{"policy":{"id":1},"policy_id":1,"alter_action":65}`, MaskingPolicyAlterRestrictOn},
+		// Jobs from before AlterAction carry a full replacement policy.
+		{"legacy", `[{"id":1}]`, `{"policy":{"id":1},"policy_id":1}`, 0},
+	} {
+		for _, ver := range []JobVersion{JobVersion1, JobVersion2} {
+			t.Run(tc.name+"/"+ver.String(), func(t *testing.T) {
+				raw := tc.v1
+				if ver == JobVersion2 {
+					raw = tc.v2
+				}
+				job := &Job{Version: ver, Type: ActionAlterMaskingPolicy, SchemaID: 1, RawArgs: json.RawMessage(raw)}
+				args, err := GetMaskingPolicyArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, tc.action, args.AlterAction)
+				if tc.action != 0 {
+					encoded := &Job{}
+					require.NoError(t, encoded.Decode(getJobBytes(t, args, ver, ActionAlterMaskingPolicy)))
+					if ver == JobVersion1 {
+						var payload, want []json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.Len(t, payload, 2)
+						require.JSONEq(t, string(want[1]), string(payload[1]))
+					} else {
+						var payload, want map[string]json.RawMessage
+						require.NoError(t, json.Unmarshal(encoded.RawArgs, &payload))
+						require.NoError(t, json.Unmarshal([]byte(raw), &want))
+						require.JSONEq(t, string(want["alter_action"]), string(payload["alter_action"]))
+					}
+				}
+			})
 		}
 	}
 }
@@ -1196,6 +1332,21 @@ func TestAlterTableAttributesArgs(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, *inArgs.LabelRule, *args.LabelRule)
+	}
+}
+
+func TestAlterTableAffinityPolicyArgs(t *testing.T) {
+	for _, inArgs := range []*AlterTableAffinityPolicyArgs{
+		{Policy: "fixed"},
+		{Policy: "auto", PartitionNames: []ast.CIStr{ast.NewCIStr("P0")}},
+	} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAlterTableAffinityPolicy)))
+			args, err := GetAlterTableAffinityPolicyArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
 	}
 }
 
@@ -1343,6 +1494,100 @@ func TestAddIndexArgs(t *testing.T) {
 	}
 }
 
+func TestAddFullTextIndexArgsV2(t *testing.T) {
+	minGram := uint64(3)
+	delimiter := "/"
+	fullTextParts := []*ast.FullTextIndexPartSpecification{
+		{
+			Column: &ast.ColumnName{Name: ast.NewCIStr("title")},
+			ParserSpecs: []*ast.FullTextParserSpec{
+				{ParserType: ast.FullTextParserTypeMultilingualV1},
+				{
+					ParserType: ast.FullTextParserTypeNgramV1,
+					Ngram:      &ast.FullTextNgramParserParams{MinGram: &minGram},
+				},
+			},
+		},
+		{
+			Column: &ast.ColumnName{Name: ast.NewCIStr("path")},
+			ParserSpecs: []*ast.FullTextParserSpec{
+				{ParserType: ast.FullTextParserTypeExactV1},
+				{
+					ParserType:    ast.FullTextParserTypePathHierarchyV1,
+					PathHierarchy: &ast.FullTextPathHierarchyParserParams{Delimiter: &delimiter},
+				},
+			},
+		},
+	}
+	inArgs := &ModifyIndexArgs{
+		IndexArgs: []*IndexArg{
+			{
+				IndexName:                       ast.NewCIStr("idx_fts"),
+				IndexPartSpecifications:         ast.FullTextIndexPartsToIndexParts(fullTextParts),
+				FullTextIndexPartSpecifications: fullTextParts,
+				IndexOption:                     &ast.IndexOption{Tp: ast.IndexTypeFulltext},
+				IsColumnar:                      true,
+				ColumnarIndexType:               ColumnarIndexTypeFulltext,
+			},
+		},
+		OpType: OpAddIndex,
+	}
+
+	job := &Job{}
+	require.NoError(t, job.Decode(getJobBytes(t, inArgs, JobVersion2, ActionAddColumnarIndex)))
+	decoded, err := GetModifyIndexArgs(job)
+	require.NoError(t, err)
+	require.Equal(t, fullTextParts, decoded.IndexArgs[0].FullTextIndexPartSpecifications)
+}
+
+func TestAddLegacyFullTextIndexArgsV2RollingUpgrade(t *testing.T) {
+	indexOption := &ast.IndexOption{
+		Tp: ast.IndexTypeFulltext,
+		FullTextParser: &ast.FullTextParserSpec{
+			ParserType: ast.FullTextParserTypeMultilingualV1,
+		},
+	}
+	indexOption.FillLegacyFullTextParserName()
+	newArgs := &ModifyIndexArgs{IndexArgs: []*IndexArg{{
+		IndexName:         ast.NewCIStr("idx_fts"),
+		IndexOption:       indexOption,
+		IsColumnar:        true,
+		ColumnarIndexType: ColumnarIndexTypeFulltext,
+	}}}
+
+	newJob := &Job{Version: JobVersion2, Type: ActionAddColumnarIndex}
+	newJob.FillArgs(newArgs)
+	_, err := newJob.Encode(true)
+	require.NoError(t, err)
+	var legacyPayload struct {
+		IndexArgs []struct {
+			IndexOption struct {
+				ParserName ast.CIStr
+			} `json:"index_option"`
+		} `json:"index_args"`
+	}
+	require.NoError(t, json.Unmarshal(newJob.RawArgs, &legacyPayload))
+	require.Equal(t, ast.NewCIStr("MULTILINGUAL"), legacyPayload.IndexArgs[0].IndexOption.ParserName)
+
+	legacyArgs := &ModifyIndexArgs{IndexArgs: []*IndexArg{{
+		IndexName: ast.NewCIStr("idx_fts"),
+		IndexOption: &ast.IndexOption{
+			Tp:         ast.IndexTypeFulltext,
+			ParserName: ast.NewCIStr("MULTILINGUAL"),
+		},
+		IsColumnar:        true,
+		ColumnarIndexType: ColumnarIndexTypeFulltext,
+	}}}
+	decodedJob := &Job{}
+	require.NoError(t, decodedJob.Decode(getJobBytes(t, legacyArgs, JobVersion2, ActionAddColumnarIndex)))
+	decodedArgs, err := GetModifyIndexArgs(decodedJob)
+	require.NoError(t, err)
+	decodedOption := decodedArgs.IndexArgs[0].IndexOption
+	require.Nil(t, decodedOption.FullTextParser)
+	decodedOption.NormalizeLegacyFullTextParserName()
+	require.Equal(t, indexOption.FullTextParser, decodedOption.FullTextParser)
+}
+
 func TestDropIndexArguements(t *testing.T) {
 	checkFunc := func(t *testing.T, inArgs *ModifyIndexArgs) {
 		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
@@ -1446,4 +1691,32 @@ func TestModifyColumnsArgs(t *testing.T) {
 	var rawArgs []json.RawMessage
 	require.NoError(t, json.Unmarshal(j2.RawArgs, &rawArgs))
 	require.Len(t, rawArgs, 5)
+}
+
+func TestAlterTableAffinityArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, newAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelPartition}} {
+			for _, oldAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelTable}, {Level: ast.TableAffinityLevelPartition}} {
+				args := &AlterTableAffinityArgs{Affinity: newAffinity, OldAffinity: oldAffinity}
+				job := &Job{}
+				require.NoError(t, job.Decode(getJobBytes(t, args, version, ActionAlterTableAffinity)))
+				decoded, err := GetAlterTableAffinityArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, args, decoded)
+			}
+		}
+	}
+}
+
+func TestModifyTableEngineAttributeArgs(t *testing.T) {
+	inArgs := &ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":{"tier":"IA","less_than":"INTERVAL 1 YEAR"}}`}
+	for _, tp := range []ActionType{ActionModifyEngineAttribute, ActionRecalculateStorageClassInterval} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetModifyTableEngineAttributeArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
 }

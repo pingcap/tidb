@@ -197,7 +197,8 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 
 	forced = (p.PreferJoinType&h.PreferHashJoin > 0) || forceLeftToBuild || forceRightToBuild
 	shouldSkipHashJoin := physicalop.ShouldSkipHashJoin(p)
-	if !forced && shouldSkipHashJoin {
+	// Hash join is the only implementation of a null-aware join.
+	if !forced && shouldSkipHashJoin && !p.IsNAAJ() {
 		return nil, false
 	} else if forced && shouldSkipHashJoin {
 		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(
@@ -310,7 +311,7 @@ func constructIndexJoinStatic(
 	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
-		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop, outerStats.RowCount, p.StatsInfo().RowCount),
+		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
 		SortItems:         prop.SortItems,
 		CTEProducerStatus: prop.CTEProducerStatus,
 		NoCopPushDown:     prop.NoCopPushDown,
@@ -705,13 +706,13 @@ func buildDataSource2IndexScanByIndexJoinProp(
 		if path.IsTablePath() {
 			return false
 		}
-		// if path is index path. index path currently include two kind of, one is normal, and the other is mv index.
-		// for mv index like mvi(a, json, b), if driving condition is a=1, and we build a prefix scan with range [1,1]
-		// on mvi, it will return many index rows which breaks handle-unique attribute here.
+		// If path is an MV index path like mvi(a, json, b), a prefix scan with range [1,1] on mvi can
+		// return many index rows and break the handle-unique attribute here.
 		//
-		// the basic rule is that: mv index can be and can only be accessed by indexMerge operator. (embedded handle duplication)
+		// The basic rule is that MV index can be and can only be accessed by indexMerge operator.
+		// Partial index paths that remain here have already passed predicate checking.
 		if !path.IsIndexJoinUnapplicable() {
-			return true // not a MVIndex path, it can successfully be index join probe side.
+			return true
 		}
 		return false
 	}
@@ -722,7 +723,11 @@ func buildDataSource2IndexScanByIndexJoinProp(
 	rangeInfo, maxOneRow := indexJoinPathGetRangeInfoAndMaxOneRow(ds.SCtx(), prop.IndexJoinProp.OuterJoinKeys, indexJoinResult)
 	accessRowsFloor := indexJoinProbeAccessRowsFloor(ds, prop.IndexJoinProp, indexJoinResult)
 	var innerTask base.Task
-	if !prop.IsSortItemEmpty() && matchProperty(ds, indexJoinResult.chosenPath, prop) == property.PropMatched {
+	var matchResult property.PhysicalPropMatchResult
+	if !prop.IsSortItemEmpty() {
+		matchResult, _ = matchProperty(ds, indexJoinResult.chosenPath, prop)
+	}
+	if matchResult == property.PropMatched {
 		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, true, prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
 	} else {
 		innerTask = constructDS2IndexScanTask(ds, indexJoinResult.chosenPath, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.idxOff2KeyOff, rangeInfo, false, false, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
@@ -773,7 +778,7 @@ func buildDataSource2TableScanByIndexJoinProp(
 		accessRowsFloor := indexJoinProbeAccessRowsFloor(ds, prop.IndexJoinProp, indexJoinResult)
 		// construct the inner task with chosen path and ranges, note: it only for this leaf datasource.
 		// like the normal way, we need to check whether the chosen path is matched with the prop, if so, we will set the `keepOrder` to true.
-		if matchProperty(ds, indexJoinResult.chosenPath, prop) == property.PropMatched {
+		if matchResult, _ := matchProperty(ds, indexJoinResult.chosenPath, prop); matchResult == property.PropMatched {
 			innerTask = constructDS2TableScanTask(ds, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.chosenAccess, rangeInfo, true, !prop.IsSortItemEmpty() && prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
 		} else {
 			innerTask = constructDS2TableScanTask(ds, indexJoinResult.chosenRanges.Range(), indexJoinResult.chosenRemained, indexJoinResult.chosenAccess, rangeInfo, false, false, prop.IndexJoinProp.AvgInnerRowCnt, accessRowsFloor, maxOneRow)
@@ -794,7 +799,11 @@ func buildDataSource2TableScanByIndexJoinProp(
 		// For IntHandle (integer primary key), it's always a unique match.
 		maxOneRow := true
 		rangeInfo := indexJoinIntPKRangeInfo(ds.SCtx().GetExprCtx().GetEvalCtx(), newOuterJoinKeys)
-		if !prop.IsSortItemEmpty() && matchProperty(ds, chosenPath, prop) == property.PropMatched {
+		var matchResult property.PhysicalPropMatchResult
+		if !prop.IsSortItemEmpty() {
+			matchResult, _ = matchProperty(ds, chosenPath, prop)
+		}
+		if matchResult == property.PropMatched {
 			// The int handle is a single-column unique key, so the join key fully decides the range
 			// and no rows-after-access floor applies.
 			innerTask = constructDS2TableScanTask(ds, localRanges, ds.PushedDownConds, nil, rangeInfo, true, prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, 0, maxOneRow)
@@ -1505,10 +1514,18 @@ func recordIndexJoinHintWarnings(p *logicalop.LogicalJoin, prop *property.Physic
 	return nil
 }
 
-func applyLogicalHintVarEigen(lp base.LogicalPlan, pp base.PhysicalPlan, childTasks []base.Task) (preferred bool) {
+func applyLogicalHintVarEigen(lp base.LogicalPlan, pp base.PhysicalPlan, childTasks []base.Task, task base.Task) (preferred bool) {
 	return applyLogicalJoinHint(lp, pp) ||
 		applyLogicalTopNAndLimitHint(lp, pp, childTasks) ||
-		applyLogicalAggregationHint(lp, pp, childTasks)
+		applyLogicalAggregationHint(lp, pp, childTasks) ||
+		applySkipScanHint(task)
+}
+
+func applySkipScanHint(task base.Task) bool {
+	if task == nil || task.Invalid() {
+		return false
+	}
+	return hasHintedSkipScan(task.Plan())
 }
 
 // Get the most preferred and efficient one by hint and low-cost priority.
@@ -1900,7 +1917,7 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 	if p.JoinType == base.FullOuterJoin {
 		return false
 	}
-	if len(p.EqualConditions) == 0 && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
 		return true
 	}
 
@@ -1939,10 +1956,8 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 }
 
 func canExprsInJoinPushdown(p *logicalop.LogicalJoin, storeType kv.StoreType) bool {
-	equalExprs := make([]expression.Expression, 0, len(p.EqualConditions))
-	for _, eqCondition := range p.EqualConditions {
-		equalExprs = append(equalExprs, eqCondition)
-	}
+	equalExprs := expression.ScalarFuncs2Exprs(p.EqualConditions)
+	equalExprs = append(equalExprs, expression.ScalarFuncs2Exprs(p.NAEQConditions)...)
 	pushDownCtx := util.GetPushDownCtx(p.SCtx())
 	if !expression.CanExprsPushDown(pushDownCtx, equalExprs, storeType) {
 		return false
@@ -1982,7 +1997,12 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 		return nil
 	}
 
-	if len(p.EqualConditions) == 0 {
+	// Each probe needs all build rows that could produce an UNKNOWN result.
+	if p.IsNAAJ() && !useBCJ {
+		p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because null-aware joins require a broadcast join.")
+		return nil
+	}
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() {
 		if !useBCJ {
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.")
 			return nil
@@ -2269,6 +2289,14 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 		}
 	}
 
+	if (p.JoinType == base.FullOuterJoin || p.IsNAAJ()) && p.PreferJoinType&h.PreferMergeJoin != 0 {
+		var mergeJoinTables []h.HintedTable
+		if p.HintInfo != nil {
+			mergeJoinTables = p.HintInfo.SortMergeJoin
+		}
+		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf("Optimizer Hint %s or %s is inapplicable",
+			h.Restore2JoinHint(h.HintSMJ, mergeJoinTables), h.Restore2JoinHint(h.TiDBMergeJoin, mergeJoinTables)))
+	}
 	if p.JoinType == base.FullOuterJoin {
 		// Non-MPP full outer join keeps the phase-1 restriction: root HashJoin v1 only.
 		hashJoins, forced := getHashJoins(super, prop)
@@ -2277,17 +2305,6 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 			return joins, true, nil
 		}
 		if p.PreferJoinType > 0 {
-			// recordWarnings only reports index-join-family hint failures for LogicalJoin.
-			// Since full outer join does not support merge join, report the merge-join
-			// hint here while leaving index-join-family hints to that path.
-			if p.PreferJoinType&h.PreferMergeJoin > 0 {
-				var mergeJoinTables []h.HintedTable
-				if p.HintInfo != nil {
-					mergeJoinTables = p.HintInfo.SortMergeJoin
-				}
-				p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(fmt.Sprintf("Optimizer Hint %s or %s is inapplicable",
-					h.Restore2JoinHint(h.HintSMJ, mergeJoinTables), h.Restore2JoinHint(h.TiDBMergeJoin, mergeJoinTables)))
-			}
 			return joins, false, nil
 		}
 		return joins, forced || len(joins) > 0, nil
@@ -2413,7 +2430,7 @@ func exhaustPhysicalPlans4LogicalApply(super base.LogicalPlan, prop *property.Ph
 	// inner side produces enough matching rows (same logic used by IndexJoin).
 	outerExpectedCnt := math.MaxFloat64
 	if !prop.IsSortItemEmpty() {
-		outerExpectedCnt = physicalop.CalcChildExpectedCnt(la.SCtx(), prop, stats0.RowCount, la.StatsInfo().RowCount)
+		outerExpectedCnt = physicalop.CalcChildExpectedCnt(la.SCtx(), prop.ExpectedCnt, true, stats0.RowCount, la.StatsInfo().RowCount)
 	}
 
 	apply := physicalop.PhysicalApply{

@@ -492,6 +492,7 @@ func calculateStatementRUPlan(
 		runtimeStatsColl,
 		calculator,
 		len(tree),
+		true,
 		rootOwnedUnits,
 		operatorRUs,
 	)
@@ -541,6 +542,7 @@ func calculateStatementRUPlanChildFirst(
 	runtimeStatsColl *execdetails.RuntimeStatsColl,
 	calculator *statementRUCalculator,
 	remainingDepth int,
+	countOperators bool,
 	rootOwnedUnits ruv2.StmtUnits,
 	operatorRUs []plannercore.ExplainRUOperatorResult,
 ) statementRUOperatorResult {
@@ -551,21 +553,24 @@ func calculateStatementRUPlanChildFirst(
 	if operator == nil || operator.Origin == nil {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	var beforeSubtree ruv2.StmtUnits
-	var beforeSubtreeTiFlashRU float64
+	var beforeSubtree StatementUnits
 	if operatorRUs != nil {
-		beforeSubtree = calculator.units
-		beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeSubtree = calculator.engineUnits()
 	}
 	children := make([]statementRUOperatorResult, len(operator.ChildrenIdx))
 	childState := statementRUOperatorComplete
 	for childOrdinal, childIndex := range operator.ChildrenIdx {
+		countChild := countOperators
+		if countChild && tree[childIndex].Label == plannercore.ProbeSide {
+			countChild = !statementRUUnusedProbe(tree, operator, runtimeStatsColl)
+		}
 		children[childOrdinal] = calculateStatementRUPlanChildFirst(
 			tree,
 			childIndex,
 			runtimeStatsColl,
 			calculator,
 			remainingDepth-1,
+			countChild,
 			rootOwnedUnits,
 			operatorRUs,
 		)
@@ -607,12 +612,12 @@ func calculateStatementRUPlanChildFirst(
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
 	var beforeOperator ruv2.StmtUnits
-	var beforeOperatorTiFlashRU float64
+	var beforeOperatorEngineUnits StatementUnits
 	if calculator.report != nil || operatorRUs != nil {
 		beforeOperator = calculator.units
 	}
 	if operatorRUs != nil {
-		beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeOperatorEngineUnits = calculator.engineUnits()
 	}
 
 	switch origin := operator.Origin.(type) {
@@ -646,8 +651,8 @@ func calculateStatementRUPlanChildFirst(
 			}
 		}
 	case *physicalop.PhysicalTableReader:
-		// An MPP Reader adds no CPUWork. It owns all descendant scan bytes once;
-		// those bytes belong to TiFlash, while this Reader's OperatorNum is TiDB's.
+		// Count the pushed operators. The Reader owns their request-level scan bytes.
+		countOperators = false
 		if operator.IsRoot && origin.StoreType == kv.TiFlash && origin.ReadReqType == physicalop.MPP && len(children) == 1 {
 			if state := collectStatementRUMPPScanBytes(tree, operator.ChildrenIdx[0], runtimeStatsColl, calculator); state != statementRUOperatorComplete {
 				return statementRUOperatorResult{state: state}
@@ -676,6 +681,7 @@ func calculateStatementRUPlanChildFirst(
 		); state != statementRUOperatorComplete {
 			return statementRUOperatorResult{state: state}
 		}
+		countOperators = false
 	case *physicalop.PhysicalIndexLookUpReader:
 		// An IndexLookUpReader owns distinct index/build and table/probe requests.
 		// Each request-root contribution is collected exactly once at this boundary.
@@ -700,6 +706,8 @@ func calculateStatementRUPlanChildFirst(
 		); state != statementRUOperatorComplete {
 			return statementRUOperatorResult{state: state}
 		}
+		// The build and probe plans own their respective operator charges.
+		countOperators = false
 	case *physicalop.PhysicalIndexMergeReader:
 		// Before statement-level charges, IndexMerge subtree RU is:
 		// sum(child subtree RU) plus the weighted sum of partial and table
@@ -1000,7 +1008,6 @@ func calculateStatementRUPlanChildFirst(
 		return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 	}
 
-	calculator.units.OperatorNum++
 	engine := statementRUTiDB
 	if statementRUOperatorRunsAtMPP(operator) {
 		engine = statementRUTiFlash
@@ -1010,7 +1017,10 @@ func calculateStatementRUPlanChildFirst(
 	compute := &calculator.compute[engine]
 	compute.cpuWork += calculator.units.CPUWork - beforeCPU
 	compute.hashStateRows += calculator.units.HashStateRows - beforeHashState
-	compute.operatorNum++
+	if countOperators {
+		calculator.units.OperatorNum++
+		compute.operatorNum++
+	}
 	compute.joinOutputRows += calculator.units.JoinOutputRows - beforeJoinOutput
 	compute.netBytes += calculator.units.NetBytes - beforeNet
 	compute.crossAZNetBytes += calculator.units.CrossAZNetBytes - beforeCrossAZ
@@ -1030,19 +1040,28 @@ func calculateStatementRUPlanChildFirst(
 		if len(operatorRUs) != len(tree) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		cumUnits := calculator.units.Sub(beforeSubtree)
-		if operatorIndex == 0 {
-			selfUnits = selfUnits.Add(rootOwnedUnits)
-			cumUnits = cumUnits.Add(rootOwnedUnits)
+		formula := StatementRUFormulaCalculator
+		if formula == nil {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		weights := currentStatementRUWeights()
-		selfResult, _ := ruv2.Calculate(selfUnits, weights)
-		cumResult, _ := ruv2.Calculate(cumUnits, weights)
-		tiFlashRU := calculator.tiFlashRU(weights)
-		selfResult.TotalRU += (tiFlashRU - beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		cumResult.TotalRU += (tiFlashRU - beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
-		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
+		engineUnits := calculator.engineUnits()
+		selfEngineUnits := engineUnits.Sub(beforeOperatorEngineUnits)
+		cumEngineUnits := engineUnits.Sub(beforeSubtree)
+		if operatorIndex == 0 {
+			rootEngineUnits := (statementRUCalculator{units: rootOwnedUnits}).engineUnits()
+			selfEngineUnits = selfEngineUnits.Add(rootEngineUnits)
+			cumEngineUnits = cumEngineUnits.Add(rootEngineUnits)
+		}
+		_, _, _, selfRU, err := formula.Calculate(selfEngineUnits)
+		if err != nil || selfRU < 0 || math.IsNaN(selfRU) || math.IsInf(selfRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		_, _, _, cumRU, err := formula.Calculate(cumEngineUnits)
+		if err != nil || cumRU < 0 || math.IsNaN(cumRU) || math.IsInf(cumRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		operatorRUs[operatorIndex].SelfRU = selfRU
+		operatorRUs[operatorIndex].CumRU = cumRU
 	}
 
 	return statementRUOperatorResult{
@@ -1307,6 +1326,58 @@ func mergeStatementRUOperatorState(left, right statementRUOperatorState) stateme
 
 func statementRUOperatorRunsAtSupportedSite(operator *plannercore.FlatOperator) bool {
 	return operator.IsRoot || statementRUOperatorRunsAtMPP(operator) || (operator.StoreType == kv.TiKV && operator.ReqType == physicalop.Cop)
+}
+
+// Only the parent can tell that a probe subtree was never started. Missing
+// execution stats and a probe that actually ran but returned no rows both keep its charge.
+func statementRUUnusedProbe(tree plannercore.FlatPlanTree, parent *plannercore.FlatOperator, stats *execdetails.RuntimeStatsColl) bool {
+	if stats == nil {
+		return false
+	}
+	switch plan := parent.Origin.(type) {
+	case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin:
+		// These joins create inner tasks from batches of outer rows. Labels
+		// identify the outer child in both physical and build-first display order.
+		for _, i := range parent.ChildrenIdx {
+			if outer := tree[i]; outer.Label == plannercore.BuildSide && outer.IsRoot {
+				rows := stats.GetRootRowsSnapshot(outer.Origin.ID())
+				return rows.Observed() && rows.Rows == 0
+			}
+		}
+	case *physicalop.PhysicalIndexMergeReader:
+		tasks, found := statementRUTableTaskCount(stats, plan.ID())
+		return found && tasks == 0
+	case *physicalop.PhysicalIndexLookUpReader:
+		if tasks, found := statementRUTableTaskCount(stats, plan.ID()); found {
+			return tasks == 0
+		}
+		if plan.IndexPlan == nil || plan.TablePlan == nil {
+			return false
+		}
+		build := stats.GetCopRowsSnapshot(plan.IndexPlan.ID())
+		if !build.Complete() || build.Rows != 0 {
+			return false
+		}
+		// A recorded probe response is direct evidence of execution, including an empty scan.
+		_, probeObserved := stats.GetCopScanDetail(plan.TablePlan.ID())
+		return !probeObserved && stats.GetCopRowsSnapshot(plan.TablePlan.ID()).ExpectedSummaries == 0
+	}
+	return false
+}
+
+func statementRUTableTaskCount(stats *execdetails.RuntimeStatsColl, readerID int) (int64, bool) {
+	if root, ok := stats.GetRootStatsIfExists(readerID); ok {
+		_, groups := root.MergeStats()
+		for _, group := range groups {
+			switch tasks := group.(type) {
+			case *IndexLookUpRunTimeStats:
+				return tasks.TableTaskNum, true
+			case *IndexMergeRuntimeStat:
+				return tasks.TableTaskNum, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func collectStatementRUReaderScanBytes(

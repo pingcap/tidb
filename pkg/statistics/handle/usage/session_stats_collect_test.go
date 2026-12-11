@@ -40,7 +40,7 @@ func TestPredicateUsage_FirstTouchCreatesRow(t *testing.T) {
 
 	// trigger predicate usage on column a
 	tk.MustQuery("select * from t where a > 0").Check(testkit.Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 
 	// resolve table and column IDs
 	is := dom.InfoSchema()
@@ -69,7 +69,7 @@ func TestPredicateUsage_NoBumpWithinThrottle(t *testing.T) {
 
 	// first touch
 	tk.MustQuery("select * from t where a > 0").Check(testkit.Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 
 	is := dom.InfoSchema()
 	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
@@ -85,7 +85,7 @@ func TestPredicateUsage_NoBumpWithinThrottle(t *testing.T) {
 
 	// touch again shortly and dump; throttled path should skip bump
 	tk.MustQuery("select * from t where a > 0").Check(testkit.Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 
 	ts2 := tk.MustQuery(
 		"select last_used_at from mysql.column_stats_usage where table_id=? and column_id=?",
@@ -105,7 +105,7 @@ func TestPredicateUsage_BumpAfterOldStoredValue(t *testing.T) {
 
 	// first touch to create the row
 	tk.MustQuery("select * from t where a > 0").Check(testkit.Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 
 	is := dom.InfoSchema()
 	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
@@ -123,7 +123,7 @@ func TestPredicateUsage_BumpAfterOldStoredValue(t *testing.T) {
 
 	// touch again and dump; should bump to a recent timestamp
 	tk.MustQuery("select * from t where a > 0").Check(testkit.Rows())
-	require.NoError(t, dom.StatsHandle().DumpColStatsUsageToKV())
+	require.NoError(t, dom.StatsHandle().Usage().DumpColStatsUsageToKV())
 
 	// verify last_used_at changed from the ancient value
 	got := tk.MustQuery(
@@ -210,7 +210,7 @@ func TestDumpColStatsUsageWriter_ConcurrentMultiTables(t *testing.T) {
 			seed = append(seed, usage.ColStatsUsageEntry{TableID: tid, ColumnID: cid, LastUsedAt: seedTSUTC})
 		}
 	}
-	require.NoError(t, usage.DumpColStatsUsageEntries(dec.GetDomain(0).StatsHandle().SPool(), seed, nil))
+	require.NoError(t, usage.DumpColStatsUsageEntries(dec.GetDomain(0).StatsHandle().Pool().SPool(), seed, nil))
 
 	noBumpTSUTC := time.Now().UTC().Add(10 * time.Minute).Format("2006-01-02 15:04:05")
 	bumpTSUTC := time.Now().UTC().Add(13 * time.Hour).Format("2006-01-02 15:04:05")
@@ -235,7 +235,7 @@ func TestDumpColStatsUsageWriter_ConcurrentMultiTables(t *testing.T) {
 		go func(id int) {
 			gStart := time.Now()
 			dom := dec.GetDomain(id)
-			err := usage.DumpColStatsUsageEntries(dom.StatsHandle().SPool(), entries, tc)
+			err := usage.DumpColStatsUsageEntries(dom.StatsHandle().Pool().SPool(), entries, tc)
 			gElapsed := time.Since(gStart)
 			if err != nil {
 				t.Logf("writer goroutine %d error: %v (elapsed=%s)", id, err, gElapsed)
@@ -279,7 +279,7 @@ func TestDumpStatsDeltaPersistsInitTime(t *testing.T) {
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t (a int)")
 	tk.MustExec("insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)")
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(true))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
 	tk.MustExec("analyze table t")
 
 	is := dom.InfoSchema()
@@ -297,13 +297,13 @@ func TestDumpStatsDeltaPersistsInitTime(t *testing.T) {
 	})
 
 	tk.MustExec("insert into t values (11)")
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(false))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(false))
 	tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", tableID).
 		Check(testkit.Rows("0"))
 
 	time.Sleep(usage.GetDumpStatsMaxDurationForTest() + 100*time.Millisecond)
 
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(false))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(false))
 	tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", tableID).
 		Check(testkit.Rows("1"))
 }
@@ -319,14 +319,23 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	//    and run a second dump to produce a later InitTime.
 	// 4) Release the lock, then dump before the second InitTime expires to verify the earlier
 	//    InitTime triggers flushing.
+	// 5) Before the first dump commits, load a t_other version newer than its start_ts + 5 * lease,
+	//    then verify the stats cache still loads the t_lock row of the first dump.
+	// 6) Verify the statement summary records the lock wait of the first dump's select ... for update.
+	tk.MustExec("set global tidb_stmt_summary_internal_query = 1")
+	t.Cleanup(func() { tk.MustExec("set global tidb_stmt_summary_internal_query = 0") })
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("drop table if exists t_lock")
+	tk.MustExec("drop table if exists t_other")
 	tk.MustExec("create table t (a int)")
 	tk.MustExec("create table t_lock (a int)")
+	tk.MustExec("create table t_other (a int)")
 	tk.MustExec("insert into t values (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)")
 	tk.MustExec("insert into t_lock values (1)")
+	tk.MustExec("insert into t_other values (1)")
 	tk.MustExec("analyze table t")
 	tk.MustExec("analyze table t_lock")
+	tk.MustExec("analyze table t_other")
 
 	is := dom.InfoSchema()
 	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
@@ -335,19 +344,26 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	lockTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_lock"))
 	require.NoError(t, err)
 	lockTableID := lockTbl.Meta().ID
+	otherTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_other"))
+	require.NoError(t, err)
+	otherTableID := otherTbl.Meta().ID
 
-	require.NoError(t, dom.StatsHandle().Update(context.Background(), is))
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(true))
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), is))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
 	tk.MustQuery("select count(*) from mysql.stats_meta where table_id = ?", lockTableID).
 		Check(testkit.Rows("1"))
 
 	origMaxDuration := usage.GetDumpStatsMaxDurationForTest()
 	origRatio := usage.DumpStatsDeltaRatio
+	origLease := dom.StatsHandle().Lease()
 	usage.SetDumpStatsMaxDurationForTest(time.Second)
 	usage.DumpStatsDeltaRatio = 0.5
+	// The stats cache looks back 5 * lease = 500ms, and the blocked first dump takes more than 1s.
+	dom.StatsHandle().SetLeaseForTest(100 * time.Millisecond)
 	t.Cleanup(func() {
 		usage.SetDumpStatsMaxDurationForTest(origMaxDuration)
 		usage.DumpStatsDeltaRatio = origRatio
+		dom.StatsHandle().SetLeaseForTest(origLease)
 	})
 
 	baseRows := tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", tableID).Rows()
@@ -380,7 +396,7 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	})
 	go func() {
 		defer close(dump1Err)
-		dump1Err <- dom.StatsHandle().DumpStatsDeltaToKV(false)
+		dump1Err <- dom.StatsHandle().Usage().DumpStatsDeltaToKV(false)
 	}()
 
 	select {
@@ -398,13 +414,17 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	tk.MustExec("insert into t values (12)")
 
 	dump2Start := time.Now()
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(false))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(false))
 
 	afterSecond := tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", tableID).Rows()
 	require.Len(t, afterSecond, 1)
 	afterSecondCount, err := strconv.Atoi(afterSecond[0][0].(string))
 	require.NoError(t, err)
 	require.Equal(t, baseCount, afterSecondCount)
+
+	tk.MustExec("insert into t_other values (2)")
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true, otherTableID))
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), is))
 
 	tkLock.MustExec("rollback")
 	select {
@@ -417,10 +437,20 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	require.Greater(t, dump2Start.Sub(dump1ReadyAt), usage.GetDumpStatsMaxDurationForTest())
 	require.Less(t, time.Since(dump2Start), usage.GetDumpStatsMaxDurationForTest())
 
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(false))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(false))
 	finalRows := tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", tableID).Rows()
 	require.Len(t, finalRows, 1)
 	finalCount, err := strconv.Atoi(finalRows[0][0].(string))
 	require.NoError(t, err)
 	require.Equal(t, baseCount+2, finalCount)
+
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), is))
+	lockRows := tk.MustQuery("select modify_count from mysql.stats_meta where table_id = ?", lockTableID).Rows()
+	require.Len(t, lockRows, 1)
+	lockCount, err := strconv.ParseInt(lockRows[0][0].(string), 10, 64)
+	require.NoError(t, err)
+	require.Equal(t, lockCount, dom.StatsHandle().GetPhysicalTableStats(lockTableID, lockTbl.Meta()).ModifyCount)
+
+	tk.MustQuery("select count(*) > 0 from information_schema.statements_summary " +
+		"where digest_text like '%stats_meta%for update%' and max_latency >= 500000000").Check(testkit.Rows("1"))
 }

@@ -189,6 +189,7 @@ func TestSensitiveStatement(t *testing.T) {
 
 func TestTableOptimizerHintRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"USE_INDEX(t1)", "USE_INDEX(`t1` )"},
 		{"USE_INDEX(t1 c1)", "USE_INDEX(`t1` `c1`)"},
 		{"USE_INDEX(test.t1 c1)", "USE_INDEX(`test`.`t1` `c1`)"},
 		{"USE_INDEX(@sel_1 t1 c1)", "USE_INDEX(@`sel_1` `t1` `c1`)"},
@@ -223,6 +224,13 @@ func TestTableOptimizerHintRestore(t *testing.T) {
 		{"INDEX_LOOKUP_PUSHDOWN(t1@sel_1 c1)", "INDEX_LOOKUP_PUSHDOWN(`t1`@`sel_1` `c1`)"},
 		{"INDEX_LOOKUP_PUSHDOWN(test.t1@sel_1 c1)", "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` `c1`)"},
 		{"INDEX_LOOKUP_PUSHDOWN(test.t1@sel_1 partition(p0) c1)", "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)"},
+		{"SKIP_SCAN(t1)", "SKIP_SCAN(`t1` )"},
+		{"SKIP_SCAN(t1 idx1)", "SKIP_SCAN(`t1` `idx1`)"},
+		{"NO_SKIP_SCAN()", "NO_SKIP_SCAN()"},
+		{"NO_SKIP_SCAN(t1)", "NO_SKIP_SCAN(`t1`)"},
+		{"NO_SKIP_SCAN(t1, idx1, idx2)", "NO_SKIP_SCAN(`t1` `idx1`, `idx2`)"},
+		{"NO_SKIP_SCAN(test.t1@sel_1 partition(p0) idx1)", "NO_SKIP_SCAN(`test`.`t1`@`sel_1` PARTITION(`p0`) `idx1`)"},
+		{"SKIP_SCAN(skip_scan no_skip_scan)", "SKIP_SCAN(`skip_scan` `no_skip_scan`)"},
 		{"TIFLASH_LM_FILTER(t1, c1, c2)", "TIFLASH_LM_FILTER(`t1`, `c1`, `c2`)"},
 		{"TIFLASH_LM_FILTER(@sel_1 t1, c1)", "TIFLASH_LM_FILTER(@`sel_1` `t1`, `c1`)"},
 		{"TIDB_SMJ(`t1`)", "TIDB_SMJ(`t1`)"},
@@ -492,6 +500,7 @@ func TestRedactURL(t *testing.T) {
 		{args{"s3://bucket/file?external-id=tenant-123&role-arn=role&profile=default"}, "s3://bucket/file?external-id=tenant-123&profile=default&role-arn=role"},
 		{args{"ks3://bucket/file?access-key=123"}, "ks3://bucket/file?access-key=xxxxxx"},
 		{args{"ks3://bucket/file?secret-access-key=123"}, "ks3://bucket/file?secret-access-key=xxxxxx"},
+		{args{"tos://bucket/file?region=cn-beijing&session-token=fake"}, "tos://bucket/file?region=cn-beijing&session-token=xxxxxx"},
 		{args{"oss://bucket/file?access-key=123"}, "oss://bucket/file?access-key=xxxxxx"},
 		{args{"oss://bucket/file?secret-access-key=123"}, "oss://bucket/file?secret-access-key=xxxxxx"},
 		// underline
