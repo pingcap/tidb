@@ -1689,7 +1689,6 @@ func (w *worker) analyzeTableInner(job *model.Job, tblInfo *model.TableInfo, dbN
 
 func checkIfTableReorgWorkCanSkip(
 	store kv.Storage,
-	sessCtx sessionctx.Context,
 	tbl table.Table,
 	job *model.Job,
 ) bool {
@@ -1697,21 +1696,29 @@ func checkIfTableReorgWorkCanSkip(
 		// Reorg work has begun.
 		return false
 	}
-	txn, err := sessCtx.Txn(false)
-	validTxn := err == nil && txn != nil && txn.Valid()
-	intest.Assert(validTxn)
-	if !validTxn {
-		logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
-		return false
-	}
-	startTS := txn.StartTS()
 	ctx := NewReorgContext()
 	ctx.resourceGroupName = job.ReorgMeta.ResourceGroupName
 	ctx.attachTopProfilingInfo(job.Query)
-	if isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, startTS); err != nil || !isEmpty {
+	probeEmpty := func() bool {
+		ver, err := getValidCurrentVersion(store)
+		if err != nil {
+			logutil.DDLLogger().Warn("check if table is empty failed", zap.Error(err))
+			return false
+		}
+		isEmpty, err := checkIfTableIsEmpty(ctx, store, tbl, ver.Ver)
+		return err == nil && isEmpty
+	}
+	if !probeEmpty() {
 		return false
 	}
-	return true
+	if vardef.IsMDLEnabled() {
+		return true
+	}
+	// Without MDL, an in-flight async-commit/1PC write-only transaction may commit
+	// after schema sync; re-probe after the safe window before skipping reorg.
+	failpoint.InjectCall("beforeDelayForAsyncCommitInSkipCheck")
+	delayForAsyncCommit()
+	return probeEmpty()
 }
 
 // CheckImportIntoTableIsEmpty check import into table is empty or not.
@@ -1918,7 +1925,7 @@ func doReorgWorkForCreateIndex(
 		return false, ver, err
 	}
 	if !reorgTp.NeedMergeProcess() {
-		skipReorg := checkIfTableReorgWorkCanSkip(w.store, w.sess.Session(), tbl, job)
+		skipReorg := checkIfTableReorgWorkCanSkip(w.store, tbl, job)
 		if skipReorg {
 			logutil.DDLLogger().Info("table is empty, skipping reorg work",
 				zap.Int64("jobID", job.ID),
@@ -1936,7 +1943,7 @@ func doReorgWorkForCreateIndex(
 	}
 	switch allIndexInfos[0].BackfillState {
 	case model.BackfillStateRunning:
-		skipReorg := checkIfTableReorgWorkCanSkip(w.store, w.sess.Session(), tbl, job)
+		skipReorg := checkIfTableReorgWorkCanSkip(w.store, tbl, job)
 		if !skipReorg {
 			logutil.DDLLogger().Info("index backfill state running",
 				zap.Int64("job ID", job.ID), zap.String("table", tbl.Meta().Name.O),
