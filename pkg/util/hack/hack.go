@@ -47,31 +47,6 @@ func GetBytesFromPtr(ptr unsafe.Pointer, length int) []byte {
 	return unsafe.Slice((*byte)(ptr), length)
 }
 
-// Cold runs fn without inlining so cold-path stack temporaries (such as
-// []zap.Field slices, fmt.Sprintf arguments, traceevent builders, failpoint
-// diagnostics, and error/fallback locals) remain in fn's own frame instead of
-// bloating the hot caller's static stack frame. Keeping hot frames small reduces
-// runtime.newstack and runtime.copystack overhead, lowers per-goroutine stack
-// memory usage, and reduces GC stack-scanning work — especially when mutually
-// exclusive cold branches allocate pointer-bearing temporaries that the
-// compiler cannot overlap.
-//
-// Usage guidelines:
-//   - Only wrap genuinely cold or opt-in paths (errors, panics, timeouts,
-//     retries, slow logs, fallbacks, failpoints, disabled-by-default tracing),
-//     never normal hot execution paths.
-//   - Keep captured outer variables read-only on the hot path and declare cold
-//     output variables inside the cold branch so the hot path stays allocation-free;
-//     verify with `-gcflags=-m` that the closure does not escape ("func literal
-//     does not escape").
-//   - Prefer named `//go:noinline` helpers instead of Cold for hot-path stack
-//     lifetime splitting, helpers returning values, or large switch tiering.
-//
-//go:noinline
-func Cold(fn func()) {
-	fn()
-}
-
 // GrowStack16K pre-grows the current goroutine's stack to at least 16 KB.
 //
 // An out-of-line 8 KB stack frame (8192 B + saved BP + ~928 B Go stackGuard >

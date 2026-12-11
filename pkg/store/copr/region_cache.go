@@ -29,7 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/driver/options"
-	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/tikv/client-go/v2/metrics"
@@ -724,7 +724,7 @@ func (c *RegionCache) SplitKeyRangesByLocations(bo *Backoffer, ranges *KeyRanges
 		if isBreak && ranges.Len() > 0 && !loc.Contains(ranges.At(0).StartKey) {
 			// This indicates an internal inconsistency between returned locations and remaining ranges.
 			// Do not panic in production; report it as an error so upper layers can retry or surface it.
-			hack.Cold(func() {
+			coldpath.Run(func() {
 				logutil.Logger(ctx).Error("SplitKeyRangesByLocations: break early but remaining ranges start outside location",
 					zap.Uint64("regionID", loc.Region.GetID()),
 					zap.Uint64("regionVer", loc.Region.GetVer()),

@@ -32,6 +32,7 @@ go_library(
         "//pkg/store/driver/error",
         "//pkg/store/driver/options",
         "//pkg/util",
+        "//pkg/util/coldpath",
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/hack",

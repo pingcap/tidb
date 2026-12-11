@@ -79,8 +79,8 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/fastrand"
-	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -823,7 +823,7 @@ func (s *Server) onConn(conn *clientConn) {
 	// init the connInfo
 	_, _, err := conn.PeerHost("", false)
 	if err != nil {
-		hack.Cold(func() {
+		coldpath.Run(func() {
 			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
 				Error("get peer host failed", zap.Error(err))
 		})
@@ -833,7 +833,7 @@ func (s *Server) onConn(conn *clientConn) {
 
 	extensions, err := extension.GetExtensions()
 	if err != nil {
-		hack.Cold(func() {
+		coldpath.Run(func() {
 			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
 				Error("error in get extensions", zap.Error(err))
 		})
@@ -865,7 +865,7 @@ func (s *Server) onConn(conn *clientConn) {
 
 	releaseUserConnection, err := conn.increaseUserConnectionsCount()
 	if err != nil {
-		hack.Cold(func() {
+		coldpath.Run(func() {
 			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
 				Warn("failed to increase the count of connections", zap.Error(err),
 					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
@@ -904,7 +904,7 @@ func (s *Server) onConn(conn *clientConn) {
 			sessionVars.ConnectionInfo.Duration = float64(time.Since(connectedTime)) / float64(time.Millisecond)
 			err := authPlugin.OnConnectionEvent(context.Background(), plugin.Disconnect, sessionVars.ConnectionInfo)
 			if err != nil {
-				hack.Cold(func() {
+				coldpath.Run(func() {
 					logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
 				})
 			}
