@@ -1301,3 +1301,16 @@ func TestModifyColumnsArgs(t *testing.T) {
 	require.NoError(t, json.Unmarshal(j2.RawArgs, &rawArgs))
 	require.Len(t, rawArgs, 5)
 }
+
+func TestModifyTableEngineAttributeArgs(t *testing.T) {
+	inArgs := &ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":{"tier":"IA","less_than":"INTERVAL 1 YEAR"}}`}
+	for _, tp := range []ActionType{ActionModifyEngineAttribute, ActionRecalculateStorageClassInterval} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, tp)))
+			args, err := GetModifyTableEngineAttributeArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
