@@ -5180,8 +5180,8 @@ fn test_alter_schema_options() {
 }
 
 /// A multi-schema ALTER runs as Go's persisted `ActionMultiSchemaChange`
-/// job: ADMIN SHOW DDL JOBS lists every sub-job under it (with the comments
-/// column one row down, as Go writes it), a sub-job that fails rolls every
+/// job: ADMIN SHOW DDL JOBS lists every sub-job under it (each row with its
+/// own comments, Go master 2ecc7c3422), a sub-job that fails rolls every
 /// sub-job back, an ADD FOREIGN KEY with no index for its columns is a
 /// multi-schema change of its own (the index first), a key the rows break
 /// rolls back, and AUTO_INCREMENT is rebased by its own job. Captured from
@@ -5192,6 +5192,23 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     let mut session = stack.factory.open_session(session_context(1945)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
+    // Go master's NextGen kernel shows no sub-job labels and puts the
+    // automatically sized resources on the parent of a reorganizing job.
+    let on_kernel = |rows: &[&str]| -> Vec<String> {
+        rows.iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let cut = row.rfind('|').unwrap() + 1;
+                if !tidb_config_kerneltype::is_next_gen() {
+                    (*row).to_owned()
+                } else if index == 0 && cut < row.len() {
+                    format!("{}service_scope=dxf_service, max_node_count=1", &row[..cut])
+                } else {
+                    row[..cut].to_owned()
+                }
+            })
+            .collect()
+    };
     let jobs = |session: &mut _| -> Vec<String> {
         displayed(rows(session, "admin show ddl jobs 1"))
             .into_iter()
@@ -5214,13 +5231,13 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     );
     assert_eq!(
         jobs(&mut session),
-        [
-            "alter table multi-schema change|none|0|synced|",
-            "add column /* subjob */|public|0|done|txn-merge, DXF",
-            "add index /* subjob */|public|2|done|",
+        on_kernel(&[
+            "alter table multi-schema change|none|0|synced|max_node_count=3",
+            "add column /* subjob */|public|0|done|",
+            "add index /* subjob */|public|2|done|txn-merge, DXF",
             "modify column /* subjob */|public|0|done|",
-            "drop index /* subjob */|none|0|done|max_node_count=3",
-        ]
+            "drop index /* subjob */|none|0|done|",
+        ])
     );
     assert_eq!(
         displayed(rows(&mut session, "select * from t")),
@@ -5237,11 +5254,11 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     );
     assert_eq!(
         jobs(&mut session),
-        [
-            "alter table multi-schema change|none|0|rollback done|",
-            "add column /* subjob */|none|0|rollback done|txn-merge, DXF",
-            "add index /* subjob */|none|0|rollback done|max_node_count=3",
-        ]
+        on_kernel(&[
+            "alter table multi-schema change|none|0|rollback done|max_node_count=3",
+            "add column /* subjob */|none|0|rollback done|",
+            "add index /* subjob */|none|0|rollback done|txn-merge, DXF",
+        ])
     );
     assert_eq!(
         displayed(rows(&mut session, "select * from t")),
@@ -5264,11 +5281,11 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     rows(&mut session, "alter table t add column (h int, i int)");
     assert_eq!(
         jobs(&mut session),
-        [
+        on_kernel(&[
             "alter table multi-schema change|none|0|synced|",
             "add column /* subjob */|public|0|done|",
             "add column /* subjob */|public|0|done|",
-        ]
+        ])
     );
 
     rows(&mut session, "create table p (id int primary key)");
@@ -5279,11 +5296,11 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     );
     assert_eq!(
         jobs(&mut session),
-        [
-            "alter table multi-schema change|none|0|synced|txn-merge, DXF",
-            "add index /* subjob */|public|0|done|",
-            "add foreign key /* subjob */|public|0|done|max_node_count=3",
-        ]
+        on_kernel(&[
+            "alter table multi-schema change|none|0|synced|max_node_count=3",
+            "add index /* subjob */|public|0|done|txn-merge, DXF",
+            "add foreign key /* subjob */|public|0|done|",
+        ])
     );
     rows(
         &mut session,
@@ -5329,11 +5346,11 @@ fn multi_schema_alter_runs_as_a_persisted_job_like_go() {
     );
     assert_eq!(
         jobs(&mut session),
-        [
+        on_kernel(&[
             "alter table multi-schema change|none|0|synced|",
             "rebase auto_increment ID /* subjob */|public|0|done|",
             "modify table comment /* subjob */|public|0|done|",
-        ]
+        ])
     );
     rows(&mut session, "insert into ai values ()");
     assert_eq!(
@@ -6169,6 +6186,10 @@ fn admin_commands_on_a_live_ddl_job_as_go() {
 /// flashback job here; the worker runs the job from `job_meta`.
 #[test]
 fn ddl_admission_and_switch_mdl_read_the_job_table_on_a_pooled_session_as_go() {
+    // Switches `tidb_enable_metadata_lock`, which Go's NextGen kernel refuses.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut reader = stack.factory.open_session(session_context(1187)).unwrap();
     let mut probe = stack.factory.open_session(session_context(1188)).unwrap();
