@@ -553,11 +553,9 @@ func calculateStatementRUPlanChildFirst(
 	if operator == nil || operator.Origin == nil {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	var beforeSubtree ruv2.StmtUnits
-	var beforeSubtreeTiFlashRU float64
+	var beforeSubtree StatementUnits
 	if operatorRUs != nil {
-		beforeSubtree = calculator.units
-		beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeSubtree = calculator.engineUnits()
 	}
 	children := make([]statementRUOperatorResult, len(operator.ChildrenIdx))
 	childState := statementRUOperatorComplete
@@ -614,12 +612,12 @@ func calculateStatementRUPlanChildFirst(
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
 	var beforeOperator ruv2.StmtUnits
-	var beforeOperatorTiFlashRU float64
+	var beforeOperatorEngineUnits StatementUnits
 	if calculator.report != nil || operatorRUs != nil {
 		beforeOperator = calculator.units
 	}
 	if operatorRUs != nil {
-		beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeOperatorEngineUnits = calculator.engineUnits()
 	}
 
 	switch origin := operator.Origin.(type) {
@@ -1042,19 +1040,28 @@ func calculateStatementRUPlanChildFirst(
 		if len(operatorRUs) != len(tree) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		cumUnits := calculator.units.Sub(beforeSubtree)
-		if operatorIndex == 0 {
-			selfUnits = selfUnits.Add(rootOwnedUnits)
-			cumUnits = cumUnits.Add(rootOwnedUnits)
+		formula := StatementRUFormulaCalculator
+		if formula == nil {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		weights := currentStatementRUWeights()
-		selfResult, _ := ruv2.Calculate(selfUnits, weights)
-		cumResult, _ := ruv2.Calculate(cumUnits, weights)
-		tiFlashRU := calculator.tiFlashRU(weights)
-		selfResult.TotalRU += (tiFlashRU - beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		cumResult.TotalRU += (tiFlashRU - beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
-		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
+		engineUnits := calculator.engineUnits()
+		selfEngineUnits := engineUnits.Sub(beforeOperatorEngineUnits)
+		cumEngineUnits := engineUnits.Sub(beforeSubtree)
+		if operatorIndex == 0 {
+			rootEngineUnits := (statementRUCalculator{units: rootOwnedUnits}).engineUnits()
+			selfEngineUnits = selfEngineUnits.Add(rootEngineUnits)
+			cumEngineUnits = cumEngineUnits.Add(rootEngineUnits)
+		}
+		_, _, _, selfRU, err := formula.Calculate(selfEngineUnits)
+		if err != nil || selfRU < 0 || math.IsNaN(selfRU) || math.IsInf(selfRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		_, _, _, cumRU, err := formula.Calculate(cumEngineUnits)
+		if err != nil || cumRU < 0 || math.IsNaN(cumRU) || math.IsInf(cumRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		operatorRUs[operatorIndex].SelfRU = selfRU
+		operatorRUs[operatorIndex].CumRU = cumRU
 	}
 
 	return statementRUOperatorResult{
