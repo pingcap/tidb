@@ -103,33 +103,17 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 ## Masking-policy column restrictions
 
-For a column bound to a masking policy, MODIFY/CHANGE rejects actual changes to
-type, length, precision, charset, or collation. Charset and collation comparisons
-use the resolved column definition after inheritance and default completion.
-Both enabled and disabled policies protect the column; dropping the policy
-releases the restriction. Submission and the owner's initial execution both
-check this rule, before changing column metadata or creating reorg objects.
-
-Table-level CONVERT TO applies the same charset/collation restriction only to
-character columns whose attributes would actually change. For standalone CONVERT,
-submission and the owner both check the current policy bindings.
-Both checks skip the policy lookup when no public character column changes.
-Changing only table defaults, repeating existing attributes, or converting only
-unprotected columns remains allowed. Ordinary column renames retain their
-existing behavior.
-
-The owner compares charset and collation names case-insensitively, so stored
-names that differ from InfoSchema only in letter case do not trigger the
-restriction.
-
-For combined ALTER, the owner checks policy bindings immediately before applying
-CONVERT in the shared publication transaction. A preceding DROP has already
-made its column non-public in that transaction, while a later DROP's column is
-still public during the check.
-
-The parent job must remain revertible and keep earlier sub-jobs' writes staged
-until the CONVERT check succeeds. A rejection rolls back the whole publication
-transaction, including the preceding DROP.
+- `MODIFY COLUMN` and `CHANGE COLUMN` reject changes to type, length, precision,
+  charset, or collation on columns with enabled or disabled masking policies.
+  Submission and initial owner execution both check the restriction. Resolved
+  charset and collation names are compared case-insensitively. Pure
+  `RENAME COLUMN` preserves policy bindings.
+- Standalone `CONVERT TO` checks at submission and owner execution. It rejects
+  actual charset or collation changes to public character columns bound to a
+  masking policy.
+- For combined `ALTER`, the owner checks `CONVERT TO` at publication. A preceding
+  `DROP COLUMN` makes its column non-public before the check, while a later drop
+  leaves its column in scope. A rejection rolls back the entire `ALTER`.
 
 ## Partition-column compatibility gate
 
