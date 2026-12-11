@@ -412,9 +412,7 @@ const (
 	RUReportModeFull   = "full"
 )
 
-// RUV2Config configures legacy, statement, and DDL RU v2 weights and reporting.
-// Legacy RU v2 defaults are experimentally fitted to remain aligned with RU v1.
-// Statement RU v2 reuses this config section while replacing the legacy model.
+// RUV2Config configures statement RU formulas and reporting, and DDL RU weights.
 type RUV2Config struct {
 	// ReportMode controls statement RU v2 metrics. Full additionally reports raw units and
 	// calculation outcomes; result reports total, SQL-type and per-engine RU consumption.
@@ -422,10 +420,6 @@ type RUV2Config struct {
 
 	// RUFormula contains the startup-only statement RU formulas.
 	RUFormula RUFormula `toml:"ru_formula" json:"-"`
-
-	// StmtWeights retains the legacy statement RU configuration. Statement RU
-	// calculation uses a formula calculator instead; these weights remain validated for compatibility.
-	ruv2.StmtWeights `toml:"stmt-weights" json:"stmt-weights"`
 
 	// DDLWeights convert DDL RU v2 byte units to RU.
 	DDLWeights ruv2.DDLWeights `toml:"ddl-weights" json:"ddl-weights"`
@@ -444,14 +438,12 @@ func DefaultRUFormula() RUFormula {
 	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
 }
 
-// DefaultRUV2Config returns the default legacy, statement, and DDL RU v2 configuration.
+// DefaultRUV2Config returns the default statement and DDL RU configuration.
 func DefaultRUV2Config() RUV2Config {
 	return RUV2Config{
 		ReportMode: RUReportModeResult,
 		RUFormula:  DefaultRUFormula(),
-
-		StmtWeights: ruv2.DefaultWeights(),
-		DDLWeights:  ruv2.DefaultDDLWeights(),
+		DDLWeights: ruv2.DefaultDDLWeights(),
 	}
 }
 
@@ -1756,9 +1748,6 @@ func (c *Config) Valid() error {
 	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")
-	}
-	if err := c.RUV2.StmtWeights.Validate(); err != nil {
-		return fmt.Errorf("ru-v2.stmt-weights.%w", err)
 	}
 	if err := c.RUV2.DDLWeights.Validate(); err != nil {
 		return fmt.Errorf("ru-v2.ddl-weights.%w", err)

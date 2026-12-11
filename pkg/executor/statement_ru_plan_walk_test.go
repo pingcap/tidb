@@ -368,9 +368,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		require.Equal(t, int64(1), calibrationCount.Load())
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Equal(t, wantUnits, snapshot.Units)
-		wantResult, valid := ruv2.Calculate(wantUnits, ruv2.DefaultWeights())
-		require.True(t, valid)
-		require.InDelta(t, wantResult.TotalRU,
+		require.InDelta(t, finalized.result.TotalRU,
 			testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Zero(t, fixture.owner.calculationSetup)
 	}
@@ -1725,11 +1723,6 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 				}
 				return -1
 			}
-			wantRU := func(units ruv2.StmtUnits) float64 {
-				result, valid := ruv2.Calculate(units, ruv2.DefaultWeights())
-				require.True(t, valid)
-				return result.TotalRU
-			}
 			indexMergeIndex := operatorIndex(indexMerge)
 			unionScanIndex := operatorIndex(unionScan)
 			receiverIndex := operatorIndex(receiver)
@@ -1738,15 +1731,15 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 			for _, index := range []int{indexMergeIndex, unionScanIndex, receiverIndex, windowIndex, shuffleIndex} {
 				require.NotEqual(t, -1, index)
 			}
-			require.Equal(t, wantRU(ruv2.StmtUnits{ScanBytes: 51, OperatorNum: 1}), operators.Main[indexMergeIndex].SelfRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{ScanBytes: 51, OperatorNum: 4}), operators.Main[indexMergeIndex].CumRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 5, OperatorNum: 1}), operators.Main[unionScanIndex].SelfRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 5, ScanBytes: 51, OperatorNum: 5}), operators.Main[unionScanIndex].CumRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{OperatorNum: 1}), operators.Main[receiverIndex].SelfRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 5, ScanBytes: 51, OperatorNum: 6}), operators.Main[receiverIndex].CumRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 10, OperatorNum: 1}), operators.Main[windowIndex].SelfRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 15, ScanBytes: 51, OperatorNum: 7}), operators.Main[windowIndex].CumRU)
-			require.Equal(t, wantRU(ruv2.StmtUnits{CPUWork: 10, OperatorNum: 1}), operators.Main[shuffleIndex].SelfRU)
+			require.Equal(t, float64(52), operators.Main[indexMergeIndex].SelfRU)
+			require.Equal(t, float64(55), operators.Main[indexMergeIndex].CumRU)
+			require.Equal(t, float64(6), operators.Main[unionScanIndex].SelfRU)
+			require.Equal(t, float64(61), operators.Main[unionScanIndex].CumRU)
+			require.Equal(t, float64(1), operators.Main[receiverIndex].SelfRU)
+			require.Equal(t, float64(62), operators.Main[receiverIndex].CumRU)
+			require.Equal(t, float64(11), operators.Main[windowIndex].SelfRU)
+			require.Equal(t, float64(73), operators.Main[windowIndex].CumRU)
+			require.Equal(t, float64(11), operators.Main[shuffleIndex].SelfRU)
 			require.Equal(t, finalized.result.TotalRU, operators.Main[shuffleIndex].CumRU)
 		})
 	})

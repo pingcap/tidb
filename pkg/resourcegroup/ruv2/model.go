@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ruv2 defines the raw units and weighting model used to calculate RU v3.
+// Package ruv2 defines the inputs and formulas for statement RU and the weights for DDL RU.
 package ruv2
 
 import (
@@ -56,52 +56,15 @@ type StmtUnits struct {
 	JoinOutputRows float64
 }
 
-// StmtWeights contains the coefficient for each RU v3 raw unit.
-type StmtWeights struct {
-	// CrossAZNetByte is reserved for an additional cross-AZ charge. Cross-AZ
-	// traffic is already included in NetBytes at the ordinary NetByte weight;
-	// current accounting does not price it differently, so this defaults to zero.
-	// The "-" tags deliberately exclude it from TOML/JSON until separate pricing
-	// is supported; raw CrossAZNetBytes remain available for observation.
-	CrossAZNetByte      float64 `toml:"-" json:"-"`
-	CPUWork             float64 `toml:"cpu-work" json:"cpu-work"`
-	ScanByte            float64 `toml:"scan-byte" json:"scan-byte"`
-	NetByte             float64 `toml:"net-byte" json:"net-byte"`
-	FrontendCompileByte float64 `toml:"frontend-compile-byte" json:"frontend-compile-byte"`
-	HashStateRow        float64 `toml:"hash-state-row" json:"hash-state-row"`
-	JoinOutputRow       float64 `toml:"join-output-row" json:"join-output-row"`
-	WriteStatement      float64 `toml:"write-statement" json:"write-statement"`
-	OperatorNum         float64 `toml:"operator-num" json:"operator-num"`
-	WriteKey            float64 `toml:"write-key" json:"write-key"`
-	WriteByte           float64 `toml:"write-byte" json:"write-byte"`
-}
-
 // DDLWeights contains the coefficient for each DDL RU v2 byte unit.
 type DDLWeights struct {
 	TxnKVBytes    float64 `toml:"txn-kv-bytes" json:"txn-kv-bytes"`
 	IngestKVBytes float64 `toml:"ingest-kv-bytes" json:"ingest-kv-bytes"`
 }
 
-// StmtResult contains the weighted RU v3 total.
+// StmtResult contains the total RU for a statement.
 type StmtResult struct {
 	TotalRU float64
-}
-
-// DefaultWeights returns the deliberately uncalibrated weights used by the
-// current RU v3 model. They are placeholders, not billing values.
-func DefaultWeights() StmtWeights {
-	return StmtWeights{
-		CPUWork:             1,
-		ScanByte:            1,
-		NetByte:             1,
-		FrontendCompileByte: 1,
-		HashStateRow:        1,
-		JoinOutputRow:       1,
-		WriteStatement:      1,
-		OperatorNum:         1,
-		WriteKey:            1,
-		WriteByte:           1,
-	}
 }
 
 // DefaultDDLWeights returns the deliberately uncalibrated DDL weights used by
@@ -146,47 +109,6 @@ func (units StmtUnits) Valid() bool {
 	)
 }
 
-func (weights StmtWeights) valid() bool {
-	return validValues(
-		weights.CrossAZNetByte,
-		weights.CPUWork,
-		weights.ScanByte,
-		weights.NetByte,
-		weights.FrontendCompileByte,
-		weights.HashStateRow,
-		weights.JoinOutputRow,
-		weights.WriteStatement,
-		weights.OperatorNum,
-		weights.WriteKey,
-		weights.WriteByte,
-	)
-}
-
-// Validate checks that every weight is finite and nonnegative.
-func (weights StmtWeights) Validate() error {
-	for _, weight := range []struct {
-		name  string
-		value float64
-	}{
-		{"cpu-work", weights.CPUWork},
-		{"scan-byte", weights.ScanByte},
-		{"net-byte", weights.NetByte},
-		{"cross-az-net-byte", weights.CrossAZNetByte},
-		{"frontend-compile-byte", weights.FrontendCompileByte},
-		{"hash-state-row", weights.HashStateRow},
-		{"join-output-row", weights.JoinOutputRow},
-		{"write-statement", weights.WriteStatement},
-		{"operator-num", weights.OperatorNum},
-		{"write-key", weights.WriteKey},
-		{"write-byte", weights.WriteByte},
-	} {
-		if !validValues(weight.value) {
-			return fmt.Errorf("%s must be finite and non-negative, got %v", weight.name, weight.value)
-		}
-	}
-	return nil
-}
-
 func validValues(values ...float64) bool {
 	for _, value := range values {
 		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
@@ -196,8 +118,7 @@ func validValues(values ...float64) bool {
 	return true
 }
 
-// Add returns the field-by-field sum of units and other. Validation is
-// intentionally left to Valid or Calculate.
+// Add returns the field-by-field sum of units and other. Validation is left to the caller.
 func (units StmtUnits) Add(other StmtUnits) StmtUnits {
 	units.CPUWork += other.CPUWork
 	units.ScanBytes += other.ScanBytes
@@ -213,8 +134,7 @@ func (units StmtUnits) Add(other StmtUnits) StmtUnits {
 	return units
 }
 
-// Sub subtracts other from units field by field. Validation is intentionally
-// left to Valid or Calculate.
+// Sub subtracts other from units field by field. Validation is left to the caller.
 func (units StmtUnits) Sub(other StmtUnits) StmtUnits {
 	units.CPUWork -= other.CPUWork
 	units.ScanBytes -= other.ScanBytes
@@ -228,27 +148,4 @@ func (units StmtUnits) Sub(other StmtUnits) StmtUnits {
 	units.WriteKeys -= other.WriteKeys
 	units.WriteBytes -= other.WriteBytes
 	return units
-}
-
-// Calculate applies weights to units. It returns false for invalid input or an
-// invalid weighted result.
-func Calculate(units StmtUnits, weights StmtWeights) (StmtResult, bool) {
-	if !units.Valid() || !weights.valid() {
-		return StmtResult{}, false
-	}
-	totalRU := weights.CPUWork*units.CPUWork +
-		weights.ScanByte*units.ScanBytes +
-		weights.NetByte*units.NetBytes +
-		weights.CrossAZNetByte*units.CrossAZNetBytes +
-		weights.FrontendCompileByte*units.FrontendCompileBytes +
-		weights.HashStateRow*units.HashStateRows +
-		weights.JoinOutputRow*units.JoinOutputRows +
-		weights.WriteStatement*units.WriteStatement +
-		weights.OperatorNum*units.OperatorNum +
-		weights.WriteKey*units.WriteKeys +
-		weights.WriteByte*units.WriteBytes
-	if !validValues(totalRU) {
-		return StmtResult{}, false
-	}
-	return StmtResult{TotalRU: totalRU}, true
 }
