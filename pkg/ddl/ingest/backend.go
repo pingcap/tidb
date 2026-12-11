@@ -50,7 +50,7 @@ type BackendCtx interface {
 	// Register create a new engineInfo for each index ID and register it to the
 	// backend context. If the index ID is already registered, it will return the
 	// associated engines. Only one group of index ID is allowed to register for a
-	// BackendCtx.
+	// BackendCtx, and repeated calls must use the same index ID order.
 	//
 	// Register is only used in local disk based ingest.
 	Register(indexIDs []int64, uniques []bool, tbl table.Table) ([]Engine, error)
@@ -99,9 +99,11 @@ type CheckpointOperator interface {
 // litBackendCtx implements BackendCtx.
 type litBackendCtx struct {
 	engines map[int64]*engineInfo
-	memRoot MemRoot
-	jobID   int64
-	tbl     table.Table
+	// engineOrder matches the order in which chunk writers acquire their locks.
+	engineOrder []*engineInfo
+	memRoot     MemRoot
+	jobID       int64
+	tbl         table.Table
 	// litBackendCtx doesn't manage the lifecycle of backend, caller should do it.
 	backend *local.Backend
 	ctx     context.Context
@@ -180,7 +182,27 @@ func (bc *litBackendCtx) IngestIfQuotaExceeded(ctx context.Context, taskID int, 
 		return nil
 	}
 	defer bc.flushing.Store(false)
-	err := bc.flushEngines(ctx)
+	var err error
+	if shouldImport {
+		// Pause all writers until import/reset and checkpoint advancement finish,
+		// so concurrent chunks cannot keep growing local engines under pressure.
+		// Acquire locks in writer order to avoid deadlocking multi-index chunks.
+		for _, ei := range bc.engineOrder {
+			failpoint.InjectCall("beforeFlushEngineLock", ei.indexID)
+			ei.flushLock.Lock()
+		}
+		defer func() {
+			for i := len(bc.engineOrder) - 1; i >= 0; i-- {
+				bc.engineOrder[i].flushLock.Unlock()
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err = bc.unsafeFlushEngines(ctx)
+	} else {
+		err = bc.flushEngines(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -247,6 +269,17 @@ func (bc *litBackendCtx) flushEngines(ctx context.Context) error {
 	return nil
 }
 
+// unsafeFlushEngines requires all engine writer locks to be held by the caller.
+func (bc *litBackendCtx) unsafeFlushEngines(ctx context.Context) error {
+	for _, ei := range bc.engineOrder {
+		if err := ei.Flush(); err != nil {
+			logutil.Logger(ctx).Error("flush error", zap.Error(err))
+			return err
+		}
+	}
+	return nil
+}
+
 func (bc *litBackendCtx) tryAcquireDistLock() (func(), error) {
 	if bc.etcdClient == nil {
 		return nil, nil
@@ -277,6 +310,13 @@ func (bc *litBackendCtx) unsafeImportAndResetAllEngines(ctx context.Context) err
 }
 
 func (bc *litBackendCtx) unsafeImportAndReset(ctx context.Context, ei *engineInfo) error {
+	failpoint.InjectCall("beforeImportAndReset", ei.indexID)
+	failpoint.Inject("mockImportAndReset", func(val failpoint.Value) {
+		if val.(bool) {
+			failpoint.Return(errors.New("mock import and reset failed"))
+		}
+		failpoint.Return(nil)
+	})
 	logger := log.FromContext(bc.ctx).With(
 		zap.Stringer("engineUUID", ei.uuid),
 	)
@@ -411,6 +451,7 @@ func (bc *litBackendCtx) GetImportTS() uint64 {
 
 // AdvanceWatermark implements CheckpointOperator interface.
 func (bc *litBackendCtx) AdvanceWatermark(imported bool) error {
+	failpoint.InjectCall("beforeAdvanceWatermark", imported)
 	if bc.checkpointMgr != nil {
 		return bc.checkpointMgr.AdvanceWatermark(imported)
 	}

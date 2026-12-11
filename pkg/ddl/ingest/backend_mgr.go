@@ -146,6 +146,14 @@ func genJobSortPath(jobID int64, checkDup bool) (string, error) {
 
 // CreateLocalBackend creates a local backend for adding index.
 func CreateLocalBackend(ctx context.Context, store kv.Storage, job *model.Job, hasUnique, checkDup bool, adjustedWorkerConcurrency int) (*local.BackendConfig, *local.Backend, error) {
+	if !job.ReorgMeta.UseCloudStorage {
+		// The backend may open the duplicate-check database during construction.
+		// Check before that open as well as before opening individual engines.
+		if err := LitDiskRoot.PreCheckUsage(); err != nil {
+			logDiskUsageDiagnostics(ctx, job.ID, "create-backend")
+			return nil, nil, err
+		}
+	}
 	jobSortPath, err := genJobSortPath(job.ID, checkDup)
 	if err != nil {
 		return nil, nil, err
@@ -184,6 +192,10 @@ func CreateLocalBackend(ctx context.Context, store kv.Storage, job *model.Job, h
 		zap.Int64("max memory quota", LitMemRoot.MaxMemoryQuota()),
 		zap.Bool("has unique index", hasUnique),
 	)
+
+	failpoint.Inject("skipCreateLocalBackend", func() {
+		failpoint.Return(cfg, nil, nil)
+	})
 
 	//nolint: forcetypeassert
 	pdCli := store.(tikv.Storage).GetRegionCache().PDClient()
