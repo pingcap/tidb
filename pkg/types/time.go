@@ -964,21 +964,58 @@ func splitDateTime(format string) (seps []string, fracStr string, hasTZ bool, tz
 	return
 }
 
+func splitAndAbsorbDateTime(rawStr string, isFloat bool) (seps []string, fracStr string, hasTZ bool, tzSign, tzHour, tzMinute string, truncated bool) {
+	var tzSep string
+	seps, fracStr, hasTZ, tzSign, tzHour, tzSep, tzMinute, truncated = splitDateTime(rawStr)
+	// noAbsorb tests if can absorb FSP or TZ
+	noAbsorb := func(seps []string) bool {
+		// if we have more than 5 parts (i.e. 6), the tailing part can't be absorbed
+		// or if we only have 1 part, but its length is longer than 4, then it is at least YYMMD, in this case, FSP can
+		// not be absorbed, and it will be handled later, and the leading sign prevents TZ from being absorbed, because
+		// if date part has no separators, we can't use -/+ as separators between date & time.
+		return len(seps) > 5 || (len(seps) == 1 && len(seps[0]) > 4)
+	}
+	if len(fracStr) != 0 && !isFloat {
+		if !noAbsorb(seps) {
+			seps = append(seps, fracStr)
+			fracStr = ""
+		}
+	}
+	if hasTZ && tzSign != "" {
+		// if tzSign is empty, we can be sure that the string literal contains timezone (such as 2010-10-10T10:10:10Z),
+		// therefore we could safely skip this branch.
+		if !noAbsorb(seps) && !(tzMinute != "" && tzSep == "") {
+			// we can't absorb timezone if there is no separate between tzHour and tzMinute
+			if len(tzHour) != 0 {
+				seps = append(seps, tzHour)
+			}
+			if len(tzMinute) != 0 {
+				seps = append(seps, tzMinute)
+			}
+			hasTZ = false
+		}
+	}
+	return
+}
+
+// HasExplicitTimeZone reports whether str carries an explicit timezone suffix
+// after applying datetime separator absorption rules.
+func HasExplicitTimeZone(str string) bool {
+	_, _, hasTZ, _, _, _, _ := splitAndAbsorbDateTime(str, false)
+	return hasTZ
+}
+
 // See https://dev.mysql.com/doc/refman/5.7/en/date-and-time-literals.html.
 func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error) {
 	var (
 		year, month, day, hour, minute, second, deltaHour, deltaMinute int
 		fracStr                                                        string
-		tzSign, tzHour, tzSep, tzMinute                                string
+		tzSign, tzHour, tzMinute                                       string
 		hasTZ, hhmmss                                                  bool
 		err                                                            error
 	)
 
 	rawStr := str.String()
-	seps, fracStr, hasTZ, tzSign, tzHour, tzSep, tzMinute, truncatedOrIncorrect := splitDateTime(rawStr)
-	if truncatedOrIncorrect {
-		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", str))
-	}
 	/*
 		if we have timezone parsed, there are the following cases to be considered, however some of them are wrongly parsed, and we should consider absorb them back to seps.
 
@@ -1022,34 +1059,9 @@ func parseDatetime(ctx Context, str String, fsp int, isFloat bool) (Time, error)
 		should be banned), because it only conforms to MySQL's timezone parsing logic, but it is not valid in ISO8601.
 		However, I think it is generally acceptable to allow a wider spectrum of timezone format in string literal.
 	*/
-
-	// noAbsorb tests if can absorb FSP or TZ
-	noAbsorb := func(seps []string) bool {
-		// if we have more than 5 parts (i.e. 6), the tailing part can't be absorbed
-		// or if we only have 1 part, but its length is longer than 4, then it is at least YYMMD, in this case, FSP can
-		// not be absorbed, and it will be handled later, and the leading sign prevents TZ from being absorbed, because
-		// if date part has no separators, we can't use -/+ as separators between date & time.
-		return len(seps) > 5 || (len(seps) == 1 && len(seps[0]) > 4)
-	}
-	if len(fracStr) != 0 && !isFloat {
-		if !noAbsorb(seps) {
-			seps = append(seps, fracStr)
-			fracStr = ""
-		}
-	}
-	if hasTZ && tzSign != "" {
-		// if tzSign is empty, we can be sure that the string literal contains timezone (such as 2010-10-10T10:10:10Z),
-		// therefore we could safely skip this branch.
-		if !noAbsorb(seps) && !(tzMinute != "" && tzSep == "") {
-			// we can't absorb timezone if there is no separate between tzHour and tzMinute
-			if len(tzHour) != 0 {
-				seps = append(seps, tzHour)
-			}
-			if len(tzMinute) != 0 {
-				seps = append(seps, tzMinute)
-			}
-			hasTZ = false
-		}
+	seps, fracStr, hasTZ, tzSign, tzHour, tzMinute, truncatedOrIncorrect := splitAndAbsorbDateTime(rawStr, isFloat)
+	if truncatedOrIncorrect {
+		ctx.AppendWarning(ErrTruncatedWrongVal.FastGenByArgs("datetime", str))
 	}
 	switch len(seps) {
 	case 0:
@@ -2075,6 +2087,27 @@ func ParseDatetime(ctx Context, str string) (Time, error) {
 // ParseTimestamp is a helper function wrapping ParseTime with timestamp type and default fsp.
 func ParseTimestamp(ctx Context, str string) (Time, error) {
 	return ParseTime(ctx, str, mysql.TypeTimestamp, GetFsp(str))
+}
+
+// ParseTimestampToUTC parses str as a TIMESTAMP using ctx and returns the equivalent UTC time.
+func ParseTimestampToUTC(ctx Context, str string, fsp int) (t Time, err error) {
+	hasTZ := HasExplicitTimeZone(str)
+	parseCtx := ctx
+	if hasTZ {
+		// Convert explicit offsets directly to UTC to avoid losing the offset
+		// during a round-trip through a DST-ambiguous session location.
+		parseCtx = ctx.WithLocation(gotime.UTC)
+	}
+	t, err = ParseTime(parseCtx, str, mysql.TypeTimestamp, fsp)
+	if err != nil {
+		return t, err
+	}
+	if !hasTZ && !t.IsZero() && ctx.Location() != gotime.UTC {
+		if err = t.ConvertTimeZone(ctx.Location(), gotime.UTC); err != nil {
+			return NewTime(ZeroCoreTime, mysql.TypeTimestamp, DefaultFsp), err
+		}
+	}
+	return t, nil
 }
 
 // ParseDate is a helper function wrapping ParseTime with date type.

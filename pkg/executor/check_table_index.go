@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -344,6 +345,8 @@ type fastCheckSysSessionVarsBackup struct {
 	executorConcurrency          int
 	maxExecutionTime             uint64
 	tikvClientReadTimeout        uint64
+	timeZone                     *time.Location
+	stmtCtxTimeZone              *time.Location
 }
 
 func backupFastCheckSysSessionVars(sv *variable.SessionVars) fastCheckSysSessionVarsBackup {
@@ -354,6 +357,8 @@ func backupFastCheckSysSessionVars(sv *variable.SessionVars) fastCheckSysSession
 		executorConcurrency:          sv.ExecutorConcurrency,
 		maxExecutionTime:             sv.MaxExecutionTime,
 		tikvClientReadTimeout:        sv.TiKVClientReadTimeout,
+		timeZone:                     sv.TimeZone,
+		stmtCtxTimeZone:              sv.StmtCtx.TimeZone(),
 	}
 }
 
@@ -367,6 +372,10 @@ func (b fastCheckSysSessionVarsBackup) restoreTo(sv *variable.SessionVars) {
 	sv.ExecutorConcurrency = b.executorConcurrency
 	sv.MaxExecutionTime = b.maxExecutionTime
 	sv.TiKVClientReadTimeout = b.tikvClientReadTimeout
+	sv.TimeZone = b.timeZone
+	if b.stmtCtxTimeZone != nil {
+		sv.StmtCtx.SetTimeZone(b.stmtCtxTimeZone)
+	}
 }
 
 func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
@@ -379,6 +388,9 @@ func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
 	sysVars.ExecutorConcurrency = userVars.ExecutorConcurrency
 	sysVars.MaxExecutionTime = userVars.MaxExecutionTime
 	sysVars.TiKVClientReadTimeout = userVars.TiKVClientReadTimeout
+	userLoc := userVars.Location()
+	sysVars.TimeZone = userLoc
+	sysVars.StmtCtx.SetTimeZone(userLoc)
 }
 
 func (w *checkIndexWorker) initSessCtx(se sessionctx.Context) (restore func()) {

@@ -182,34 +182,37 @@ func TestPartialIndex(t *testing.T) {
 			tk.MustExec("set time_zone = '+00:00'")
 			tk.MustExec("create table standalone_ts (id int primary key, k int, ts timestamp null)")
 			tk.MustExec("insert into standalone_ts values (1, 10, '2025-07-28 00:00:00')")
+			tk.MustExec("insert into standalone_ts values (2, 20, null)")
 			tk.MustExec("set time_zone = '+08:00'")
-			// Backfill and DML in different time zones must not disagree on index membership.
-			for _, condition := range []string{
-				"ts = '2025-07-28 00:00:00'",
-				"ts != '2025-07-28 00:00:00'",
-				"ts > '2025-07-28 00:00:00'",
-				"ts < '2025-07-28 00:00:00'",
-				"ts >= '2025-07-28 00:00:00'",
-				"ts <= '2025-07-28 00:00:00'",
-				"'2025-07-28 00:00:00' = ts",
-			} {
-				tk.MustGetDBError("create unique index idx_ts on standalone_ts(k) where "+condition,
-					dbterror.ErrUnsupportedAddPartialIndex)
-			}
-			tk.MustExec("create table standalone_ts_empty like standalone_ts")
-			tk.MustGetDBError("alter table standalone_ts_empty add index idx_ts(k) where ts = '2025-07-28 00:00:00'",
-				dbterror.ErrUnsupportedAddPartialIndex)
 
-			// NULL predicates do not depend on the session time zone and remain supported.
-			tk.MustExec("insert into standalone_ts values (2, 10, null)")
-			tk.MustExec("create unique index idx_not_null on standalone_ts(k) where ts is not null")
+			// UTC-normalized TIMESTAMP predicates succeed on transactional backfill (unistore).
+			tk.MustExec("create unique index idx_ts_eq on standalone_ts(k) where ts = '2025-07-28 08:00:00'")
+			tk.MustExec("create unique index idx_ts_ge on standalone_ts(k) where ts >= '2025-07-28 08:00:00'")
+			tk.MustExec("create unique index idx_ts_rev on standalone_ts(k) where '2025-07-28 08:00:00' <= ts")
+			showCreate := tk.MustQuery("show create table standalone_ts").Rows()[0][1].(string)
+			require.Contains(t, showCreate, "WHERE `ts` = _utf8mb4'2025-07-28 00:00:00+00:00'")
+			require.Contains(t, showCreate, "WHERE `ts` >= _utf8mb4'2025-07-28 00:00:00+00:00'")
+			require.Contains(t, showCreate, "WHERE _utf8mb4'2025-07-28 00:00:00+00:00' <= `ts`")
+
+			// Row 1 (2025-07-28 00:00:00 UTC) was backfilled; matching writes in other TZs conflict while earlier instants do not.
+			tk.MustExec("set time_zone = '-05:00'")
+			tk.MustGetDBError("insert into standalone_ts values (3, 10, '2025-07-27 19:00:00')", kv.ErrKeyExists)
+			tk.MustExec("insert into standalone_ts values (4, 10, '2025-07-27 18:59:59')")
+			tk.MustExec("set time_zone = '+00:00'")
+			tk.MustGetDBError("insert into standalone_ts values (5, 10, '2025-07-28 00:00:00')", kv.ErrKeyExists)
+
+			// NULL predicates remain supported as well.
+			tk.MustExec("create unique index idx_not_null on standalone_ts(id) where ts is not null")
 			tk.MustExec("create unique index idx_null on standalone_ts(k) where ts is null")
 			tk.MustExec("create index idx_ts_key on standalone_ts(ts) where k > 0")
-			tk.MustExec("set time_zone = '+00:00'")
-			tk.MustGetDBError("insert into standalone_ts values (3, 10, '2025-07-28 00:00:00')", kv.ErrKeyExists)
-			tk.MustGetDBError("insert into standalone_ts values (3, 10, null)", kv.ErrKeyExists)
+			tk.MustGetDBError("insert into standalone_ts values (6, 20, null)", kv.ErrKeyExists)
+
 			tk.MustExec("set tidb_enable_fast_table_check = on")
-			tk.MustExec("admin check table standalone_ts")
+			for _, tz := range []string{"+00:00", "+08:00", "-05:00"} {
+				tk.MustExec("set time_zone = '" + tz + "'")
+				tk.MustExec("admin check table standalone_ts")
+			}
+			tk.MustExec("set time_zone = default")
 		})
 	})
 
@@ -249,17 +252,82 @@ func TestPartialIndex(t *testing.T) {
 		}
 	}
 
-	// test comparing between time column and string constant is allowed.
-	timeColumnTypes := []string{"timestamp", "datetime", "date", "time"}
-	allowedLiterals := []string{"'2025-07-28 12:34:56'", "'2025-07-28'", "'12:34:56'"}
-	notAllowedLiterals := []string{"1", "1.0", "true", "null"}
-	checkColumnTypes(timeColumnTypes, allowedLiterals, true)
-	checkColumnTypes(timeColumnTypes, notAllowedLiterals, false)
+	// Test temporal column validation and canonical normalization regardless of session sql_mode.
+	tk.MustExec("set time_zone = '+08:00'")
+	defer tk.MustExec("set time_zone = default")
+	temporalCases := []struct {
+		colType            string
+		allowed            []string
+		expectedNormalized map[string]string
+		rejected           []string
+	}{
+		{
+			colType: "timestamp",
+			allowed: []string{"'2025-07-28 12:34:56'", "'2025-07-28'", "'2025-07-28 12:34:56.123'", "'2025-07-28 12:34:56+08:00'"},
+			expectedNormalized: map[string]string{
+				"'2025-07-28 12:34:56'":     "'2025-07-28 04:34:56+00:00'",
+				"'2025-07-28'":              "'2025-07-27 16:00:00+00:00'",
+				"'2025-07-28 12:34:56.123'": "'2025-07-28 04:34:56.123+00:00'",
+			},
+			rejected: []string{"1", "1.0", "true", "null", "'12:34:56'", "'0000-00-00 00:00:00'", "'0000-00-00 12:00:00'", "'2025-02-30 00:00:00'", "'1969-12-31 23:59:59'", "'2038-01-20 00:00:00'", "'2025-07-28 garbage'"},
+		},
+		{
+			colType: "datetime",
+			allowed: []string{"'2025-07-28 12:34:56'", "'2025-07-28'", "'2026-01-01 00:00:00+00:00'"},
+			expectedNormalized: map[string]string{
+				"'2025-07-28'":                "'2025-07-28'",
+				"'2026-01-01 00:00:00+00:00'": "'2026-01-01 08:00:00'",
+			},
+			rejected: []string{"1", "1.0", "true", "null", "'12:34:56'", "'0000-00-00 00:00:00'", "'2025-02-30 00:00:00'", "'2025-00-01 00:00:00'", "'not-a-date'"},
+		},
+		{
+			colType: "date",
+			allowed: []string{"'2025-07-28'", "'2025-07-28 12:34:56'", "'2026-01-01 00:00:00+00:00'"},
+			expectedNormalized: map[string]string{
+				"'2025-07-28'":                "'2025-07-28'",
+				"'2026-01-01 00:00:00+00:00'": "'2026-01-01 08:00:00'",
+				"'2025-12-31 16:00:00+00:00'": "'2026-01-01'",
+			},
+			rejected: []string{"1", "1.0", "true", "null", "'12:34:56'", "'0000-00-00'", "'2025-02-30'"},
+		},
+		{
+			colType: "time",
+			allowed: []string{"'12:34:56'", "'-100:00:00'", "'12:34:56.5'", "'12:34:56.500'", "'2025-07-28 12:34:56'", "'2026-01-01 00:00:00+00:00'"},
+			expectedNormalized: map[string]string{
+				"'2026-01-01 00:00:00+00:00'": "'08:00:00'",
+				"'2025-07-28 12:34:56'":       "'2025-07-28 12:34:56'",
+				"'12:34:56.500'":              "'12:34:56.500'",
+			},
+			rejected: []string{"1", "1.0", "true", "null", "'2025-07-28'", "'900:00:00'", "'not-a-time'"},
+		},
+	}
+	for _, tc := range temporalCases {
+		checkColumnTypes([]string{tc.colType}, tc.allowed, true)
+		checkColumnTypes([]string{tc.colType}, tc.rejected, false)
+		for rawLit, wantLit := range tc.expectedNormalized {
+			tk.MustExec("drop table if exists t;")
+			tk.MustExec(fmt.Sprintf("create table t (a %s, b int, key idx_b(b) where a = %s);", tc.colType, rawLit))
+			show := tk.MustQuery("show create table t").Rows()[0][1].(string)
+			require.Contains(t, show, "WHERE `a` = _utf8mb4"+wantLit)
+			tk.MustExec("drop table t;")
+		}
+	}
+	// ALLOW_INVALID_DATES and ALTER TABLE ADD INDEX also enforce temporal literal validation.
+	tk.MustExec("set sql_mode = 'ALLOW_INVALID_DATES'")
+	tk.MustGetDBError("create table t_invalid_mode (ts timestamp, b int, key(b) where ts < '2025-02-30 00:00:00')", dbterror.ErrUnsupportedAddPartialIndex)
+	tk.MustGetDBError("create table t_invalid_mode (dt datetime, b int, key(b) where dt < '0000-00-00 00:00:00')", dbterror.ErrUnsupportedAddPartialIndex)
+	tk.MustExec("create table t_alter_bad (b int, dt datetime)")
+	tk.MustGetDBError("alter table t_alter_bad add index idx_b(b) where dt > '2025-02-30 00:00:00'", dbterror.ErrUnsupportedAddPartialIndex)
+	tk.MustExec("set sql_mode = default")
+	// DST spring-forward gap in America/New_York is rejected at DDL time.
+	tk.MustExec("set time_zone = 'America/New_York'")
+	tk.MustGetDBError("create table t_dst_gap (ts timestamp, b int, key(b) where ts >= '2025-03-09 02:30:00')", dbterror.ErrUnsupportedAddPartialIndex)
+	tk.MustExec("set time_zone = '+08:00'")
 
 	// test comparing between enum/set column and int/string constant is allowed.
 	enumSetColumnTypes := []string{"enum('a', 'b', 'c')", "set('a', 'b', 'c')"}
-	allowedLiterals = []string{"1", "'1'", "'a'"}
-	notAllowedLiterals = []string{"1.0", "null"}
+	allowedLiterals := []string{"1", "'1'", "'a'"}
+	notAllowedLiterals := []string{"1.0", "null"}
 	checkColumnTypes(enumSetColumnTypes, allowedLiterals, true)
 	checkColumnTypes(enumSetColumnTypes, notAllowedLiterals, false)
 

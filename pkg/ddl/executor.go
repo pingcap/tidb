@@ -6141,7 +6141,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 
 	var conditionString string
 	if indexOption != nil {
-		conditionString, err = CheckAndBuildIndexConditionString(tblInfo, indexOption.Condition)
+		conditionString, err = CheckAndBuildIndexConditionString(ctx.GetSessionVars().Location(), tblInfo, indexOption.Condition)
 		if err != nil {
 			return errors.Trace(err)
 		}
