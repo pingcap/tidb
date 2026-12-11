@@ -2172,10 +2172,12 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // has been flushed does Go activate the negotiated command codec. Keep
     // that one transition here, where both read and write directions are
     // still owned together.
-    // Go `onConn`: the handshake is complete, so the connection's reader
-    // starts (`pkt.StartReadLoop`) before the connection is published: it
-    // owns the buffered command stream (below compression, after TLS can no
-    // longer consume raw bytes) and observes the client's end throughout.
+    // Go `onConn`: the handshake is complete, where Go starts the
+    // connection's reader (`pkt.StartReadLoop`) before the connection is
+    // published. Here this thread keeps reading: the buffered command stream
+    // sits below compression, after TLS can no longer consume raw bytes, and
+    // a running statement's liveness probe reads ahead in it to see the
+    // client's end.
     let mut reader = PacketIo::start(reader.into_inner(), compression).map_err(MysqlConnectionError::Io)?;
     reader.set_max_allowed_packet(runtime.max_allowed_packet);
     let mut output = PacketIoWriter::new(output, compression)?;
@@ -2218,16 +2220,16 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     })
 }
 
-/// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
-/// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
-/// on a known-gone peer (`IsAlive() != 0` is alive).
+/// Go `clientConn.isConnectionAlive` over `BufferedReadConn.IsAlive`, asked
+/// from SQLKiller checkpoints on any thread. Go's `isAlive` kills only on a
+/// known-gone peer (`IsAlive() != 0` is alive).
 struct ConnectionAliveProbe {
-    state: Arc<crate::buffered_read_conn::ReadConnState>,
+    conn: crate::packet_read_loop::ConnAliveProbe,
 }
 
 impl ConnectionAliveProbe {
     fn is_alive(&self) -> bool {
-        self.state.is_alive() != 0
+        self.conn.is_alive() != 0
     }
 }
 
@@ -2612,7 +2614,7 @@ fn run_connection_commands<S: QuerySession>(
     } = context;
     let protocol_41 = framing.protocol_41;
     let connection_alive = Arc::new(ConnectionAliveProbe {
-        state: Arc::clone(reader.state()),
+        conn: reader.alive_probe(),
     });
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";

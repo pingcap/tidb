@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Go `pkg/server/internal/util/buffered_read_conn.go` (f611a281c40): the
-//! client connection's buffered read side, whose liveness is what the
-//! connection's reader has observed.
+//! client connection's buffered read side, whose liveness is what its reads
+//! and the liveness probe's read-ahead have observed.
 //!
 //! Go reads a `net.Conn` with deadlines. Here every read is one non-blocking
 //! attempt ([`ClientStream::read_nonblocking`]), and a wait is a `poll` on
@@ -39,8 +39,8 @@ pub(crate) const DEFAULT_READER_SIZE: usize = 16 * 1024;
 /// `AbortReads` has no counterpart: KILL shuts the socket down, which ends
 /// every later read for good.
 pub(crate) struct ReadConnState {
-    /// Go `alive`: -1 before the read loop starts, 1 while it runs, 0 once
-    /// the reader saw the connection end or the connection closed.
+    /// Go `alive`: -1 before the handshake ends, 1 after, 0 once a read saw
+    /// the connection end or the connection closed.
     alive: AtomicI32,
     /// Go `done`: `Close` has begun.
     done: AtomicBool,
@@ -167,7 +167,8 @@ impl TerminalRead {
 }
 
 /// Go `BufferedReadConn`'s read side: a `bufio.Reader` over the
-/// connection. Only the connection's reader owns it.
+/// connection. The connection's thread reads it, and a running
+/// statement's liveness probe reads ahead in it.
 pub(crate) struct BufferedReadConn {
     stream: ClientStream,
     /// The socket `poll` waits on (a handle on the stream's socket).
@@ -220,6 +221,7 @@ impl BufferedReadConn {
     }
 
     /// Go `Peek`: the next `n` bytes, left for the decoder.
+    #[cfg(test)]
     pub(crate) fn peek(&mut self, n: usize) -> io::Result<&[u8]> {
         self.state.read_stopped()?;
         let n = n.min(self.size());
@@ -250,6 +252,40 @@ impl BufferedReadConn {
                 break Err(error);
             }
         };
+        self.observe(result)
+    }
+
+    /// Go `waitForReadRequest`'s prefetch while no packet is requested, one
+    /// pass that does not wait: what the socket already holds (decrypted,
+    /// for TLS) moves into the buffer behind the bytes the decoder has not
+    /// taken, so the client's end behind pending input is observed and that
+    /// input stays for the decoder. As in Go, a full buffer stops it.
+    pub(crate) fn read_ahead(&mut self) {
+        while self.terminal.is_none() && !self.state.is_done() {
+            if self.end == self.size() {
+                if self.start == 0 {
+                    return;
+                }
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                    return;
+                }
+                result => {
+                    if self.observe(result).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes one transport read's result into the buffer, or records the
+    /// connection's end.
+    fn observe(&mut self, result: io::Result<usize>) -> io::Result<()> {
         match result {
             Ok(0) => {
                 // Go `observeReadError(io.EOF)`.

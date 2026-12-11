@@ -2321,6 +2321,127 @@ fn kill_connection_ends_the_targeted_peer() {
     drop(victim);
 }
 
+/// Reads one COM_QUERY answer: its rows, or the error packet's code.
+fn read_query_answer(reader: &mut PacketReader<TcpStream>) -> Result<Vec<Vec<String>>, u16> {
+    reader.set_sequence(1);
+    let first = reader.read_packet().unwrap();
+    if first[0] == 0xff {
+        return Err(u16::from_le_bytes([first[1], first[2]]));
+    }
+    let column_count = usize::from(first[0]);
+    for _ in 0..column_count {
+        let _column_definition = reader.read_packet().unwrap();
+    }
+    let mut rows = Vec::new();
+    loop {
+        let packet = reader.read_packet().unwrap();
+        if packet[0] == 0xfe && packet.len() < (1 << 24) {
+            return Ok(rows);
+        }
+        if packet[0] == 0xff {
+            return Err(u16::from_le_bytes([packet[1], packet[2]]));
+        }
+        let mut remaining = packet.as_slice();
+        rows.push((0..column_count).map(|_| read_text_value(&mut remaining)).collect());
+    }
+}
+
+/// Go `TestKillStmt` over the wire, on a connection whose own thread runs
+/// the statement and reads its client: `KILL QUERY` from another connection
+/// ends a running `SLEEP` (Go `doSleep` answers 1 for the interrupted wait)
+/// and the connection serves its next command; `KILL <id>` ends a
+/// connection whose statement is running. (`max_execution_time` needs the
+/// domain's expensive-query watchdog, which this mock node does not run;
+/// `tidb-session`'s `tests_expensivequery` covers it.)
+#[test]
+fn kill_interrupts_a_running_statement() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let tracker = Arc::new(ConnectionTracker::default());
+    let store = Arc::new(users());
+    let node = node_over(&store);
+    let factory = Arc::clone(node.factory());
+    let acceptor = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            let tracker = Arc::clone(&tracker);
+            let factory = Arc::clone(&factory);
+            let store = Arc::clone(&store);
+            workers.push(std::thread::spawn(move || {
+                serve_mysql_connection(
+                    stream,
+                    peer_addr,
+                    ConnectionCancellation::default(),
+                    factory.as_ref(),
+                    store.as_ref(),
+                    &tracker,
+                    DEFAULT_MAX_ALLOWED_PACKET,
+                )
+            }));
+        }
+        workers
+    });
+    let mut victim = TcpStream::connect(address).unwrap();
+    let mut victim_reader = PacketReader::new(victim.try_clone().unwrap());
+    authenticate(&mut victim, &mut victim_reader);
+    let victim_id = run_query(&mut victim, &mut victim_reader, "SELECT CONNECTION_ID()")[0][0].clone();
+    let mut killer = TcpStream::connect(address).unwrap();
+    let mut killer_reader = PacketReader::new(killer.try_clone().unwrap());
+    authenticate(&mut killer, &mut killer_reader);
+
+    let send_query = |client: &mut TcpStream, sql: &str| {
+        let mut command = vec![COM_QUERY];
+        command.extend_from_slice(sql.as_bytes());
+        write_packet(client, 0, &command);
+    };
+    // Waits until the victim's row shows it running `sql`.
+    fn await_running(killer: &mut TcpStream, reader: &mut PacketReader<TcpStream>, victim_id: &str, sql: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows = run_query(killer, reader, "SHOW PROCESSLIST");
+            if rows.iter().any(|row| row[0] == victim_id && row[7] == sql) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the victim never ran {sql}: {rows:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    send_query(&mut victim, "SELECT SLEEP(20)");
+    await_running(&mut killer, &mut killer_reader, &victim_id, "SELECT SLEEP(20)");
+    let killed_at = std::time::Instant::now();
+    let mut command = vec![COM_QUERY];
+    command.extend_from_slice(format!("KILL QUERY {victim_id}").as_bytes());
+    write_packet(&mut killer, 0, &command);
+    killer_reader.set_sequence(1);
+    assert_eq!(killer_reader.read_packet().unwrap()[0], 0x00, "KILL QUERY answers OK");
+    assert_eq!(read_query_answer(&mut victim_reader), Ok(vec![vec!["1".to_owned()]]));
+    assert!(killed_at.elapsed() < std::time::Duration::from_secs(10), "{:?}", killed_at.elapsed());
+    assert_eq!(run_query(&mut victim, &mut victim_reader, "SELECT 1"), vec![vec!["1".to_owned()]]);
+
+    send_query(&mut victim, "SELECT SLEEP(20)");
+    await_running(&mut killer, &mut killer_reader, &victim_id, "SELECT SLEEP(20)");
+    let killed_at = std::time::Instant::now();
+    assert_eq!(run_write(&mut killer, &mut killer_reader, &format!("KILL {victim_id}")), 0);
+    write_packet(&mut killer, 0, &[0x01]);
+    drop(killer);
+    let workers = acceptor.join().unwrap();
+    let exits: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap().map(|report| report.exit).map_err(|error| error.to_string()))
+        .collect();
+    assert!(killed_at.elapsed() < std::time::Duration::from_secs(10), "{:?}", killed_at.elapsed());
+    // The killer quits; the victim's connection ends with the kill, which
+    // shut its socket down under the statement's result (a failed write).
+    assert!(exits.contains(&Ok(ConnectionExit::Quit)), "{exits:?}");
+    assert!(
+        exits.iter().any(|exit| matches!(exit, Ok(ConnectionExit::Killed) | Err(_))),
+        "the killed connection ended: {exits:?}"
+    );
+    drop(victim);
+}
+
 /// Sends COM_STMT_EXECUTE for a parameterless statement and returns the OK
 /// packet's `SERVER_STATUS_IN_TRANS` bit, the way [`run_transaction_control`]
 /// does for the text protocol.
