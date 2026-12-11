@@ -239,7 +239,13 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		if it.smallTaskConcurrency > 20 {
 			it.smallTaskConcurrency = 20
 		}
-		it.sendRate = util.NewRateLimit(2 * (max(1, it.concurrency) + it.smallTaskConcurrency))
+		sendRateCap := 2 * (it.concurrency + it.smallTaskConcurrency)
+		// Internal TTL scans paginate in key order with a small LIMIT; disable the 2x
+		// prefetch so satisfied pages do not leave unconsumed next-region tasks on TiKV.
+		if it.req.RequestSource.RequestSourceInternal && it.req.RequestSource.RequestSourceType == kv.InternalTxnTTL {
+			sendRateCap = it.concurrency + it.smallTaskConcurrency
+		}
+		it.sendRate = util.NewRateLimit(sendRateCap)
 		it.respChan = nil
 	} else {
 		it.respChan = make(chan *copResponse)
