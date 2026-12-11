@@ -1597,6 +1597,20 @@ struct WatchDelivery {
     /// Dropped once the watch has ended and its last response was taken, as
     /// Go closes a watch channel when its context is done.
     on_response: Mutex<Option<Box<dyn Fn(&WatchResponse) + Send>>>,
+    /// The watch task's stop signal (the watcher's shutdown), sent when the
+    /// consumer is gone so the task ends even while its stream is idle.
+    stop_watch: Arc<watch::Sender<bool>>,
+}
+
+/// What became of a response offered to the consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Offered {
+    Queued,
+    /// The queue is full: the consumer fell behind.
+    Full,
+    /// The consumer is gone (its callback panicked, or the watcher closed):
+    /// nothing is delivered any more.
+    ConsumerGone,
 }
 
 #[derive(Default)]
@@ -1618,14 +1632,14 @@ impl WatchDelivery {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Queues `response` for the consumer; false when the queue is full.
-    fn offer(self: &Arc<Self>, response: WatchResponse) -> bool {
+    /// Queues `response` for the consumer.
+    fn offer(self: &Arc<Self>, response: WatchResponse) -> Offered {
         let mut state = self.lock();
         if state.closed {
-            return true;
+            return Offered::ConsumerGone;
         }
         if state.queue.len() >= self.capacity {
-            return false;
+            return Offered::Full;
         }
         state.queue.push_back(response);
         if !state.draining {
@@ -1637,7 +1651,7 @@ impl WatchDelivery {
                 enter_tenant(&tenant, || delivery.drain());
             });
         }
-        true
+        Offered::Queued
     }
 
     fn callback(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn Fn(&WatchResponse) + Send>>> {
@@ -1689,11 +1703,18 @@ impl WatchDelivery {
 
     /// The drainer is unwinding from a panic in the consumer's callback: the
     /// consumer is gone. Close the delivery (what is queued and what comes
-    /// later is dropped), release the drainer and wake both waiters.
+    /// later is dropped), drop the callback -- and with it what it holds, so
+    /// a consumer reading a channel the callback sent on sees it
+    /// disconnected, as Go closes a watch channel -- stop the watch task even
+    /// while its stream is idle, release the drainer and wake both waiters.
     fn release_after_panic(&self) {
         let mut state = self.lock();
         state.closed = true;
         state.queue.clear();
+        drop(state);
+        drop(self.callback().take());
+        self.stop_watch.send_replace(true);
+        let mut state = self.lock();
         state.draining = false;
         state.drainer = None;
         drop(state);
@@ -1777,7 +1798,7 @@ impl Drop for FinishDelivery {
 /// task reconnects on its own, and the caller's tick is what guarantees
 /// progress while it is disconnected.
 pub struct EtcdWatcher {
-    shutdown: watch::Sender<bool>,
+    shutdown: Arc<watch::Sender<bool>>,
     stats: Arc<WatchCounters>,
     io: IoRuntime,
     delivery: Arc<WatchDelivery>,
@@ -1866,9 +1887,11 @@ impl EtcdWatcher {
         capacity: usize,
     ) -> Result<Self, EtcdError> {
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let shutdown = Arc::new(shutdown);
         let stats = Arc::new(WatchCounters::default());
         let io = connections.io.clone();
         let delivery = Arc::new(WatchDelivery {
+            stop_watch: Arc::clone(&shutdown),
             runtime: io.handle().clone(),
             tenant: Arc::clone(&tenant),
             capacity: capacity.max(1),
@@ -2134,15 +2157,17 @@ async fn watch_one_stream(
         }
         let delivered = events.len() as u64;
         let canceled = response.canceled();
-        let taken = delivery.offer(WatchResponse {
+        match delivery.offer(WatchResponse {
             header_revision,
             events,
             canceled,
             compact_revision: response.compact_revision(),
             cancel_reason: response.cancel_reason().to_owned(),
-        });
-        if !taken {
-            return WatchEnd::Behind;
+        }) {
+            Offered::Queued => {}
+            Offered::Full => return WatchEnd::Behind,
+            // Nothing is delivered or counted once the consumer is gone.
+            Offered::ConsumerGone => return WatchEnd::Shutdown,
         }
         *next_revision = resume_revision;
         stats.events.fetch_add(delivered, Ordering::AcqRel);
@@ -2871,6 +2896,49 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the watcher of a panicked consumer shuts down");
         other.shutdown();
+    }
+
+    /// A consumer whose callback panics is disconnected, as Go closes the
+    /// watch channel: the callback and the sender it holds are dropped, so
+    /// the consumer's receiver reports Disconnected without anyone calling
+    /// `shutdown`, the watch task stops though its stream is idle, and a
+    /// later write is neither delivered nor counted.
+    #[test]
+    fn a_panicking_watch_consumer_is_disconnected_and_nothing_more_is_counted() {
+        let server = MockEtcd::start();
+        let client =
+            EtcdClient::connect([server.endpoint()], Duration::from_secs(2), test_io()).unwrap();
+        let (sender, revisions) = mpsc::channel::<i64>();
+        let watcher = watch_with_capacity(&client, b"/gone", 4, move |response| {
+            for event in &response.events {
+                sender.send(event.mod_revision).unwrap();
+            }
+            panic!("the consumer panics");
+        });
+        eventually("the watch stream", || watcher.stats().streams == 1);
+        client.put(b"/gone", b"1").unwrap();
+        revisions
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first write is delivered");
+        assert_eq!(
+            revisions.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the panicked callback's sender was not dropped"
+        );
+        let counted = watcher.stats().events;
+        client.put(b"/gone", b"2").unwrap();
+        client.put(b"/gone", b"3").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(watcher.stats().events, counted, "a write after the panic was counted as delivered");
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut watcher = watcher;
+            watcher.shutdown();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watcher of a panicked consumer shuts down");
     }
 
     /// A consumer that falls behind past a compaction is told so: its watch
