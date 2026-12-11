@@ -53,6 +53,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
@@ -652,8 +653,8 @@ func splitSubtaskMetaForOneKVMetaGroup(
 			endKey = kv.Key(endKeyOfGroup).Clone()
 		}
 		logger.Info("split subtask range",
-			zap.String("startKey", hex.EncodeToString(startKey)),
-			zap.String("endKey", hex.EncodeToString(endKey)),
+			zap.String("startKey", redact.Key(startKey)),
+			zap.String("endKey", redact.Key(endKey)),
 			zap.Int("dataFilesCnt", len(dataFiles)),
 			zap.Int("rangeJobKeysCnt", len(interiorRangeJobKeys)),
 			zap.Int("regionSplitKeysCnt", len(interiorRegionSplitKeys)),

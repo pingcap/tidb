@@ -211,6 +211,7 @@ go_library(
         "//pkg/util/mviewutil",
         "//pkg/util/ppcpuusage",
         "//pkg/util/ranger",
+        "//pkg/util/redact",
         "//pkg/util/regionsplit",
         "//pkg/util/rowDecoder",
         "//pkg/util/rowcodec",

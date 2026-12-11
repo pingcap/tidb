@@ -1,0 +1,26 @@
+# gazelle:exclude testdata
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "redactkey",
+    srcs = ["analyzer.go"],
+    importpath = "github.com/pingcap/tidb/build/linter/redactkey",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//build/linter/util",
+        "@org_golang_x_tools//go/analysis",
+    ],
+)
+
+go_test(
+    name = "redactkey_test",
+    timeout = "short",
+    srcs = ["analyzer_test.go"],
+    embed = [":redactkey"],
+    flaky = True,
+    deps = [
+        "//build/linter/util",
+        "@org_golang_x_tools//go/analysis/analysistest",
+    ],
+)

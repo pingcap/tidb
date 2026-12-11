@@ -19,6 +19,7 @@ go_library(
         "//pkg/util/dbterror",
         "//pkg/util/logutil",
         "//pkg/util/logutil/consistency",
+        "//pkg/util/redact",
         "//pkg/util/rowDecoder",
         "//pkg/util/sqlexec",
         "@com_github_pingcap_errors//:errors",
