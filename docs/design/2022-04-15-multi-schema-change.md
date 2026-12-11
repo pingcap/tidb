@@ -205,6 +205,37 @@ ERROR 1060 (42S21): Duplicate column name 'b'
 
 TiDB validates the schema changes against a snapshot schema structure retrieved before the execution, regardless of the previous changes in the same DDL statement. This may affect some common use cases. For example, `ALTER TABLE t ADD COLUMN a, ADD INDEX i1(a);` is not supported. However, it is not difficult to support such statements: removing the specific validation is enough. 
 
+### Prototype for dependent clauses
+
+A statement can refer to an object at several points in its lifetime. The
+prototype uses the following rules for plain columns and secondary indexes.
+
+| Reference | Schema used for name resolution | Example |
+| --- | --- | --- |
+| Existing column targeted by a rename or drop | Original table | `RENAME COLUMN b TO c` |
+| Column in an index definition | Final column set | `ADD INDEX i(c), ADD COLUMN c INT` |
+| Column in an `AFTER` position | After existing-column renames and drops, and earlier column additions | `ADD COLUMN c INT, ADD COLUMN d INT AFTER c` |
+
+The executor builds a statement-local table for validation. It emits existing
+sub-job types for column dependencies and translates references to renamed
+columns back to the names the owner will see during backfill. Rename sub-jobs
+run last at publication so the rename updates the newly built indexes too.
+
+Replacing a secondary index with another of the same name also requires owner
+support. The old index is identified by ID and the new index is built under a
+temporary name. In the publication transaction the old index releases its
+name and the new index takes it. The version gate for this prototype is set to
+a future release so a mixed-version cluster cannot submit such a job to an
+older owner. Before release, verify owner takeover, TiCDC and BR compatibility,
+and select the activation version for each kernel.
+
+Primary keys are an open extension. For example, given an existing nonclustered
+primary key, `ADD COLUMN c INT NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (a,c)`
+requires both kinds of dependency. A future implementation must establish which
+constraint concurrent DML enforces at each schema version and preserve the old
+key and column flags if the new key fails to build. Clustered primary keys
+additionally require changing the row handle.
+
 ## Future Work
 
 In the future, this implementation can be utilized to develop other features or achieve some optimizations:

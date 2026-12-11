@@ -1004,7 +1004,7 @@ func isIdenticalIndex(sctx sessionctx.Context, tblInfo *model.TableInfo, idx *mo
 	}
 	unique := constr.Tp != ast.ConstraintKey && constr.Tp != ast.ConstraintIndex
 	newIdx, err := BuildIndexInfo(NewMetaBuildContextWithSctx(sctx), tblInfo, idx.Name, false, unique,
-		model.ColumnarIndexTypeNA, constr.Keys, constr.Option, model.StatePublic)
+		model.ColumnarIndexTypeNA, constr.Keys, nil, constr.Option, model.StatePublic)
 	if err != nil {
 		return false
 	}
