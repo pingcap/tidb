@@ -134,6 +134,7 @@ pub mod async_util;
 pub mod backoff;
 pub mod error;
 pub mod interceptor;
+pub mod io_runtime;
 #[doc(hidden)]
 pub mod intest;
 #[doc(hidden)]
@@ -171,7 +172,6 @@ mod region_request;
 mod resource_control;
 mod stats;
 mod store;
-pub use store::connection_thread;
 mod timestamp;
 pub mod util;
 
@@ -193,6 +193,8 @@ pub use common::ProtoRegionError;
 pub use common::Result;
 #[doc(inline)]
 pub use config::Config;
+#[doc(inline)]
+pub use io_runtime::IoRuntime;
 #[doc(inline)]
 pub use config::RawApiVersion;
 #[doc(inline)]

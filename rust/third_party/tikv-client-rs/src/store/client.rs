@@ -24,7 +24,6 @@ use crate::proto::tikvpb::tikv_client::TikvClient;
 use crate::SecurityManager;
 use crate::{Error, Result};
 
-pub mod connection_thread;
 
 const READ_TIMEOUT_SHORT: Duration = Duration::from_secs(30);
 
@@ -345,12 +344,11 @@ impl KvConnect for TikvConnect {
         address: &str,
         store_type: super::EndpointType,
     ) -> Result<KvRpcClient> {
-        let mut client = self.connect_channels(address).await?;
+        let client = self.connect_channels(address).await?;
         // client-go `enableBatch := req.StoreTp == tikvrpc.TiKV`: TiFlash and
         // TiDB pools never batch. The worker owns only batchable physical
         // requests; unsupported requests retain the unary path below.
         Ok(if store_type == super::EndpointType::TiKv {
-            client.read_connector = Some(Arc::new(self.clone()));
             client.with_batch_worker(&self.batch_config)
         } else {
             client
@@ -1512,7 +1510,6 @@ pub trait ClientEventListener: Send + Sync {
 /// types and abstractions of the client program into the grpc data types.
 #[derive(Clone)]
 pub struct KvRpcClient {
-    read_connector: Option<Arc<TikvConnect>>,
     rpc_clients: Arc<[TikvClient<Channel>]>,
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
@@ -1620,7 +1617,6 @@ impl KvRpcClient {
             .collect::<Vec<_>>()
             .into();
         Self {
-            read_connector: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
             debug_clients,
@@ -1891,11 +1887,6 @@ impl KvRpcClient {
                 forwarded_host,
             ))
             .await;
-        }
-        if let Some(send) =
-            connection_thread::dispatch_connection_read(self, request, timeout, forwarded_host)
-        {
-            return send.await;
         }
         self.dispatch_uncollapsed(request, timeout, forwarded_host)
             .await

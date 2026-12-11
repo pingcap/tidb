@@ -20,55 +20,6 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::runtime::{Handle, Runtime};
 
-/// Workers driving the transport runtime; see [`execution_runtime`].
-///
-/// One worker mirrors Go's per-store-connection `batchSendLoop`/`batchRecvLoop`
-/// goroutine and kept up on a 4-core box, but the direct unary cop path spawns
-/// its full send/receive/decode body here: under a 100-thread load the single
-/// worker queues completions and adds delay per request. Size it like the
-/// query runtime (one worker per available core) so the h2 framing and
-/// response decode scale the way gRPC-go's per-connection goroutines spread
-/// across `GOMAXPROCS`.
-
-
-/// The transport runtime: tonic/h2 framing, the batch stream loops, PD and
-/// TTL keep-alive. Connection scopes and transport joins own their lifetime,
-/// not this runtime.
-///
-/// Worker sizing: one worker mirrors Go's per-store-connection
-/// `batchSendLoop`/`batchRecvLoop` goroutine and kept up on a 4-core box, but
-/// the direct unary cop path spawns its full send/receive/decode body here:
-/// under a 100-thread load the single worker queues completions and adds
-/// delay per request. Size it like the query runtime (one worker per
-/// available core) so the h2 framing and response decode scale the way
-/// gRPC-go's per-connection goroutines spread across `GOMAXPROCS`.
-/// client-go serializes that work per store connection (`batchSendLoop` and
-/// `batchRecvLoop` are one goroutine each), and it costs a few microseconds
-/// per request, so one worker keeps up. Sizing this pool to the core count
-/// instead made every TiKV response wake a second, idle worker that stole
-/// nothing and parked again (Tokio's `notify_parked_local`): measured under
-/// sysbench on a 4-core node, that was ~2.5 extra context switches per
-/// statement and 11% of the node's CPU. Work that scales with the query --
-/// the coprocessor response workers -- runs on [`query_worker_runtime`], the
-/// way Go's `copIteratorWorker` goroutines run across every P while the
-/// transport stays one loop per store. `block_in_place` callers still hand
-/// their core to a fresh thread, so a blocking section never stalls the
-/// transport.
-pub fn execution_runtime() -> Result<&'static Runtime, String> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(go_max_procs())
-                .thread_name("tikv-execution")
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
 /// Parallelism captured for the fixed query runtime and cop task admission.
 /// Go stores `runtime.GOMAXPROCS(0)` in `copr.Store.numcpu` at store creation;
 /// neither a new iterator nor an RPC needs to query the OS again.
@@ -81,11 +32,12 @@ pub fn go_max_procs() -> usize {
 
 /// The runtime for query-scaled work: one worker per available core, the
 /// way Go's `copIteratorWorker` goroutines spread over `GOMAXPROCS`. It is
-/// distinct from [`execution_runtime`] so a TiKV response completing on the
-/// transport worker hands the coprocessor task over once (a remote wake of
-/// one parked worker) instead of racing an idle sibling for it, while the
-/// response decoding of every session no longer serialises on the single
-/// transport thread.
+/// distinct from the transport runtime
+/// ([`crate::driver::tikv_store::process_io_runtime`]) so a TiKV response
+/// completing on a transport worker hands the coprocessor task over once (a
+/// remote wake of one parked worker) instead of racing an idle sibling for
+/// it, and the response decoding of every session does not serialise on the
+/// transport's few threads.
 pub fn query_worker_runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
