@@ -100,7 +100,6 @@ import (
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	pd "github.com/tikv/pd/client"
-	"go.uber.org/automaxprocs/maxprocs"
 	"go.uber.org/zap"
 )
 
@@ -1099,12 +1098,8 @@ func setGlobalVars() {
 		}
 	}
 
-	// Disable automaxprocs log
-	nopLog := func(string, ...any) {}
-	_, err := maxprocs.Set(maxprocs.Logger(nopLog))
-	terror.MustNil(err)
-	// We should respect to user's settings in config file.
-	// The default value of MaxProcs is 0, runtime.GOMAXPROCS(0) is no-op.
+	// A zero MaxProcs preserves the Go runtime's default GOMAXPROCS behavior,
+	// including automatic updates when CPU limits change. A positive value overrides it.
 	runtime.GOMAXPROCS(int(cfg.Performance.MaxProcs))
 
 	util.SetGOGC(cfg.Performance.GOGC)
