@@ -1147,6 +1147,10 @@ type MultiSchemaInfo struct {
 	// Dependency is set only while building a statement in which some clauses
 	// refer to columns added or renamed by other clauses of the same statement.
 	Dependency *MultiSchemaDependency `json:"-"`
+	// IndexReplacements maps the lower-case name of an index that is dropped or
+	// renamed away to the temporary name of the added index taking its name.
+	// It is only used while building the statement.
+	IndexReplacements map[string]ast.CIStr `json:"-"`
 }
 
 // MultiSchemaDependency is the statement-local state used to build a

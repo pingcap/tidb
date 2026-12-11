@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -836,6 +837,105 @@ func moveRenameColumnSubJobsToEnd(info *model.MultiSchemaInfo) {
 		}
 	}
 	info.SubJobs = append(res, renames...)
+}
+
+// buildIndexReplacements finds the added indexes that take the name of an index
+// dropped or renamed away by the same statement. Such an index is built under a
+// temporary name and takes the name when it becomes public, which needs DDL
+// owners that know IndexArg.PublicName, so it is enabled only when all TiDB
+// instances support it.
+func buildIndexReplacements(tblInfo *model.TableInfo, specs []*ast.AlterTableSpec) map[string]ast.CIStr {
+	if !model.GetIndexReplaceSupported() || model.GetJobVerInUse() != model.JobVersion2 {
+		return nil
+	}
+	freed := make(map[string]int)
+	adds := make(map[string][]*ast.AlterTableSpec)
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
+			// Modify column also renames indexes to temporary and removing names.
+			return nil
+		case ast.AlterTableDropIndex:
+			freed[strings.ToLower(spec.Name)]++
+		case ast.AlterTableRenameIndex:
+			if spec.FromKey.L != spec.ToKey.L {
+				freed[spec.FromKey.L]++
+			}
+		case ast.AlterTableAddConstraint:
+			if spec.Constraint.Tp == ast.ConstraintForeignKey {
+				// Foreign keys rely on the order of added indexes, see mergeAddIndex.
+				return nil
+			}
+			if isAddSecondaryIndexSpec(spec) && spec.Constraint.Name != "" && !spec.Constraint.IfNotExists {
+				name := strings.ToLower(spec.Constraint.Name)
+				adds[name] = append(adds[name], spec)
+			}
+		}
+	}
+	var res map[string]ast.CIStr
+	for name, addSpecs := range adds {
+		if freed[name] != 1 || len(addSpecs) != 1 || !isPlainIndexConstraint(addSpecs[0].Constraint) {
+			continue
+		}
+		oldIdx := tblInfo.FindIndexByName(name)
+		if oldIdx == nil || !isPlainIndex(tblInfo, oldIdx) {
+			continue
+		}
+		if res == nil {
+			res = make(map[string]ast.CIStr)
+		}
+		res[name] = ast.NewCIStr(model.GenUniqueChangingIndexName(tblInfo, oldIdx))
+	}
+	return res
+}
+
+func isPlainIndexConstraint(constr *ast.Constraint) bool {
+	for _, key := range constr.Keys {
+		if key.Expr != nil {
+			return false
+		}
+	}
+	opt := constr.Option
+	return opt == nil || (opt.Condition == nil && !opt.Global && opt.Tp != ast.IndexTypeHypo)
+}
+
+func isPlainIndex(tblInfo *model.TableInfo, idx *model.IndexInfo) bool {
+	if idx.State != model.StatePublic || idx.Primary || idx.Global || idx.MVIndex ||
+		idx.VectorInfo != nil || idx.InvertedInfo != nil || idx.FullTextInfo != nil ||
+		idx.ConditionExprString != "" || idx.IsChanging() || idx.IsRemoving() {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if col.UseChangingType || tblInfo.Columns[col.Offset].Hidden {
+			return false
+		}
+	}
+	return true
+}
+
+func getIndexReplacement(ctx sessionctx.Context, name ast.CIStr) (ast.CIStr, bool) {
+	if info := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; info != nil {
+		tempName, ok := info.IndexReplacements[name.L]
+		return tempName, ok
+	}
+	return ast.CIStr{}, false
+}
+
+// moveIndexReplacingSubJobsToEnd makes the added indexes taking a replaced
+// name the last sub-jobs, so the replaced index gives up the name before in
+// the step making all sub-jobs public.
+func moveIndexReplacingSubJobsToEnd(info *model.MultiSchemaInfo) {
+	res := make([]*model.SubJob, 0, len(info.SubJobs))
+	var replacing []*model.SubJob
+	for _, sub := range info.SubJobs {
+		if sub.Type == model.ActionAddIndex && slices.ContainsFunc(sub.JobArgs.(*model.ModifyIndexArgs).IndexArgs,
+			func(arg *model.IndexArg) bool { return arg.PublicName.L != "" }) {
+			replacing = append(replacing, sub)
+		} else {
+			res = append(res, sub)
+		}
+	}
+	info.SubJobs = append(res, replacing...)
 }
 
 // skipRecreatingIdenticalIndexes removes "DROP INDEX x, ADD INDEX x(...)" pairs

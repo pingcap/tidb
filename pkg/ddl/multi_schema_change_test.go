@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/assert"
@@ -1451,6 +1452,10 @@ func TestMultiSchemaChangeRecreateIdenticalIndex(t *testing.T) {
 	require.Equal(t, before, indexIDs())
 	tk.MustQuery("select * from t").Check(testkit.Rows("1 1 <nil>", "2 2 <nil>"))
 
+	// Different definitions are not a no-op. Disable index replacement to see
+	// they are built as before.
+	model.SetIndexReplaceSupported(false)
+	defer model.SetIndexReplaceSupported(true)
 	tk.MustGetErrCode("alter table t drop index ia, add index ia(b)", errno.ErrDupKeyName)
 	tk.MustGetErrCode("alter table t drop index ia, add unique index ia(a)", errno.ErrDupKeyName)
 	tk.MustGetErrCode("alter table t drop index ia, add index ia(a) invisible", errno.ErrDupKeyName)
@@ -1461,6 +1466,119 @@ func TestMultiSchemaChangeRecreateIdenticalIndex(t *testing.T) {
 	tk.MustExec("alter table t drop index ia, add index if not exists ia(a)")
 	tk.MustQuery("select count(*) from information_schema.tidb_indexes where table_name = 't' and key_name = 'ia'").Check(testkit.Rows("0"))
 	tk.MustExec("admin check table t")
+}
+
+func TestMultiSchemaChangeReplaceIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, c int, key ia(a), unique key ub(b))")
+	tk.MustExec("insert into t values (1, 1, 1), (2, 2, 1), (3, 3, 2)")
+	indexes := func() []string {
+		tbl := external.GetTableByName(t, tk, "test", "t")
+		res := make([]string, 0, len(tbl.Meta().Indices))
+		for _, idx := range tbl.Meta().Indices {
+			cols := make([]string, 0, len(idx.Columns))
+			for _, col := range idx.Columns {
+				cols = append(cols, col.Name.O)
+			}
+			res = append(res, fmt.Sprintf("%s(%s) %s", idx.Name.O, strings.Join(cols, ","), idx.State))
+		}
+		return res
+	}
+	indexID := func(name string) int64 {
+		return external.GetTableByName(t, tk, "test", "t").Meta().FindIndexByName(name).ID
+	}
+
+	oldID := indexID("ia")
+	tk.MustExec("alter table t drop index ia, add index ia(b, c)")
+	require.Equal(t, []string{"ub(b) public", "ia(b,c) public"}, indexes())
+	require.NotEqual(t, oldID, indexID("ia"))
+	tk.MustQuery("select b, c from t use index(ia) where b > 1 order by b").Check(testkit.Rows("2 1", "3 2"))
+	tk.MustExec("admin check table t")
+
+	oldID = indexID("ia")
+	tk.MustExec("alter table t rename index ia to ja, add unique index ia(a)")
+	require.Equal(t, []string{"ub(b) public", "ja(b,c) public", "ia(a) public"}, indexes())
+	require.Equal(t, oldID, indexID("ja"))
+	tk.MustExec("admin check table t")
+
+	// A failed replacement leaves the table as it was.
+	oldID = indexID("ub")
+	tk.MustGetErrCode("alter table t drop index ub, add unique index ub(c)", errno.ErrDupEntry)
+	require.Equal(t, []string{"ub(b) public", "ja(b,c) public", "ia(a) public"}, indexes())
+	require.Equal(t, oldID, indexID("ub"))
+	tk.MustExec("admin check table t")
+
+	// Cancelled while the new index is being built.
+	cancelHook := newCancelJobHook(t, store, func(job *model.Job) bool {
+		if job.Type != model.ActionMultiSchemaChange {
+			return false
+		}
+		last := job.MultiSchemaInfo.SubJobs[len(job.MultiSchemaInfo.SubJobs)-1]
+		return last.Type == model.ActionAddIndex && last.SchemaState == model.StateWriteReorganization
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", cancelHook.OnJobUpdated)
+	tk.MustGetErrCode("alter table t drop index ub, add unique index ub(a)", errno.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+	cancelHook.MustCancelDone(t)
+	require.Equal(t, []string{"ub(b) public", "ja(b,c) public", "ia(a) public"}, indexes())
+	require.Equal(t, oldID, indexID("ub"))
+	tk.MustExec("admin check table t")
+
+	// Combined with a dependency on an added column.
+	tk.MustExec("alter table t add column d int default 4, drop index ja, add index ja(d, a)")
+	require.Equal(t, []string{"ub(b) public", "ia(a) public", "ja(d,a) public"}, indexes())
+	tk.MustExec("admin check table t")
+
+	// Not all TiDB instances support it: keep the old behavior.
+	model.SetIndexReplaceSupported(false)
+	tk.MustGetErrCode("alter table t drop index ia, add index ia(b)", errno.ErrDupKeyName)
+	model.SetIndexReplaceSupported(true)
+	// Not supported together with modify column or foreign keys.
+	tk.MustGetErrCode("alter table t drop index ia, add index ia(b), modify column c bigint", errno.ErrDupKeyName)
+	require.Equal(t, []string{"ub(b) public", "ia(a) public", "ja(d,a) public"}, indexes())
+}
+
+func TestMultiSchemaChangeReplaceIndexDML(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int primary key nonclustered, b int, c int, key ib(b), key ic(c))")
+	for i := range 10 {
+		tk.MustExec(fmt.Sprintf("insert into t values (%d, %d, %d)", i, i, i))
+	}
+
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	var (
+		dmlErr error
+		next   = 100
+	)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if dmlErr != nil || job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		for _, sql := range []string{
+			fmt.Sprintf("insert into t values (%d, %d, %d)", next, next, next),
+			fmt.Sprintf("update t set b = b + 1000, c = c + 1000 where a = %d", next-100),
+			fmt.Sprintf("delete from t where a = %d", next-99),
+			"select count(*) from t use index(ib) where b > 0",
+			"select count(*) from t use index(ic) where c > 0",
+		} {
+			if _, dmlErr = tk2.Exec(sql); dmlErr != nil {
+				return
+			}
+		}
+		next += 2
+	})
+	tk.MustExec("alter table t drop index ib, add index ib(c, b), rename index ic to jc, add unique index ic(b)")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+	require.NoError(t, dmlErr)
+	require.Greater(t, next, 110)
+	tk.MustExec("admin check table t")
+	tk.MustQuery("select index_name, column_name from information_schema.statistics where table_name = 't' order by index_name, seq_in_index").
+		Check(testkit.Rows("PRIMARY a", "ib c", "ib b", "ic b", "jc c"))
 }
 
 func TestMultiSchemaChangeModifyColumnOrderByStates(t *testing.T) {

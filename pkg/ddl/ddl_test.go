@@ -1218,10 +1218,12 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 	d := &ddl{ddlCtx: &ddlCtx{ctx: ctx, store: store}}
 
 	originalJobVersion := model.GetJobVerInUse()
+	originalIndexReplace := model.GetIndexReplaceSupported()
 	originalGlobalIndexV1 := model.GetGlobalIndexV1Supported()
 	originalDisabled := vardef.IsLegacyECDSASessionTokenDisabled()
 	t.Cleanup(func() {
 		model.SetJobVerInUse(originalJobVersion)
+		model.SetIndexReplaceSupported(originalIndexReplace)
 		model.SetGlobalIndexV1Supported(originalGlobalIndexV1)
 		vardef.SetLegacyECDSASessionTokenDisabled(originalDisabled)
 	})
@@ -1229,6 +1231,7 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 		model.SetJobVerInUse(model.JobVersion1)
 		model.SetGlobalIndexV1Supported(false)
 		vardef.SetLegacyECDSASessionTokenDisabled(kerneltype.IsNextGen())
+		model.SetIndexReplaceSupported(false)
 	}
 	// other ut in the same address space might change it
 	reset()
@@ -1244,6 +1247,7 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 			require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 		}
 		require.True(t, model.GetGlobalIndexV1Supported())
+		require.True(t, model.GetIndexReplaceSupported())
 	})
 
 	d.etcdCli = &clientv3.Client{}
@@ -1268,6 +1272,17 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 		d.detectAndUpdateClassicCompatibilityOnce()
 		require.Equal(t, model.JobVersion2, model.GetJobVerInUse())
 		require.True(t, model.GetGlobalIndexV1Supported())
+		require.False(t, model.GetIndexReplaceSupported())
+	})
+
+	t.Run("all support index replace", func(t *testing.T) {
+		reset()
+		mockGetAllServerInfo(t, "8.0.11-TiDB-v"+indexReplaceFirstVer.String(), "8.0.11-TiDB-v"+indexReplaceFirstVer.String())
+		d.detectAndUpdateClassicCompatibilityOnce()
+		require.True(t, model.GetIndexReplaceSupported())
+		mockGetAllServerInfo(t, "8.0.11-TiDB-v"+indexReplaceFirstVer.String(), "8.0.11-TiDB-v8.5.6")
+		d.detectAndUpdateClassicCompatibilityOnce()
+		require.False(t, model.GetIndexReplaceSupported())
 	})
 
 	t.Run("all support v2 but not global index v1", func(t *testing.T) {

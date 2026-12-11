@@ -1550,7 +1550,7 @@ SwitchIndexState:
 			w.startAnalyzeAndWait(job, tblInfo)
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			// Set column index flag.
-			for _, indexInfo := range allIndexInfos {
+			for i, indexInfo := range allIndexInfos {
 				AddIndexColumnFlag(tblInfo, indexInfo)
 				if isPK {
 					if err = UpdateColsNull2NotNull(tblInfo, indexInfo); err != nil {
@@ -1558,6 +1558,9 @@ SwitchIndexState:
 					}
 				}
 				indexInfo.State = model.StatePublic
+				if err = takeIndexPublicName(tblInfo, indexInfo, args.IndexArgs[i].PublicName); err != nil {
+					return ver, errors.Trace(err)
+				}
 			}
 
 			// Inject the failpoint to prevent the progress of index creation.
@@ -2428,8 +2431,15 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 	switch allIndexInfos[0].State {
 	case model.StatePublic:
 		// public -> write only
-		for _, indexInfo := range allIndexInfos {
+		dropArgs, argsErr := model.GetDropIndexArgs(job)
+		if argsErr != nil {
+			return ver, errors.Trace(argsErr)
+		}
+		for i, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteOnly
+			if dropArgs.IndexArgs[i].ReplacedByNewIndex {
+				indexInfo.Name = ast.NewCIStr(model.GenRemovingObjName(indexInfo.Name.O))
+			}
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != model.StateWriteOnly)
 		if err != nil {
@@ -2536,6 +2546,20 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 	return ver, errors.Trace(err)
 }
 
+// takeIndexPublicName renames an index that replaces another index of the same
+// name. The replaced index is renamed in the same multi-schema change before,
+// see IndexArg.ReplacedByNewIndex.
+func takeIndexPublicName(tblInfo *model.TableInfo, indexInfo *model.IndexInfo, publicName ast.CIStr) error {
+	if publicName.L == "" {
+		return nil
+	}
+	if other := tblInfo.FindIndexByName(publicName.L); other != nil && other.ID != indexInfo.ID {
+		return dbterror.ErrDupKeyName.GenWithStack("index %s is still used by index %d", publicName, other.ID)
+	}
+	indexInfo.Name = publicName
+	return nil
+}
+
 // RemoveDependentHiddenColumns removes the hidden columns used by the index, except those still
 // used by another index, e.g. a copy of the index made by a partition reorganization.
 func RemoveDependentHiddenColumns(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
@@ -2604,7 +2628,13 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 
 	indexInfos := make([]*model.IndexInfo, 0, len(args.IndexArgs))
 	for _, idxArg := range args.IndexArgs {
-		indexInfo := tblInfo.FindIndexByName(idxArg.IndexName.L)
+		var indexInfo *model.IndexInfo
+		if idxArg.ReplacedByNewIndex {
+			// The new index takes the name when the old one is no longer public.
+			indexInfo = model.FindIndexInfoByID(tblInfo.Indices, idxArg.IndexID)
+		} else {
+			indexInfo = tblInfo.FindIndexByName(idxArg.IndexName.L)
+		}
 		// Reject before the first transition; later drop states cannot be safely
 		// cancelled. Rollback of an add-index job must still be able to remove it.
 		if !job.IsRollingback() && (indexInfo == nil || indexInfo.State == model.StatePublic) {

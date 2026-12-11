@@ -2280,6 +2280,7 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		if info.Dependency != nil {
 			validSpecs = moveAddIndexSpecsToEnd(validSpecs)
 		}
+		info.IndexReplacements = buildIndexReplacements(tb.Meta(), validSpecs)
 		sctx.GetSessionVars().StmtCtx.MultiSchemaInfo = info
 	}
 	for _, spec := range validSpecs {
@@ -2643,6 +2644,10 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	if info.Dependency != nil {
 		moveRenameColumnSubJobsToEnd(info)
 		info.Dependency = nil
+	}
+	if len(info.IndexReplacements) > 0 {
+		moveIndexReplacingSubJobsToEnd(info)
+		info.IndexReplacements = nil
 	}
 	return e.DoDDLJob(ctx, job)
 }
@@ -6094,6 +6099,13 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		}
 	}
 
+	// An index replacing another index of the same name is built under a
+	// temporary name, see buildIndexReplacements.
+	var publicName ast.CIStr
+	if tempName, ok := getIndexReplacement(ctx, indexName); ok {
+		publicName, indexName = indexName, tempName
+	}
+
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
 	indexName, hiddenCols, err := checkIndexNameAndColumns(metaBuildCtx, validationTbl, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
 	if err != nil {
@@ -6202,6 +6214,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 			AutoPreSplit:            autoPreSplit,
 			SplitOpt:                splitOpt,
 			ConditionString:         conditionString,
+			PublicName:              publicName,
 		}},
 		OpType: model.OpAddIndex,
 	}
@@ -6609,12 +6622,17 @@ func (e *executor) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast
 		SQLMode:        ctx.GetSessionVars().SQLMode,
 	}
 
+	idxArg := &model.IndexArg{
+		IndexName: indexName,
+		IfExist:   ifExist,
+	}
+	if _, ok := getIndexReplacement(ctx, indexName); ok {
+		idxArg.IndexID = indexInfo.ID
+		idxArg.ReplacedByNewIndex = true
+	}
 	args := &model.ModifyIndexArgs{
-		IndexArgs: []*model.IndexArg{{
-			IndexName: indexName,
-			IfExist:   ifExist,
-		}},
-		OpType: model.OpDropIndex,
+		IndexArgs: []*model.IndexArg{idxArg},
+		OpType:    model.OpDropIndex,
 	}
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
