@@ -49,3 +49,35 @@ func TestCheckEnvelope(t *testing.T) {
 		require.NoError(t, CheckEnvelope(SRID0, c.minX, c.minY, c.maxX, c.maxY))
 	}
 }
+
+func TestGeographic(t *testing.T) {
+	require.True(t, Geographic(SRID4326))
+	for _, srid := range []uint32{SRID0, 3857, 4269, 12345} {
+		require.False(t, Geographic(srid), "SRID %d", srid)
+	}
+}
+
+func TestCheckXY(t *testing.T) {
+	// On 4326, X is the longitude and Y the latitude, and the bounds are inclusive.
+	for _, xy := range [][2]float64{{0, 0}, {-180, -90}, {180, 90}} {
+		require.NoError(t, CheckXY(SRID4326, xy[0], xy[1]), "%v", xy)
+	}
+	for xy, want := range map[[2]float64]RangeError{
+		{0, -90.000001}: {Latitude: true, Value: -90.000001},
+		{0, 100}:        {Latitude: true, Value: 100},
+		{-180.5, 0}:     {Value: -180.5},
+		{200, 0}:        {Value: 200},
+		// The longitude is reported first.
+		{181, 91}: {Value: 181},
+	} {
+		var re *RangeError
+		require.True(t, errors.As(CheckXY(SRID4326, xy[0], xy[1]), &re), "%v", xy)
+		require.Equal(t, want, *re, "%v", xy)
+	}
+	require.EqualError(t, CheckXY(SRID4326, 0, 100), "latitude 100 is out of range, it must be within [-90, 90]")
+	require.EqualError(t, CheckXY(SRID4326, 200, 0), "longitude 200 is out of range, it must be within [-180, 180]")
+	// SRID 0 has no bounds, and the SRS class of an SRID outside the catalog is unknown.
+	for _, srid := range []uint32{SRID0, 3857, 12345} {
+		require.NoError(t, CheckXY(srid, -1e300, 1e300), "SRID %d", srid)
+	}
+}

@@ -16,12 +16,16 @@ package expression
 
 import (
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/set"
 )
 
@@ -117,6 +121,26 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	}
 }
 
+// evalBare reads a GEOMETRY value as stored, and other bytes as a geometry column takes them.
+func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
+	val, isNull, err := arg.EvalString(ctx, row)
+	if isNull || err != nil {
+		return nil, isNull, err
+	}
+	b := hack.Slice(val)
+	stored := IsGeometry(ctx, arg)
+	var bare []byte
+	if stored {
+		bare, err = geocodec.StoredToBare(b)
+	} else {
+		bare, _, _, err = geocodec.ParseColumnValue(b)
+	}
+	if err != nil {
+		return nil, false, errGeometryBytes(fn, b, stored)
+	}
+	return bare, false, nil
+}
+
 // errGeometryBytes is 3055 for a bare value of 13+ bytes with a root not little-endian, else 3037.
 func errGeometryBytes(fn string, b []byte, stored bool) error {
 	if !stored && len(b) >= 13 && b[4] != 1 {
@@ -127,6 +151,19 @@ func errGeometryBytes(fn string, b []byte, stored bool) error {
 
 func errGeometryData(fn string) error {
 	return ErrGISInvalidData.GenWithStackByArgs(fn)
+}
+
+// evalSRID: an SRID must fit in 32 bits unsigned, else ERROR 1690.
+func evalSRID(ctx EvalContext, fn string, arg Expression, row chunk.Row) (uint32, bool, error) {
+	v, isNull, err := arg.EvalInt(ctx, row)
+	if isNull || err != nil {
+		return 0, isNull, err
+	}
+	unsigned := mysql.HasUnsignedFlag(arg.GetType(ctx).GetFlag())
+	if (!unsigned && v < 0) || uint64(v) > math.MaxUint32 {
+		return 0, false, types.ErrOverflow.GenWithStackByArgs("SRID", fn)
+	}
+	return uint32(v), false, nil
 }
 
 // errCoordinateRange turns a *geosrs.RangeError into 3616 or 3617; other errors pass through.

@@ -1012,8 +1012,12 @@ var funcs = map[string]functionClass{
 // geometryFuncs exist only while types.GeometryEnabled is set, and take GEOMETRY arguments in
 // the stored format. Each must also be in IllegalFunctions4GeneratedColumns.
 var geometryFuncs = map[string]functionClass{
-	ast.StGeomFromEWKB: &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
-	ast.StAsEWKB:       &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+	ast.StGeomFromWKB:     &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeomFromWKB, 1, 3}},
+	ast.StGeometryFromWKB: &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeometryFromWKB, 1, 3}},
+	ast.StGeomFromEWKB:    &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
+	ast.StAsBinary:        &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsBinary, 1, 2}},
+	ast.StAsWKB:           &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsWKB, 1, 2}},
+	ast.StAsEWKB:          &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
 }
 
 // TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
