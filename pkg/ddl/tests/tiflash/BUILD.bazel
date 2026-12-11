@@ -11,6 +11,7 @@ go_test(
     shard_count = 32,
     deps = [
         "//pkg/config",
+        "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/ddl/logutil",
         "//pkg/ddl/placement",
