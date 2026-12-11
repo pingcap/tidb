@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/br/pkg/mock/mocklocal"
+	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
@@ -136,6 +137,9 @@ func TestEngineManager(t *testing.T) {
 	require.NoError(t, em.cleanupEngine(ctx, engine1ID))
 	require.Equal(t, 0, syncMapLen(&em.engines))
 
+	err = local.SetTSBeforeImportEngine(ctx, uuid.New(), 1)
+	require.ErrorIs(t, err, errdef.ErrEngineNotFound)
+
 	require.True(t, isEmptyDir(backendConfig.LocalStoreDir))
 	em.close()
 }
@@ -150,6 +154,7 @@ func TestOpenDuplicateDBCleansUpAfterFailure(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, db)
 }
+
 func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
