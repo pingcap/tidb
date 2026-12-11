@@ -16,6 +16,8 @@ go_library(
         "//pkg/planner/core/base",
         "//pkg/planner/core/operator/logicalop",
         "//pkg/planner/util",
+        "//pkg/sessionctx/stmtctx",
+        "//pkg/sessionctx/vardef",
         "//pkg/util/hint",
         "//pkg/util/intest",
         "//pkg/util/intset",
@@ -35,8 +37,19 @@ go_test(
     ],
     embed = [":joinorder"],
     flaky = True,
+<<<<<<< HEAD
+=======
+    shard_count = 3,
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
     deps = [
         "//pkg/planner/core/operator/logicalop",
+<<<<<<< HEAD
+=======
+        "//pkg/planner/property",
+        "//pkg/planner/util/coretestsdk",
+        "//pkg/sessionctx/stmtctx",
+        "//pkg/sessionctx/vardef",
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
         "//pkg/util/intset",
         "//pkg/util/mock",
         "@com_github_bits_and_blooms_bitset//:bitset",

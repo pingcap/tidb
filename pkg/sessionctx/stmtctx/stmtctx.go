@@ -501,6 +501,61 @@ type StatementContext struct {
 	// build round encountered a non-correlated IN subquery eligible for the
 	// correlate-to-Apply alternative.
 	AlternativeLogicalPlanPreferCorrelate bool
+<<<<<<< HEAD
+=======
+	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
+	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
+	AlternativeLogicalPlanSemiJoinRewrite bool
+	// AlternativeLogicalPlanGreedyOutputRows is the state of the
+	// "greedy-output-rows" alternative round. The first round makes it eligible
+	// when it finds a greedy join group of at least three inputs with an input
+	// costed above its output rows. The round makes it active while it builds
+	// its plan, and greedy join reorder then costs each join group input by its
+	// estimated output rows only.
+	AlternativeLogicalPlanGreedyOutputRows AlternativeRoundState
+	// AlternativeLogicalPlanFTSLikeFallback is a mode flag controlling how the
+	// expression rewriter handles MATCH...AGAINST in predicate contexts. When
+	// false (the default, matching Alt-disabled behavior) the rewriter emits
+	// the native FTSMysqlMatchAgainst builtin. When true, the rewriter emits
+	// ILIKE-based predicates instead.
+	//
+	// Round 1 always runs with this flag false. The "fts-like-fallback"
+	// alternative round flips it to true (via its setup/cleanup) while it
+	// builds a competing ILIKE-based plan; the cost-cheapest plan wins via the
+	// normal alt-rounds cost comparison. If round 1's build records a
+	// predicate-context MATCH that cannot be served natively (no FTS index on a
+	// matched column / no TiFlash replica / modifier not pushdown-supported),
+	// optimize.go additionally invalidates round 1's plan and forces this flag
+	// true outside the round so any intervening rounds (correlate, etc.) also
+	// produce executable LIKE-based plans.
+	AlternativeLogicalPlanFTSLikeFallback bool
+	// AlternativeLogicalPlanHasPredicateContextMatch indicates that round 1
+	// encountered a direct-boolean-context MATCH...AGAINST. The round driver
+	// uses this to enable the fts-like-fallback round for cost competition even
+	// when round 1's native plan is executable.
+	AlternativeLogicalPlanHasPredicateContextMatch bool
+	// AlternativeLogicalPlanMixedStorageEngines indicates that round 1's chosen
+	// physical plan reads from both TiKV and TiFlash, and holds no single-scan
+	// index join that an engine-restricted rebuild could trade for a full scan.
+	// The round driver uses this to enable the tikv-only / tiflash-only rounds,
+	// which rebuild the plan with a single storage engine so a fully homogeneous
+	// plan competes on cost.
+	AlternativeLogicalPlanMixedStorageEngines bool
+	// AlternativeLogicalPlanMissingTiFlashPath indicates that some DataSource in
+	// round 1's build ended up without any TiFlash access path (no replica, a
+	// system table, or a FOR UPDATE read). A fully-TiFlash plan is impossible,
+	// so the tiflash-only round is skipped.
+	AlternativeLogicalPlanMissingTiFlashPath bool
+	// AlternativeLogicalPlanHasStoreTypeHint indicates that some DataSource in
+	// round 1's build carries an explicit engine preference from a
+	// READ_FROM_STORAGE hint. The engine-restricted rounds are skipped so the
+	// cost comparison cannot override the user's explicit engine choice.
+	AlternativeLogicalPlanHasStoreTypeHint bool
+	// FTSFunctionIsUsed indicates that FTS_MATCH_WORD() appears in the current
+	// statement, allowing the optimizer to run FTS-specific validation and
+	// rewrite rules only when needed.
+	FTSFunctionIsUsed bool
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 
 	// IsExplainAnalyzeDML is true if the statement is "explain analyze DML executors", before responding the explain
 	// results to the client, the transaction should be committed first. See issue #37373 for more details.
@@ -667,12 +722,35 @@ func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildS
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 }
 
+// AlternativeRoundState is the state of an alternative logical plan round that
+// the first round arms and that changes how the plan is built while it runs.
+type AlternativeRoundState uint8
+
+const (
+	// AlternativeRoundNone means the first round did not arm the round.
+	AlternativeRoundNone AlternativeRoundState = iota
+	// AlternativeRoundEligible means the first round armed the round, so it runs
+	// after the first round.
+	AlternativeRoundEligible
+	// AlternativeRoundActive means the round is building its plan.
+	AlternativeRoundActive
+)
+
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false
+<<<<<<< HEAD
+=======
+	sc.AlternativeLogicalPlanSemiJoinRewrite = false
+	sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundNone
+	sc.AlternativeLogicalPlanMixedStorageEngines = false
+	sc.AlternativeLogicalPlanMissingTiFlashPath = false
+	sc.AlternativeLogicalPlanHasStoreTypeHint = false
+	sc.FTSFunctionIsUsed = false
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 }
 
 // MarkAlternativeLogicalPlanDecorrelatedApply records that at least one Apply has
@@ -694,6 +772,43 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
 }
 
+<<<<<<< HEAD
+=======
+// MarkAlternativeLogicalPlanSemiJoinRewrite records that the current first round
+// found a semi join that can try an extra SEMI_JOIN_REWRITE-based logical round.
+func (sc *StatementContext) MarkAlternativeLogicalPlanSemiJoinRewrite() {
+	sc.AlternativeLogicalPlanSemiJoinRewrite = true
+}
+
+// MarkAlternativeLogicalPlanGreedyOutputRows records that the current build
+// found a greedy join group for the greedy-output-rows round. An active round
+// stays active.
+func (sc *StatementContext) MarkAlternativeLogicalPlanGreedyOutputRows() {
+	if sc.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundNone {
+		sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundEligible
+	}
+}
+
+// MarkAlternativeLogicalPlanMixedStorageEngines records that round 1's chosen
+// physical plan reads from both TiKV and TiFlash and is eligible for the
+// engine-restricted rounds.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMixedStorageEngines() {
+	sc.AlternativeLogicalPlanMixedStorageEngines = true
+}
+
+// MarkAlternativeLogicalPlanMissingTiFlashPath records that a DataSource in the
+// current build has no TiFlash access path, making a fully-TiFlash plan impossible.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMissingTiFlashPath() {
+	sc.AlternativeLogicalPlanMissingTiFlashPath = true
+}
+
+// MarkAlternativeLogicalPlanHasStoreTypeHint records that a DataSource in the
+// current build carries an explicit READ_FROM_STORAGE engine preference.
+func (sc *StatementContext) MarkAlternativeLogicalPlanHasStoreTypeHint() {
+	sc.AlternativeLogicalPlanHasStoreTypeHint = true
+}
+
+>>>>>>> 62c036ff635 (planner: try a greedy join order by output rows as an alternative logical plan (#65907))
 // CtxID returns the context id of the statement
 func (sc *StatementContext) CtxID() uint64 {
 	return sc.ctxID
