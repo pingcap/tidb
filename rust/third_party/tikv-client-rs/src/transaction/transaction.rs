@@ -1964,6 +1964,47 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     snapshot: Arc<KvSnapshot<PdC>>,
 }
 
+/// The snapshot a transaction begun at `timestamp` with `options` reads
+/// through, before the store's settings are applied to it: its backoffs and
+/// priority come from `options`, and it shares the transaction's
+/// `read_lock_context`. A read without a transaction
+/// ([`crate::transaction::Client::read_only_kv_snapshot`]) applies the same
+/// settings through [`apply_transaction_snapshot_options`].
+pub(crate) fn new_transaction_snapshot<PdC: PdClient>(
+    timestamp: Timestamp,
+    rpc: Arc<PdC>,
+    options: &TransactionOptions,
+    keyspace: Keyspace,
+    keyspace_name: Option<String>,
+    read_lock_context: ReadLockContext,
+) -> KvSnapshot<PdC> {
+    let snapshot = KvSnapshot::new(
+        timestamp,
+        rpc,
+        keyspace,
+        keyspace_name,
+        ResolveLocksContext::default(),
+        None,
+        None,
+    );
+    apply_transaction_snapshot_options(&snapshot, options, read_lock_context);
+    snapshot
+}
+
+/// The settings a transaction's options and lock hints give its snapshot.
+pub(crate) fn apply_transaction_snapshot_options<PdC: PdClient>(
+    snapshot: &KvSnapshot<PdC>,
+    options: &TransactionOptions,
+    read_lock_context: ReadLockContext,
+) {
+    snapshot.set_backoffs(
+        options.retry_options.lock_backoff.clone(),
+        options.retry_options.region_backoff.clone(),
+    );
+    snapshot.set_priority(options.priority);
+    snapshot.set_read_lock_context(read_lock_context);
+}
+
 impl<PdC: PdClient> Transaction<PdC> {
     /// Constructs a transaction over an injected PD/KV client.
     ///
@@ -2028,22 +2069,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         commit_settings.pipelined = options.pipelined;
         let pipelined = options.pipelined.enable;
         let start_version = timestamp.version();
-        let snapshot = Arc::new(KvSnapshot::new(
+        let read_lock_context = ReadLockContext::default();
+        let snapshot = Arc::new(new_transaction_snapshot(
             timestamp.clone(),
             Arc::clone(&rpc),
+            &options,
             keyspace,
             keyspace_name.clone(),
-            ResolveLocksContext::default(),
-            None,
-            None,
+            read_lock_context.clone(),
         ));
-        snapshot.set_backoffs(
-            options.retry_options.lock_backoff.clone(),
-            options.retry_options.region_backoff.clone(),
-        );
-        snapshot.set_priority(options.priority);
-        let read_lock_context = ReadLockContext::default();
-        snapshot.set_read_lock_context(read_lock_context.clone());
         let mut transaction = Transaction {
             status: Arc::new(AtomicU8::new(status as u8)),
             timestamp: timestamp.clone(),

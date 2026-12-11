@@ -461,7 +461,7 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(context) = &options.kv_context {
             self.set_statement_kv_context(context.clone());
         }
-        Self::apply_snapshot_read_options(self.kv_txn.inner_mut(), options);
+        Self::apply_snapshot_read_options(self.kv_txn.inner_mut().get_snapshot(), options);
         self.set_snapshot_runtime_stats(
             options
                 .runtime_stats
@@ -472,8 +472,11 @@ impl<S: PdClient> TikvTxn<S> {
         self.snapshot_read_options = Some(options.clone());
     }
 
-    fn apply_snapshot_read_options(
-        transaction: &mut tikv_client::Transaction<S>,
+    /// The statement's read settings on the snapshot a transaction reads
+    /// through (each `Transaction` setter of these is its snapshot's), or on
+    /// a snapshot read without a transaction.
+    pub(crate) fn apply_snapshot_read_options(
+        snapshot: &tikv_client::KvSnapshot<S>,
         options: &tidb_kv::SnapshotReadOptions,
     ) {
         use tikv_client::{ReplicaReadAdjustment, ReplicaReadSelectorOption, ReplicaReadType};
@@ -486,9 +489,9 @@ impl<S: PdClient> TikvTxn<S> {
         };
         // set_replica_read replaces the entire native replica configuration,
         // clearing the previous statement's labels and stale flag first.
-        transaction.set_replica_read(mode);
-        transaction.set_stale_read(options.is_staleness);
-        transaction.set_isolation_level(if options.rc_check_ts {
+        snapshot.set_replica_read(mode);
+        snapshot.set_stale_read(options.is_staleness);
+        snapshot.set_isolation_level(if options.rc_check_ts {
             tikv_client::proto::kvrpcpb::IsolationLevel::RcCheckTs
         } else if options.weak_consistency {
             tikv_client::proto::kvrpcpb::IsolationLevel::Rc
@@ -500,22 +503,22 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             &options.read_replica_scope
         };
-        transaction.set_read_replica_scope(scope);
+        snapshot.set_read_replica_scope(scope);
         if options.replica_read.is_closest_read() && scope != "global" {
-            transaction.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
+            snapshot.set_match_store_labels(vec![tikv_client::proto::metapb::StoreLabel {
                 key: "zone".into(),
                 value: scope.into(),
             }]);
         }
-        transaction.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
-        transaction.set_snapshot_resource_group_name(options.resource_group_name.clone());
-        transaction.set_load_based_replica_read_threshold(Duration::from_nanos(
+        snapshot.set_snapshot_read_timeout(Duration::from_millis(options.read_timeout_ms));
+        snapshot.set_snapshot_resource_group_name(options.resource_group_name.clone());
+        snapshot.set_load_based_replica_read_threshold(Duration::from_nanos(
             options.busy_threshold_ns.max(0) as u64,
         ));
         let adaptive = options.adaptive.clone();
         // Always replace the callback: an explicit transaction can change modes
         // between statements, and the prior adaptive closure must not survive.
-        transaction.set_replica_read_adjuster(Arc::new(move |count| {
+        snapshot.set_replica_read_adjuster(Arc::new(move |count| {
             let Some((avg, threshold, zone)) = &adaptive else {
                 return ReplicaReadAdjustment::new(None, mode);
             };
@@ -639,7 +642,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.apply_statement_kv_context();
         let mut transaction = Self::begin_on(&self.store, read_ts, true, None, &self.calls)?;
         if let Some(options) = &self.snapshot_read_options {
-            Self::apply_snapshot_read_options(&mut transaction, options);
+            Self::apply_snapshot_read_options(transaction.get_snapshot(), options);
         }
         // Go `GetSnapshotWithTS`: the session's `RequestSourceInternal`,
         // `RequestSourceType` and `ExplicitRequestSourceType`, which the

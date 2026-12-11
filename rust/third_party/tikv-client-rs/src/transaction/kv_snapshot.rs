@@ -909,6 +909,54 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let mut mu = self.write_mu();
         mu.task_id = task_id;
     }
+
+    /// Every setting a read takes from the snapshot, for comparing two
+    /// snapshots' configuration: values by `Debug`, handles by presence.
+    #[cfg(test)]
+    pub(crate) fn settings_fingerprint(&self) -> String {
+        let mu = self.read_mu();
+        format!(
+            "ts={:?} keyspace={:?}/{:?} lock_bo={:?} region_bo={:?} read_ts_validator={} \
+             visibility={} priority={:?} interceptors={:?} runtime_stats={} variables={:?} \
+             group={:?}/{:?} resource_control={} ru={} exec={} caller={} replica={:?} \
+             adjuster={} not_fill_cache={} isolation={:?} task={} tag={:?} taggers={}/{} \
+             read_timeout={:?} scope={:?} source={:?} async_batch_get={} sample={} key_only={} \
+             scan_batch={} cached={}",
+            mu.timestamp,
+            self.keyspace,
+            self.keyspace_name,
+            mu.lock_backoff,
+            mu.region_backoff,
+            mu.read_timestamp_validator.is_some(),
+            mu.visibility_validator.is_some(),
+            mu.priority,
+            mu.rpc_interceptor.as_ref().map(RpcInterceptorChain::len),
+            mu.runtime_stats.is_some(),
+            Arc::as_ptr(&mu.variables),
+            mu.resource_group_name,
+            mu.snapshot_resource_group_name,
+            mu.resource_control.is_some(),
+            mu.ru_details.is_some(),
+            mu.exec_details.is_some(),
+            mu.caller_context.is_some(),
+            mu.replica_read_config,
+            mu.replica_read_adjuster.is_some(),
+            mu.not_fill_cache,
+            mu.isolation_level,
+            mu.task_id,
+            mu.resource_group_tag,
+            mu.resource_group_tagger.is_some(),
+            mu.transaction_resource_group_tagger.is_some(),
+            mu.read_timeout,
+            mu.read_replica_scope,
+            mu.request_source,
+            mu.enable_async_batch_get,
+            mu.sample_step,
+            mu.key_only,
+            mu.scan_batch_size,
+            mu.cache.cached.len(),
+        )
+    }
 }
 
 #[cfg(test)]
