@@ -30,17 +30,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 )
 
-// currentStatementRUWeights reads the loaded config rather than capturing
-// package-initialization defaults. RU v3 shares the ru-v2 config section while
-// replacing the legacy model; its statement weights are not dynamically reloadable.
-func currentStatementRUWeights() ruv2.StmtWeights {
-	weights := ruv2.DefaultWeights()
-	if cfg := config.GetGlobalConfig(); cfg != nil {
-		weights = cfg.RUV2.StmtWeights
-	}
-	return weights
-}
-
 // The current producers cannot prove that all successful or canceled remote
 // work contributed execution details. ResultOnly therefore publishes a
 // best-effort value from visible evidence, while every supported snapshot is
@@ -303,22 +292,21 @@ func classifyStatementRUScanEvidence(totalKeys, processedKeys, processedBytes, t
 }
 
 func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot, bool) {
-	weights := currentStatementRUWeights()
-	result, ok := ruv2.Calculate(calculator.units, weights)
-	if !ok {
+	formula := StatementRUFormulaCalculator
+	if formula == nil || !calculator.units.Valid() {
 		return statementRUFailed(statementRUOperatorInvalid), false
 	}
-	engineRU := calculator.engineResult(weights)
-	// TotalRU already includes the original TiFlash RU, so add only the extra
-	// (multiplier - 1) copies: total - original TiFlash RU + scaled TiFlash RU.
-	result.TotalRU += engineRU.TiFlash * (statementRUTiFlashMultiplier - 1)
-	// Keep the per-engine value consistent with the adjusted statement total.
-	engineRU.TiFlash *= statementRUTiFlashMultiplier
-	for _, ru := range [...]float64{result.TotalRU, engineRU.TiDB, engineRU.TiKV, engineRU.TiFlash} {
+	tidbRU, tikvRU, tiflashRU, totalRU, err := formula.Calculate(calculator.engineUnits())
+	if err != nil {
+		return statementRUFailed(statementRUOperatorInvalid), false
+	}
+	for _, ru := range [...]float64{totalRU, tidbRU, tikvRU, tiflashRU} {
 		if ru < 0 || math.IsNaN(ru) || math.IsInf(ru, 0) {
 			return statementRUFailed(statementRUOperatorInvalid), false
 		}
 	}
+	result := ruv2.StmtResult{TotalRU: totalRU}
+	engineRU := statementRUEngineResult{TiDB: tidbRU, TiKV: tikvRU, TiFlash: tiflashRU}
 	if calculator.report != nil {
 		calculator.report = calculator.report.freeze(calculator.units)
 	}

@@ -18,6 +18,7 @@ go_test(
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
+        "//pkg/executor",
         "//pkg/infoschema",
         "//pkg/keyspace",
         "//pkg/meta",
