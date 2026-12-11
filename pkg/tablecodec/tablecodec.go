@@ -110,9 +110,21 @@ func EncodeRowKey(tableID int64, encodedHandle []byte) kv.Key {
 	return buf
 }
 
+// AppendRowKey appends the table id and record handle into buf and returns it as a kv.Key.
+func AppendRowKey(buf []byte, tableID int64, encodedHandle []byte) kv.Key {
+	buf = appendTableRecordPrefix(buf, tableID)
+	buf = append(buf, encodedHandle...)
+	return buf
+}
+
 // EncodeRowKeyWithHandle encodes the table id, row handle into a kv.Key
 func EncodeRowKeyWithHandle(tableID int64, handle kv.Handle) kv.Key {
 	return EncodeRowKey(tableID, handle.Encoded())
+}
+
+// AppendRowKeyWithHandle appends the table id and row handle into buf and returns it as a kv.Key.
+func AppendRowKeyWithHandle(buf []byte, tableID int64, handle kv.Handle) kv.Key {
+	return AppendRowKey(buf, tableID, handle.Encoded())
 }
 
 // CutRowKeyPrefix cuts the row key prefix.

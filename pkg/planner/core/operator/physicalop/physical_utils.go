@@ -218,6 +218,11 @@ func EncodeUniqueIndexKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxI
 
 // EncodeUniqueIndexValuesForKey encodes unique index values for a key.
 func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum) (_ []byte, err error) {
+	return AppendUniqueIndexValuesForKey(ctx, tblInfo, idxInfo, idxVals, nil)
+}
+
+// AppendUniqueIndexValuesForKey encodes unique index values for a key, appending into dst.
+func AppendUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableInfo, idxInfo *model.IndexInfo, idxVals []types.Datum, dst []byte) (_ []byte, err error) {
 	sc := ctx.GetSessionVars().StmtCtx
 	for i := range idxVals {
 		colInfo := tblInfo.Columns[idxInfo.Columns[i].Offset]
@@ -227,9 +232,11 @@ func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableI
 		// have been moved to util/ranger (normal path) and getNameValuePairs/getPointGetValue (fast path). But this change
 		// will be cherry-picked to a hotfix, so we choose to be a bit conservative and keep this for now.
 		if colInfo.GetType() == mysql.TypeString || colInfo.GetType() == mysql.TypeVarString || colInfo.GetType() == mysql.TypeVarchar {
-			var str string
-			str, err = idxVals[i].ToString()
-			idxVals[i].SetString(str, idxVals[i].Collation())
+			if idxVals[i].Kind() != types.KindString {
+				var str string
+				str, err = idxVals[i].ToString()
+				idxVals[i].SetString(str, idxVals[i].Collation())
+			}
 		} else if colInfo.GetType() == mysql.TypeEnum && (idxVals[i].Kind() == types.KindString || idxVals[i].Kind() == types.KindBytes || idxVals[i].Kind() == types.KindBinaryLiteral) {
 			var str string
 			var e types.Enum
@@ -256,7 +263,7 @@ func EncodeUniqueIndexValuesForKey(ctx sessionctx.Context, tblInfo *model.TableI
 		}
 	}
 
-	encodedIdxVals, err := codec.EncodeKey(sc.TimeZone(), nil, idxVals...)
+	encodedIdxVals, err := codec.EncodeKey(sc.TimeZone(), dst, idxVals...)
 	err = sc.HandleError(err)
 	if err != nil {
 		return nil, err

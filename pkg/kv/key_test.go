@@ -477,3 +477,63 @@ func BenchmarkNativeHandleMap(b *testing.B) {
 		})
 	}
 }
+
+func TestInitCommonHandleMatchesNewCommonHandle(t *testing.T) {
+	cases := [][]types.Datum{
+		{types.NewStringDatum("a")}, // < 9 bytes (exercises in-place zero padding)
+		{types.NewStringDatum("user482910482910482910")},
+		{types.NewIntDatum(100), types.NewStringDatum("abc")},
+	}
+	var ch CommonHandle
+	var endOff [4]uint16
+	var buf [64]byte
+	for _, ds := range cases {
+		enc1, err := codec.EncodeKey(time.UTC, nil, ds...)
+		require.NoError(t, err)
+		want, err := NewCommonHandle(enc1)
+		require.NoError(t, err)
+
+		enc2, err := codec.EncodeKey(time.UTC, buf[:0], ds...)
+		require.NoError(t, err)
+		require.NoError(t, InitCommonHandle(&ch, enc2, endOff[:0]))
+		require.Equal(t, want.Encoded(), ch.Encoded())
+		require.Equal(t, want.NumCols(), ch.NumCols())
+		for i := range want.NumCols() {
+			require.Equal(t, want.EncodedCol(i), ch.EncodedCol(i))
+		}
+	}
+}
+
+func BenchmarkCommonHandleEncodeAndInit(b *testing.B) {
+	d := types.NewStringDatum("user482910482910482910")
+	b.Run("NewCommonHandle_Alloc", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			enc, err := codec.EncodeKey(time.UTC, nil, d)
+			if err != nil {
+				b.Fatal(err)
+			}
+			ch, err := NewCommonHandle(enc)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = ch.Encoded()
+		}
+	})
+	b.Run("InitCommonHandle_Reused", func(b *testing.B) {
+		var ch CommonHandle
+		var colEndOff [2]uint16
+		var handleBuf [64]byte
+		b.ReportAllocs()
+		for range b.N {
+			enc, err := codec.EncodeKey(time.UTC, handleBuf[:0], d)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := InitCommonHandle(&ch, enc, colEndOff[:0]); err != nil {
+				b.Fatal(err)
+			}
+			_ = ch.Encoded()
+		}
+	})
+}

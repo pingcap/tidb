@@ -18,6 +18,8 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
@@ -166,6 +168,23 @@ func convertConstant2Datum(ctx base.PlanContext, con *expression.Constant, targe
 	val, err := con.Eval(ctx.GetExprCtx().GetEvalCtx(), chunk.Row{})
 	if err != nil {
 		return nil, err
+	}
+	if val.Kind() == types.KindString && val.Collation() != charset.CollationBin {
+		// Fast path: pure-ASCII string within VARCHAR target length needs no
+		// charset re-encoding, truncation, or post-conversion compare check.
+		tp := target.GetType()
+		chs := target.GetCharset()
+		if (tp == mysql.TypeVarchar || tp == mysql.TypeVarString) &&
+			(chs == charset.CharsetASCII || chs == charset.CharsetUTF8MB4 || chs == charset.CharsetUTF8) {
+			flen := target.GetFlen()
+			b := val.GetBytes()
+			if (flen < 0 || len(b) <= flen) &&
+				(collate.IsBinCollation(target.GetCollate()) || val.Collation() == target.GetCollate()) &&
+				types.IsPureASCIIBytes(b) {
+				val.SetCollation(target.GetCollate())
+				return &val, nil
+			}
+		}
 	}
 	tc := ctx.GetSessionVars().StmtCtx.TypeCtx()
 	dVal, err := val.ConvertTo(tc, target)

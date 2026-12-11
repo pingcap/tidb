@@ -281,29 +281,48 @@ type CommonHandle struct {
 
 // NewCommonHandle creates a CommonHandle from a encoded bytes which is encoded by code.EncodeKey.
 func NewCommonHandle(encoded []byte) (*CommonHandle, error) {
-	ch := &CommonHandle{encoded: encoded}
-	if len(encoded) < 9 {
-		padded := make([]byte, 9)
-		copy(padded, encoded)
-		ch.encoded = padded
+	ch := &CommonHandle{}
+	if err := InitCommonHandle(ch, encoded, nil); err != nil {
+		return nil, err
 	}
-	remain := encoded
+	return ch, nil
+}
+
+// InitCommonHandle initializes ch in-place from encoded bytes, reusing
+// colEndOffBuf for colEndOffsets and padding encoded in-place when capacity allows.
+func InitCommonHandle(ch *CommonHandle, encoded []byte, colEndOffBuf []uint16) error {
+	origLen := len(encoded)
+	if origLen < 9 {
+		if cap(encoded) >= 9 {
+			padded := encoded[:9]
+			clear(padded[origLen:9])
+			ch.encoded = padded
+		} else {
+			padded := make([]byte, 9)
+			copy(padded, encoded)
+			ch.encoded = padded
+		}
+	} else {
+		ch.encoded = encoded
+	}
+	colEndOffsets := colEndOffBuf[:0]
+	remain := encoded[:origLen]
 	endOff := uint16(0)
 	for len(remain) > 0 {
 		if remain[0] == 0 {
 			// padded data
 			break
 		}
-		var err error
-		var col []byte
-		col, remain, err = codec.CutOne(remain)
+		col, next, err := codec.CutOne(remain)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		endOff += uint16(len(col))
-		ch.colEndOffsets = append(ch.colEndOffsets, endOff)
+		colEndOffsets = append(colEndOffsets, endOff)
+		remain = next
 	}
-	return ch, nil
+	ch.colEndOffsets = colEndOffsets
+	return nil
 }
 
 // Copy implements the Handle interface.
