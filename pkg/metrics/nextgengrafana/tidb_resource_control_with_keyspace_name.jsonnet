@@ -265,7 +265,7 @@ local RUMaxPanel = graphPanel.new(
 ).addTarget(
   prometheus.target(
     'max by (keyspace_name, resource_group) (max_over_time(' + RUPeakRange + '))',
-    legendFormat="{{keyspace_name}}-{{resource_group}}",
+    legendFormat="{{resource_group}}",
     interval="1m",
     intervalFactor=1,
   )
