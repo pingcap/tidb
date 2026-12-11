@@ -767,6 +767,25 @@ type dupTask struct {
 	indexInfo *model.IndexInfo
 }
 
+func (m *dupeDetector) appendDupTasks(tasks []dupTask, keyRanges *tidbkv.KeyRanges, indexInfo *model.IndexInfo) []dupTask {
+	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
+		if len(ranges) == 0 {
+			return
+		}
+		// The table ID belongs to the raw key, before keyspace encoding.
+		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
+		for _, r := range ranges {
+			r.StartKey, r.EndKey = m.tikvCodec.EncodeRange(r.StartKey, r.EndKey)
+			tasks = append(tasks, dupTask{
+				KeyRange:  r,
+				tableID:   tid,
+				indexInfo: indexInfo,
+			})
+		}
+	})
+	return tasks
+}
+
 func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 	if m.indexID != 0 {
 		return m.buildIndexDupTasks()
@@ -776,22 +795,7 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		return nil, errors.Trace(err)
 	}
 	tasks := make([]dupTask, 0, keyRanges.TotalRangeNum()*(1+len(m.tbl.Meta().Indices)))
-	putToTaskFunc := func(ranges []tidbkv.KeyRange, indexInfo *model.IndexInfo) {
-		if len(ranges) == 0 {
-			return
-		}
-		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-		for _, r := range ranges {
-			tasks = append(tasks, dupTask{
-				KeyRange:  r,
-				tableID:   tid,
-				indexInfo: indexInfo,
-			})
-		}
-	}
-	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-		putToTaskFunc(ranges, nil)
-	})
+	tasks = m.appendDupTasks(tasks, keyRanges, nil)
 	for _, indexInfo := range m.tbl.Meta().Indices {
 		if indexInfo.State != model.StatePublic || !indexInfo.Unique {
 			continue
@@ -800,15 +804,9 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			putToTaskFunc(ranges, indexInfo)
-		})
+		tasks = m.appendDupTasks(tasks, keyRanges, indexInfo)
 	}
 
-	// Encode all the tasks
-	for i := range tasks {
-		tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-	}
 	return tasks, nil
 }
 
@@ -822,23 +820,7 @@ func (m *dupeDetector) buildIndexDupTasks() ([]dupTask, error) {
 			return nil, errors.Trace(err)
 		}
 		tasks := make([]dupTask, 0, keyRanges.TotalRangeNum())
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			if len(ranges) == 0 {
-				return
-			}
-			tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-			for _, r := range ranges {
-				tasks = append(tasks, dupTask{
-					KeyRange:  r,
-					tableID:   tid,
-					indexInfo: indexInfo,
-				})
-			}
-		})
-		for i := range tasks {
-			tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-		}
-		return tasks, nil
+		return m.appendDupTasks(tasks, keyRanges, indexInfo), nil
 	}
 	return nil, nil
 }
