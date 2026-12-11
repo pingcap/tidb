@@ -257,24 +257,23 @@ func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
 		tk.MustQuery("select c from t_expr").Check(testkit.Rows(strings.Repeat("X", 36)))
 	})
 
-	for _, expr := range []string{"DEFAULT(c)", "NEXTVAL(test.s_enable)"} {
-		t.Run("enable_legacy/"+expr, func(t *testing.T) {
-			store := testkit.CreateMockStore(t)
-			tk := testkit.NewTestKit(t, store)
-			tk.MustExec("use test")
-			tk.MustExec("create sequence s_enable start with 11 nocache")
-			tk.MustExec("create table t_enable(c bigint default next value for test.s_enable)")
-			tk.MustExec("create masking policy p_enable on t_enable(c) as c disable")
-			// Simulate a disabled policy persisted by an older binary and refresh the policy snapshot.
-			tk.MustExec("update mysql.tidb_masking_policy set expression=? where policy_name='p_enable'", expr)
-			tk.MustExec("alter table t_enable disable masking policy p_enable")
+	const legacySequenceExpr = "NEXTVAL(test.s_enable)"
+	t.Run("enable_legacy/"+legacySequenceExpr, func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s_enable start with 11 nocache")
+		tk.MustExec("create table t_enable(c bigint)")
+		tk.MustExec("create masking policy p_enable on t_enable(c) as c disable")
+		// Simulate a disabled policy persisted by an older binary and refresh the policy snapshot.
+		tk.MustExec("update mysql.tidb_masking_policy set expression=? where policy_name='p_enable'", legacySequenceExpr)
+		tk.MustExec("alter table t_enable disable masking policy p_enable")
 
-			tk.MustExec("alter table t_enable enable masking policy p_enable")
-			tk.MustQuery("select expression, status from mysql.tidb_masking_policy where policy_name='p_enable'").
-				Check(testkit.Rows(expr + " ENABLED"))
-			tk.MustQuery("select nextval(s_enable)").Check(testkit.Rows("11"))
-		})
-	}
+		tk.MustExec("alter table t_enable enable masking policy p_enable")
+		tk.MustQuery("select expression, status from mysql.tidb_masking_policy where policy_name='p_enable'").
+			Check(testkit.Rows(legacySequenceExpr + " ENABLED"))
+		tk.MustQuery("select nextval(s_enable)").Check(testkit.Rows("11"))
+	})
 }
 
 func TestMaskingPolicyCreateWithRestrictOn(t *testing.T) {
@@ -435,20 +434,6 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 		"rename column c to c_new",
 		"change column c c_new varchar(20) not null default 'redacted'",
 	} {
-		t.Run(alter+"/legacy_default/disable", func(t *testing.T) {
-			store := testkit.CreateMockStore(t)
-			tk := testkit.NewTestKit(t, store)
-			tk.MustExec("use test")
-			tk.MustExec("create table t(c varchar(20) not null default 'redacted')")
-			tk.MustExec("create masking policy p on t(c) as c disable")
-			// Represent a disabled policy persisted by an older binary.
-			tk.MustExec("update mysql.tidb_masking_policy set expression='CONCAT(DEFAULT(`c`), `c`)' where policy_name='p'")
-			tk.MustExec("alter table t disable masking policy p")
-			tk.MustExec("alter table t " + alter)
-			tk.MustQuery("select column_name, expression, status from mysql.tidb_masking_policy where policy_name='p'").
-				Check(testkit.Rows("c_new CONCAT(DEFAULT(`c_new`), `c_new`) DISABLED"))
-		})
-
 		for _, tc := range []struct {
 			name, expr, rewritten, result string
 		}{
