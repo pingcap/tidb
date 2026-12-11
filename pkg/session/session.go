@@ -270,6 +270,9 @@ type session struct {
 
 	// Used to wait for all async commit background jobs to finish.
 	commitWaitGroup sync.WaitGroup
+
+	// Reusable scratch buffer for binary protocol parameter parsing.
+	binaryParamBuf expression.BinaryParamBuf
 }
 
 // GetTraceCtx returns the trace context of the session.
@@ -1000,6 +1003,7 @@ func (s *session) updateStatsDeltaToCollector() {
 func (s *session) CommitTxn(ctx context.Context) error {
 	r, ctx := tracing.StartRegionEx(ctx, "session.CommitTxn")
 	defer r.End()
+	defer s.ClearBinaryParamBuf()
 
 	s.setLastTxnInfoBeforeTxnEnd()
 	var commitDetail *tikvutil.CommitDetails
@@ -1040,6 +1044,7 @@ func (s *session) CommitTxn(ctx context.Context) error {
 func (s *session) RollbackTxn(ctx context.Context) {
 	r, ctx := tracing.StartRegionEx(ctx, "session.RollbackTxn")
 	defer r.End()
+	defer s.ClearBinaryParamBuf()
 
 	// Emit txn.rollback trace event
 	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
@@ -2585,9 +2590,35 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
 		if binParam, ok := execStmt.BinaryArgs.([]param.BinaryParam); ok {
-			args, err := expression.ExecBinaryParam(s.GetSessionVars().StmtCtx.TypeCtx(), binParam)
+			var paramBuf *expression.BinaryParamBuf
+			if !sessVars.InRestrictedSQL &&
+				!sessVars.HasStatusFlag(mysql.ServerStatusCursorExists) &&
+				!sessVars.TxnCtx.CouldRetry &&
+				(sessVars.TxnCtx.IsPessimistic || sessVars.DisableTxnAutoRetry) {
+				hasOpenCursor := false
+				if s.cursorTracker != nil {
+					s.cursorTracker.RangeCursor(func(cursor.Handle) bool {
+						hasOpenCursor = true
+						return false
+					})
+				}
+				if !hasOpenCursor {
+					paramBuf = &s.binaryParamBuf
+				}
+			}
+			args, err := expression.ExecBinaryParamWithBuf(s.GetSessionVars().StmtCtx.TypeCtx(), binParam, paramBuf)
 			if err != nil {
+				if paramBuf != nil {
+					paramBuf.Clear()
+				}
 				return nil, err
+			}
+			if paramBuf != nil {
+				defer func() {
+					if recordSet == nil {
+						s.ClearBinaryParamBuf()
+					}
+				}()
 			}
 			execStmt.BinaryArgs = args
 		}
@@ -3290,6 +3321,9 @@ func (rs *execStmtResult) Close() error {
 	err1 := rs.Finish()
 	err2 := rs.RecordSet.Close()
 	rs.closed = true
+	if rs.se != nil {
+		rs.se.ClearBinaryParamBuf()
+	}
 	if err1 != nil {
 		return err1
 	}
@@ -3596,7 +3630,25 @@ type inCloseSession struct{}
 
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
+func (s *session) binaryParamBufNeededForRetry() bool {
+	return s.sessionVars != nil &&
+		s.sessionVars.TxnCtx != nil &&
+		s.sessionVars.TxnCtx.CouldRetry &&
+		s.sessionVars.InTxn() &&
+		GetHistory(s).Count() > 0
+}
+
+// ClearBinaryParamBuf clears any retained parameter values from the session's
+// reusable binary protocol scratch buffer unless active transaction retry history
+// still references them.
+func (s *session) ClearBinaryParamBuf() {
+	if !s.binaryParamBufNeededForRetry() {
+		s.binaryParamBuf.Clear()
+	}
+}
+
 func (s *session) Close() {
+	s.binaryParamBuf.Clear()
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
