@@ -10,7 +10,11 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
+<<<<<<< HEAD
     shard_count = 15,
+=======
+    shard_count = 19,
+>>>>>>> 15c040c615d (planner: allow single-scan index reads for IS NOT NULL partial indexes (#73740))
     deps = [
         "//pkg/domain",
         "//pkg/domain/infosync",

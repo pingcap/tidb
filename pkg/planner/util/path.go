@@ -74,6 +74,10 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
+	// NotNullPredicate is an explicit query filter also guaranteed by this index's WHERE col IS NOT NULL.
+	// TODO: Remove this field once partial index planning tracks
+	// which query predicates each access path guarantees.
+	NotNullPredicate expression.Expression
 	// PartialIndexPaths store all index access paths.
 	// If there are extra filters, store them in TableFilters.
 	PartialIndexPaths []*AccessPath
@@ -205,6 +209,9 @@ func (path *AccessPath) Clone() *AccessPath {
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
 		NoncacheableReason:           path.NoncacheableReason,
+	}
+	if path.NotNullPredicate != nil {
+		ret.NotNullPredicate = path.NotNullPredicate.Clone()
 	}
 	if path.IndexMergeORSourceFilter != nil {
 		ret.IndexMergeORSourceFilter = path.IndexMergeORSourceFilter.Clone()
