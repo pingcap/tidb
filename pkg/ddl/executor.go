@@ -7673,7 +7673,7 @@ func (e *executor) AlterTableMaskingPolicyState(ctx sessionctx.Context, ident as
 		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 	if enabled {
-		if _, err := parseAndCheckMaskingPolicySyntax(policy.Expression); err != nil {
+		if err := checkMaskingPolicySyntaxForEnable(policy.Expression); err != nil {
 			return err
 		}
 	}
@@ -7781,7 +7781,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}

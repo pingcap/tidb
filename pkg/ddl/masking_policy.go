@@ -184,7 +184,7 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 	}
 	if args.AlterAction == model.MaskingPolicyAlterEnable {
 		// Check the current stored expression without evaluating a legacy policy.
-		if _, err := parseAndCheckMaskingPolicySyntax(oldPolicy.Expression); err != nil {
+		if err := checkMaskingPolicySyntaxForEnable(oldPolicy.Expression); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
@@ -469,7 +469,7 @@ func buildMaskingPolicyInfo(
 	if err := checkMaskingPolicyColumn(col.ColumnInfo); err != nil {
 		return nil, err
 	}
-	exprStr, err := restoreMaskingExpression(expr)
+	exprStr, err := checkAndRestoreMaskingExpression(expr)
 	if err != nil {
 		return nil, err
 	}
@@ -502,6 +502,14 @@ func buildMaskingPolicyInfo(
 		CreatedBy:   createdBy,
 		State:       model.StateNone,
 	}, nil
+}
+
+func checkAndRestoreMaskingExpression(expr ast.ExprNode) (string, error) {
+	// Restoring a quoted sequence function can change how its SQL is parsed.
+	if err := maskingmeta.CheckExpressionSyntax(expr); err != nil {
+		return "", err
+	}
+	return restoreMaskingExpression(expr)
 }
 
 func restoreMaskingExpression(expr ast.ExprNode) (string, error) {
@@ -543,6 +551,16 @@ func parseAndCheckMaskingPolicySyntax(exprStr string) (ast.ExprNode, error) {
 		return nil, err
 	}
 	return node, nil
+}
+
+func checkMaskingPolicySyntaxForEnable(exprStr string) error {
+	_, err := parseAndCheckMaskingPolicySyntax(exprStr)
+	if cause, ok := errors.Cause(err).(*errors.Error); ok && dbterror.ErrGeneralUnsupportedDDL.Equal(cause) {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Cannot enable masking policy. %s. Rewrite the stored expression with ALTER TABLE ... MODIFY MASKING POLICY ... SET EXPRESSION and retry",
+			cause.GetMsg())
+	}
+	return err
 }
 
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {

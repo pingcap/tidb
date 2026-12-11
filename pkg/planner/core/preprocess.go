@@ -265,6 +265,10 @@ type preprocessor struct {
 
 	resolveCtx *resolve.Context
 
+	// Skip sequence name resolution in unsupported masking expressions. DDL
+	// validation rejects them after the implicit commit.
+	skipMaskingPolicyExpr ast.ExprNode
+
 	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
 	// caller, instead of upgrading table metadata to the latest domain schema.
 	useInfoSchemaAsIs bool
@@ -628,6 +632,9 @@ func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		return true
+	}
 	switch node := in.(type) {
 	case *ast.AdminStmt:
 		p.checkAdminCheckTableGrammar(node)
@@ -668,8 +675,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.resolveCreateTableStmt(node)
 		p.checkCreateTableGrammar(node)
 	case *ast.CreateMaskingPolicyStmt:
-		// Reject forbidden syntax before walking the expression and resolving sequence names.
-		p.err = masking.CheckExpressionSyntax(node.Expr)
+		if masking.CheckExpressionSyntax(node.Expr) != nil {
+			p.skipMaskingPolicyExpr = node.Expr
+		}
 	case *ast.CreateViewStmt:
 		p.stmtTp = TypeCreate
 		p.flag |= inCreateOrDropTable
@@ -708,8 +716,8 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.resolveAlterTableStmt(node)
 		p.checkAlterTableGrammar(node)
 	case *ast.AlterTableSpec:
-		if node.MaskingPolicyExpr != nil {
-			p.err = masking.CheckExpressionSyntax(node.MaskingPolicyExpr)
+		if node.MaskingPolicyExpr != nil && masking.CheckExpressionSyntax(node.MaskingPolicyExpr) != nil {
+			p.skipMaskingPolicyExpr = node.MaskingPolicyExpr
 		}
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
@@ -1066,6 +1074,10 @@ func (p *preprocessor) checkBindGrammar(originNode, hintedNode ast.StmtNode, def
 }
 
 func (p *preprocessor) Leave(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		p.skipMaskingPolicyExpr = nil
+		return p.err == nil
+	}
 	switch x := in.(type) {
 	case *ast.CreateTableStmt:
 		p.flag &= ^inCreateOrDropTable
