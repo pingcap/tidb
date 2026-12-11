@@ -5441,6 +5441,10 @@ func (b *PlanBuilder) convertValue2ColumnType(valuesItem []ast.ExprNode, mockTab
 }
 
 func (b *PlanBuilder) convertValue(valueItem ast.ExprNode, mockTablePlan base.LogicalPlan, col *model.ColumnInfo) (d types.Datum, err error) {
+	// A bare DEFAULT has no column to take the default value from.
+	if x, ok := valueItem.(*ast.DefaultExpr); ok && x.Name == nil {
+		return d, errors.New("Split region value doesn't support DEFAULT")
+	}
 	var expr expression.Expression
 	switch x := valueItem.(type) {
 	case *driver.ValueExpr:
