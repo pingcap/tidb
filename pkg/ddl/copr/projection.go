@@ -204,8 +204,8 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 		if !ok {
 			return nil
 		}
-		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) {
-			if mayReturnOverlappingJSON(sf) {
+		if expression.ProjectionBenefitsFromPushedDown([]expression.Expression{sf}, len(scanColInfos)) && !mayReturnOverlappingJSON(sf) {
+			if containsConditionalBranch(sf) {
 				return nil
 			}
 			if slices.ContainsFunc(expression.ExtractColumns(sf), func(col *expression.Column) bool {
@@ -227,6 +227,15 @@ func extractBeneficialPushdownExpr(pc expression.PushDownContext, scanColInfos [
 	return nil
 }
 
+// Keep IF and CASE on TiDB until TiKV skips evaluation of unselected branches.
+func containsConditionalBranch(expr expression.Expression) bool {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	return sf.FuncName.L == ast.If || sf.FuncName.L == ast.Case || slices.ContainsFunc(sf.GetArgs(), containsConditionalBranch)
+}
+
 // Multiple paths or recursive descent can return both a document and one of its descendants,
 // duplicating the descendant in the transferred value even after a cast or unquote.
 func mayReturnOverlappingJSON(expr expression.Expression) bool {
@@ -239,7 +248,7 @@ func mayReturnOverlappingJSON(expr expression.Expression) bool {
 		return mayReturnOverlappingJSON(sf.GetArgs()[0])
 	case ast.JSONExtract:
 		args := sf.GetArgs()
-		if len(args) > 2 {
+		if len(args) > 2 || mayReturnOverlappingJSON(args[0]) {
 			return true
 		}
 		path, ok := args[1].(*expression.Constant)
