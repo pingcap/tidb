@@ -77,12 +77,24 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(
         Arc::clone(&controller),
     ))));
-    // Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it.
-    let runtime = Arc::clone(&controller);
-    tidb_executor::table_reader::bind_resource_group_runtime_state(Some(Arc::new(move |name: &str| {
-        runtime.get_resource_group_runtime_state(name).map(|state| state.has_limited_burst)
-    })));
     Ok(controller)
+}
+
+/// Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it: binds
+/// `controller` to `domain`, whose statements read it. Each keyspace's
+/// domain has its own, so a keyspace's statements never take another
+/// keyspace's answer for a group of the same name, whichever started last,
+/// and closing one keyspace's runtime leaves the others' bound.
+pub fn bind_resource_groups_controller(
+    domain: &tidb_domain_core::domain::Domain,
+    controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
+) {
+    let runtime = Arc::clone(controller);
+    domain.install_resource_group_runtime_state(Arc::new(move |name: &str| {
+        runtime
+            .get_resource_group_runtime_state(name)
+            .map(|state| state.has_limited_burst)
+    }));
 }
 
 /// Go `Domain.GetRUVersion`: the resource-groups controller's RU version.
@@ -101,7 +113,6 @@ pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
     tikv_client::unset_resource_control_interceptor();
-    tidb_executor::table_reader::bind_resource_group_runtime_state(None);
     // Go `topsql.Close`: `BindRUVersionProvider(nil)`.
     tidb_topsql_stmtstats::bind_ru_version_provider(None);
     // Go cancels the controller's context and logs nothing.

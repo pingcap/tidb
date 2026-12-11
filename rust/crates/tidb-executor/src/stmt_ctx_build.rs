@@ -1959,6 +1959,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
                     .with_stats_handle(self.stats_handle())
+                    .with_resource_group_runtime_state(self.resource_group_runtime_state())
                     .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
                     .with_statement_phase_observer(self.statement_phase_observer())
                     .with_phase_durations(self.phase_durations_ref().clone())
@@ -2139,6 +2140,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
                 .with_string_type_flags(string_type_flags)
                 .with_stats_handle(self.stats_handle())
+                .with_resource_group_runtime_state(self.resource_group_runtime_state())
                 // Go's optimizer checks the rule blacklist and
                 // `AllowDeriveTopN`, and `SetFromSessionVars` sets the scan
                 // concurrency, store batch size, rate-limit action and TiFlash
@@ -2589,6 +2591,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
 
     /// Go `domain.GetDomain(ctx).StatsHandle()`.
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
+    /// Go `domain.GetDomain(ctx).ResourceGroupsController()`'s runtime
+    /// state lookup: the session's own domain's (its keyspace's). `None`
+    /// for a session whose domain has no controller.
+    fn resource_group_runtime_state(&self) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
+        None
+    }
     /// Go `clientConn.chunkAlloc` as `SetAlloc` installs it: the session's
     /// reusable chunk allocator, or none for a session without one.
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {

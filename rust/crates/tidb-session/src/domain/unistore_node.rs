@@ -910,6 +910,12 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
     factory.install_store_keyspace(opener.store().get_keyspace().to_owned());
     factory.install_info_syncer(info_syncer);
+    // Go `dom.ResourceGroupsController()`: the domain's statements read its
+    // controller.
+    crate::domain::resource_groups_controller::bind_resource_groups_controller(
+        &factory,
+        &resource_groups.controller,
+    );
     let factory = factory.shared();
     // Go `initResourceGroupsController`'s runaway manager over unistore's
     // mock PD client; `Domain.Start` runs its loops.

@@ -1740,6 +1740,11 @@ impl tidb_expropt::AdvisoryLockContext for StmtAdvisoryLocks {
 /// Go `kv.Storage.GetMinSafeTS(txnScope)`.
 pub type MinSafeTsProvider = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+/// Go `dom.ResourceGroupsController().GetResourceGroupRuntimeState(name)`'s
+/// `HasLimitedBurst`, `None` when the controller has no usable state for the
+/// group.
+pub type ResourceGroupRuntimeState = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
 /// Go `sctx.GetLatestInfoSchema()`: the latest domain infoschema as
 /// statement code reads it (`infoschema/context.MetaOnlyInfoSchema`), with
 /// the schema behind it for the readers that type-assert it, as Go's
@@ -2521,6 +2526,10 @@ pub struct StmtContextData {
     /// handle this statement plans from, held as Go holds the domain on the
     /// session (an `any` value); the executor's `StatsStmtCtx` reads it.
     stats_handle: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Go `domain.GetDomain(sctx).ResourceGroupsController()`'s runtime state
+    /// as `GetDistSQLCtx` reads it: the statement's own domain's (its
+    /// keyspace's), never another keyspace's.
+    resource_group_runtime_state: Option<ResourceGroupRuntimeState>,
     /// Go `plannercore.DefaultDisabledLogicalRulesList`, published by `ADMIN
     /// RELOAD OPT_RULE_BLACKLIST` and read by `isLogicalRuleDisabled`.
     disabled_logical_rules: std::sync::Arc<std::collections::HashSet<String>>,
@@ -3958,6 +3967,15 @@ context_configuration! {
         self
     }
 
+    /// Installs the statement's domain's resource-group controller lookup
+    /// (Go `dom.ResourceGroupsController()`); `None` where the domain has
+    /// no controller.
+    #[must_use]
+    pub fn with_resource_group_runtime_state(mut self, state: Option<ResourceGroupRuntimeState>) -> Self {
+        self.resource_group_runtime_state = state;
+        self
+    }
+
     /// Installs the two published blacklists: `mysql.expr_pushdown_blacklist`
     /// (Go `IsPushDownEnabled`) and `mysql.opt_rule_blacklist`.
     #[must_use]
@@ -4838,6 +4856,7 @@ impl StmtContext {
             allow_write_row_id: false,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
             stats_handle: None,
+            resource_group_runtime_state: None,
             disabled_logical_rules: empty_string_set(),
             // Go's shipped `tidb_partition_prune_mode` is `dynamic`.
             static_partition_prune: false,
@@ -6966,6 +6985,13 @@ impl StmtContext {
     #[must_use]
     pub fn stats_handle_any(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.stats_handle.as_ref()
+    }
+
+    /// The statement's domain's resource-group controller lookup, if its
+    /// domain has a controller.
+    #[must_use]
+    pub fn resource_group_runtime_state(&self) -> Option<&ResourceGroupRuntimeState> {
+        self.resource_group_runtime_state.as_ref()
     }
 
     /// The published `mysql.expr_pushdown_blacklist`.

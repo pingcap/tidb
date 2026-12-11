@@ -828,6 +828,10 @@ pub struct Domain {
     extract_task_handle: std::sync::OnceLock<Arc<tidb_domain::extract::ExtractHandle>>,
     /// Go `runawayManager` and its loops.
     runaway: std::sync::OnceLock<runaway_owner::RunawayRuntime>,
+    /// Go `Domain.resourceGroupsController`'s runtime state lookup, which
+    /// this domain's statements read (`GetDistSQLCtx`).
+    resource_group_runtime_state:
+        std::sync::RwLock<Option<tidb_sessionctx::ResourceGroupRuntimeState>>,
     /// Go `ttlJobManager`.
     ttl_job_manager: std::sync::OnceLock<Arc<tidb_ttl_ttlworker::JobManager>>,
     /// Go master `mvService`, built on first use.
@@ -1222,6 +1226,7 @@ impl Domain {
             plan_replayer: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
+            resource_group_runtime_state: std::sync::RwLock::new(None),
             ttl_job_manager: std::sync::OnceLock::new(),
             mv_service: std::sync::OnceLock::new(),
             signing_cert_loop: std::sync::OnceLock::new(),
@@ -2003,6 +2008,31 @@ impl Domain {
         self.keyspace
             .get_or_init(|| tidb_keyspace::KeyspaceContext::of_store(&*self.transactions.store_keyspace(), self.transactions.keyspace_id()).map(Arc::new))
             .as_ref()
+    }
+
+    /// Installs (replacing any earlier one) the lookup of the domain's
+    /// resource-group controller (Go `Domain.resourceGroupsController`). Its
+    /// statements read it, never another domain's: two keyspaces may each
+    /// have a group of the same name with different settings.
+    pub fn install_resource_group_runtime_state(
+        &self,
+        state: tidb_sessionctx::ResourceGroupRuntimeState,
+    ) {
+        *self
+            .resource_group_runtime_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    }
+
+    /// Go `dom.ResourceGroupsController()`'s runtime state lookup; `None`
+    /// for a domain without a controller (an internal domain over a store).
+    pub fn resource_group_runtime_state(
+        &self,
+    ) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
+        self.resource_group_runtime_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Installs the domain's info syncer, once.

@@ -1355,6 +1355,12 @@ fn new_cluster_domain(
     };
     factory.install_store_keyspace(authority.tikv_store().get_keyspace().to_owned());
     factory.install_info_syncer(Arc::clone(info_syncer));
+    // Go `dom.ResourceGroupsController()`: this keyspace's statements read
+    // this runtime's controller.
+    tidb_session::domain::resource_groups_controller::bind_resource_groups_controller(
+        &factory,
+        &resource_groups_controller,
+    );
     // The keyspace this runtime serves (design §6.1): its configured name,
     // which is the process's on a single-keyspace node.
     factory.install_keyspace_context(runtime_keyspace_context(config, authority.tikv_store()));
