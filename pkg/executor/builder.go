@@ -2762,6 +2762,10 @@ func (b *executorBuilder) getSnapshot() (kv.Snapshot, error) {
 	return snapshot, nil
 }
 
+type sessOptsSnapshotInitializer interface {
+	InitWithSessOpts(readReplicaScope string, taskID uint64, readTimeoutMs uint64, resourceGroupName string, explicitRequestSourceType string)
+}
+
 // InitSnapshotWithSessCtx initialize snapshot using session context
 func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnReplicaReadTypePtr *string) {
 	sessVars := ctx.GetSessionVars()
@@ -2773,11 +2777,21 @@ func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnRe
 	} else {
 		txnReplicaReadType = *txnReplicaReadTypePtr
 	}
-	snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
-	snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
-	snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
-	snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
-	snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	if fastSnap, ok := snapshot.(sessOptsSnapshotInitializer); ok {
+		fastSnap.InitWithSessOpts(
+			txnReplicaReadType,
+			sessVars.StmtCtx.TaskID,
+			sessVars.GetTiKVClientReadTimeout(),
+			sessVars.StmtCtx.ResourceGroupName,
+			sessVars.ExplicitRequestSourceType,
+		)
+	} else {
+		snapshot.SetOption(kv.ReadReplicaScope, txnReplicaReadType)
+		snapshot.SetOption(kv.TaskID, sessVars.StmtCtx.TaskID)
+		snapshot.SetOption(kv.TiKVClientReadTimeout, sessVars.GetTiKVClientReadTimeout())
+		snapshot.SetOption(kv.ResourceGroupName, sessVars.StmtCtx.ResourceGroupName)
+		snapshot.SetOption(kv.ExplicitRequestSourceType, sessVars.ExplicitRequestSourceType)
+	}
 
 	if replicaReadType.IsClosestRead() && txnReplicaReadType != kv.GlobalTxnScope {
 		snapshot.SetOption(kv.MatchStoreLabels, []*metapb.StoreLabel{

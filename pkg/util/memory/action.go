@@ -122,7 +122,30 @@ type LogOnExceed struct {
 
 // SetLogHook sets a hook for LogOnExceed.
 func (a *LogOnExceed) SetLogHook(hook func(uint64)) {
+	a.mutex.Lock()
 	a.logHook = hook
+	a.mutex.Unlock()
+}
+
+// Reset resets LogOnExceed state for reuse across statements.
+func (a *LogOnExceed) Reset() {
+	a.mutex.Lock()
+	a.acted = false
+	a.fallbackAction = nil
+	atomic.StoreInt32(&a.finished, 0)
+	a.mutex.Unlock()
+}
+
+// ResetWith resets LogOnExceed state and updates its connection ID and log hook
+// atomically under a.mutex for safe reuse across statements.
+func (a *LogOnExceed) ResetWith(connID uint64, hook func(uint64)) {
+	a.mutex.Lock()
+	a.acted = false
+	a.fallbackAction = nil
+	a.ConnID = connID
+	a.logHook = hook
+	atomic.StoreInt32(&a.finished, 0)
+	a.mutex.Unlock()
 }
 
 // Action logs a warning only once when memory usage exceeds memory quota.
@@ -157,7 +180,31 @@ type PanicOnExceed struct {
 
 // SetLogHook sets a hook for PanicOnExceed.
 func (a *PanicOnExceed) SetLogHook(hook func(uint64)) {
+	a.mutex.Lock()
 	a.logHook = hook
+	a.mutex.Unlock()
+}
+
+// Reset resets PanicOnExceed state for reuse across statements.
+func (a *PanicOnExceed) Reset() {
+	a.mutex.Lock()
+	a.acted = false
+	a.fallbackAction = nil
+	atomic.StoreInt32(&a.finished, 0)
+	a.mutex.Unlock()
+}
+
+// ResetWith resets PanicOnExceed state and updates its connection ID, killer,
+// and log hook atomically under a.mutex for safe reuse across statements.
+func (a *PanicOnExceed) ResetWith(connID uint64, killer *sqlkiller.SQLKiller, hook func(uint64)) {
+	a.mutex.Lock()
+	a.acted = false
+	a.fallbackAction = nil
+	a.ConnID = connID
+	a.Killer = killer
+	a.logHook = hook
+	atomic.StoreInt32(&a.finished, 0)
+	a.mutex.Unlock()
 }
 
 // Action panics when memory usage exceeds memory quota.

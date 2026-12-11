@@ -1186,6 +1186,12 @@ type SessionVars struct {
 	// See https://dev.mysql.com/doc/refman/5.7/en/time-zone-support.html
 	TimeZone *time.Location
 
+	// Cached per-session OOM actions and log hook to avoid per-statement allocations in ResetContextOfStmt.
+	OOMPanicAction *memory.PanicOnExceed
+	OOMLogAction   *memory.LogOnExceed
+	OOMLogHook     func(uint64)
+	OOMLogHookDom  any
+
 	SQLMode mysql.SQLMode
 
 	// AutoIncrementIncrement and AutoIncrementOffset indicates the autoID's start value and increment.
