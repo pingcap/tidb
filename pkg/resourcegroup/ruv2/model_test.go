@@ -189,3 +189,60 @@ func TestCrossAZNetwork(t *testing.T) {
 		t.Fatal("negative cross-AZ weight")
 	}
 }
+
+func BenchmarkCompiledFormulaCalculate(b *testing.B) {
+	const linearAllUnits = "cpuwork * 1.5 + scanbyte * 0.125 + netbyte * 0.25 + crossaznetbyte * 0.5 + " +
+		"frontendcompilebyte * 0.125 + hashstaterow * 2 + joinoutputrow * 3 + " +
+		"writestatement * 4 + operatornum * 5 + writekey * 6 + writebyte * 0.0625"
+	units := StatementUnits{
+		TiDB: StmtUnits{CPUWork: 128, FrontendCompileBytes: 192, HashStateRows: 24, OperatorNum: 4, WriteStatement: 1},
+		TiKV: StmtUnits{ScanBytes: 16384, NetBytes: 4096, OperatorNum: 3, WriteKeys: 32, WriteBytes: 2048},
+		TiFlash: StmtUnits{
+			CPUWork: 640, ScanBytes: 32768, NetBytes: 8192, CrossAZNetBytes: 2048,
+			HashStateRows: 64, JoinOutputRows: 128, OperatorNum: 5,
+		},
+	}
+	for _, scenario := range []struct {
+		name    string
+		tidb    string
+		tikv    string
+		tiflash string
+		total   string
+	}{
+		{name: "zero", tidb: "0", tikv: "0", tiflash: "0", total: "0"},
+		{
+			name:    "linear",
+			tidb:    "cpuwork * 1.5",
+			tikv:    "scanbyte * 0.125",
+			tiflash: "(cpuwork + scanbyte) * 10",
+			total:   "tidbRU + tikvRU + tiflashRU",
+		},
+		{
+			name:    "linear-all-units",
+			tidb:    linearAllUnits,
+			tikv:    linearAllUnits,
+			tiflash: linearAllUnits,
+			total:   "tidbRU + tikvRU + tiflashRU",
+		},
+		{
+			name:    "nonlinear",
+			tidb:    "cpuwork * (1 + hashstaterow * 0.01) + frontendcompilebyte * 0.125",
+			tikv:    "scanbyte * 0.125 + netbyte * (1 + operatornum * 0.01)",
+			tiflash: "10 * (cpuwork + scanbyte * 0.125 + crossaznetbyte * 0.5) + hashstaterow * joinoutputrow * 0.01",
+			total:   "tidbRU + tikvRU + tiflashRU + operatornum * operatornum",
+		},
+	} {
+		b.Run(scenario.name, func(b *testing.B) {
+			calculator, err := CompileFormula(scenario.tidb, scenario.tikv, scenario.tiflash, scenario.total)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, _, err := calculator.Calculate(units); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
