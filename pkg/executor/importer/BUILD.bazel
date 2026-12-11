@@ -4,6 +4,7 @@ go_library(
     name = "importer",
     srcs = [
         "chunk_process.go",
+        "direct_kv_encoder.go",
         "engine_process.go",
         "import.go",
         "input.go",
@@ -29,6 +30,7 @@ go_library(
         "//pkg/dxf/framework/proto",
         "//pkg/dxf/framework/scheduler",
         "//pkg/dxf/framework/taskexecutor/execute",
+        "//pkg/errctx",
         "//pkg/expression",
         "//pkg/infoschema",
         "//pkg/ingestor/ingestctrl",
@@ -74,6 +76,7 @@ go_library(
         "//pkg/util",
         "//pkg/util/cdcutil",
         "//pkg/util/chunk",
+        "//pkg/util/codec",
         "//pkg/util/collate",
         "//pkg/util/context",
         "//pkg/util/cpu",
