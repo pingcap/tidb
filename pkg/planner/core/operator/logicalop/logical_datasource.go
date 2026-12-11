@@ -62,7 +62,8 @@ type DataSource struct {
 	TableAsName *pmodel.CIStr
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
-	// PushedDownConds are the conditions that will be pushed down to coprocessor.
+	// PushedDownConds are filters handled by the access path. Physical planning
+	// keeps filters unsupported by the selected store in the root task.
 	PushedDownConds []expression.Expression
 	// TiFlashLMFilterColumnIDs are columns forced as TiFlash late-materialization filter columns by hints.
 	TiFlashLMFilterColumnIDs []int64
@@ -121,6 +122,13 @@ type DataSource struct {
 	// ColsRequiringFullLen is the columns that must be fetched with full length.
 	// It is used to decide whether single scan is enough when reading from an index.
 	ColsRequiringFullLen []*expression.Column
+
+	// PartialIndexParentSchema is set after logical pruning for direct consumers
+	// that resolve their inputs by column ID. Their output may include a
+	// placeholder chosen after PruneColumns recorded ColsRequiringFullLen.
+	// TODO: Remove this field once DataSource tracks columns used internally
+	// separately from its required output columns, including parent-selected placeholders.
+	PartialIndexParentSchema *expression.Schema
 
 	// AccessPathMinSelectivity is the minimal selectivity among the access paths.
 	// It's calculated after we generated the access paths and estimated row count for them, and before entering findBestTask.
@@ -249,6 +257,11 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression, opt 
 	// TODO: remove it to the place building logical plan
 	predicates = utilfuncp.AddPrefix4ShardIndexes(ds, ds.SCtx(), predicates)
 	ds.AllConds = predicates
+	// TableSample does not evaluate DataSource filters. Keep them above the sample.
+	if ds.SampleInfo != nil {
+		ds.PushedDownConds = nil
+		return predicates, ds
+	}
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
 	appendDataSourcePredicatePushDownTraceStep(ds, opt)
 	return predicates, ds
@@ -724,6 +737,88 @@ func (ds *DataSource) AppendTableCol(col *expression.Column) {
 	ds.TblColsByID[col.ID] = col
 }
 
+func (ds *DataSource) partialIndexColumnNames() types.NameSlice {
+	columnNames := make(types.NameSlice, 0, ds.schema.Len())
+	for i := range ds.Schema().Columns {
+		columnNames = append(columnNames, &types.FieldName{
+			TblName: ds.TableInfo.Name,
+			ColName: ds.Columns[i].Name,
+		})
+	}
+	return columnNames
+}
+
+// partialIndexConds returns the CNF items of the WHERE condition of a partial index, built on
+// the columns of ds. It returns nil if index is not a partial index, or if the condition can't
+// be built on ds, e.g. because the columns it references were pruned.
+func (ds *DataSource) partialIndexConds(index *model.IndexInfo, columnNames types.NameSlice) []expression.Expression {
+	if index == nil || index.ConditionExprString == "" {
+		return nil
+	}
+	expr, err := expression.ParseSimpleExpr(ds.SCtx().GetExprCtx(), index.ConditionExprString, expression.WithInputSchemaAndNames(ds.schema, columnNames, ds.TableInfo))
+	if err != nil {
+		return nil
+	}
+	return expression.SplitCNFItems(expr)
+}
+
+func notNullArgument(predicate expression.Expression) expression.Expression {
+	for _, name := range []string{ast.UnaryNot, ast.IsNull} {
+		fn, ok := predicate.(*expression.ScalarFunction)
+		if !ok || fn.FuncName.L != name || len(fn.GetArgs()) != 1 {
+			return nil
+		}
+		predicate = fn.GetArgs()[0]
+	}
+	return predicate
+}
+
+// NotNullIndexColumn returns the column that predicate tests with IS NOT NULL, or nil.
+// ISNULL may insert a cast when binding a bare column (for example, JSON).
+func NotNullIndexColumn(predicate expression.Expression) *expression.Column {
+	predicate = notNullArgument(predicate)
+	if cast, ok := predicate.(*expression.ScalarFunction); ok && cast.FuncName.L == ast.Cast && len(cast.GetArgs()) == 1 {
+		predicate = cast.GetArgs()[0]
+	}
+	col, _ := predicate.(*expression.Column)
+	return col
+}
+
+func matchedNotNullPredicate(indexConds, filters []expression.Expression) expression.Expression {
+	if len(indexConds) != 1 || NotNullIndexColumn(indexConds[0]) == nil {
+		return nil
+	}
+	bareCol, bare := notNullArgument(indexConds[0]).(*expression.Column)
+	for _, cond := range filters {
+		// SQL nullness of a bare column depends only on its binding. A query
+		// may already have derived collation metadata on that same column.
+		// For a cast, require equality of the complete bound expression.
+		if (bare && bareCol.EqualColumn(notNullArgument(cond))) || indexConds[0].Equals(cond) {
+			return cond
+		}
+	}
+	return nil
+}
+
+// HasMatchedNotNullNonKeyPredicate checks for a filter guaranteed by
+// index membership during index pruning, before the reader's output is known.
+func (ds *DataSource) HasMatchedNotNullNonKeyPredicate(index *model.IndexInfo) bool {
+	if len(index.AffectColumn) != 1 || index.FindColumnByName(index.AffectColumn[0].Name.L) != nil {
+		return false
+	}
+	offset := index.AffectColumn[0].Offset
+	if offset < 0 || offset >= len(ds.TableInfo.Columns) {
+		return false
+	}
+	// Bind the definition only if a query filter tests this column for nullness.
+	for _, filter := range ds.PushedDownConds {
+		if col := NotNullIndexColumn(filter); col != nil && col.ID == ds.TableInfo.Columns[offset].ID {
+			return matchedNotNullPredicate(ds.partialIndexConds(index, ds.partialIndexColumnNames()), ds.PushedDownConds) != nil
+		}
+	}
+	return false
+}
+
 // CheckPartialIndexes checks and removes the partial indexes that cannot be used according to the pushed down conditions.
 // It will go through each partial index to see whether it's condition constraints are all satisfied by the pushed down conditions.
 // Detailed checking can be found in the comment of `CheckConstraints`.
@@ -747,13 +842,14 @@ func (ds *DataSource) CheckPartialIndexes() {
 			removedPaths[path.Index.ID] = struct{}{}
 			continue
 		}
+		path.NotNullPredicate = matchedNotNullPredicate(ds.partialIndexConds(path.Index, ds.partialIndexColumnNames()), ds.PushedDownConds)
 		if path.Forced {
 			partialIndexUsedHint = true
 		}
 		// A special handler for plan cache.
 		// We only do it for single IS NOT NULL constraint now.
 		if ds.SCtx().GetSessionVars().StmtCtx.UseCache() {
-			path.PartIdxCondNotAlwaysValid = notAlwaysValid
+			path.PartIdxCondNotAlwaysValid = notAlwaysValid && path.NotNullPredicate == nil
 		}
 	}
 	// 1. No partial index,
